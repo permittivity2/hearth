@@ -79,7 +79,7 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
     sub audit_rows ($self, %o) { my @r = ({ audit_id => 3, at => '2026-12-07 02:40:11.123456-06', event => 'login.failed', account_id => undef, details => '{"client":"203.0.113.9","email":"ann@example.test"}', email => undef },
                                         { audit_id => 2, at => '2026-12-07 02:30:00-06', event => 'login.ok', account_id => 1, details => '{"client":"203.0.113.9"}', email => 'ann@example.test' },
                                         { audit_id => 1, at => '2026-12-06 23:00:00-06', event => 'account.created', account_id => 2, details => '{"email":"bob@example.test","roles":[]}', email => 'bob@example.test' });
-                                 @r = grep { ($_->{email} // '') eq lc $o{email} || $_->{details} =~ /"email":"\Q$o{email}\E"/ } @r if defined $o{email}; $self->_rec('audit_rows', $o{limit}); my $lim = $o{limit} // 50; return @r[0 .. ($lim - 1 < $#r ? $lim - 1 : $#r)] }
+                                 @r = grep { ($_->{email} // '') eq lc $o{email} || $_->{details} =~ /"email":"\Q$o{email}\E"/ } @r if defined $o{email}; $self->_rec('audit_rows', %o); my $lim = $o{limit} // 50; return @r[0 .. ($lim - 1 < $#r ? $lim - 1 : $#r)] }
     # grant takes the suite's admin_second_factor (identity 014): recorded, so the verb's call is checked; the mark itself is the store's business
     sub grant ($self, $id, $r, %o) { push @{ $self->{accounts}{$id}{roles} }, $r; $self->_rec('grant', $id, $r, { %o }); 1 }
     sub revoke ($self, $id, $r, %o) { $self->{accounts}{$id}{roles} = [ grep { $_ ne $r } @{ $self->{accounts}{$id}{roles} } ]; $self->_rec('revoke', $id, $r); 1 }
@@ -253,6 +253,12 @@ is $rc, 0, 'audit ok' or diag $err; like $out, qr/^WHEN\s+EVENT\s+ACCOUNT\s+DETA
 ($rc, $out, $err) = run('account', 'audit', 'bob@example.test', '--last', '1');
 like $out, qr/account\.created\s+bob/, 'one account'; unlike $out, qr/login/, 'others left out'; is $store->{calls}[-1][1], 1, 'limit passed' if 0;
 ($rc, $out, $err) = run('account', 'audit', 'nobody'); is $rc, 2, 'a non-address is a usage error';
+($rc, $out, $err) = run('account', 'audit', '--since', '24h', '--last', '5000'); is $rc, 0, 'audit --since 24h' or diag $err;
+{ my ($call) = grep { $_->[0] eq 'audit_rows' } reverse @{ $store->{calls} }; my $o = ref $call->[1] eq 'HASH' ? $call->[1] : { @{$call}[ 1 .. $#$call ] };
+  ok defined $o->{since} && abs($o->{since} - (time - 86400)) < 120, 'the store is asked for the rows since 24 h ago (unix seconds)' or diag explain $call; is $o->{limit}, 5000, '... with the limit'; }
+is Hearth::Identity::since_epoch('7d', 1_000_000), 1_000_000 - 7 * 86400, 'since_epoch: days'; is Hearth::Identity::since_epoch('90m', 1_000_000), 1_000_000 - 5400, 'minutes';
+is Hearth::Identity::since_epoch('2026-12-25'), 1798156800, 'a date is midnight UTC'; is Hearth::Identity::since_epoch('2026-12-25T06:30:00Z'), 1798180200, 'a stamp'; ok !defined Hearth::Identity::since_epoch('yesterday'), 'words are refused';
+($rc, $out, $err) = run('account', 'audit', '--since', 'yesterday'); is $rc, 2, '... as a usage error'; like $err, qr/--since takes a span ago/, '... that says the forms';
 ($rc, $out, $err) = run('--json', 'account', 'audit', '--last', '2'); like $out, qr/"event" : "login\.failed"/, 'json';
 ($rc, $out, $err) = run('account', 'sessions', 'purge');
 like $out, qr/3 expired sessions and 2 spent or expired links deleted/, 'sessions purge: sessions and one-time links';

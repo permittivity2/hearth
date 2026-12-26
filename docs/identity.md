@@ -118,7 +118,7 @@ kind `admin` (the API's one-hour admin token); personal tokens of scope admin ar
 
 ## The audit log
 Every sign-in, failure, throttle, password change, role change, alias change and status change is a row in
-`identity.audit`. `sudo hearth account audit [<email>] [--last <count>]` shows them newest first (default 50;
+`identity.audit`. `sudo hearth account audit [<email>] [--last <count>] [--since <when>]` shows them newest first (default 50; `--since 24h`, `7d`, `90m`, a date `YYYY-MM-DD` or a stamp `YYYY-MM-DDTHH:MM:SSZ` keeps the rows since that moment, so a reviewer pulls a day exactly;
 `--json` for the raw rows), for everyone or for one address -- failed sign-ins name the address they were
 for even though no account is linked. The second factor's events: `second_factor.enrolled`, `second_factor.removed`
 (the person turned it off), `second_factor.reset` (an operator did), `second_factor.failed` (a wrong code; five in ten

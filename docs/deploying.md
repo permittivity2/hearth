@@ -128,6 +128,19 @@ count kept in `/var/lib/hearth/security-updates.json` and carried as a number in
 and `hearth.prom` on a node that monitors itself (`docs/metrics-exposed.md`). A box that wants something else puts a
 later-sorting file in `/etc/apt/apt.conf.d/`.
 
+## The hypervisor's start-up order
+
+When the nodes are guests of one hypervisor, set their start-up order there (Proxmox: `onboot` and
+`startup=order,up,down` per guest; the hypervisor starts each order group in parallel, waits each guest's `up`
+seconds, and shuts down in the reverse order giving each guest its `down` seconds). The rule that has served: **one
+member of every pool per storage, and one wave per storage.** The first wave is the fastest disk: one of everything
+-- the database member first with `up=60`, then dns, an edge early (it holds the gateway and the fleet's egress), the
+login pool's member, mail, webmail, the apps. The next waves are the other storages, one guest at a time with
+`up=30` (a spinning disk started 20 guests at once is a storm that takes longer than the ladder). The master, the
+metrics server and the backup server last. Every database member gets `down=300` so the cluster hands its leadership
+over on shutdown instead of losing it. A suite in which every guest sits on one storage is one ladder, one guest at a
+time, the database first.
+
 ## Lessons the first build taught (all fixed in the version named)
 
 - A feature's database role was never made on a remote database -- 0.64.0 provisions over the network.

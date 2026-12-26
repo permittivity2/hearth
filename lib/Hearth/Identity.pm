@@ -37,7 +37,7 @@ sub verbs ($self) {
         { name => 'roles', summary => 'the roles that exist', code => 'cmd_roles', root => 1, read => 1 },
         { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
         { name => 'sessions', args => 'purge', summary => 'delete expired sessions and spent or expired one-time links', code => 'cmd_sessions', root => 1 },
-        { name => 'audit', args => '[<email>] [--last <count>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes', code => 'cmd_audit', root => 1, read => 1 },
+        { name => 'audit', args => '[<email>] [--last <count>] [--since <when>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes; --since 24h, 7d, a date or a stamp', code => 'cmd_audit', root => 1, read => 1 },
         { name => '2fa', args => 'status <email>', summary => 'the account\'s second factor: the authenticator app and the code by mail (since when, last used), recovery codes left, the recovery address and its confirmation, trusted browsers, the last step-ups', code => 'cmd_2fa', root => 1, read => 1 },
         { name => '2fa', args => 'reset <email>', summary => 'remove the account\'s factors, recovery codes and trusted browsers (a person locked out of theirs): audited, the person told by mail; they enrol again on the account page', code => 'cmd_2fa', root => 1 },
         { name => '2fa', args => 'require <email> [--off]', summary => 'an operator\'s mark: the account must have a second factor (the page sends it to enrol at sign-in and says so; the API\'s `required`); --off lifts it', code => 'cmd_2fa', root => 1 },
@@ -375,11 +375,19 @@ sub cmd_alias ($self, $action = '', @args) {
     die $usage;
 }
 
+# --since: 90m, 24h, 7d (ago), YYYY-MM-DD (midnight UTC) or YYYY-MM-DDTHH:MM[:SS][Z] -> unix seconds; undef when it is none of those
+sub since_epoch ($s, $now = time) {
+    return $now - $1 * { m => 60, h => 3600, d => 86400 }->{$2} if $s =~ /^(\d+)([mhd])$/;
+    if ($s =~ /^(\d{4})-(\d\d)-(\d\d)(?:[T ](\d\d):(\d\d)(?::(\d\d))?)?Z?$/) { require Time::Local; return eval { Time::Local::timegm($6 // 0, $5 // 0, $4 // 0, $3, $2 - 1, $1) } }
+    return undef;
+}
 sub cmd_audit ($self, @args) {
-    my $o = $self->getopts(\@args, 'last=i');
+    my $o = $self->getopts(\@args, 'last=i', 'since=s');
     my $email = shift @args;
-    die "usage: hearth account audit [<email>] [--last <count>]\n" if @args || (defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/) || (defined $o->{last} && $o->{last} < 1);
-    my @rows = $self->store->audit_rows(email => $email, limit => $o->{last} // 50);
+    die "usage: hearth account audit [<email>] [--last <count>] [--since <when>]\n" if @args || (defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/) || (defined $o->{last} && $o->{last} < 1);
+    my $since = defined $o->{since} ? since_epoch($o->{since}) : undef;
+    die "usage: --since takes a span ago (90m, 24h, 7d), a date (YYYY-MM-DD, midnight UTC) or a stamp (YYYY-MM-DDTHH:MM[:SS]Z)\n" if defined $o->{since} && !defined $since;
+    my @rows = $self->store->audit_rows(email => $email, limit => $o->{last} // 50, (defined $since ? (since => $since) : ()));
     if ($self->opt('json')) { $self->json(\@rows); return 0 }
     my @t;
     for my $r (@rows) {
