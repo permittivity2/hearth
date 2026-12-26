@@ -1,3 +1,31 @@
+hearthd (0.111.0) unstable; urgency=medium
+
+  [ drive ]
+  * Encryption at rest: features.drive.encrypt (off by default) writes every
+    new blob encrypted -- AES-256-GCM in 64 KiB chunks under a key per blob,
+    derived from a key per account (drive.keys, schema 008) wrapped by the
+    suite key /etc/hearth/secrets/drive.key (0640 root:hearth-drive, carried
+    by hearth export | import). docs/drive.md "Encryption at rest".
+  * The daemon streams an encrypted file itself (ranges, HEAD, the quick
+    view, links, the zip); a plain one keeps X-Accel-Redirect. A blob that
+    fails its check is a 500 naming the blob, never a wrong byte.
+  * hearth drive encrypt [--account] [--back] [--dry-run]: the files already
+    there, in place, resumable, under maintenance; fsck --verify reads every
+    byte back; hearth drive status counts encrypted accounts and blobs.
+  * The doctor says when the key is missing, loose or not the suite's; the
+    apply never makes a new key where account keys exist.
+  * The metadata index reads an encrypted file from a decrypted copy in the
+    account's tmp/, removed after.
+
+  [ webdav ]
+  * PUT encrypts as the body arrives, GET decrypts as it streams; restarted
+    when the drive block changes; a PUT without the key is a 500 that says so.
+
+  [ api ]
+  * drive-download passes Range and the validators through to the drive.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 26 Dec 2026 12:04:48 -0600
+
 hearthd (0.110.0) unstable; urgency=medium
 
   [ api ]
