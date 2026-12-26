@@ -120,4 +120,13 @@ open $fh, '>', $al; print {$fh} "- match: { section: keys }\n"; close $fh;
 eval { Sentry::Diff::load_allowlist($al) };
 like $@, qr/needs a why/, 'an entry without a why is refused';
 is_deeply Sentry::Diff::load_allowlist("$dir/nope.yml"), [], 'no file = no entries';
+# the DNSBL sets: listed or not -- a list that answers a public resolver with its error code one night (unknown) and
+# NXDOMAIN the next (clean) must not flap the diff; a listing does
+put('a', 'outside.json', { edges => { '198.51.100.4' => { dnsbl => { 'zen.spamhaus.org' => { verdict => 'clean' }, 'bl.spamcop.net' => { verdict => 'clean' } } } }, sites => {} });
+put('b', 'outside.json', { edges => { '198.51.100.4' => { dnsbl => { 'zen.spamhaus.org' => { verdict => 'unknown', why => 'public resolver' }, 'bl.spamcop.net' => { verdict => 'listed' } } } }, sites => {} });
+my $dn = Sentry::Diff::diff("$dir/a", "$dir/b", suite => 'sandbox');
+my @dnsbl = grep { $_->{section} eq 'dnsbl' } @{ $dn->{changed} };
+is scalar @dnsbl, 1, 'one DNSBL change';
+is $dnsbl[0]{key}, '198.51.100.4 bl.spamcop.net', '... the listing, not the clean/unknown flap';
+is $dnsbl[0]{after}, 'LISTED', '... LISTED';
 done_testing;

@@ -262,7 +262,8 @@ sub _outside_sets ($put, $o) {
             my $m = $E->{mail_tls}{$p};
             _tls_sets($put, "$e:mail:$p", $m->{tls}, $m->{x509}, $m->{tls11});
         }
-        $put->('-', 'dnsbl', "$e $_", $E->{dnsbl}{$_}{verdict} // '-') for sort keys %{ $E->{dnsbl} // {} };
+        # listed or not: a list that answers a public resolver with its error code one night and NXDOMAIN the next must not flap the diff
+        $put->("-", "dnsbl", "$e $_", ($E->{dnsbl}{$_}{verdict} // "-") eq "listed" ? "LISTED" : "not listed") for sort keys %{ $E->{dnsbl} // {} };
         $put->('-', 'relay', $e, ($E->{relay}{verdict} // '-') . ($E->{relay}{rcpt} ? " ($E->{relay}{rcpt}{code})" : '')) if $E->{relay};
         $put->('-', 'mail_ports', "$e:tcp:$_", $E->{nc}{$_}{state} // '-') for sort { $a <=> $b } keys %{ $E->{nc} // {} };
     }
