@@ -98,7 +98,7 @@ $t->get_ok('/api/v1' => \%read)->status_is(200);
 my %idx = map { $_->{id} => $_ } @{ $t->tx->res->json->{abilities} };
 is $idx{'drive-list'}{path}, '/api/v1/drive/list', 'drive-list is in the index'; is $idx{'drive-destroy'}{path}, '/api/v1/drive/trash/{name}', 'the trash name placeholder in braces';
 is $idx{'notes-get'}{path}, '/api/v1/notes/{id}', 'notes-get'; is $idx{search}{path}, '/api/v1/search', 'search'; is $idx{'drive-upload'}{scope}, 'write', 'an upload is a write';
-is scalar(grep { /^drive-/ } keys %idx), 21, 'twenty-one drive abilities'; is scalar(grep { /^note/ } keys %idx), 9, 'nine notes abilities';
+is scalar(grep { /^drive-/ } keys %idx), 25, 'twenty-five drive abilities (the upload in parts among them)'; is scalar(grep { /^note/ } keys %idx), 9, 'nine notes abilities';
 
 # ---- a GET relayed: what arrives at the app, what comes back
 $t->get_ok('/api/v1/drive/list?path=Photos' => \%read)->status_is(200)->json_is('/seen/method' => 'GET')->json_is('/seen/path' => '/api/list')->json_is('/seen/query' => 'path=Photos', 'the app\'s answer is the API\'s');
@@ -157,6 +157,21 @@ $t->post_ok('/api/v1/drive/grants' => \%write => json => { path => 'Photos', ema
 $t->delete_ok('/api/v1/drive/grants/3' => \%write)->status_is(200)->json_is('/seen/path' => '/grants/revoke'); is_deeply last_seen()->{params}, { grant_id => [3] };
 $t->post_ok('/api/v1/drive/zip' => \%write => json => { paths => [ 'Photos/a.jpg', 'Photos/Scans' ], dir => 'Photos' })->status_is(200)->json_is('/seen/path' => '/zip');
 is_deeply last_seen()->{params}, { path => [ 'Photos/a.jpg', 'Photos/Scans' ], back => ['Photos'] }, 'the zip\'s form: the paths and the folder they are looked at from';
+# ---- a raw body streamed through: a part of an upload in parts (drive-upload-part), the bytes as they came with their length
+{
+    my $part = join '', map { chr(($_ * 31) % 256) } 1 .. 3_000_000;
+    my $uid = 'u' x 24;
+    $t->put_ok("/api/v1/drive/uploads/$uid/2" => { %write, 'Content-Type' => 'application/octet-stream' } => $part)->status_is(200)->json_is('/seen/method' => 'PUT')->json_is('/seen/path' => "/uploads/$uid/2", 'PUT /drive/uploads/<id>/<n> is the app\'s PUT /uploads/<id>/<n>');
+    is length(last_seen()->{body}), 3_000_000, 'three megabytes arrived'; ok last_seen()->{body} eq $part, 'byte for byte'; like last_seen()->{ct}, qr{^application/octet-stream}, 'with their type';
+    $t->put_ok('/api/v1/drive/uploads/short/1' => \%write => 'x')->status_is(404)->json_is('/error' => 'no such upload', 'an id of the wrong shape: the API says so, nothing relayed');
+    $t->put_ok("/api/v1/drive/uploads/$uid/0" => \%write => 'x')->status_is(400)->json_like('/error' => qr/^the part number is a whole number from 1/);
+    $t->put_ok("/api/v1/drive/uploads/$uid/1" => \%write => form => { file => { content => 'x', filename => 'a' } })->status_is(400)->json_like('/error' => qr/^the body is the raw bytes of the part/, 'a multipart body is not a part');
+    $t->post_ok('/api/v1/drive/uploads' => \%write => json => { parent_id => 12, name => 'big.bin', size => 100 })->status_is(200)->json_is('/seen/path' => '/uploads'); is_deeply last_seen()->{params}, { id => [12], name => ['big.bin'], size => [100] }, 'start: parent_id is the app\'s id field';
+    $t->post_ok('/api/v1/drive/uploads' => \%write => json => { path => 'Videos', name => 'big.bin', size => 100, sha256 => 'ab' x 32 })->status_is(200); is_deeply last_seen()->{params}, { dir => ['Videos'], name => ['big.bin'], size => [100], sha256 => ['ab' x 32] }, 'or path as the app\'s dir, with the sha';
+    $t->post_ok("/api/v1/drive/uploads/$uid/finish" => \%write)->status_is(200)->json_is('/seen/path' => "/uploads/$uid/finish")->json_is('/seen/method' => 'POST', 'finish');
+    $t->delete_ok("/api/v1/drive/uploads/$uid" => \%write)->status_is(200)->json_is('/seen/method' => 'DELETE')->json_is('/seen/path' => "/uploads/$uid", 'cancel');
+    $t->put_ok("/api/v1/drive/uploads/$uid/1" => \%read => 'x')->status_is(403, 'a read token sends no part');
+}
 # a form body is taken too (a client that posts a form rather than JSON)
 $t->post_ok('/api/v1/drive/mkdir' => \%write => form => { dir => '', name => 'Plain' })->status_is(200); is_deeply last_seen()->{params}, { dir => [''], name => ['Plain'] }, 'a form body works as well';
 

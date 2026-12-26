@@ -414,6 +414,142 @@ sub abandon_blob ($self, $row) {
     return 1;
 }
 
+# ---- uploads in parts (the API's drive-upload-start|part|finish|cancel; docs/drive.md "Large files") -----------------------
+# A file too big for one request comes in parts: upload_start makes <home>/tmp/uploads/<upload_id>/ (the daemon's alone,
+# MODE_PRIVATE) with a manifest -- the folder, the name, the size, the sha256 when the client gave one, the part size, how
+# many parts, when it expires -- and the client PUTs each part into <n>.part (any order, any one again: a part is written
+# beside itself and renamed into place, so a part that arrives twice is simply the same bytes). upload_finish puts the
+# parts together into the blob's tmp path and commits it exactly as an upload of one request does (new_file with replace,
+# commit_blob), checking the size and the sha256 on the way; the upload's directory goes with it, or with upload_cancel,
+# or when it has outlived UPLOAD_SECONDS (purge_uploads, run by the daemon every hour and by `hearth drive purge`). The
+# part size is the caller's (the app's features.drive.upload_part_mb, 32 by default); the last part is what is left.
+use constant { UPLOAD_PART_BYTES => 32 * 1048576, UPLOAD_SECONDS => 86400 };
+sub uploads_dir ($self, $id) { return $self->home_of($id) . '/tmp/uploads' }
+# the directories on the way, made (upload_start alone makes anything: a look at an upload never leaves a directory behind)
+sub _uploads_dir_made ($self, $id) { my $t = $self->home_of($id) . '/tmp'; _mkdir($t, MODE_PRIVATE); my $d = "$t/uploads"; _mkdir($d, MODE_PRIVATE); return $d }
+sub upload_dir ($self, $id, $uid) { die "bad upload id\n" unless defined $uid && $uid =~ /^[A-Za-z0-9]{24}$/; return $self->uploads_dir($id) . "/$uid" }
+sub _manifest_path ($dir) { return "$dir/manifest.json" }
+sub _write_manifest ($dir, $m) { my $p = _manifest_path($dir); open my $fh, '>', "$p.new" or die "cannot write the manifest: $!\n"; print {$fh} JSON::PP->new->canonical->encode($m); close $fh; chmod 0600, "$p.new"; CORE::rename("$p.new", $p) or die "cannot write the manifest: $!\n"; return $m }
+# a new upload into $parent as $name, $size bytes: the manifest, with upload_id, part_size, parts and expires (epoch)
+sub upload_start ($self, $parent, $name, $size, %o) {
+    my $p = $self->_row($parent) // die "no such folder\n";
+    die "not a folder\n" unless $p->{is_dir} && !defined $p->{deleted_at};
+    my $n = norm_name($name);
+    die "bad size\n" unless defined $size && $size =~ /^[1-9]\d{0,15}$/;
+    my $sha = $o{sha256}; $sha = defined $sha && length $sha ? lc $sha : undef;
+    die "bad sha256\n" if defined $sha && $sha !~ /^[0-9a-f]{64}$/;
+    if (my $have = $self->child($p, $n)) { die "a folder stands where the file would go\n" if $have->{is_dir} }
+    my $part = $o{part_size} && $o{part_size} =~ /^\d+$/ && $o{part_size} >= 1048576 ? $o{part_size} + 0 : UPLOAD_PART_BYTES;
+    my $uid = Hearth::Util::random_token(24, 'alnum');
+    my $dir = $self->_uploads_dir_made($p->{account_id}) . "/$uid";
+    _mkdir($dir, MODE_PRIVATE);
+    my $now = $o{now} // time;
+    my $m = _write_manifest($dir, { upload_id => $uid, account_id => $p->{account_id} + 0, parent_id => $p->{item_id} + 0, name => $n, size => $size + 0, sha256 => $sha,
+                                    part_size => $part, parts => int(($size + $part - 1) / $part), created => $now, expires => $now + ($o{seconds} // UPLOAD_SECONDS) });
+    return { %$m, dir => $dir, expired => 0 };     # as upload() answers it
+}
+# the manifest of an upload of the account, or undef (unknown, another account's, gone); expired => 1 on one past its time
+sub upload ($self, $id, $uid) {
+    my $dir = eval { $self->upload_dir($id, $uid) } // return undef;
+    open my $fh, '<', _manifest_path($dir) or return undef;
+    my $m = eval { JSON::PP->new->decode(do { local $/; <$fh> }) }; close $fh;
+    return undef unless ref $m eq 'HASH' && ($m->{account_id} // -1) == $id;
+    $m->{expired} = ($m->{expires} // 0) < time ? 1 : 0;
+    $m->{dir} = $dir;
+    return $m;
+}
+sub _part_bytes ($m, $n) { return $n < $m->{parts} ? $m->{part_size} : $m->{size} - ($m->{parts} - 1) * $m->{part_size} }
+# the parts in place: [ n ... ] whose file is there and of the right length
+sub upload_received ($self, $m) {
+    my @have;
+    for my $n (1 .. $m->{parts}) { my @st = stat "$m->{dir}/$n.part"; push @have, $n if @st && $st[7] == _part_bytes($m, $n) }
+    return \@have;
+}
+sub upload_missing ($self, $m) { my %have = map { $_ => 1 } @{ $self->upload_received($m) }; return [ grep { !$have{$_} } 1 .. $m->{parts} ] }
+# part $n from $asset (a Mojo::Asset, moved into place) or from a file path; dies on a part number out of range or a length that is
+# not the part's: "part n is X bytes, got Y"
+sub upload_part ($self, $m, $n, $asset) {
+    die "no part $n: the upload has $m->{parts}\n" unless defined $n && $n =~ /^[1-9]\d*$/ && $n <= $m->{parts};
+    my $want = _part_bytes($m, $n);
+    my $tmp = "$m->{dir}/$n.part.new";
+    if (ref $asset) { $asset->move_to($tmp) }
+    else { File::Copy::copy($asset, $tmp) or die "cannot write the part: $!\n" }
+    my $got = -s $tmp // 0;
+    if ($got != $want) { unlink $tmp; die "part $n is $want bytes, got $got\n" }
+    chmod 0600, $tmp;
+    CORE::rename($tmp, "$m->{dir}/$n.part") or die "cannot place the part: $!\n";
+    return 1;
+}
+# every part in place -> the parts put together, checked (the size, the sha256 when given) and committed as a file row of the
+# folder (replace: a live file of the name keeps its row); the upload's directory goes. Dies "missing parts: 2, 4" when some are
+# not there, "the folder is gone", "the bytes do not match the sha256 given" (the row is abandoned then). Returns the row, with
+# sha256 (hex) beside it.
+sub upload_finish ($self, $m) {
+    require Digest::SHA;
+    my $missing = $self->upload_missing($m);
+    die 'missing parts: ' . join(', ', @$missing) . "\n" if @$missing;
+    my $parent = $self->item($m->{parent_id});
+    die "the folder is gone\n" unless $parent && $parent->{is_dir} && is_live($parent) && $parent->{account_id} == $m->{account_id};
+    my $row = $self->new_file($parent, $m->{name}, replace => 1, size => $m->{size});
+    my $tmp = $self->tmp_path($row->{account_id}, $row->{blob});
+    my $sha = Digest::SHA->new(256);
+    my $ok = eval {
+        open my $out, '>', $tmp or die "cannot write the file: $!\n";
+        binmode $out;
+        my $total = 0;
+        for my $n (1 .. $m->{parts}) {
+            open my $in, '<', "$m->{dir}/$n.part" or die "part $n is gone\n";
+            binmode $in;
+            while (my $r = read $in, my $buf, 1048576) { print {$out} $buf or die "cannot write the file: $!\n"; $sha->add($buf); $total += $r }
+            close $in;
+        }
+        close $out or die "cannot write the file: $!\n";
+        die "the parts add up to $total bytes, not $m->{size}\n" unless $total == $m->{size};
+        1;
+    };
+    unless ($ok) { my $e = $@; eval { $self->abandon_blob($row) }; die $e }
+    my $hex = $sha->hexdigest;
+    if (defined $m->{sha256} && $hex ne $m->{sha256}) { eval { $self->abandon_blob($row) }; die "the bytes do not match the sha256 given\n" }
+    my $done = eval { $self->commit_blob($row) };
+    unless ($done) { my $e = $@; eval { $self->abandon_blob($row) }; die $e }
+    eval { $self->{dbh}->do('UPDATE drive.items SET sha256 = decode(?, \'hex\') WHERE item_id = ?', undef, $hex, $done->{item_id}) };
+    $self->upload_cancel($m);
+    $done->{sha256} = $hex;
+    return $done;
+}
+# the upload's directory and everything in it go (a cancel, a finish, a purge)
+sub upload_cancel ($self, $m) {
+    my $dir = $m->{dir} // return 0;
+    return 0 unless -d $dir;
+    if (opendir my $dh, $dir) { for my $f (grep { !/^\.\.?$/ } readdir $dh) { unlink "$dir/$f" } closedir $dh }
+    rmdir $dir;
+    return 1;
+}
+# the uploads of the account that have outlived their time (or lost their manifest and sat a day) go; returns how many
+sub purge_uploads ($self, $id, %o) {
+    my $now = $o{now} // time;
+    my $dir = $self->uploads_dir($id);
+    opendir my $dh, $dir or return 0;
+    my $n = 0;
+    for my $uid (grep { /^[A-Za-z0-9]{24}$/ } readdir $dh) {
+        my $m = $self->upload($id, $uid);
+        my $old = $m ? ($m->{expires} // 0) < $now : ((stat "$dir/$uid")[9] // 0) < $now - UPLOAD_SECONDS;
+        next unless $old;
+        $n++ if $self->upload_cancel({ dir => "$dir/$uid" });
+    }
+    closedir $dh;
+    return $n;
+}
+# every account's folder under the root: the expired uploads go (what the daemon runs every hour, as the owner of it all)
+sub sweep_uploads ($self, %o) {
+    my $root = $self->{root} // return 0;
+    opendir my $rh, $root or return 0;
+    my $n = 0;
+    for my $id (grep { /^\d+$/ } readdir $rh) { $n += $self->purge_uploads($id, %o) if -d "$root/$id/tmp/uploads" }
+    closedir $rh;
+    return $n;
+}
+
 # ---- rename, move, trash, restore, destroy, copy ----------------------------------------------------------------
 sub rename ($self, $item, $new_name) {
     my $r = $self->_row($item) // die "no such item\n";

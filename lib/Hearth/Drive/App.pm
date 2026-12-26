@@ -1,5 +1,6 @@
 package Hearth::Drive::App;
 use Mojo::Base 'Hearth::App', -signatures;
+use Mojo::IOLoop ();
 use Mojo::Util qw(xml_escape url_escape encode);
 use Mojolicious::Types;
 use Hearth;
@@ -62,6 +63,9 @@ use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 #   GET  /api/find?q=         the search page's files source (a session, or the search daemon's own token)
 #   GET  /share?id=<id>       the sharing panel (and the item's rename/move/trash) as a page; as JSON the row's share_payload; ?path= as well
 #   POST /upload              dir (or id) + file(s) [tree=1: names carry paths, folder=path]   POST /mkdir    dir (or id) + name
+#   POST /uploads             dir (or id) + name + size [+ sha256] -> 201 { upload_id, part_size, parts, expires }: an upload in parts (the API's
+#                             drive-upload-start); PUT /uploads/<id>/<n> the bytes of part n -> { received, missing }; POST /uploads/<id>/finish -> the
+#                             file's row; DELETE /uploads/<id>. Parts live a day under the account's tmp/uploads/ (Hearth::Drive::Store)
 #   POST /rename              id (or path) + name      POST /delete   id... (to the trash)  [all=1 folder=<rel> instead of id...: every entry of that folder]
 #   POST /move                id... + to (a folder; '' or '/' is the top): each on its own, whole or not at all
 #   POST /zip                 id... + back: the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip);
@@ -100,6 +104,7 @@ sub root        ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} 
 sub max_file_mb ($self) { return $self->fcfg->{max_file_mb} // 2048 }
 sub max_zip_mb  ($self) { return $self->fcfg->{max_zip_mb} // 2048 }     # the most a Download of several items may add up to (uploads are capped alike)
 sub trash_days  ($self) { return $self->fcfg->{trash_days} // 30 }
+sub upload_part_mb ($self) { my $n = $self->fcfg->{upload_part_mb}; return defined $n && $n =~ /^[1-9]\d*$/ ? $n + 0 : 32 }   # a part of an upload in parts (the API's drive-upload-start)
 sub page_rows   ($self) { my $n = $self->fcfg->{page_rows}; return defined $n && $n =~ /^[1-9]\d*$/ ? $n + 0 : 200 }   # rows of a folder on one page
 use constant SHOW_ALL_MAX => 2000;      # a folder up to this many entries may be shown whole (Show all)
 use constant LIST_CAP => 20000;         # the most files /api/list names
@@ -335,6 +340,14 @@ sub startup ($self) {
     $act->post('/shares/revoke')->to('main#share_revoke');
     $act->post('/grant')->to('main#grant');
     $act->post('/grants/revoke')->to('main#grant_revoke');
+    # an upload in parts (the API's drive-upload-start|part|finish|cancel; Hearth::Drive::Store "uploads in parts"): a file too
+    # big for one request comes as parts of upload_part_mb each, kept a day under the account's tmp/uploads/
+    $act->post('/uploads')->to('main#upload_start');
+    $act->put('/uploads/:uid/:n' => [ uid => qr/[A-Za-z0-9]{24}/, n => qr/\d{1,6}/ ])->to('main#upload_part');
+    $act->post('/uploads/:uid/finish' => [ uid => qr/[A-Za-z0-9]{24}/ ])->to('main#upload_finish');
+    $act->delete('/uploads/:uid' => [ uid => qr/[A-Za-z0-9]{24}/ ])->to('main#upload_cancel');
+    # the uploads in parts that were never finished go after a day: every hour, as the daemon (the owner of every folder)
+    Mojo::IOLoop->recurring(3600 => sub { my $n = eval { $self->schema_ok ? $self->store->sweep_uploads : 0 }; $self->log->warn("drive: the sweep of unfinished uploads failed: $@") if $@; $self->log->info("drive: dropped $n unfinished upload" . ($n == 1 ? '' : 's') . ' older than a day') if $n });
 }
 
 package Hearth::Drive::App::Controller::Main;
@@ -766,6 +779,94 @@ sub upload ($c) {
     $c->flash(notice => $notice) if ($n || $made || @skipped) && !$tree;
     return $c->_done($rel, uploaded => $n, folders => $made, skipped => \@skipped, notice => $notice, items => [ map { { id => $_->{item_id} + 0, path => $_->{rel}, name => $_->{name}, size => $_->{size} + 0 } } @rows ]);
 }
+# ---- an upload in parts (the API's drive-upload-start|part|finish|cancel): the manifest, the parts, the file ---------------------
+# a row as one JSON item (what finish answers, the shape drive-list's items have): id, parent_id, name, path (and rel), kind, size,
+# is_dir, modified, created
+sub row_json ($r) {
+    my $i = item_of($r);
+    return { id => $i->{id} + 0, parent_id => (defined $i->{parent_id} ? $i->{parent_id} + 0 : undef), name => $i->{name}, path => $i->{rel}, rel => $i->{rel}, kind => ($i->{is_dir} ? 'folder' : $i->{view}),
+             size => ($i->{is_dir} ? undef : $i->{size} + 0), is_dir => ($i->{is_dir} ? \1 : \0), modified => iso_time($i->{mtime}), created => iso_time($i->{created}) };
+}
+# the upload named in the path, the account's own and not run out; else the refusal rendered (another account's, a cancelled one
+# and an unknown one are all 404: nothing about anyone's uploads is given away)
+sub _upload ($c, %o) {
+    my $m = store($c)->upload(me($c), $c->stash('uid'));
+    unless ($m) { $c->refuse(404, 'No such upload.'); return undef }
+    if ($m->{expired} && !$o{expired_ok}) { $c->refuse(410, 'This upload has run out (a day since it started): start it again.'); return undef }
+    return $m;
+}
+sub _upload_json ($c, $m) {
+    my $have = store($c)->upload_received($m);
+    my %h = map { $_ => 1 } @$have;
+    return { upload_id => $m->{upload_id}, part_size => $m->{part_size} + 0, parts => $m->{parts} + 0, size => $m->{size} + 0, name => $m->{name}, parent_id => $m->{parent_id} + 0, expires => iso_time($m->{expires}),
+             received => [ map { $_ + 0 } @$have ], missing => [ grep { !$h{$_} } 1 .. $m->{parts} ] };
+}
+# POST /uploads: dir (or id), name, size, sha256 -> 201 with the upload's id and the part size the client must send
+sub upload_start ($c) {
+    my ($rel, $dir) = resolve($c, dir_param($c));
+    return $c->bad unless defined $rel;
+    return $c->missing('folder') unless $dir && $dir->{is_dir};
+    (my $name = ($c->param('name') // '') =~ s/^\s+|\s+$//gr) =~ s{.*[/\\]}{};
+    return $c->bad('That file name will not do.') unless _name_ok($name);
+    my $size = $c->param('size') // '';
+    return $c->bad('The size is the file\'s length in bytes, a whole number from 1.') unless $size =~ /^[1-9]\d{0,15}$/;
+    return $c->refuse(413, 'That file is bigger than the drive allows (' . $c->app->max_file_mb . ' MB).') if $size > $c->app->max_file_mb * 1048576;
+    my $sha = $c->param('sha256'); $sha = undef unless defined $sha && length $sha;
+    return $c->bad('sha256 is the file\'s SHA-256 as 64 hexadecimal characters.') if defined $sha && $sha !~ /^[0-9a-fA-F]{64}$/;
+    my ($id, $store) = (me($c), store($c));
+    my $have = $store->child($dir, $name);
+    return $c->refuse(409, "A folder called $name is there already.") if $have && $have->{is_dir};
+    my ($limit, $used) = ($c->app->limit_bytes($id), $c->app->usage($id));
+    return $c->refuse(413, 'That file would take you over your quota of ' . size_text($limit / 1048576) . '.') if $limit && $used - ($have ? $have->{size} // 0 : 0) + $size > $limit;
+    my $m = eval { $store->upload_start($dir, $name, $size, sha256 => $sha, part_size => $c->app->upload_part_mb * 1048576) };
+    return $c->refuse(500, 'Cannot start the upload: ' . ($@ =~ s/\s+$//r) . '.') unless $m;
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => { upload_id => $m->{upload_id}, part_size => $m->{part_size} + 0, parts => $m->{parts} + 0, expires => iso_time($m->{expires}), name => $m->{name}, size => $m->{size} + 0, parent_id => $m->{parent_id} + 0,
+                                path => (length $dir->{rel} ? "$dir->{rel}/$m->{name}" : $m->{name}), (defined $sha ? (sha256 => lc $sha) : ()) }, status => 201);
+}
+# PUT /uploads/<id>/<n>: the raw bytes of part n (every part part_size bytes, the last what is left); a part sent twice is the same part
+sub upload_part ($c) {
+    my $m = $c->_upload or return;
+    return $c->bad('The part is the raw bytes of the body (Content-Type application/octet-stream), not a form.') if $c->req->content->is_multipart;
+    unless (eval { store($c)->upload_part($m, $c->stash('n'), $c->req->content->asset); 1 }) {
+        my $e = $@ =~ s/\s+$//r;
+        return $c->refuse(($e =~ /^(?:no part|part \d+ is)/ ? 400 : 500), ucfirst($e) . '.');
+    }
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => _upload_json($c, $m));
+}
+# POST /uploads/<id>/finish: every part there -> the file, as one upload makes it (the row, the blob, the index), the parts gone
+sub upload_finish ($c) {
+    my $m = $c->_upload or return;
+    my ($id, $store) = (me($c), store($c));
+    my $missing = $store->upload_missing($m);
+    return $c->refuse(409, 'Missing parts: ' . join(', ', @$missing) . " (of $m->{parts}).") if @$missing;
+    my $parent = $store->item($m->{parent_id});
+    return $c->missing('folder') unless $parent && $parent->{is_dir} && Hearth::Drive::Store::is_live($parent) && $parent->{account_id} == $id;
+    my $have = $store->child($parent, $m->{name});
+    my ($limit, $used) = ($c->app->limit_bytes($id), $c->app->usage($id));
+    return $c->refuse(413, 'That file would take you over your quota of ' . size_text($limit / 1048576) . '.') if $limit && $used - ($have && !$have->{is_dir} ? $have->{size} // 0 : 0) + $m->{size} > $limit;
+    my $row = eval { $store->upload_finish($m) };
+    unless ($row) {
+        my $e = $@ =~ s/\s+$//r;
+        return $c->refuse(409, ucfirst($e) . '.') if $e =~ /^(?:missing parts|the bytes do not match|the parts add up)/;
+        return $c->missing('folder') if $e =~ /^(?:the folder is gone|no such folder)/;
+        return $c->refuse(409, 'A folder stands where the file would go.') if _exists_err($e);
+        return $c->refuse(500, "Cannot finish the upload: $e.");
+    }
+    my $blob = $store->blob_path($row);
+    $c->app->with_index(sub ($ix) { $ix->record_row($row, $blob) });
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => { ok => \1, upload_id => $m->{upload_id}, %{ row_json($row) }, sha256 => $row->{sha256} });
+}
+# DELETE /uploads/<id>: the parts go now (a run-out upload too)
+sub upload_cancel ($c) {
+    my $m = $c->_upload(expired_ok => 1) or return;
+    store($c)->upload_cancel($m);
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => { ok => \1, upload_id => $m->{upload_id} });
+}
+
 sub mkdir ($c) {
     my ($rel, $dir) = resolve($c, dir_param($c));
     return $c->bad unless defined $rel;
@@ -1002,14 +1103,25 @@ sub trash_empty ($c) {
 
 # ---- sharing: by link, and with a person; a share or a grant names its row -----------------------------------------------------
 sub share_url ($c, $token) { my $u = $c->req->url->to_abs; return ($u->scheme // 'https') . '://' . $u->host . "/s/$token" }
-# what an item is shared as, for the row's panel: { ok, people => [ { grant_id, address, since } ],
-# links => [ { token, url, expires, downloads } ], summary, notice }; ok => 0 when the action changed nothing
+# what an item is shared as, for the row's panel and the API: { ok, people => [ person_json ], links => [ link_json ], summary,
+# notice }; ok => 0 when the action changed nothing
+# a link and a grant as one JSON row each -- the same rows wherever they are answered (the item's panel, /shares, the API's
+# drive-share and drive-shares): the token and the address, the item's current path and id, when it expires (ISO 8601 UTC, null
+# for never; `expires` the words the page shows), since when
+sub link_json ($c, $l) {
+    return { token => $l->{token}, url => ($l->{url} // $c->share_url($l->{token})), path => $l->{rel}, id => (defined $l->{item_id} ? $l->{item_id} + 0 : undef), kind => $l->{kind},
+             expires => Hearth::Drive::App::link_expiry($l), expires_at => (defined $l->{expires_at} ? iso_time($l->{expires_at}) : undef), expired => ($l->{expired} ? \1 : \0),
+             downloads => ($l->{downloads} // 0) + 0, since => Hearth::App::stamp($l->{created_at}), created_at => iso_time($l->{created_at}) };
+}
+sub person_json ($g) {
+    return { grant_id => $g->{grant_id} + 0, path => $g->{rel}, id => (defined $g->{item_id} ? $g->{item_id} + 0 : undef), kind => $g->{kind}, address => $g->{address},
+             since => Hearth::App::stamp($g->{created_at}), created_at => iso_time($g->{created_at}) };
+}
 sub share_payload ($c, $rel, $notice = undef, $ok = 1, $links = undef, $people = undef) {
     $links //= $c->links_by_rel->{$rel} // [];
     $people //= $c->people_by_rel->{$rel} // [];
     return { ok => ($ok ? \1 : \0), summary => Hearth::Drive::App::share_summary($links, $people), (defined $notice ? (notice => $notice) : ()),
-             people => [ map { { grant_id => $_->{grant_id} + 0, address => $_->{address}, since => Hearth::App::stamp($_->{created_at}) } } @$people ],
-             links => [ map { { token => $_->{token}, url => $_->{url}, expires => Hearth::Drive::App::link_expiry($_), downloads => $_->{downloads} + 0 } } @$links ] };
+             people => [ map { person_json($_) } @$people ], links => [ map { $c->link_json($_) } @$links ] };
 }
 # an address as a person: the active account it belongs to (its own address, or an alias of its that is
 # not paused), with the address as given (trimmed, lower-cased) -- or undef, and nothing about why
@@ -1068,8 +1180,7 @@ sub shares ($c) {
     my @people = $c->app->schema_ok ? @{ store($c)->grants_of(me($c)) } : ();
     if ($c->wants_json) {
         $c->res->headers->cache_control('no-store');
-        return $c->render(json => { links => [ map { { token => $_->{token}, url => $_->{url}, path => $_->{rel}, id => (defined $_->{item_id} ? $_->{item_id} + 0 : undef), kind => $_->{kind}, expires => Hearth::Drive::App::link_expiry($_), expired => ($_->{expired} ? \1 : \0), downloads => $_->{downloads} + 0, since => Hearth::App::stamp($_->{created_at}) } } @links ],
-                                   people => [ map { { grant_id => $_->{grant_id} + 0, path => $_->{rel}, id => (defined $_->{item_id} ? $_->{item_id} + 0 : undef), kind => $_->{kind}, address => $_->{address}, since => Hearth::App::stamp($_->{created_at}) } } @people ] });
+        return $c->render(json => { links => [ map { $c->link_json($_) } @links ], people => [ map { person_json($_) } @people ] });
     }
     frame($c, undef);
     $c->stash(links => \@links, people => \@people, new => $c->flash('new'), name => 'Sharing');

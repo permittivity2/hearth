@@ -22,7 +22,7 @@ def test_the_new_groups_are_named_as_the_contract_lists_them():
                                                                        "empty-trash", "shares", "share", "unshare", "grant", "revoke-grant", "shared", "zip"}
     assert {w[1] for i, w in by_id.items() if i.startswith("notes-") or i == "notebooks"} == {"ls", "new", "show", "edit", "rm", "restore", "versions", "notebooks", "export"}
     assert by_id["search"] == ("search",), "one command at the top of the tree"
-    assert {w[1] for i, w in by_id.items() if i.startswith("mail")} == {"boxes", "ls", "read", "attachment", "send", "mv", "flag", "rm", "usage"}
+    assert {w[1] for i, w in by_id.items() if i.startswith("mail")} == {"boxes", "ls", "changes", "read", "attachment", "send", "mv", "flag", "rm", "usage"}
     assert all(a["id"] in abilities.NAMES for a in PHASE2_ABILITIES), "every record of the contract is placed by hand"
 
 
@@ -32,11 +32,13 @@ def test_the_arguments_read_as_a_command_line():
     assert cmds["drive-move"].usage_words() == "drive mv [<paths>...] <to> [--ids <value>]"
     assert cmds["drive-zip"].usage_words() == "drive zip [<paths>...] [--ids <value>] [--dir <value>] [-o <file>]", "by paths, by ids, or both"
     assert cmds["drive-list"].usage_words() == "drive ls [<path>] [--id <value>] [--viewable <value>] [--all <value>]"   # the folder by id too; the drive app's own filters ride along
-    assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--id <value>] [--tree <value>] [--folder <value>]"   # the folder by path or by id
+    assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--id <value>] [--tree <value>] [--folder <value>] [--chunked]"   # the folder by path or by id; --chunked: in parts
+    assert "drive-upload-start" not in cmds and "drive-upload-part" not in cmds, "the upload in parts is drive put's own business, no command"
     assert cmds["drive-download"].usage_words() == "drive get [<path>] [--id <value>] [-o <file>]"
     assert cmds["drive-item"].usage_words() == "drive show [<path>] [--id <value>]", "an item by its id (the drive's row model)"
     assert cmds["drive-restore"].usage_words() == "drive restore [<name>] [--id <value>]"
-    assert cmds["mail-send"].usage_words() == "mail send --to <value> [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>]"
+    assert cmds["mail-send"].usage_words() == "mail send --to <value> [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>] [--drive-id <value>] [--attach <path>]", "a file parameter is --attach, repeatable; drive_id an option"
+    assert cmds["mail-send"].file_fields and cmds["mail-send"].file_fields[0]["name"] == "file" and not cmds["drive-upload"].file_fields, "an upload's file parts stay its positionals"
     assert cmds["notes-create"].usage_words() == "notes new <title> [--body <value>] [--format <value>] [--notebook <value>] [--folder <value>] [--pinned <value>]"
     assert cmds["mail-list"].usage_words() == "mail ls [<mailbox>] [--limit <value>] [--before <value>] [--q <value>]"
     assert not cmds["notes-create"].raw_body_option and cmds["notes-create"].takes_body, "the note's body is --body; the raw JSON is --body-file alone"
@@ -126,6 +128,62 @@ def test_a_big_upload_goes_in_several_requests(signed_in, run, tmp_path, monkeyp
     assert json.loads(out) == {"ok": True, "uploaded": 4, "folders": 0, "skipped": [], "bytes": 24, "requests": 4}
     assert len([r for r in signed_in.log if r[1] == "/api/v1/drive/upload"]) == 4
     assert sorted(signed_in.files["ann@example.com"]) == ["four.txt", "one.txt", "three.txt", "two.txt"]
+
+
+def test_a_big_file_goes_up_in_parts(signed_in, run, tmp_path, monkeypatch):
+    """--chunked (or a file over CHUNKED_OVER_BYTES): drive-upload-start with the folder, name, size and sha256; every part a raw
+    PUT of part_size bytes with its length; drive-upload-finish; the progress on standard error, nothing of it with -j."""
+    import hashlib
+    api = signed_in
+    api.part_size = 10
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"0123456789abcdefghijklmno")
+    code, out, err = run("drive", "put", "--chunked", "--dir", "Photos", str(big))
+    assert code == 0, err
+    calls = [(r[0], r[1]) for r in api.log if "/drive/upload" in r[1]]
+    uid = [r for r in api.log if r[1] == "/api/v1/drive/uploads"][-1]
+    assert uid[3] == {"path": "Photos", "name": "big.bin", "size": 25, "sha256": hashlib.sha256(big.read_bytes()).hexdigest()}, "start: the folder by path, the name, the size, the hash"
+    up = "up01" + "u" * 20
+    assert calls == [("POST", "/api/v1/drive/uploads"), ("PUT", f"/api/v1/drive/uploads/{up}/1"), ("PUT", f"/api/v1/drive/uploads/{up}/2"), ("PUT", f"/api/v1/drive/uploads/{up}/3"), ("POST", f"/api/v1/drive/uploads/{up}/finish")]
+    puts = [r for r in api.log if r[0] == "PUT"]
+    assert [r[3] for r in puts] == [b"0123456789", b"abcdefghij", b"klmno"], "the parts: part_size bytes each, the last what is left"
+    assert all(r[2]["Content-Type"] == "application/octet-stream" and r[2]["Content-Length"] == str(len(r[3])) and "Transfer-Encoding" not in r[2] for r in puts), "raw bytes with their length"
+    assert api.files["ann@example.com"]["Photos/big.bin"] == big.read_bytes()
+    assert out.strip() == "uploaded 1 file (25 B) to Photos; 1 in parts"
+    assert f"big.bin: 25 B in 3 parts of 10 B (upload {up})" in err and "big.bin: part 3/3 sent (25 B of 25 B)" in err and "finished as id 61 (25 B, sha256" in err, err
+    # by itself over the threshold, beside a small file in one request; -j prints the sum and no progress
+    small = tmp_path / "small.txt"
+    small.write_text("hi")
+    monkeypatch.setattr(cli, "CHUNKED_OVER_BYTES", 20)
+    code, out, err = run("-j", "drive", "put", str(big), str(small))
+    assert code == 0, err
+    d = json.loads(out)
+    assert d["uploaded"] == 2 and d["requests"] == 1 + 2 + 3 and d["bytes"] == 27 and [c["path"] for c in d["chunked"]] == ["big.bin"] and err == ""
+    assert api.files["ann@example.com"]["small.txt"] == b"hi" and api.files["ann@example.com"]["big.bin"] == big.read_bytes()
+    assert [r[1] for r in api.log if r[1] == "/api/v1/drive/upload"][-1:] and api.log[-6][1] == "/api/v1/drive/upload", "the small file's request went first, the parts after"
+    # a folder with a big file under a sub-folder: the batch makes the folder (folder=), the big one goes by path
+    trip = tmp_path / "Trip"
+    (trip / "Day 1").mkdir(parents=True)
+    (trip / "Day 1" / "clip.bin").write_bytes(b"x" * 25)
+    (trip / "note.txt").write_text("n")
+    code, out, err = run("drive", "put", str(trip), "--dir", "Photos")
+    assert code == 0, err
+    first = [r for r in api.log if r[1] == "/api/v1/drive/upload"][-1]
+    assert ("tree", "1") in first[3]["fields"] and ("folder", "Trip/Day 1") in first[3]["fields"] and [f["filename"] for f in first[3]["files"]] == ["Trip/note.txt"]
+    start = [r for r in api.log if r[1] == "/api/v1/drive/uploads"][-1]
+    assert start[3]["path"] == "Photos/Trip/Day 1" and start[3]["name"] == "clip.bin"
+    assert api.files["ann@example.com"]["Photos/Trip/Day 1/clip.bin"] == b"x" * 25 and "Photos/Trip/Day 1" in api.folders["ann@example.com"]
+    assert out.strip() == "uploaded 2 files (26 B) to Photos, 2 folders made; 1 in parts"
+    # a part refused: the error names the part and the upload that stays on the server
+    api.part_size = 10
+    api.accounts["ann@example.com"]["break_part"] = 2
+    monkeypatch.setattr(cli, "CHUNKED_OVER_BYTES", 10)
+    # a suite whose API has no upload in parts: --chunked is refused in words, a big file goes whole in one request
+    monkeypatch.setattr(cli, "upload_doors", lambda ctx: None)
+    code, out, err = run("drive", "put", "--chunked", str(big))
+    assert code == 1 and "this suite's API has no upload in parts" in err
+    code, out, err = run("drive", "put", str(big))
+    assert code == 0 and api.log[-1][1] == "/api/v1/drive/upload" and api.log[-1][3]["files"][0]["filename"] == "big.bin"
 
 
 def test_zip_streams_to_a_file(signed_in, run, tmp_path):
@@ -260,6 +318,28 @@ def test_mail_ls_is_a_table_of_uid_date_from_subject(signed_in, run):
     assert out.splitlines()[0].split() == ["NAME", "MESSAGES", "UNSEEN"]
 
 
+def test_mail_changes_is_the_poll(signed_in, run):
+    """mail changes: the first call hands out a cursor and reports nothing; --since <cursor> answers what came since, per mailbox."""
+    api = signed_in
+    code, out, err = run("-j", "mail", "changes")
+    assert code == 0, err
+    first = json.loads(out)
+    assert first["mailboxes"][0]["name"] == "INBOX" and first["mailboxes"][0]["changed"] == [] and first["cursor"], "the cursor established, nothing reported"
+    assert api.log[-1][:2] == ("GET", "/api/v1/mail/changes") and api.log[-1][4] == {}
+    api.mail[4125] = {"uid": 4125, "date": "2026-12-26T11:00:00Z", "from": "Ann <ann@example.com>", "to": ["ann@example.com"], "subject": "Lunch", "flags": [], "size": 900, "has_attachments": False, "text": "Noon?", "attachments": []}
+    code, out, err = run("-j", "mail", "changes", "--since", first["cursor"], "--mailboxes", "INBOX,Archive")
+    assert code == 0, err
+    d = json.loads(out)
+    assert api.log[-1][4] == {"since": first["cursor"], "mailboxes": "INBOX,Archive"}, "the cursor and the folders go as query parameters"
+    assert [m["name"] for m in d["mailboxes"]] == ["INBOX", "Archive"] and [c["uid"] for c in d["mailboxes"][0]["changed"]] == [4125] and d["mailboxes"][0]["changed"][0]["subject"] == "Lunch" and d["cursor"] != first["cursor"]
+    code, out, err = run("mail", "changes", "--since", first["cursor"])
+    assert code == 0 and "Lunch" in out and "cursor" in out, "the table form names the cursor and the arrivals"
+    code, out, err = run("mail", "changes", "--since", "nonsense")
+    assert code == 1 and "not a cursor this API made" in err
+    cmds = {c.ability["id"]: c for c in abilities.commands(phase2_index())}
+    assert cmds["mail-changes"].usage_words() == "mail changes [--since <value>] [--mailboxes <value>]"
+
+
 def test_mail_read_and_attachment(signed_in, run, tmp_path, monkeypatch):
     code, out, err = run("mail", "read", "4123")
     assert code == 0, err
@@ -296,6 +376,33 @@ def test_mail_send_takes_to_repeated_and_text_from_a_file_or_stdin(signed_in, ru
     assert code == 0 and signed_in.log[-1][3]["to"] == ["z@example.com"], "unless the raw body carries it"
     code, out, err = run("mail", "send", "--to", "a@example.com", "--subject", "Hi", "--text", f"@{tmp_path / 'missing.txt'}")
     assert code == 1 and "missing.txt" in err
+
+
+def test_mail_send_with_attachments(signed_in, run, tmp_path, monkeypatch):
+    """--attach sends the call as multipart/form-data: the text fields as form fields (a list repeated), every file as a part
+    named file; --drive-id repeated is a list in the JSON body (no file: no multipart)."""
+    api = signed_in
+    menu = tmp_path / "menu.pdf"
+    menu.write_bytes(b"%PDF-1.4 fake menu\r\n\x00\xff")
+    code, out, err = run("-j", "mail", "send", "--to", "ann@example.com", "--to", "bob@example.com", "--subject", "Lunch", "--text", "See the menu.", "--attach", str(menu), "--drive-id", "57")
+    assert code == 0, err
+    method, path, headers, body, _ = api.log[-1]
+    assert (method, path) == ("POST", "/api/v1/mail/send") and headers["Content-Type"].startswith("multipart/form-data; boundary=hearth-cli-")
+    assert sorted(body["fields"]) == [("drive_id", "57"), ("subject", "Lunch"), ("text", "See the menu."), ("to", "ann@example.com"), ("to", "bob@example.com")], "the fields as the form, the list repeated"
+    assert [(f["name"], f["filename"], f["content_type"], f["data"]) for f in body["files"]] == [("file", "menu.pdf", "application/pdf", menu.read_bytes())]
+    sent = api.sent[-1]
+    assert sent["to"] == ["ann@example.com", "bob@example.com"] and sent["attachments"] == ["menu.pdf"] and sent["drive_id"] == ["57"]
+    assert json.loads(out)["attachments"] == [{"name": "menu.pdf", "type": "application/pdf", "size": menu.stat().st_size}, {"name": "file-57", "type": "application/octet-stream", "size": 3, "drive_id": 57}]
+    # by drive id alone: JSON, the ids a list
+    code, out, err = run("mail", "send", "--to", "ann@example.com", "--subject", "The plan", "--text", "Attached.", "--drive-id", "57", "--drive-id", "58")
+    assert code == 0, err
+    method, path, headers, body, _ = api.log[-1]
+    assert headers["Content-Type"] == "application/json" and body == {"to": ["ann@example.com"], "subject": "The plan", "text": "Attached.", "drive_id": [57, 58]}
+    assert "drive_id" in out and "58" in out
+    code, out, err = run("mail", "send", "--to", "ann@example.com", "--subject", "x", "--text", "y", "--attach", str(tmp_path / "nope.pdf"))
+    assert code == 1 and err.strip().endswith("nope.pdf: no such file")
+    code, out, err = run("mail", "send", "--subject", "x", "--attach", str(menu))
+    assert code == 2 and "the following arguments are required: --to" in err, "the required option is still checked before anything goes up"
 
 
 def test_mail_mv_flag_rm_usage(signed_in, run):

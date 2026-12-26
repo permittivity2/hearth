@@ -8,6 +8,7 @@ that copy equal to the server's. Run from the repo root by debian/rules:
 and by the tests, which read the output as text."""
 
 import argparse
+import json
 import datetime
 import sys
 
@@ -75,8 +76,18 @@ def command_entry(cmd):
     return text
 
 
+def repo_index():
+    """The index beside this script (cli/abilities.json): what the man page describes is the hearthd this tree was built from,
+    never the hearth-cli a developer's box happens to have installed (abilities.shipped_index() prefers the installed copy)."""
+    path = abilities.REPO_INDEX
+    if path.is_file():
+        with open(path) as f:
+            return json.load(f)
+    return abilities.shipped_index()
+
+
 def manpage(version, index=None):
-    index = index or abilities.shipped_index()
+    index = index or repo_index()
     cmds = abilities.commands(index)
     today = datetime.date.today().isoformat()
     out = f'.TH HEARTH\\-CLI 1 "{today}" "hearth\\-cli {esc(version)}" "User Commands"\n'

@@ -76,7 +76,8 @@ sub token_var ($a) { return $a->{who} eq 'admin' ? 'ADMIN_TOKEN' : 'TOKEN' }
 sub json_value ($v) { return JSON::PP->new->canonical->allow_nonref->encode($v // '...') }
 sub json ($data) { return JSON::PP->new->canonical->pretty->encode($data) =~ s/\n\z//r }
 # the type a parameter takes, read from its example: string, integer, number, boolean, list, object. A string that spells a
-# number or true/false is a string on the wire (a query parameter) unless the record says otherwise.
+# number or true/false is a string on the wire (a query parameter) unless the record says otherwise. A record's own `type`
+# (`file`: a multipart part carrying a file) wins where it is set.
 sub type_of ($ex) {
     return 'string' unless defined $ex;
     return 'list' if ref $ex eq 'ARRAY';
@@ -201,6 +202,7 @@ sub mcp_arguments ($a) {
     my %args;
     for my $p (@{ $a->{params} // [] }) {
         next unless defined $p->{example};
+        next if ($p->{type} // '') eq 'file';     # a multipart part carrying a file: a tool sends no bytes
         my $v = $p->{example};
         # a list written as JSON text in the record is a list here
         $v = JSON::PP->new->decode($v) if !ref $v && $v =~ /^\[.*\]$/s && eval { JSON::PP->new->decode($v); 1 };
@@ -252,7 +254,7 @@ sub page ($self, $a) {
     $md .= "\n## Parameters\n\n";
     if (my @p = @{ $a->{params} // [] }) {
         $md .= "| Name | In | Type | Required | About | Example |\n|---|---|---|---|---|---|\n";
-        $md .= "| `$_->{name}` | $_->{in} | " . type_of($_->{example}) . ' | ' . ($_->{required} ? 'yes' : 'no') . ' | ' . ($_->{about} // '') . ' | ' . (defined $_->{example} ? '`' . json_value($_->{example}) . '`' : '') . " |\n" for @p;
+        $md .= "| `$_->{name}` | $_->{in} | " . ($_->{type} // type_of($_->{example})) . ' | ' . ($_->{required} ? 'yes' : 'no') . ' | ' . ($_->{about} // '') . ' | ' . (defined $_->{example} ? '`' . json_value($_->{example}) . '`' : '') . " |\n" for @p;
     }
     else { $md .= "None.\n" }
     $md .= "\n## Example\n\n";
@@ -358,7 +360,7 @@ sub reference_json ($self) {
         my $a = $_;
         my %r = %$a; delete $r{handler};
         $r{path} = show_path($a);
-        $r{params} = [ map { +{ %$_, type => type_of($_->{example}) } } @{ $a->{params} // [] } ];
+        $r{params} = [ map { +{ %$_, type => ($_->{type} // type_of($_->{example})) } } @{ $a->{params} // [] } ];
         $r{group} = group_of($a);
         $r{page} = $self->base . "/$a->{id}.md"; $r{html} = $self->base . "/reference/$a->{id}";
         my ($tool, $why) = mcp_tool($a);

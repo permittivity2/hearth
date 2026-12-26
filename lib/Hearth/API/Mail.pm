@@ -6,6 +6,7 @@ use Hearth::Mail::Client ();
 use Hearth::Util qw(valid_ipv4 bool errmsg);
 use JSON::PP ();
 use Encode ();
+use MIME::Base64 ();
 use Mojo::Util ();
 
 # The mailbox through the API (docs/api.md, "Mail"): not a relay to another daemon but the mail servers themselves,
@@ -21,10 +22,13 @@ use Mojo::Util ();
 #
 #   GET    /api/v1/mail/mailboxes                      mailboxes        the folders with counts and roles (inbox, sent, trash ...)
 #   GET    /api/v1/mail/messages?mailbox=&limit=&before=&q=   mail-list   the headers, newest first by UID; q = the server's search
-#   GET    /api/v1/mail/messages/:uid?mailbox=         mail-read        headers, the text (plain, else html stripped), the attachments' list
+#   GET    /api/v1/mail/changes?since=&mailboxes=      mail-changes     what came since a cursor of an earlier answer, per mailbox, with the counts (a phone's poll)
+#   GET    /api/v1/mail/messages/:uid?mailbox=&seen=1  mail-read        headers, the text (plain, else html stripped), the attachments' list; seen=1 marks it read too
 #   GET    /api/v1/mail/messages/:uid/attachments/:n   mail-attachment  the bytes, with their type and name
-#   POST   /api/v1/mail/send                           mail-send        {to[], cc[], bcc[], subject, text, from?, in_reply_to?} -> 202; from must be
-#                                                                       the account's (Hearth::Identity::Store::address_kind: the rule Postfix enforces)
+#   POST   /api/v1/mail/send                           mail-send        {to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments: [{drive_id}]} -> 202; from must
+#                                                                       be the account's (Hearth::Identity::Store::address_kind: the rule Postfix enforces); or
+#                                                                       multipart/form-data with the same fields, `file` parts and `drive_id` fields -- the files
+#                                                                       attached, a drive file fetched through the relay as the person (send_body, drive_attachment)
 #   POST   /api/v1/mail/messages/:uid/move             mail-move        {mailbox, to}
 #   POST   /api/v1/mail/messages/:uid/flags            mail-flag        {seen, flagged, answered}
 #   DELETE /api/v1/mail/messages/:uid?mailbox=         mail-delete      to the Trash; from the Trash, gone (audited)
@@ -214,15 +218,79 @@ sub mail_list ($c) {
     });
 }
 
+# ---- what changed since: one call for a phone's poll (docs/api.md "Mail") --------------------------------------------------------
+# The cursor is this API's own: per mailbox "uidvalidity:uidnext" as the server said them, in compact JSON, base64url -- a client
+# keeps it and sends it back as `since`. A call without one establishes it and reports nothing; with one, every mailbox whose
+# uidnext moved on answers the messages from the cursor's uidnext up (oldest first, CHANGES_CAP at a time: `more` says there are
+# further ones and the cursor then stands at the last one reported, so the next call goes on from there), and a mailbox whose
+# uidvalidity is not the cursor's is reported whole again, the same way.
+use constant CHANGES_CAP => 200;
+sub cursor_encode ($h) { return MIME::Base64::encode_base64url(JSON::PP->new->canonical->encode($h)) }
+# the hash back, or undef for anything this API did not make
+sub cursor_decode ($s) {
+    return {} unless defined $s && length $s;
+    return undef if $s =~ /[^A-Za-z0-9_=+\/-]/;
+    (my $t = $s) =~ tr{+/}{-_}; $t =~ s/=+$//;
+    my $raw = eval { MIME::Base64::decode_base64url($t) } // return undef;
+    my $h = eval { JSON::PP->new->decode($raw) };
+    return undef unless ref $h eq 'HASH';
+    for (values %$h) { return undef unless defined && !ref && /^\d+:\d+$/ }
+    return $h;
+}
+# one changed message, as the app shows a row: uid, seen, the flags, date, from, subject
+sub change_item ($s) { my $i = list_item($s); return { uid => $i->{uid}, seen => $i->{flags}{seen}, flags => $i->{flags}, date => $i->{date}, from => $i->{from}, subject => $i->{subject}, size => $i->{size}, has_attachments => $i->{has_attachments} } }
+sub mail_changes ($c) {
+    my $since = cursor_decode(scalar $c->param('since'));
+    return $c->api_error(400, 'since is not a cursor this API made: send back the cursor of an earlier answer, or leave it out to start') unless $since;
+    my $named = $c->param('mailboxes');
+    my @named = defined $named ? grep { length } map { s/^\s+|\s+$//gr } split /,/, $named : ();
+    for (@named) { return $c->api_error(400, 'a folder name has no control characters and at most 255 characters') if /[\x00-\x1f\x7f]/ || length > 255 }
+    return with_mailbox($c, sub ($imap) {
+        my @boxes;
+        if (@named) { @boxes = map { { name => $_, raw => Hearth::Mail::Client::utf7_encode($_) } } @named }
+        else {
+            # every subscribed mailbox (what a mail client shows); a server that keeps no subscriptions: every mailbox
+            my $subs = eval { $imap->subscribed } // [];
+            my %sub = map { $_ => 1 } @$subs;
+            @boxes = grep { !%sub || $sub{ $_->{raw} } } $imap->mailboxes;
+        }
+        my (%next, @out);
+        for my $b (@boxes) {
+            my $st = $imap->status($b->{raw});     # dies "no mailbox named" for a folder the caller named that is not there
+            my ($uv, $un) = @$st{qw(uidvalidity uidnext)};
+            my (@changed, $more);
+            if (defined(my $had = $since->{ $b->{name} })) {
+                my ($cv, $cn) = split /:/, $had;
+                my $from = $cv == $uv ? $cn : 1;        # another uidvalidity: the mailbox whole again
+                if ($cv != $uv || $un > $cn) {
+                    $imap->open($b->{raw});
+                    my $uids = $imap->uids_from($from, limit => CHANGES_CAP + 1);
+                    $more = @$uids > CHANGES_CAP ? 1 : 0;
+                    splice @$uids, CHANGES_CAP if $more;
+                    @changed = map { change_item($_) } $imap->summaries(@$uids);
+                    $un = $uids->[-1] + 1 if $more;     # the cursor stands at the last one reported
+                }
+            }
+            $next{ $b->{name} } = "$uv:$un";
+            push @out, { name => $b->{name}, total => $st->{messages}, unseen => $st->{unseen}, uidvalidity => $uv, uidnext => $st->{uidnext}, changed => \@changed, more => jbool($more) };
+        }
+        return { json => { cursor => cursor_encode(\%next), mailboxes => \@out } };
+    });
+}
+
 sub mail_read ($c) {
+    # seen=1: the message is marked read in the same call (what opening it in a mail client does) -- a write, so a read token may not
+    my $mark = bool($c->param('seen') // 0);
+    return $c->api_error(403, 'this token may only read: seen=1 marks the message read, which takes a write token') if $mark && Hearth::API::App::scope_rank($c->api_current->{scope} // 'write') < Hearth::API::App::scope_rank('write');
     return with_mailbox($c, sub ($imap) {
         my $folder = folder_param($c);
         my $uid = uid_param($c);
-        $imap->open($folder);
+        $mark ? $imap->select($folder) : $imap->open($folder);
         my $raw = $imap->message($uid);
         my $m = Hearth::Mail::Client::parse_message($raw);
         my ($from_addr) = Hearth::Mail::Client::addresses_of($m->{from});
         my $flags = $imap->flags($uid);
+        if ($mark && !grep { lc($_) eq '\\seen' } @{ $flags // [] }) { $imap->set_flags($uid, add => ['\\Seen']); $flags = $imap->flags($uid) }
         return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), from => $m->{from}, from_address => $from_addr, to => $m->{to}, cc => $m->{cc}, reply_to => $m->{reply_to},
                            subject => $m->{subject}, date => iso($m->{date_epoch}), message_id => $m->{message_id}, in_reply_to => $m->{in_reply_to}, flags => flag_set($flags),
                            size => $m->{size}, text => $m->{text}, text_from => $m->{text_from}, attachments => $m->{attachments} } };
@@ -246,11 +314,63 @@ sub mail_attachment ($c) {
     });
 }
 
+# ---- sending: the body's two shapes, the attachments, the caps ----------------------------------------------------------
+# the biggest message the mail feature's Postfix takes (message_size_limit, Hearth::Mail): the attachments must fit under it
+# once base64 encodes them (4/3 and the line ends: 36 MB of files make a 50 MB message)
+use constant MAX_MESSAGE_BYTES => 50 * 1048576;
+use constant MAX_ATTACHMENTS   => 50;
+# the request body as the send reads it: a JSON object (as every other ability), or multipart/form-data -- the same text
+# fields, `file` parts (each one an attachment: the part's filename and content type), repeated `drive_id` fields -- or an
+# ordinary form. A list field (to, cc, bcc, drive_id) in a form is the field repeated, or one value with commas; `attachments`
+# is a JSON list of {"drive_id": ...} in either shape. Answers { fields => {...}, uploads => [ Mojo::Upload ... ] }, or undef
+# with the 400 rendered.
+sub send_body ($c) {
+    my $req = $c->req;
+    my $ct = $req->headers->content_type // '';
+    if ($req->content->is_multipart || $ct =~ m{^application/x-www-form-urlencoded}) {
+        my %f;
+        for my $k (qw(to cc bcc drive_id)) { my @v = map { split /\s*,\s*/ } grep { defined && length } @{ $req->every_param($k) }; $f{$k} = \@v if @v }
+        for my $k (qw(subject text from in_reply_to attachments)) { my $v = $req->param($k); $f{$k} = $v if defined $v }
+        return { fields => \%f, uploads => [ grep { defined $_->filename && length $_->filename } @{ $req->every_upload('file') } ] };
+    }
+    my $b = Hearth::API::Account::body($c) // return undef;
+    return { fields => $b, uploads => [] };
+}
+# the drive ids named: drive_id (a list, one value, or a form's repeats) and attachments ([ {drive_id}, ... ], as JSON text in a form)
+sub drive_ids ($f) {
+    my @ids;
+    my $att = $f->{attachments};
+    $att = eval { JSON::PP->new->decode($att) } if defined $att && !ref $att && $att =~ /^\s*\[/;
+    fail(400, 'attachments is a list of {"drive_id": <id>}') if defined $att && ref $att ne 'ARRAY';
+    for my $a (@{ $att // [] }) { fail(400, 'attachments is a list of {"drive_id": <id>}') unless ref $a eq 'HASH' && defined $a->{drive_id}; push @ids, $a->{drive_id} }
+    push @ids, (ref $f->{drive_id} eq 'ARRAY' ? @{ $f->{drive_id} } : $f->{drive_id}) if defined $f->{drive_id};
+    for (@ids) { fail(400, "drive_id: '" . (ref $_ ? '?' : $_) . "' is not the id of a file in your drive") unless !ref $_ && /^\d{1,18}$/ }
+    return @ids;
+}
+# a file of the drive by its id, as the drive serves it to the person (Hearth::API::Relay::fetch of /i/<id>, with the caller's
+# token): { name, type, body }; fail with the drive's word when it has no such file, with the relay's when no node answers
+sub drive_attachment ($c, $id, $room) {
+    my $r = eval { $c->app->relay->fetch($c, feature => 'drive', path => "/i/$id", max_bytes => $room + 1) };
+    if (!$r) { my $e = errmsg($@); fail(503, $e) if $e =~ /^no node runs/; fail(502, "the drive did not answer for the file $id: $e") }
+    fail(413, "the file $id is too big to attach: the attachments may add up to " . int(room_for(0) / 1048576) . ' MB') if $r->{too_big};
+    if ($r->{code} == 404) { fail(404, "no file with the id $id in your drive") }
+    if ($r->{code} != 200) { my $j = eval { JSON::PP->new->decode($r->{body}) }; fail($r->{code} =~ /^(?:400|403|404|503)$/ ? $r->{code} : 502, "the drive answered $r->{code} for the file $id" . (ref $j eq 'HASH' && defined $j->{error} ? ": $j->{error}" : '')) }
+    my $h = $r->{headers};
+    my $disp = $h->content_disposition // '';
+    my $name = $disp =~ /filename\*=UTF-8''([^;\s]+)/i ? Encode::decode('UTF-8', Mojo::Util::url_unescape($1)) : $disp =~ /filename="((?:[^"\\]|\\.)*)"/ ? $1 =~ s/\\(.)/$1/gr : "file-$id";
+    (my $type = $h->content_type // 'application/octet-stream') =~ s/\s*;.*$//;
+    return { name => $name, type => $type, body => $r->{body}, drive_id => $id + 0 };
+}
+# how many bytes of attachments still fit beside $so_far (the text and the headers set aside): the base64 line form is 78 bytes for 57
+sub encoded_size ($bytes) { return int(($bytes + 56) / 57) * 78 + 400 }
+sub room_for ($so_far) { my $room = int((MAX_MESSAGE_BYTES - 4096 - $so_far) * 57 / 78); return $room > 0 ? $room : 0 }
+
 sub mail_send ($c) {
     my $me = $c->api_current;
     my $app = $c->app;
-    my $b = Hearth::API::Account::body($c) // return;
-    my (@to, @cc, @bcc, $from, $subject, $text, $irt);
+    my $in = send_body($c) // return;
+    my $b = $in->{fields};
+    my (@to, @cc, @bcc, $from, $subject, $text, $irt, @att);
     eval {
         @to = address_list($b, 'to'); @cc = address_list($b, 'cc'); @bcc = address_list($b, 'bcc');
         fail(400, 'to: at least one recipient') unless @to;
@@ -265,6 +385,24 @@ sub mail_send ($c) {
         fail(400, "from: '$from' is not an address") unless $from =~ $ADDRESS;
         $irt = $b->{in_reply_to}; $irt = undef unless defined $irt && $irt =~ /\S/;
         if (defined $irt) { $irt =~ s/^\s+|\s+$//g; $irt = "<$irt>" unless $irt =~ /^<.*>$/; fail(400, 'in_reply_to is one Message-ID like <id@host>') if $irt =~ /[\s<>]/ && $irt !~ /^<[^\s<>]+>$/ }
+        # the attachments: the file parts as they came, then the drive's files by id, each counted against the message the mail server takes
+        my @ids = drive_ids($b);
+        fail(400, 'at most ' . MAX_ATTACHMENTS . ' attachments') if @{ $in->{uploads} } + @ids > MAX_ATTACHMENTS;
+        my $used = length Encode::encode('UTF-8', $text);
+        my $count = sub ($bytes, $what) {
+            fail(413, "$what is too big: the attachments may add up to " . int(room_for(0) / 1048576) . ' MB in one message (the mail server takes ' . int(MAX_MESSAGE_BYTES / 1048576) . ' MB once they are encoded)') if $bytes > room_for($used);
+            $used += encoded_size($bytes);
+        };
+        for my $u (@{ $in->{uploads} }) {
+            (my $name = $u->filename) =~ s{.*[/\\]}{};
+            $count->($u->size, "the file $name");
+            push @att, { name => $name, type => (($u->headers->content_type // '') =~ s/\s*;.*$//r || 'application/octet-stream'), body => $u->slurp };
+        }
+        for my $id (@ids) {
+            my $a = drive_attachment($c, $id, room_for($used));
+            $count->(length $a->{body}, "the file $id ($a->{name})");
+            push @att, $a;
+        }
         1;
     } or return mail_error($c, $@);
     # the sender: one of the account's own addresses, by the rule Postfix enforces at the submission port (a blocked one is still the account's)
@@ -274,7 +412,8 @@ sub mail_send ($c) {
         return $c->api_error(400, "you may send only from your own addresses: $me->{email}" . (defined $own ? ", anything\@$own" : '') . ', an alias or a catch-all of yours (see my-addresses)');
     }
     my $acct = eval { $app->identity->find($me->{email}) } // {};
-    my ($raw_msg, $mid) = Hearth::Mail::Client::compose(from => { address => $from, name => ($acct->{display_name} // $me->{display_name}) }, to => \@to, cc => \@cc, subject => $subject, text => $text, in_reply_to => $irt, references => $irt);
+    my ($raw_msg, $mid) = Hearth::Mail::Client::compose(from => { address => $from, name => ($acct->{display_name} // $me->{display_name}) }, to => \@to, cc => \@cc, subject => $subject, text => $text, in_reply_to => $irt, references => $irt,
+                                                        (@att ? (attachments => \@att) : ()));
     my $s = settings_of($app) or return $c->api_error(503, NO_MAIL_SERVER);
     my ($tok, $drop) = eval { mint($app->identity, $me) };
     return $c->api_error(500, 'could not make a token for the mail server: ' . errmsg($@)) unless defined $tok;
@@ -284,14 +423,16 @@ sub mail_send ($c) {
     unless ($sent) {
         $drop->();
         return $c->api_error(400, $err) if $err =~ /refused (?:a recipient|the sender)/;
+        return $c->api_error(413, "the message is too big for the mail server: $err") if $err =~ /size exceeds|5\.3\.4/;
         return $c->api_error(502, "the message was not sent: $err");
     }
     # a copy in Sent, as a mail client keeps one -- best effort: the message is on its way whatever happens here
-    my $saved = eval { $client->login($me->{email}, $tok); my $f = $client->special('\sent') // $client->ensure_folder('Sent'); $client->append($f, $raw_msg, '\Seen'); Hearth::Mail::Client::utf7_decode($f) };
+    my $saved = eval { $client->login($me->{email}, $tok); my $f = $client->special('\\sent') // $client->ensure_folder('Sent'); $client->append($f, $raw_msg, '\\Seen'); Hearth::Mail::Client::utf7_decode($f) };
     eval { $client->logout };
     $drop->();
-    $c->audit('mail.sent', from => $from, recipients => scalar(@to) + scalar(@cc) + scalar(@bcc), message_id => $mid);
-    return $c->render(json => { message_id => $mid, from => $from, to => \@to, cc => \@cc, bcc => \@bcc, queued => $sent->{queued}, saved_to => $saved }, status => 202);
+    $c->audit('mail.sent', from => $from, recipients => scalar(@to) + scalar(@cc) + scalar(@bcc), message_id => $mid, (@att ? (attachments => scalar @att) : ()));
+    return $c->render(json => { message_id => $mid, from => $from, to => \@to, cc => \@cc, bcc => \@bcc, queued => $sent->{queued}, saved_to => $saved,
+                                attachments => [ map { { name => $_->{name}, type => $_->{type}, size => length($_->{body}), (defined $_->{drive_id} ? (drive_id => $_->{drive_id}) : ()) } } @att ], size => length $raw_msg }, status => 202);
 }
 
 sub mail_move ($c) {

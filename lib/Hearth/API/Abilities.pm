@@ -21,7 +21,9 @@ use JSON::PP ();
 #
 # A record's fields are Hearth::API::App's (the comment over ability() there): who is anyone, signed-in or admin;
 # an admin ability runs on the one-hour admin token (POST /api/v1/auth/admin-token) of an account holding the admin
-# role; a path placeholder is :name, or #name for a segment that may hold a dot (an address). The examples name
+# role; a path placeholder is :name, or #name for a segment that may hold a dot (an address). A body parameter of
+# `type => 'file'` is a multipart part carrying a file (an upload, an attachment): the index and reference.json say so,
+# the MCP tool leaves it out (a tool carries no bytes) and hearth-cli takes it as a local path. The examples name
 # you@example.com and nothing that looks like a token: t/63 holds the rules. A record whose generated examples would
 # mislead (a multipart upload, a download of bytes) carries its own `curl` and `perl` text ($b stands for the API's
 # base) and `body_type` names a body that is not JSON (Hearth::API::Reference).
@@ -384,13 +386,26 @@ my @MAIL = (
                    'A folder that does not exist answers 404.' ],
     },
     {
+        id => 'mail-changes', title => 'What came since', method => 'GET', path => '/mail/changes', who => 'signed-in', scope => 'read',
+        summary => 'One call for a poll: every mailbox\'s counts and the messages that arrived since the cursor of your last call.',
+        description => 'Made for a phone that asks every few minutes. The first call, without `since`, answers every mailbox (the subscribed ones; or the ones `mailboxes` names) with its `total`, `unseen`, `uidvalidity` and `uidnext`, an empty `changed` list, and a `cursor`. '
+                     . 'Send that cursor back as `since` and each mailbox answers in `changed` the messages with a UID from the cursor\'s `uidnext` up -- the ones that arrived meanwhile -- oldest first, 200 at a time (`more` says there are further ones; the new cursor then stands after the last one reported, so the next call goes on from there), each with `uid`, `seen`, `flags`, `date`, `from`, `subject`, `size` and `has_attachments`; and a new cursor. '
+                     . 'The cursor is this API\'s own (per mailbox `uidvalidity:uidnext`, compact JSON, base64url): keep it, send it back, read nothing into it. A mailbox whose `uidvalidity` changed (the server rebuilt it) is reported whole again. A message read, flagged or deleted does not show here: `changed` is what arrived; the counts say the rest.',
+        params => [ { name => 'since', in => 'query', about => 'The cursor of an earlier answer; left out, the call establishes one and reports no messages.', example => 'eyJJTkJPWCI6IjE3MDAwMDAwMDA6NDEyMSJ9' },
+                    { name => 'mailboxes', in => 'query', about => 'The folders to ask about, separated by commas; every subscribed one when left out.', example => 'INBOX,Archive' } ],
+        response => '{"cursor": "eyJJTkJPWCI6IjE3MDAwMDAwMDA6NDEyMyJ9", "mailboxes": [{"name": "INBOX", "total": 122, "unseen": 4, "uidvalidity": 1700000000, "uidnext": 4123, "more": false, "changed": [{"uid": 4121, "seen": false, "flags": {"seen": false, "flagged": false, "answered": false, "draft": false}, "date": "2026-12-26T09:12:00Z", "from": "Ann <ann@example.com>", "subject": "The plan", "size": 4812, "has_attachments": true}, {"uid": 4122, "seen": false, "flags": {"seen": false, "flagged": false, "answered": false, "draft": false}, "date": "2026-12-26T09:40:12Z", "from": "shop@example.com", "subject": "Your order", "size": 2210, "has_attachments": false}]}]}',
+        notes => [ 'A `since` that is not a cursor this API made answers 400; a folder named in `mailboxes` that is not there 404.',
+                   'One IMAP session per call, as the person (as mail-list); the counts come from STATUS and cost no listing.' ],
+    },
+    {
         id => 'mail-read', title => 'Read a message', method => 'GET', path => '/mail/messages/:uid', who => 'signed-in', scope => 'read',
         summary => 'One message: the headers, its text, and the list of its attachments.',
-        description => 'The text is the message\'s text/plain part; a message with only HTML is given with the tags stripped (`text_from` says which: plain, html or none). Attachments are listed with an index, name, type and size -- the bytes come from mail-attachment. Reading leaves the message as it was: it is not marked read (mail-flag does that).',
+        description => 'The text is the message\'s text/plain part; a message with only HTML is given with the tags stripped (`text_from` says which: plain, html or none). Attachments are listed with an index, name, type and size -- the bytes come from mail-attachment. Reading leaves the message as it was: it is not marked read unless `seen=1` says so (what opening it in a mail client does; mail-flag does it on its own too), and the flags answered are the ones afterwards.',
         params => [ { name => 'uid', in => 'path', required => 1, about => 'The message\'s UID in the folder.', example => '4120' },
-                    { name => 'mailbox', in => 'query', about => 'The folder; INBOX when left out.', example => 'INBOX' } ],
+                    { name => 'mailbox', in => 'query', about => 'The folder; INBOX when left out.', example => 'INBOX' },
+                    { name => 'seen', in => 'query', about => '1: mark the message read in the same call (a write token).', example => '1' } ],
         response => '{"uid": 4120, "mailbox": "INBOX", "from": "Ann <ann@example.com>", "from_address": "ann@example.com", "to": "you@example.com", "cc": null, "reply_to": null, "subject": "Lunch on Friday?", "date": "2026-12-24T10:40:12Z", "message_id": "<a1b2c3@example.com>", "in_reply_to": null, "flags": {"seen": true, "flagged": false, "answered": false, "draft": false}, "size": 4812, "text": "Are you free at noon?\n", "text_from": "plain", "attachments": [{"index": 1, "name": "menu.pdf", "type": "application/pdf", "size": 20480}]}',
-        notes => [ 'A message that is not in the folder answers 404.' ],
+        notes => [ 'A message that is not in the folder answers 404.', '`seen=1` with a read token answers 403: marking is a write.' ],
     },
     {
         id => 'mail-attachment', title => 'Download an attachment', method => 'GET', path => '/mail/messages/:uid/attachments/:n', who => 'signed-in', scope => 'read',
@@ -405,19 +420,28 @@ my @MAIL = (
     },
     {
         id => 'mail-send', title => 'Send a message', method => 'POST', path => '/mail/send', who => 'signed-in', scope => 'write', status => 202,
-        summary => 'Send plain text from one of your own addresses; a copy lands in Sent.',
-        description => 'The message goes out through the suite\'s submission port as you: the Date and Message-ID set here, the text as UTF-8, no attachments in this version. `from` is one of the addresses that are yours -- your address, anything at your own domain, an alias or a catch-all of yours (what my-addresses lists) -- or left out for your address; any other answers 400. A blocked address of yours may still be written from. The display name on the From line is your account\'s.',
+        summary => 'Send plain text from one of your own addresses, with files attached or not; a copy lands in Sent.',
+        description => 'The message goes out through the suite\'s submission port as you: the Date and Message-ID set here, the text as UTF-8, and with attachments as multipart/mixed, each file its own part. '
+                     . 'The body has two shapes. A JSON object with the fields below, plus `attachments` -- a list of `{"drive_id": <id>}` naming files already in your drive (drive-list says the ids), attached as they are -- or `drive_id` repeated; '
+                     . 'or `multipart/form-data` (as drive-upload takes it) with the same text fields, one or more parts named `file` (each part\'s filename and content type are the attachment\'s) and `drive_id` fields beside them. '
+                     . '`from` is one of the addresses that are yours -- your address, anything at your own domain, an alias or a catch-all of yours (what my-addresses lists) -- or left out for your address; any other answers 400. A blocked address of yours may still be written from. The display name on the From line is your account\'s.',
         params => [ { name => 'to', in => 'body', required => 1, about => 'The recipients: a list of addresses, or one.', example => '["ann@example.com"]' },
                     { name => 'cc', in => 'body', about => 'Copy recipients, a list.', example => '[]' },
                     { name => 'bcc', in => 'body', about => 'Blind copies, a list (delivered, not written in the headers).', example => '[]' },
                     { name => 'subject', in => 'body', about => 'The subject line.', example => 'Lunch on Friday?' },
-                    { name => 'text', in => 'body', about => 'The message, plain text.', example => 'Are you free at noon?' },
+                    { name => 'text', in => 'body', about => 'The message, plain text.', example => 'The menu is attached.' },
                     { name => 'from', in => 'body', about => 'One of your own addresses; yours when left out.', example => 'shop@you.example.com' },
-                    { name => 'in_reply_to', in => 'body', about => 'The Message-ID this answers, for a reply.', example => '<a1b2c3@example.com>' } ],
-        response => '{"message_id": "<1766572812.8f3a@you.example.com>", "from": "shop@you.example.com", "to": ["ann@example.com"], "cc": [], "bcc": [], "queued": "2.0.0 Ok: queued as 4F2B1C0D3E", "saved_to": "Sent"}',
+                    { name => 'in_reply_to', in => 'body', about => 'The Message-ID this answers, for a reply.', example => '<a1b2c3@example.com>' },
+                    { name => 'file', in => 'body', type => 'file', about => 'A file to attach, as a multipart part named file (the body is then multipart/form-data); one or more.', example => '@menu.pdf' },
+                    { name => 'drive_id', in => 'body', about => 'The id of a file in your drive to attach as it is (from drive-list), repeatable; `attachments`, a JSON list of {"drive_id": <id>}, says the same.', example => 57 } ],
+        body => '{"to": ["ann@example.com"], "subject": "Lunch on Friday?", "text": "The menu is attached.", "attachments": [{"drive_id": 57}]}',
+        curl => "curl -s -X POST '\$b/api/v1/mail/send' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"to\": [\"ann\@example.com\"], \"subject\": \"Lunch on Friday?\", \"text\": \"The menu is attached.\", \"attachments\": [{\"drive_id\": 57}]}'\n# a file from this machine goes as a form: the same fields, the file as a part named file (-F file=\@... may repeat)\ncurl -s -X POST '\$b/api/v1/mail/send' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -F to=ann\@example.com -F 'subject=Lunch on Friday?' -F 'text=The menu is attached.' -F file=\@menu.pdf",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->post('\$b/api/v1/mail/send' => {Authorization => \"Bearer \$ENV{TOKEN}\"} => form => {to => 'ann\@example.com', subject => 'Lunch on Friday?', text => 'The menu is attached.', file => {file => 'menu.pdf'}})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
+        response => '{"message_id": "<1766572812.8f3a@you.example.com>", "from": "shop@you.example.com", "to": ["ann@example.com"], "cc": [], "bcc": [], "queued": "2.0.0 Ok: queued as 4F2B1C0D3E", "saved_to": "Sent", "attachments": [{"name": "menu.pdf", "type": "application/pdf", "size": 20480, "drive_id": 57}], "size": 28912}',
         notes => [ 'Up to 100 recipients in all; an address that is not an address answers 400; one the server refuses answers 400 with the server\'s words.',
+                   'The attachments may add up to 36 MB in one message (the mail server takes 50 MB once they are encoded) and 50 files; beyond that 413 with a sentence. The request itself is capped at 64 MB by the site. A `drive_id` that is not a file of yours answers 404; the answer lists what was attached (`attachments`: name, type, size, the drive id) and the message\'s size on the wire.',
                    'A reply to mail that came to one of your masked addresses leaves from that address by itself when `in_reply_to` names it and the reply identity is on in the suite (docs/mail.md, "Reply from the alias").',
-                   'The send is audited (`mail.sent`: from, how many recipients, the Message-ID -- never the text).' ],
+                   'The send is audited (`mail.sent`: from, how many recipients, how many attachments, the Message-ID -- never the text).' ],
     },
     {
         id => 'mail-move', title => 'Move a message', method => 'POST', path => '/mail/messages/:uid/move', who => 'signed-in', scope => 'write',
@@ -522,7 +546,7 @@ my @DRIVE = (
         description => 'The body is `multipart/form-data`, as a browser sends a form: `dir` the folder (empty for the top), one `file` part per file, and with `tree=1` a part\'s filename may carry a path inside the folder (`Trip/Day 1/a.jpg`: the folders are made on the way; `folder` parts name empty folders to make). A file bigger than the drive allows (`features.drive.max_file_mb`), over your quota, or with a name that will not do is skipped and named in `skipped`; the rest go in. The API takes bodies up to 64 MB in one request.',
         params => [ { name => 'dir', in => 'body', about => 'The folder to upload into; empty for the top (this or id).', example => 'Photos' },
                     { name => 'id', in => 'body', about => 'The folder\'s id instead of its path.', example => '12' },
-                    { name => 'file', in => 'body', required => 1, about => 'The file(s): one or more multipart parts named file.', example => '@a.jpg' },
+                    { name => 'file', in => 'body', type => 'file', required => 1, about => 'The file(s): one or more multipart parts named file.', example => '@a.jpg' },
                     { name => 'tree', in => 'body', about => '1: the filenames carry paths inside the folder.', example => '0' },
                     { name => 'folder', in => 'body', about => 'With tree=1: an empty folder to make (may repeat).', example => 'Trip/Empty' } ],
         body_type => 'multipart/form-data', body => "dir=Photos\nfile=\@a.jpg\nfile=\@b.jpg",
@@ -530,6 +554,50 @@ my @DRIVE = (
         perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->post('\$b/api/v1/drive/upload' => {Authorization => \"Bearer \$ENV{TOKEN}\"} => form => {dir => 'Photos', file => {file => 'a.jpg'}})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
         response => '{"ok": true, "uploaded": 2, "folders": 0, "skipped": [], "notice": "2 files uploaded.", "items": [{"id": 57, "path": "Photos/a.jpg", "name": "a.jpg", "size": 123456}, {"id": 59, "path": "Photos/b.jpg", "name": "b.jpg", "size": 234567}]}',
         notes => [ 'A body that is not multipart answers 400; a folder that is not there 404.', '`items` is the id, path, name and size of each file that went in.' ],
+    },
+    # an upload in parts, for a file over the request cap (docs/drive.md "Large files"): start, the parts, finish -- or cancel
+    {
+        id => 'drive-upload-start', title => 'Start an upload in parts', method => 'POST', path => '/drive/uploads', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'Begin a file too big for one request: say where it goes, its name and size, and get an upload id and the part size.',
+        description => 'The API takes 64 MB in one request; a bigger file comes in parts. Start here with the folder (`parent_id`, or `path`), the file\'s name and its size in bytes -- and its SHA-256 when you have it, which finish then checks -- '
+                     . 'and get `upload_id`, `part_size` (32 MB unless the suite set another) and `parts`, how many to send. Then PUT every part with drive-upload-part and call drive-upload-finish. The parts are kept a day (`expires`); an upload not finished by then is dropped. '
+                     . 'A file of that name in the folder is replaced at the finish (it keeps its id); a folder of that name answers 409. ' . $RELAYED,
+        params => [ { name => 'parent_id', in => 'body', about => 'The folder\'s id (this or path); from drive-list or drive-tree.', example => 12 },
+                    { name => 'path', in => 'body', about => 'The folder by its path instead; empty for the top.', example => 'Videos' },
+                    { name => 'name', in => 'body', required => 1, about => 'The file\'s name.', example => 'holiday.mp4' },
+                    { name => 'size', in => 'body', required => 1, about => 'Its length in bytes.', example => 104857600 },
+                    { name => 'sha256', in => 'body', about => 'Its SHA-256, 64 hexadecimal characters; checked at the finish when given.', example => '...' } ],
+        response => '{"upload_id": "m3Kq8vZ2pL0xR7tWb4Yn6Qa1", "part_size": 33554432, "parts": 4, "expires": "2026-12-27T10:00:00Z", "name": "holiday.mp4", "size": 104857600, "parent_id": 12, "path": "Videos/holiday.mp4"}',
+        notes => [ 'A file bigger than the drive allows (features.drive.max_file_mb), or one that would take you over your quota, answers 413 with a sentence; a folder that is not there 404.',
+                   'hearth-cli does all of this by itself: `drive put` sends a file over 60 MB in parts (`--chunked` makes it do so for any file).' ],
+    },
+    {
+        id => 'drive-upload-part', title => 'Send one part of an upload', method => 'PUT', path => '/drive/uploads/:upload_id/:n', who => 'signed-in', scope => 'write',
+        mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
+        summary => 'The raw bytes of part n of an upload started with drive-upload-start; the answer says which parts are there and which are missing.',
+        description => 'The body is the part itself (`Content-Type: application/octet-stream`), `part_size` bytes for every part but the last, which is what is left; `n` counts from 1. Parts may come in any order, and one sent twice is the same part -- so a client that lost a connection sends the missing ones again and nothing else. ' . $RELAYED,
+        params => [ { name => 'upload_id', in => 'path', required => 1, about => 'The upload\'s id from drive-upload-start.', example => 'm3Kq8vZ2pL0xR7tWb4Yn6Qa1' },
+                    { name => 'n', in => 'path', required => 1, about => 'Which part, 1 for the first.', example => '1' } ],
+        body_type => 'application/octet-stream', body => 'the bytes of part n',
+        curl => "curl -s -X PUT '\$b/api/v1/drive/uploads/m3Kq8vZ2pL0xR7tWb4Yn6Qa1/1' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -H 'Content-Type: application/octet-stream' --data-binary \@part-1     # part-1: bytes 0 .. part_size-1 of the file (split -b 33554432 holiday.mp4 part-)",
+        perl => "use Mojo::UserAgent;\nuse Mojo::Asset::File;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$tx  = \$ua->build_tx(PUT => '\$b/api/v1/drive/uploads/m3Kq8vZ2pL0xR7tWb4Yn6Qa1/1' => {Authorization => \"Bearer \$ENV{TOKEN}\", 'Content-Type' => 'application/octet-stream'});\n\$tx->req->content->asset(Mojo::Asset::File->new(path => 'part-1'));   # streamed from disk\nmy \$res = \$ua->start(\$tx)->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
+        response => '{"upload_id": "m3Kq8vZ2pL0xR7tWb4Yn6Qa1", "part_size": 33554432, "parts": 4, "size": 104857600, "name": "holiday.mp4", "parent_id": 12, "expires": "2026-12-27T10:00:00Z", "received": [1, 2], "missing": [3, 4]}',
+        notes => [ 'A part of the wrong length answers 400 (`part 2 is 33554432 bytes, got 100`); a part number the upload does not have 400; an upload that is not yours, or gone, 404; one older than a day 410.' ],
+    },
+    {
+        id => 'drive-upload-finish', title => 'Finish an upload in parts', method => 'POST', path => '/drive/uploads/:upload_id/finish', who => 'signed-in', scope => 'write',
+        summary => 'Every part is there: the file is made from them, checked, and answered as drive-upload answers a file.',
+        description => 'The parts are put together into the file -- its size checked against what start was told, and its SHA-256 against `sha256` when one was given -- and the file takes its place in the folder as one request\'s upload would: the same row, the same facts read into the index. The answer is the file\'s row (`id`, `parent_id`, `name`, `path`, `kind`, `size`, `modified`, `created`) with its `sha256`. The parts are gone afterwards. ' . $RELAYED,
+        params => [ { name => 'upload_id', in => 'path', required => 1, about => 'The upload\'s id from drive-upload-start.', example => 'm3Kq8vZ2pL0xR7tWb4Yn6Qa1' } ],
+        response => '{"ok": true, "upload_id": "m3Kq8vZ2pL0xR7tWb4Yn6Qa1", "id": 61, "parent_id": 12, "name": "holiday.mp4", "path": "Videos/holiday.mp4", "rel": "Videos/holiday.mp4", "kind": "video", "size": 104857600, "is_dir": false, "modified": "2026-12-26T10:12:44Z", "created": "2026-12-26T10:12:44Z", "sha256": "..."}',
+        notes => [ 'Parts still missing answer 409 naming them (`missing parts: 3, 4 (of 4)`): send those and finish again. Bytes that do not match the sha256 given answer 409 too, and the upload stays for another try. The folder gone meanwhile answers 404; an upload that is not yours 404; one older than a day 410.' ],
+    },
+    {
+        id => 'drive-upload-cancel', title => 'Cancel an upload in parts', method => 'DELETE', path => '/drive/uploads/:upload_id', who => 'signed-in', scope => 'write',
+        summary => 'The parts sent so far are dropped now (an upload left alone is dropped after a day anyway).',
+        params => [ { name => 'upload_id', in => 'path', required => 1, about => 'The upload\'s id from drive-upload-start.', example => 'm3Kq8vZ2pL0xR7tWb4Yn6Qa1' } ],
+        response => '{"ok": true, "upload_id": "m3Kq8vZ2pL0xR7tWb4Yn6Qa1"}',
+        notes => [ 'An upload that is not yours, or gone already, answers 404.' ],
     },
     {
         id => 'drive-mkdir', title => 'Make a folder', method => 'POST', path => '/drive/mkdir', who => 'signed-in', scope => 'write',
@@ -594,14 +662,15 @@ my @DRIVE = (
         id => 'drive-shares', title => 'List what I share', method => 'GET', path => '/drive/shares', who => 'signed-in', scope => 'read',
         summary => 'Every public link you made and every person you shared with.',
         description => '`path` is the item\'s path as it stands now (a share names its row and follows a rename or a move; `id` is that row).',
-        response => '{"links": [{"token": "...", "url": "https://drive.example.com/s/...", "path": "Photos", "id": 12, "kind": "folder", "expires": "expires 2026-12-27 10:00", "expired": false, "downloads": 0, "since": "2026-12-20 10:00"}], "people": [{"grant_id": 3, "path": "Photos", "id": 12, "kind": "folder", "address": "ann@example.com", "since": "2026-12-20 10:00"}]}',
+        response => '{"links": [{"token": "...", "url": "https://drive.example.com/s/...", "path": "Photos", "id": 12, "kind": "folder", "expires": "expires 2026-12-27 10:00", "expires_at": "2026-12-27T10:00:00Z", "expired": false, "downloads": 0, "since": "2026-12-20 10:00", "created_at": "2026-12-20T10:00:00Z"}], "people": [{"grant_id": 3, "path": "Photos", "id": 12, "kind": "folder", "address": "ann@example.com", "since": "2026-12-20 10:00", "created_at": "2026-12-20T10:00:00Z"}]}',
+        notes => [ 'A link\'s `expires_at` is ISO 8601 UTC, or null for one that never expires; `expires` says the same in words. drive-share, drive-grant, drive-unshare and drive-revoke-grant answer the item\'s own `links` and `people` as the same rows.' ],
     },
     {
         id => 'drive-share', title => 'Share by link', method => 'POST', path => '/drive/shares', who => 'signed-in', scope => 'write',
         summary => 'A public link to a file or folder: anyone holding it reads, nobody signs in.',
-        description => 'The link is `https://drive.<base_domain>/s/<token>`; what is under a shared folder is addressed by its id (`/s/<token>/<id>`), so a rename or a move changes no address. ' . $BY_ID,
+        description => 'The link is `https://drive.<base_domain>/s/<token>`; what is under a shared folder is addressed by its id (`/s/<token>/<id>`), so a rename or a move changes no address. The answer carries the new link (`token`, `url`) and, in `links`, every live link of the item as drive-shares lists them -- `token`, `url`, `expires_at` (ISO 8601 UTC, null for never), `expires` in words, `downloads`, `path`, `id`, `kind`, `since` -- so a client sees what the item already had without a second call; `people` the same for the accounts it is shared with. ' . $BY_ID,
         params => [ { name => 'path', in => 'body', about => 'The file or folder (this or id).', example => 'Photos' }, { name => 'id', in => 'body', about => 'The item\'s id instead of its path.', example => '12' }, { name => 'expires_days', in => 'body', about => '1, 7 (the default), 30, or 0 for a link that never expires.', example => 7 } ],
-        response => '{"ok": true, "id": 12, "token": "...", "url": "https://drive.example.com/s/...", "summary": "1 link", "notice": "Link made for Photos, good for 7 days.", "people": [], "links": [{"token": "...", "url": "https://drive.example.com/s/...", "expires": "expires 2026-12-27 10:00", "downloads": 0}]}',
+        response => '{"ok": true, "id": 12, "token": "...", "url": "https://drive.example.com/s/...", "summary": "1 link", "notice": "Link made for Photos, good for 7 days.", "people": [], "links": [{"token": "...", "url": "https://drive.example.com/s/...", "path": "Photos", "id": 12, "kind": "folder", "expires": "expires 2026-12-27 10:00", "expires_at": "2026-12-27T10:00:00Z", "expired": false, "downloads": 0, "since": "2026-12-20 10:00", "created_at": "2026-12-20T10:00:00Z"}]}',
         notes => [ 'An expiry other than 0, 1, 7 or 30 answers 400.' ],
     },
     {
@@ -616,7 +685,7 @@ my @DRIVE = (
         summary => 'A file or folder shared read-only with another account of the suite, by one of its addresses.',
         description => 'The address names an account (its own, or an alias of its): the item shows under their Shared with me, served from your folder. An unknown address, a paused alias or an account that is not active all get the same `ok` false and `notice` "No account with that address.", so nothing about anyone is given away. ' . $BY_ID,
         params => [ { name => 'path', in => 'body', about => 'The file or folder (this or id).', example => 'Photos' }, { name => 'id', in => 'body', about => 'The item\'s id instead of its path.', example => '12' }, { name => 'email', in => 'body', required => 1, about => 'An address of the account to share with.', example => 'ann@example.com' } ],
-        response => '{"ok": true, "id": 12, "summary": "ann@example.com", "notice": "Photos is now shared with ann@example.com.", "people": [{"grant_id": 3, "address": "ann@example.com", "since": "2026-12-20 10:00"}], "links": []}',
+        response => '{"ok": true, "id": 12, "summary": "ann@example.com", "notice": "Photos is now shared with ann@example.com.", "people": [{"grant_id": 3, "path": "Photos", "id": 12, "kind": "folder", "address": "ann@example.com", "since": "2026-12-20 10:00", "created_at": "2026-12-20T10:00:00Z"}], "links": []}',
     },
     {
         id => 'drive-revoke-grant', title => 'Stop sharing with a person', method => 'DELETE', path => '/drive/grants/:grant_id', who => 'signed-in', scope => 'write',
@@ -647,10 +716,10 @@ my @NOTES = (
     {
         id => 'notes-list', title => 'List my notes', method => 'GET', path => '/notes', who => 'signed-in', scope => 'read',
         summary => 'Your notes, newest change first, with a preview each; by words, notebook, folder, pinned, or the trash.',
-        description => 'The notes app\'s own list (notes.<base_domain>/api/notes), relayed as it is: every note with its title, format, notebook and folder, pinned, revision, stamps, a preview and its size -- the body comes with notes-get. `q` searches title and body; `notebook` one notebook (`folder` one folder of it and what is under it); `pinned=1` the pinned ones; `trash=1` what is in the trash.',
+        description => 'The notes app\'s own list (notes.<base_domain>/api/notes), relayed as it is: every note with its title, format, notebook and folder, pinned, revision, its stamps (`created_at`, `updated_at`: ISO 8601 UTC, as every other family says a time), a preview and its size -- the body comes with notes-get. `q` searches title and body; `notebook` one notebook (`folder` one folder of it and what is under it); `pinned=1` the pinned ones; `trash=1` what is in the trash.',
         params => [ { name => 'q', in => 'query', about => 'Words to search for.', example => 'taxes' }, { name => 'notebook', in => 'query', about => 'One notebook.', example => 'Work' },
                     { name => 'folder', in => 'query', about => 'One folder of it.', example => 'Taxes/2025' }, { name => 'pinned', in => 'query', about => '1: the pinned notes.', example => '1' }, { name => 'trash', in => 'query', about => '1: the trash.', example => '1' } ],
-        response => '{"notes": [{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 09:30:00+00", "preview": "The first lines of the note", "size": 1234}]}',
+        response => '{"notes": [{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T09:30:00Z", "preview": "The first lines of the note", "size": 1234}]}',
         notes => [ 'Every notes ability answers 503 `{"error": "no node runs notes in this suite"}` when the suite has no notes node, and 502 when none of them can be reached.' ],
     },
     {
@@ -660,7 +729,7 @@ my @NOTES = (
         params => [ { name => 'title', in => 'body', about => 'The title (the first line of the body stands in when empty).', example => 'Plans' }, { name => 'body', in => 'body', about => 'The text, in the note\'s format.', example => 'Call the bank.' },
                     { name => 'format', in => 'body', about => 'markdown, text, html or wiki.', example => 'markdown' }, { name => 'notebook', in => 'body', about => 'The notebook, if any.', example => 'Work' },
                     { name => 'folder', in => 'body', about => 'A folder of the notebook (Taxes/2025).', example => '' }, { name => 'pinned', in => 'body', about => 'true to pin it.', example => 'false' } ],
-        response => '{"note_id": 13, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 1, "created_at": "2026-12-21 10:00:00+00", "updated_at": "2026-12-21 10:00:00+00", "body": "Call the bank."}',
+        response => '{"note_id": 13, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 1, "created_at": "2026-12-21T10:00:00Z", "updated_at": "2026-12-21T10:00:00Z", "body": "Call the bank."}',
         notes => [ 'What will not do answers 400 with the app\'s sentence, `{"error": "The title is too long (200 characters at most)."}` say.' ],
     },
     {
@@ -668,13 +737,13 @@ my @NOTES = (
         mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'Every note, the trash included, as one JSON array to keep or take elsewhere.',
         description => 'The answer is a download (`Content-Disposition: attachment; filename="notes-<date>.json"`): a JSON array of every note with its body.',
-        response => '[{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 09:30:00+00", "body": "..."}]',
+        response => '[{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T09:30:00Z", "body": "..."}]',
     },
     {
         id => 'notes-get', title => 'Show a note', method => 'GET', path => '/notes/:id', who => 'signed-in', scope => 'read',
         summary => 'One note with its body and its revision (what notes-update needs).',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' } ],
-        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 09:30:00+00", "body": "Call the bank.\nThen the plumber."}',
+        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T09:30:00Z", "body": "Call the bank.\nThen the plumber."}',
         notes => [ 'A note that is not yours, or does not exist, answers 404 `{"error": "no such note"}`.' ],
     },
     {
@@ -685,7 +754,7 @@ my @NOTES = (
                     { name => 'body', in => 'body', about => 'The text.', example => 'Call the bank. Done.' }, { name => 'revision', in => 'body', required => 1, about => 'The revision you read.', example => 3 },
                     { name => 'format', in => 'body', about => 'markdown, text, html or wiki.', example => 'markdown' }, { name => 'notebook', in => 'body', about => 'The notebook.', example => 'Work' },
                     { name => 'folder', in => 'body', about => 'A folder of it.', example => '' }, { name => 'pinned', in => 'body', about => 'true or false.', example => 'true' } ],
-        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": true, "revision": 4, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 11:00:00+00", "body": "Call the bank. Done."}',
+        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": true, "revision": 4, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T11:00:00Z", "body": "Call the bank. Done."}',
         notes => [ 'A stale revision: 409 `{"error": "stale revision", "current": {...}}`; a note in the trash: 409 `{"error": "the note is in the trash"}`; no revision: 400.' ],
     },
     {
@@ -698,14 +767,14 @@ my @NOTES = (
         id => 'notes-restore', title => 'Restore a note', method => 'POST', path => '/notes/:id/restore', who => 'signed-in', scope => 'write',
         summary => 'A note comes back from the trash.',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' } ],
-        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 4, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 11:00:00+00", "body": "Call the bank. Done."}',
+        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 4, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T11:00:00Z", "body": "Call the bank. Done."}',
         notes => [ 'A note that is not in the trash answers 409 `{"error": "the note is not in the trash"}`.' ],
     },
     {
         id => 'notes-versions', title => 'List a note\'s versions', method => 'GET', path => '/notes/:id/versions', who => 'signed-in', scope => 'read',
         summary => 'The earlier texts of a note, newest first: the last features.notes.versions_kept (20) saves.',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' } ],
-        response => '{"versions": [{"version_id": 40, "revision": 3, "title": "Plans", "format": "markdown", "size": 1200, "saved_at": "2026-12-21 09:30:00+00"}]}',
+        response => '{"versions": [{"version_id": 40, "revision": 3, "title": "Plans", "format": "markdown", "size": 1200, "saved_at": "2026-12-21T09:30:00Z"}]}',
         notes => [ 'A version is read and restored on the notes page (notes.<base_domain>/n/<id>/versions), with the same token.' ],
     },
     {
@@ -827,7 +896,7 @@ my @CALENDAR = (
         mcp => 0,                 # bytes in: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'An .ics (or .ical) file, or a .zip of them (a Google Calendar export), into your calendars -- at once when small, in the background when big.',
         description => 'Send the file as a multipart part named `file`, with the fields `calendar` (a slug from calendars: everything goes into that one; left out, every calendar in the file becomes a new calendar named as the file names it, " (2)" when you have one of that name already) and `replace` (true: an event that is here already, by UID, is replaced by the file\'s; off: it is skipped and counted). Or send the file itself as the body with `?name=<its name>&calendar=&replace=`. A series\' master and its changed occurrences are one event; alarms, attendees, attachments and every X- property come along. A file of a few hundred components or fewer is written now and the answer is 200 with the counts; a bigger one is queued -- 202 with the row, `state` queued -- and a calendar node imports it within the minute: calendar-import-status follows it. Importing the same file twice adds nothing. The size cap is features.calendar.import_max_mb (50 MB); a zip may not unpack to more than twice it.',
-        params => [ { name => 'file', in => 'body', required => 1, about => 'The .ics, .ical or .zip, as a multipart part.', example => '@export.zip' },
+        params => [ { name => 'file', in => 'body', type => 'file', required => 1, about => 'The .ics, .ical or .zip, as a multipart part.', example => '@export.zip' },
                     { name => 'calendar', in => 'body', about => 'The slug of one of your calendars to import into; left out, new calendars from the file.', example => 'family' },
                     { name => 'replace', in => 'body', about => 'true: an event already here (by UID) is replaced by the file\'s; the default skips it.', example => 'false' } ],
         body_type => 'multipart/form-data', body => "file=\@export.zip\ncalendar=family",

@@ -318,7 +318,7 @@ my ($wshare) = grep { $_->{note_id} == $wiki_id } values %{ $notes->{shares} };
 $pub2->get_ok("/s/$wshare->{token}")->status_is(200)->text_is('.md h2' => 'Head')->text_is('.md strong' => 'bold')->element_exists_not('.md a.wikilink')->text_is('.md span.wikilink' => 'Shopping list', 'a plain span on the public page')->content_unlike(qr/<script>alert/);
 $ann->post_ok("/n/$wiki_id/unshare" => \%origin)->status_is(302);
 # the API carries the format
-$api2->get_ok("/api/notes/$html_id" => \%bearer2)->status_is(200)->json_is('/format' => 'html')->json_like('/body' => qr/^<p>hi/);
+$api2->get_ok("/api/notes/$html_id" => \%bearer2)->status_is(200)->json_is('/format' => 'html')->json_like('/body' => qr/^<p>hi/)->json_like('/created_at' => qr/^2026-12-09T10:\d\d:\d\dZ$/)->json_like('/updated_at' => qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'the stamps ISO 8601 UTC');
 $api2->post_ok('/api/notes' => \%bearer2 => json => { title => 'Api wiki', body => "'''b'''", format => 'wiki' })->status_is(201)->json_is('/format' => 'wiki');
 # an API token in place of the session id (docs/api.md "One token everywhere"): a read token lists, and may not write; a sign-in token writes
 {
@@ -399,7 +399,7 @@ $ann->post_ok("/n/$draft/versions/$dv[0]{version_id}/restore" => \%origin)->stat
 is_deeply [ @{ $notes->{notes}{$draft} }{qw(body format revision)} ], [ 'first', 'markdown', 5 ], 'restored: the old text and format, a new revision';
 is scalar(grep { $_->{note_id} == $draft } values %{ $notes->{versions} }), 3, 'what was current is kept as a version in its turn';
 $ann->get_ok("/n/$draft")->status_is(200)->content_like(qr/Restored the version of 2026-12-09 10:\d\d \(revision 2\)/);
-$api2->get_ok("/api/notes/$draft/versions" => \%bearer2)->status_is(200)->json_is('/versions/0/revision' => 4)->json_is('/versions/0/format' => 'text')->json_is('/versions/0/size' => 6)->json_hasnt('/versions/0/body', 'no bodies in the list');
+$api2->get_ok("/api/notes/$draft/versions" => \%bearer2)->status_is(200)->json_like('/versions/0/saved_at' => qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'saved_at ISO 8601 UTC')->json_is('/versions/0/revision' => 4)->json_is('/versions/0/format' => 'text')->json_is('/versions/0/size' => 6)->json_hasnt('/versions/0/body', 'no bodies in the list');
 {   # the last versions_kept stay
     local $notes->{versions_kept} = 2;
     $ann->post_ok("/n/$draft" => \%origin => form => { title => 'Draft', body => "v$_", revision => $notes->{notes}{$draft}{revision} })->status_is(302) for 1 .. 3;

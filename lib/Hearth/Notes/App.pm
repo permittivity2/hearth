@@ -437,7 +437,7 @@ sub api_list ($c) {
 sub api_get ($c) { my $n = $c->_note or return; return $c->render(json => _json_note($n)) }
 sub api_versions ($c) {
     my $n = $c->_note or return;
-    return $c->render(json => { versions => [ map { { version_id => $_->{version_id} + 0, revision => $_->{revision} + 0, title => $_->{title}, format => $_->{format}, size => $_->{size} + 0, saved_at => "$_->{saved_at}" } } $c->app->store->versions($c->acct, $n->{note_id}) ] });
+    return $c->render(json => { versions => [ map { { version_id => $_->{version_id} + 0, revision => $_->{revision} + 0, title => $_->{title}, format => $_->{format}, size => $_->{size} + 0, saved_at => Hearth::Notes::Store::stamp_iso($_->{saved_at}) } } $c->app->store->versions($c->acct, $n->{note_id}) ] });
 }
 sub api_notebooks ($c) {
     return $c->render(json => { notebooks => [ map { { name => $_->{notebook}, notes => $_->{notes} + 0, folders => [ map { $_->{folder} } $c->app->store->folders($c->acct, $_->{notebook}) ] } } $c->app->store->notebooks($c->acct) ] });

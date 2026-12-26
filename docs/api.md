@@ -322,13 +322,27 @@ or more `file` parts, `tree=1` for filenames that carry paths -- the API takes 6
 /drive/trash/{name}`, `POST /drive/trash/empty`, `GET /drive/shares` (links and people), `POST /drive/shares
 {path, expires_days}` (a public link), `DELETE /drive/shares/{token}`, `POST /drive/grants {path, email}` (share
 with a person of the suite), `DELETE /drive/grants/{grant_id}`, `GET /drive/shared` (shared with me), `POST
-/drive/zip {paths, dir}` (one zip, streamed). The drive app answers JSON on its form routes when asked for it
+/drive/zip {paths, dir}` (one zip, streamed). **A file over the request cap** goes up in parts (`docs/drive.md`, "Large
+files"): `POST /drive/uploads {parent_id | path, name, size, sha256?}` (drive-upload-start: 201 with `upload_id`, `part_size`
+-- 32 MB unless `features.drive.upload_part_mb` says otherwise -- `parts` and `expires`, a day on), `PUT
+/drive/uploads/{upload_id}/{n}` with the raw bytes of part n (drive-upload-part: `Content-Type: application/octet-stream`,
+`part_size` bytes each but the last; any order, a part twice is the same part; the answer lists `received` and `missing`,
+so a client that lost its connection sends the missing ones and nothing else), `POST /drive/uploads/{upload_id}/finish`
+(drive-upload-finish: the parts put together into the file, the size and the sha256 checked, the file's row answered as
+`drive-list` shows one plus its `sha256`; 409 naming the missing parts, or when the bytes do not match the hash), `DELETE
+/drive/uploads/{upload_id}` (drive-upload-cancel). The parts live under the account's `tmp/uploads/<upload_id>/` on the
+drive node and go with the finish, the cancel, or after a day (the daemon's hourly sweep, `hearth drive purge`); the
+relay streams a part's body through as it does an upload's. The drive app answers JSON on its form routes when asked for it
 (`Accept: application/json`): `mkdir` and `rename` `{ok, path, notice}`, the trash actions, `GET /trash`,
 `/shares` and `/shared` as lists, and a refusal as `{error}` with its status (409 for a name taken).
 
 **Ids.** Every item the drive abilities answer carries `id`, `parent_id`, `is_dir`, `kind`, `size`, `modified` and
 `created` (ISO 8601, UTC): the row's own id (`docs/drive.md` "The layout on disk"), which a rename or a move never
-changes. `drive-list`, `drive-tree`, `drive-item`, `drive-download`, `drive-rename`,
+changes. A link is one row wherever it is answered (`drive-shares`, and the `links` of `drive-share`, `drive-grant`,
+`drive-unshare`, `drive-revoke-grant`): `token`, `url`, `path`, `id`, `kind`, `expires_at` (ISO 8601 UTC, null for a
+link that never expires), `expires` in words, `expired`, `downloads`, `since`, `created_at` -- so a client that makes a
+link sees the ones the item had already, with their expiry, in the same answer; a grant likewise (`grant_id`, `address`,
+`path`, `id`, `kind`, `since`, `created_at`). `drive-list`, `drive-tree`, `drive-item`, `drive-download`, `drive-rename`,
 `drive-delete`, `drive-share` and `drive-grant` take `id` beside `path` (for `drive-list` and `drive-tree` the folder's;
 `drive-upload` and `drive-mkdir` take it beside `dir`), `drive-move` and `drive-zip` `ids` beside
 `paths`, `drive-restore` and `drive-destroy` `id` beside the trash name (two items of one name may sit in the
@@ -341,13 +355,16 @@ a grant's `/shared/<grant_id>/<id>`), so an id from the API is an address on the
 hearth-cli: `drive ls --id 12`, `drive tree --id 12`, `drive show --id 57`, `drive get --id 57`, `drive rename --id 57
 b.jpg`, `drive mv --ids 57 --ids 42 Albums`, `drive zip --ids 57`, `drive share --id 12`, `drive grant --id 12 ann@example.com`,
 `drive rm --id 57`, `drive restore --id 57`, `drive destroy - --id 57`, `drive put --id 12 a.jpg`, `drive mkdir --id 12 2027`;
-`drive ls` prints the id first.
+`drive ls` prints the id first. `drive put` sends a file over 60 MB in parts by itself (`--chunked` makes every file go
+that way), the progress on standard error; the four upload-in-parts abilities are no commands of their own.
 
 **Notes** (`Hearth::API::Notes`; `docs/notes.md`): `GET /notes[?q=&notebook=&folder=&pinned=1&trash=1]`, `POST
 /notes {title, body, format, notebook, folder, pinned}` (201), `GET /notes/export` (every note as one JSON
 download), `GET /notes/{id}`, `PUT /notes/{id} {title, body, revision, ...}` (409 with the current note when the
 revision is stale), `DELETE /notes/{id}` (to the trash), `POST /notes/{id}/restore`, `GET /notes/{id}/versions`,
-`GET /notebooks` -- the app's `/api/notes` family as it is, the JSON bodies passed through.
+`GET /notebooks` -- the app's `/api/notes` family as it is, the JSON bodies passed through. The stamps (`created_at`,
+`updated_at`, a trashed note's `deleted_at`, a version's `saved_at`) are ISO 8601 UTC (`2026-12-20T10:00:00Z`), as every
+other family's.
 
 **Calendar** (`Hearth::API::Calendar`; the app's JSON family in `docs/calendar.md`, "The JSON routes"): the calendar
 app does everything over CalDAV as the account, exactly as its pages do, so a phone, the page and a call never
@@ -448,21 +465,46 @@ What a client sees:
   first by UID, fifty at a time (`next` is the UID to pass as `before` for the older page); `q` runs the
   server's own search (every word in the headers or the text, through Dovecot's full-text index when the mail
   feature has it). Never a body. `has_attachments` says the message is `multipart/mixed`.
+- `GET /mail/changes?since=<cursor>&mailboxes=INBOX,Archive` -- **one call for a poll** (the phone app asks every few
+  minutes): every subscribed mailbox (or the ones named) with `total`, `unseen`, `uidvalidity` and `uidnext` from STATUS
+  (nothing listed, nothing opened), and -- with `since`, the `cursor` of an earlier answer -- in `changed` the messages
+  that arrived meanwhile: a UID from the cursor's `uidnext` up, oldest first, 200 at a time (`more`; the new cursor then
+  stands after the last one reported), each with `uid`, `seen`, `flags`, `date`, `from`, `subject`, `size`,
+  `has_attachments`, never a body. The cursor is the API's own (per mailbox `uidvalidity:uidnext`, compact JSON,
+  base64url; `Hearth::API::Mail::cursor_encode`): a client keeps it and sends it back, reading nothing into it. A mailbox
+  the server rebuilt (another `uidvalidity`) is reported whole again. A message read, flagged or deleted is no change
+  here -- the counts move. The first call, without `since`, establishes the cursor and reports no messages. One IMAP
+  session per call, as the person. hearth-cli: `mail changes [--since <cursor>] [--mailboxes a,b]`.
 - `GET /mail/messages/{uid}?mailbox=` -- one message: the headers, `text` (the text/plain part, else the
   text/html one with its tags stripped; `text_from` says which), and the attachments listed with an index,
-  name, type and size. Reading does not mark the message read.
+  name, type and size. Reading does not mark the message read unless `seen=1` says so (one call instead of a read and
+  a `mail-flag`; a write token, since marking is a write).
 - `GET /mail/messages/{uid}/attachments/{n}?mailbox=` -- **the bytes**, not JSON: the attachment's own
   `Content-Type` and a `Content-Disposition` naming it (`curl -OJ`, or `hearth-cli mail attachment -o`).
-- `POST /mail/send` `{to[], cc[], bcc[], subject, text, from?, in_reply_to?}` -- plain text out through the
-  suite's submission port as the person, the Date and Message-ID set here, a copy appended to the Sent folder;
-  `202` with the Message-ID and the server's "queued as" line. **The addresses it may send as** are the
-  account's own, by the rule Postfix enforces at the door (`smtpd_sender_login_maps`, `docs/mail.md`,
-  "Sending"): the account's address, anything at its own domain (`<local>.<domain>`), an alias or a catch-all
-  of its -- what `my-addresses` lists; a blocked address of its own may still be written from; anything else is
-  `400`. `from` left out is the account's address; the display name on the From line is the account's. A reply
-  (`in_reply_to`) to mail that came to a masked address leaves from that address by the reply identity when the
-  suite has it on. No attachments in this version. Audited as `mail.sent` (from, how many recipients, the
-  Message-ID -- never the text).
+- `POST /mail/send` `{to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments?: [{drive_id}]}` -- plain
+  text out through the suite's submission port as the person, the Date and Message-ID set here, a copy appended
+  to the Sent folder; `202` with the Message-ID, the server's "queued as" line, what was attached and the
+  message's size. **The addresses it may send as** are the account's own, by the rule Postfix enforces at the door
+  (`smtpd_sender_login_maps`, `docs/mail.md`, "Sending"): the account's address, anything at its own domain
+  (`<local>.<domain>`), an alias or a catch-all of its -- what `my-addresses` lists; a blocked address of its own
+  may still be written from; anything else is `400`. `from` left out is the account's address; the display name
+  on the From line is the account's. A reply (`in_reply_to`) to mail that came to a masked address leaves from
+  that address by the reply identity when the suite has it on. **Attachments** come two ways, together or apart:
+  the body as `multipart/form-data` (what `drive-upload` takes) with the same text fields and one or more parts
+  named `file` -- each part's filename and content type are the attachment's -- and files already in the drive
+  by their id (`drive-list` says them): `attachments`, a list of `{"drive_id": <id>}`, or `drive_id` repeated (a
+  form field or a JSON list). A drive file is read through the relay as the person (`GET drive.<bd>/i/<id>` with
+  the caller's token, `Hearth::API::Relay::fetch`), so the API node needs no drive of its own; an id that is not
+  a file of the account's is `404`. With attachments the message is `multipart/mixed`, the text first, each file
+  base64 with its name (RFC 2231 `filename*=` beside an ASCII `filename=` for a name outside ASCII, as
+  `mail-attachment` serves one). The caps: 36 MB of files in one message (the mail feature's Postfix takes 50 MB
+  once they are encoded; a 413 with a sentence names the file that did not fit), 50 files, and the request itself
+  64 MB (the site's `client_max_body_size`). The record lists `file` as a body parameter of type `file` and
+  `drive_id` as repeatable -- a client that reads the index (the phone app) learns from that alone that attaching
+  is possible; the MCP tool carries no `file` (a tool sends no bytes) but takes `drive_id`. hearth-cli:
+  `mail send --to ann@example.com --subject Menu --text @body.txt --attach menu.pdf --drive-id 57` (`--attach`
+  repeats; with it the call goes up as multipart). Audited as `mail.sent` (from, how many recipients, how many
+  attachments, the Message-ID -- never the text).
 - `POST /mail/messages/{uid}/move` `{mailbox, to}`, `POST /mail/messages/{uid}/flags` `{seen, flagged,
   answered}`, `DELETE /mail/messages/{uid}?mailbox=` (to the Trash, made when missing; from the Trash itself the
   message is gone for good, audited as `mail.deleted`). Moving and flagging are mailbox housekeeping, as a mail
@@ -669,7 +711,10 @@ otherwise) and `EXTRA_OPTIONS` an option of hearth-cli's own that is no field of
 names a multipart command that takes one local file as the part `file` (`cal import`, against `drive put`'s many files and
 folders). `Hearth::API::CLI` mirrors all three, so the reference's usage lines show `[--replace] [--wait]` as the help does.<!-- END calendar import -->
 
-**Files and prose.** An ability whose answer is a file -- `drive get` (the bytes of `/drive/file`), `drive zip`,
+**Files and prose.** A body parameter the record types `file` (the send's attachments) is `--attach <path>`, repeatable,
+on a command that is not an upload: the call then goes up as `multipart/form-data`, the other fields as form fields (a list
+repeated) and every file as a part named after the parameter (`mail send --to ann@example.com --subject Menu --text @body.txt
+--attach menu.pdf`). An ability whose answer is a file -- `drive get` (the bytes of `/drive/file`), `drive zip`,
 `mail attachment`, `notes export`; anything the server answers with a `Content-Type` that is not JSON or a
 `Content-Disposition: attachment` -- is streamed to a file, never held in memory: `-o <path>` says where, else the
 name the server gives in `Content-Disposition` goes in the current directory (never over a file that is there),
@@ -678,7 +723,13 @@ bytes, content_type}`). `drive put [--dir <folder>] <file or folder>...` streams
 the length told up front (`dir`, `file`..., and for a folder `tree=1` with every file under its path and `folder=`
 for an empty one, as the drive's page sends a dropped folder), in requests of at most 48 MB of files -- the API
 takes bodies of 64 MB -- and adds the answers up: `uploaded 3 files (2.1 MB) to Photos, 1 folder made`; a skipped
-file is named and the exit status is 1. A field of prose (`mail send --text`, `notes new|edit --body`) takes
+file is named and the exit status is 1. A file over 60 MB (every file with `--chunked`) goes up in parts after the
+batches: `drive-upload-start` with the folder, the name, the size and the file's SHA-256, one raw `PUT` per part of
+`part_size` bytes (a part the connection dropped is sent once more), `drive-upload-finish`; the progress goes to
+standard error (`big.bin: part 2/4 sent (64.0 MB of 100.0 MB)`), the summary says `; 1 in parts`, and `-j` lists the
+finished rows under `chunked`. A part the server refuses names itself and the upload id in the error; the server keeps
+the parts a day. Against a suite whose API has no upload in parts the file goes whole in one request (`--chunked` is
+refused in words). A field of prose (`mail send --text`, `notes new|edit --body`) takes
 `@file` for a file's contents or `-` for standard input in place of the words; a field that takes several values
 is repeated (`--to a@example.com --to b@example.com`) or listed as arguments (`drive mv [<paths>...] <to>`; the paths may be
 left out where `--ids` names the items). On the

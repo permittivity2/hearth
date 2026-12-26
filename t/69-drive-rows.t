@@ -357,9 +357,52 @@ SKIP: {
     $t->post_ok('/api/v1/drive/trash/restore' => \%w => json => { id => $apid })->status_is(200)->json_is('/id' => $apid)->json_is('/path' => 'Work/Api', 'drive-restore by id');
     $t->delete_ok("/api/v1/drive/item?id=$apid" => \%w)->status_is(200); $t->delete_ok("/api/v1/drive/trash/-?id=$apid" => \%w)->status_is(200)->json_is('/id' => $apid)->json_is('/name' => 'Api', 'drive-destroy by id, the name standing for nothing'); ok !$S->item($apid), 'gone';
     $t->post_ok('/api/v1/drive/shares' => \%w => json => { id => $notes->{item_id}, expires_days => 1 })->status_is(200)->json_is('/id' => $notes->{item_id})->json_like('/url' => qr{^http://drive\.home\.test/s/}, 'drive-share by id'); my $atok = $t->tx->res->json->{token};
+    { my $l = $t->tx->res->json->{links}; is scalar @$l, 1, 'the item\'s links come with the answer'; is $l->[0]{token}, $atok; is $l->[0]{path}, 'Work/Notes.txt'; is $l->[0]{id}, $notes->{item_id}; is $l->[0]{kind}, 'file';
+      like $l->[0]{expires_at}, qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'expires_at ISO 8601 UTC'; like $l->[0]{expires}, qr/^expires \d{4}-/, 'and in words'; like $l->[0]{created_at}, qr/T.*Z$/; is $l->[0]{downloads}, 0; ok !$l->[0]{expired}; is $l->[0]{url}, "http://drive.home.test/s/$atok", 'the same row drive-shares lists' }
+    $t->post_ok('/api/v1/drive/shares' => \%w => json => { id => $notes->{item_id}, expires_days => 0 })->status_is(200); my $never = $t->tx->res->json->{token};
+    { my ($n) = grep { $_->{token} eq $never } @{ $t->tx->res->json->{links} }; is scalar @{ $t->tx->res->json->{links} }, 2, 'a second link: both rows come back'; is $n->{expires_at}, undef, 'one that never expires: expires_at null'; is $n->{expires}, 'never expires', 'and the words say so' }
+    $t->get_ok('/api/v1/drive/shares' => \%r)->status_is(200); { my ($row) = grep { $_->{token} eq $atok } @{ $t->tx->res->json->{links} }; is_deeply [ sort keys %$row ], [ sort qw(token url path id kind expires expires_at expired downloads since created_at) ], 'drive-shares: the same keys' }
+    $t->delete_ok("/api/v1/drive/shares/$never" => \%w)->status_is(200)->json_is('/ok' => Mojo::JSON->true, 'the never-expiring one taken back');
     $pub->get_ok("/s/$atok")->status_is(200)->content_is("notes\n", 'the link works');
     $t->post_ok('/api/v1/drive/grants' => \%w => json => { id => $notes->{item_id}, email => 'bob@home.test' })->status_is(200)->json_is('/id' => $notes->{item_id})->json_is('/people/0/address' => 'bob@home.test', 'drive-grant by id');
     $t->get_ok('/api/v1/drive/shares' => \%r)->status_is(200)->json_is('/links/0/id' => $notes->{item_id})->json_is('/links/0/path' => 'Work/Notes.txt')->json_is('/people/0/id' => $notes->{item_id});
+    # an upload in parts through the API (drive-upload-start|part|finish|cancel): the parts as raw PUT bodies the relay streams through
+    {
+        require Digest::SHA;
+        local $ann->app->hearth->{features}{drive}{max_file_mb} = 4; local $ann->app->hearth->{features}{drive}{upload_part_mb} = 1;
+        my $bytes = join '', map { chr(($_ * 13) % 256) } 1 .. 2_300_000;
+        my $sha = Digest::SHA::sha256_hex($bytes);
+        my %o = (%w, 'Content-Type' => 'application/octet-stream');
+        my $part = sub ($n) { substr($bytes, ($n - 1) * 1048576, 1048576) };
+        $t->post_ok('/api/v1/drive/uploads' => \%w => json => { parent_id => $work->{item_id}, name => 'big.bin', size => length $bytes, sha256 => $sha })->status_is(201)->json_like('/upload_id' => qr/^[A-Za-z0-9]{24}$/)->json_is('/part_size' => 1048576)->json_is('/parts' => 3)->json_is('/path' => 'Work/big.bin')->json_is('/parent_id' => $work->{item_id})->json_like('/expires' => qr/^\d{4}-\d\d-\d\dT/, 'drive-upload-start by parent_id: the id, the part size, the count');
+        my $uid = $t->tx->res->json->{upload_id};
+        $t->put_ok("/api/v1/drive/uploads/$uid/1" => \%o => $part->(1))->status_is(200)->json_is('/received' => [1])->json_is('/missing' => [2, 3], 'part 1 by a raw PUT through the relay');
+        $t->put_ok("/api/v1/drive/uploads/$uid/3" => \%o => $part->(3))->status_is(200)->json_is('/received' => [1, 3])->json_is('/missing' => [2]);
+        $t->post_ok("/api/v1/drive/uploads/$uid/finish" => \%w)->status_is(409)->json_is('/error' => 'missing parts: 2 (of 3)', 'finish before every part: 409 naming the missing');
+        $t->put_ok("/api/v1/drive/uploads/$uid/2" => \%o => 'short')->status_is(400)->json_is('/error' => 'part 2 is 1048576 bytes, got 5', 'a part of the wrong length');
+        $t->put_ok("/api/v1/drive/uploads/$uid/2" => \%o => $part->(2))->status_is(200)->json_is('/missing' => []);
+        $t->put_ok("/api/v1/drive/uploads/$uid/2" => \%o => $part->(2))->status_is(200)->json_is('/missing' => [], 'a part sent twice is fine');
+        $t->post_ok("/api/v1/drive/uploads/$uid/finish" => \%w)->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/name' => 'big.bin')->json_is('/path' => 'Work/big.bin')->json_is('/size' => length $bytes)->json_is('/parent_id' => $work->{item_id})->json_is('/sha256' => $sha)->json_is('/is_dir' => Mojo::JSON->false)->json_like('/modified' => qr/^\d{4}-/, 'finish: the file\'s row');
+        my $bid = $t->tx->res->json->{id};
+        my $big = $S->item($bid); is slurp($S->blob_path($big)), $bytes, 'the bytes on disk, whole'; ok !$S->upload($ANN, $uid), 'the parts gone';
+        $t->get_ok("/api/v1/drive/file?id=$bid" => \%r)->status_is(200); ok $t->tx->res->body eq $bytes, 'and served back through the API';
+        $t->get_ok('/api/v1/drive/list?path=Work' => \%r)->status_is(200); ok((grep { $_->{id} == $bid && $_->{size} == length $bytes } @{ $t->tx->res->json->{items} }), 'listed in the folder');
+        $t->post_ok("/api/v1/drive/uploads/$uid/finish" => \%w)->status_is(404)->json_is('/error' => 'no such upload', 'finished: the upload is gone');
+        $t->put_ok('/api/v1/drive/uploads/' . ('z' x 24) . '/1' => \%o => 'x')->status_is(404)->json_is('/error' => 'no such upload', 'an unknown upload');
+        # by path, with a sha that will not match: finish refuses, the upload stays, cancel drops it
+        $t->post_ok('/api/v1/drive/uploads' => \%w => json => { path => 'Work', name => 'small.bin', size => 3, sha256 => 'ab' x 32 })->status_is(201); my $u2 = $t->tx->res->json->{upload_id};
+        $t->put_ok("/api/v1/drive/uploads/$u2/1" => \%o => 'xyz')->status_is(200)->json_is('/missing' => []);
+        $t->post_ok("/api/v1/drive/uploads/$u2/finish" => \%w)->status_is(409)->json_is('/error' => 'the bytes do not match the sha256 given');
+        $t->delete_ok("/api/v1/drive/uploads/$u2" => \%w)->status_is(200)->json_is('/upload_id' => $u2, 'cancelled'); $t->delete_ok("/api/v1/drive/uploads/$u2" => \%w)->status_is(404, 'and gone');
+        # what start refuses: a folder in the way, a size over the drive's cap, no size, a bad name, a folder that is not there
+        $t->post_ok('/api/v1/drive/uploads' => \%w => json => { path => 'Work', name => 'Reports', size => 3 })->status_is(409)->json_is('/error' => 'a folder called Reports is there already');
+        $t->post_ok('/api/v1/drive/uploads' => \%w => json => { path => 'Work', name => 'huge.bin', size => 5 * 1048576 })->status_is(413)->json_is('/error' => 'that file is bigger than the drive allows (4 MB)');
+        $t->post_ok('/api/v1/drive/uploads' => \%w => json => { path => 'Work', name => 'x.bin' })->status_is(400)->json_like('/error' => qr/^the size is the file's length in bytes/);
+        $t->post_ok('/api/v1/drive/uploads' => \%w => json => { path => 'Work', name => '.hidden', size => 3 })->status_is(400)->json_is('/error' => 'that file name will not do');
+        $t->post_ok('/api/v1/drive/uploads' => \%w => json => { path => 'Nope', name => 'x.bin', size => 3 })->status_is(404)->json_is('/error' => 'no such folder');
+        $t->post_ok('/api/v1/drive/uploads' => \%r => json => { path => 'Work', name => 'x.bin', size => 3 })->status_is(403, 'a read token starts nothing');
+        $t->delete_ok("/api/v1/drive/item?id=$bid" => \%w)->status_is(200); $t->delete_ok("/api/v1/drive/trash/-?id=$bid" => \%w)->status_is(200);     # tidy
+    }
     $t->post_ok('/api/v1/drive/zip' => \%w => json => { ids => [ $notes->{item_id}, $reports->{item_id} ], dir => 'Work' })->status_is(200)->content_type_is('application/zip'); is_deeply [ sort keys %{ zip_entries($t->tx->res->body) } ], [ 'Notes.txt', 'Reports/' ], 'drive-zip by ids (quarter.pdf moved out of Reports above)' or diag explain [ sort keys %{ zip_entries($t->tx->res->body) } ];
     $t->get_ok('/api/v1/drive/find?q=notes' => \%r)->status_is(200)->json_is('/hits/0/id' => $notes->{item_id}, 'drive-find: ids on the hits');
     $t->get_ok('/api/v1/drive/tree?dir=' => \%r)->status_is(200)->json_is('/folders/1/id' => $work->{item_id});

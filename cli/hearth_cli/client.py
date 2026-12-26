@@ -4,7 +4,8 @@ Client sends a request to the API and answers (status, body, headers) or raises 
 words (`error` in the JSON answer; never a whole HTML page). The body is the decoded JSON -- or, when the answer is
 a file (a Content-Type that is not JSON, or a Content-Disposition that says attachment), a Bytes that streams it,
 so a download is never held in memory. A request body may be a MultipartBody: the files are streamed from disk
-with the Content-Length told up front, and the body rewinds for a retry. Session owns a profile's tokens: it picks
+with the Content-Length told up front, and the body rewinds for a retry; or a RawBody, one stretch of a file as the
+bytes of the request (a part of an upload in parts). Session owns a profile's tokens: it picks
 the token a call needs, refreshes a sign-in token once on a 401 and retries, steps up to the one-hour admin token
 for an admin ability -- asking the authenticator code through the callable it was given -- and saves whatever
 changed. The orchestration lives here, not in the command code, so every generated command behaves alike.
@@ -180,6 +181,60 @@ class MultipartBody:
         else:
             out, self._buffer = self._buffer[:n], self._buffer[n:]
         return out
+
+
+class RawBody:
+    """One stretch of a local file as a request body -- a part of an upload in parts: `length` bytes from `offset`, read from
+    disk in pieces as the HTTP layer asks, the length told up front (Content-Length, never chunked); rewind() starts over
+    for a retry. A file that shrank under us ends the body short, and the server says the part is the wrong length."""
+
+    content_type = "application/octet-stream"
+
+    def __init__(self, path, offset=0, length=None):
+        size = os.stat(path).st_size
+        self.path, self.offset = path, offset
+        self.length = max(0, size - offset) if length is None else max(0, min(length, size - offset))
+        self._f = None
+        self.rewind()
+
+    def __len__(self):
+        return self.length
+
+    def rewind(self):
+        if self._f is not None:
+            self._f.close()
+        self._f = None
+        self._left = self.length
+
+    def read(self, n=-1):
+        if self._left <= 0:
+            self.close()
+            return b""
+        if self._f is None:
+            self._f = open(self.path, "rb")
+            self._f.seek(self.offset)
+        want = self._left if n is None or n < 0 else min(n, self._left)
+        block = self._f.read(want)
+        if not block:
+            self._left = 0
+            self.close()
+            return b""
+        self._left -= len(block)
+        if self._left <= 0:
+            self.close()
+        return block
+
+    def close(self):
+        if self._f is not None:
+            self._f.close()
+            self._f = None
+
+    def __iter__(self):
+        while True:
+            block = self.read(CHUNK)
+            if not block:
+                return
+            yield block
 
 
 def _quote(text):

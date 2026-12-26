@@ -20,6 +20,8 @@ use Hearth;
 #
 # Beside NAMES and ARGUMENTS the mapping has FLAGS (a body field that is a switch: `--replace`, no value), EXTRA (options of
 # hearth-cli's own that are no field of the record: `--wait`) and MULTIPART (the positionals are local files): all mirrored.
+# A body parameter of `type => 'file'` on a command that is not MULTIPART (mail-send's `file`) is `--attach <path>`, repeatable:
+# the command then goes up as multipart/form-data with the other fields as form fields (file_fields in shape()).
 
 # NAMES of cli/hearth_cli/abilities.py: where an id goes. undef: a built-in covers it.
 my %NAMES = (
@@ -36,6 +38,8 @@ my %NAMES = (
     'block-link' => [qw(footer show)], 'set-block-link' => [qw(footer set)],
     'drive-list' => [qw(drive ls)], 'drive-tree' => [qw(drive tree)], 'drive-item' => [qw(drive show)], 'drive-find' => [qw(drive find)],
     'drive-download' => [qw(drive get)], 'drive-upload' => [qw(drive put)], 'drive-mkdir' => [qw(drive mkdir)], 'drive-move' => [qw(drive mv)],
+    # an upload in parts: `drive put` does it by itself for a big file (--chunked for any), so the four are no commands of their own
+    'drive-upload-start' => undef, 'drive-upload-part' => undef, 'drive-upload-finish' => undef, 'drive-upload-cancel' => undef,
     'drive-rename' => [qw(drive rename)], 'drive-delete' => [qw(drive rm)], 'drive-trash' => [qw(drive trash)], 'drive-restore' => [qw(drive restore)],
     'drive-destroy' => [qw(drive destroy)], 'drive-empty-trash' => [qw(drive empty-trash)], 'drive-shares' => [qw(drive shares)],
     'drive-share' => [qw(drive share)], 'drive-unshare' => [qw(drive unshare)], 'drive-grant' => [qw(drive grant)],
@@ -60,7 +64,7 @@ my %NAMES = (
     'contacts-merge-all' => undef, 'contacts-ai-consent' => undef, 'contacts-ai-agree' => undef, 'contacts-ai-withdraw' => undef,
     # ---- end contacts-merge ----
     'search' => [qw(search)],
-    'mailboxes' => [qw(mail boxes)], 'mail-list' => [qw(mail ls)], 'mail-read' => [qw(mail read)], 'mail-attachment' => [qw(mail attachment)],
+    'mailboxes' => [qw(mail boxes)], 'mail-list' => [qw(mail ls)], 'mail-changes' => [qw(mail changes)], 'mail-read' => [qw(mail read)], 'mail-attachment' => [qw(mail attachment)],
     'mail-send' => [qw(mail send)], 'mail-move' => [qw(mail mv)], 'mail-flag' => [qw(mail flag)], 'mail-delete' => [qw(mail rm)], 'mail-usage' => [qw(mail usage)],
     'list-accounts' => [qw(admin accounts list)], 'show-account' => [qw(admin accounts show)], 'invite' => [qw(admin accounts invite)],
     'set-status' => [qw(admin accounts status)], 'set-password' => [qw(admin accounts password)],
@@ -101,12 +105,17 @@ my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import);
 # FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)
 my %FLAGS = map { $_ => 1 } ('calendar-import replace');
 # EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
-my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ]);
+my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],
+             'drive-upload' => [ [ chunked => 'send every file in parts of part_size (drive-upload-start, -part, -finish); a file over 60 MB goes that way by itself' ] ]);
 # END calendar import
 my %METHOD_WORD = (GET => 'show', POST => 'add', PUT => 'set', PATCH => 'set', DELETE => 'remove');
 # the built-ins, for the abilities words() leaves out
 my %BUILTIN = (
     'sign-in' => 'hearth-cli login you@example.com', 'sign-out' => 'hearth-cli logout', 'check-token' => 'hearth-cli whoami',
+    'drive-upload-start' => 'hearth-cli drive put holiday.mp4 --dir Videos   # a file over 60 MB goes up in parts by itself; --chunked makes any file go that way',
+    'drive-upload-part' => '(no command: hearth-cli drive put sends the parts by itself, with the progress on standard error)',
+    'drive-upload-finish' => '(no command: hearth-cli drive put finishes the upload by itself once every part is up)',
+    'drive-upload-cancel' => '(no command: a part hearth-cli could not send leaves the upload for a day, its id on standard error; the server drops it then)',
     'refresh-token' => '(no command: hearth-cli refreshes the token by itself when a call answers 401)',
     'admin-token' => '(no command: hearth-cli asks for the authenticator code by itself when an admin command needs the token; `hearth-cli admin status` says how long it has left)',
     'second-factor' => 'hearth-cli 2fa status', 'enrol-totp' => 'hearth-cli 2fa enrol', 'confirm-totp' => 'hearth-cli 2fa confirm', 'remove-totp' => 'hearth-cli 2fa disable',
@@ -123,6 +132,8 @@ my %BUILTIN = (
 );
 # a hand-written example where the generated one would mislead (the upload's positionals are local files, not form parts)
 my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg',
+               'mail-send' => "hearth-cli mail send --to ann\@example.com --subject 'Lunch on Friday?' --text 'The menu is attached.' --attach menu.pdf   # or --drive-id 57: a file already in your drive",
+
                'calendar-import' => 'hearth-cli cal import export.zip --wait   # or --calendar family, --replace',
                'set-password' => 'hearth-cli admin accounts password 12 --reset-link true   # or --password: the new password is asked for at the prompt',
                'add-request' => 'hearth-cli admin requests add backup.run --node node-a');
@@ -132,6 +143,7 @@ sub is_secret ($p) { return lc("$p->{name} " . ($p->{about} // '')) =~ /password
 sub is_list ($id, $p) { return 1 if $LIST_FIELDS{"$id $p->{name}"}; return lc($p->{about} // '') =~ /\b(?:a list of|one or more|repeatable)\b/ ? 1 : 0 }
 sub is_text ($p) { return ($p->{in} // '') eq 'body' && $TEXT_FIELDS{ $p->{name} } ? 1 : 0 }
 sub is_flag ($id, $p) { return $FLAGS{"$id $p->{name}"} ? 1 : 0 }
+sub is_file ($p) { return ($p->{type} // '') eq 'file' ? 1 : 0 }
 sub extras ($id) { return @{ $EXTRA{$id} // [] } }
 sub option_name ($p) { return '--' . ($p->{name} =~ tr/_/-/r) }
 sub hidden ($a) { for my $h (@HIDDEN_PREFIXES) { return 1 if index($a->{path}, $h) == 0 } return 0 }
@@ -176,7 +188,8 @@ sub shape ($a) {
     my @params = @{ $a->{params} // [] };
     my %by_name = map { $_->{name} => $_ } @params;
     my @path_records = map { $by_name{$_} // { name => $_, in => 'path', required => 1 } } @path;
-    my @fields = grep { ($_->{in} // '') =~ /^(?:body|query)$/ && !$is_path{ $_->{name} } } @params;
+    my @fields = grep { ($_->{in} // '') =~ /^(?:body|query)$/ && !$is_path{ $_->{name} } && !is_file($_) } @params;
+    my @files = $MULTIPART{$id} ? () : grep { is_file($_) } @params;
     my @secret_required = grep { is_secret($_) && $_->{required} } @fields;
     my @secret_optional = grep { is_secret($_) && !$_->{required} } @fields;
     my @plain = map { +{ %$_, list => is_list($id, $_), flag => is_flag($id, $_) } } grep { !is_secret($_) } @fields;
@@ -193,7 +206,7 @@ sub shape ($a) {
         @opt = map { +{ %$_, required => 0 } } grep { !(($_->{in} // '') eq 'body' && $_->{required}) } @plain;
     }
     return { path => \@path_records, positionals => \@pos, options => \@opt, secret_required => \@secret_required, secret_optional => \@secret_optional,
-             bytes => ($BYTES{$id} ? 1 : 0), multipart => ($MULTIPART{$id} ? 1 : 0), extras => [ extras($id) ] };
+             bytes => ($BYTES{$id} ? 1 : 0), multipart => ($MULTIPART{$id} ? 1 : 0), extras => [ extras($id) ], file_fields => \@files };
 }
 sub positional_usage ($p) { my $w = "<$p->{name}>"; return $p->{nargs} eq '+' ? "$w..." : $p->{nargs} eq '*' ? "[$w...]" : $p->{nargs} eq '?' ? "[$w]" : $w }
 
@@ -205,6 +218,7 @@ sub usage ($a, $all = undef) {
     push @parts, map { "<$_->{name}>" } @{ $s->{path} };
     push @parts, map { positional_usage($_) } @{ $s->{positionals} };
     push @parts, map { $_->{flag} ? '[' . option_name($_) . ']' : $_->{required} ? option_name($_) . ' <value>' : '[' . option_name($_) . ' <value>]' } @{ $s->{options} };
+    push @parts, map { '[--attach <path>]' } @{ $s->{file_fields} };
     push @parts, map { '[' . option_name($_) . ']' } @{ $s->{secret_optional} };
     push @parts, map { '[--' . $_->[0] . ']' } @{ $s->{extras} };
     push @parts, '[-o <file>]' if $s->{bytes};

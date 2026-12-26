@@ -17,6 +17,9 @@ use Time::Local qw(timegm);
 #   $m->folders;                        # ({ name => raw (modified UTF-7) name, attrs => [lowercased flags] }, ...)
 #   $m->mailboxes;                      # ({ name => decoded name, raw, role => inbox|sent|drafts|trash|junk|archive|undef, messages, unseen }, ...)
 #   $m->has_sort;                       # the server sorts (SORT capability)
+#   $m->status($folder);                # STATUS without selecting: { messages, unseen, uidvalidity, uidnext }, dies "no mailbox named ..."
+#   $m->uids_from($uid, limit => n);    # the open folder's UIDs from $uid up, oldest first (a client's "what came since")
+#   $m->subscribed;                     # the subscribed folders' raw names (LSUB); [] when the server keeps none
 #   $m->open($folder);                  # read-only (EXAMINE); the number of messages in it, dies "no mailbox named ..."
 #   $m->select($folder);                # read-write (SELECT); the same answer
 #   $m->find($criteria, sort => 1);     # UIDs, newest first; $criteria is the IMAP search string (Hearth::Search::Sources::mail_criteria)
@@ -35,8 +38,8 @@ use Time::Local qw(timegm);
 #   $m->logout;
 #   $m->send(email => ..., token => ..., from => ..., to => [..], message => $raw);   # over submission as the person; dies with the server's words
 #
-# And the pure helpers both daemons share (no connection): parse_headers, parse_message, compose, strip_html,
-# parse_date, utf7_decode, utf7_encode, imap_word.
+# And the pure helpers both daemons share (no connection): parse_headers, parse_message, compose (text alone, or with
+# attachments as multipart/mixed), strip_html, parse_date, utf7_decode, utf7_encode, imap_word.
 
 sub new ($class, %o) { return bless { timeout => 8, port => 993, smtp_port => 587, %o }, $class }
 
@@ -109,6 +112,34 @@ sub mailboxes ($self) {
     }
     return sort { ($RANK{ $a->{role} // '' } // 9) <=> ($RANK{ $b->{role} // '' } // 9) || lc $a->{name} cmp lc $b->{name} } @out;
 }
+
+# STATUS of a folder without selecting it: { messages, unseen, uidvalidity, uidnext } -- what a client polling for changes
+# keeps (uidvalidity: the folder's identity, uidnext: the next UID it will give); dies "no mailbox named ..." for a folder that
+# is not there
+sub status ($self, $folder) {
+    my $c = $self->_client;
+    my @st = $c->status($folder, qw(MESSAGES UNSEEN UIDVALIDITY UIDNEXT));
+    # the untagged STATUS line carries the numbers; a folder that is not there answers a tagged NO alone (Mail::IMAPClient hands every line back)
+    my ($line) = grep { /^\* STATUS / } @st;
+    $self->_fail("no mailbox named " . utf7_decode($folder)) unless defined $line;
+    my %r = (messages => 0, unseen => 0, uidvalidity => 0, uidnext => 0);
+    $r{messages} = $1 + 0 if $line =~ /\bMESSAGES (\d+)/; $r{unseen} = $1 + 0 if $line =~ /\bUNSEEN (\d+)/;
+    $r{uidvalidity} = $1 + 0 if $line =~ /\bUIDVALIDITY (\d+)/; $r{uidnext} = $1 + 0 if $line =~ /\bUIDNEXT (\d+)/;
+    return \%r;
+}
+# the open folder's UIDs from $uid up, oldest first (UID n:* -- the server answers the last message too when nothing is at or
+# above n, so the answer is filtered); limit => the most to answer
+sub uids_from ($self, $uid, %o) {
+    my $c = $self->_client;
+    $uid = 1 unless defined $uid && $uid =~ /^\d+$/ && $uid >= 1;
+    my @uids = $c->search("UID $uid:*");
+    $self->_fail('the mail server did not answer') if !@uids && defined $c->LastError && $c->LastError =~ /\b(?:NO|BAD)\b/;
+    @uids = sort { $a <=> $b } grep { /^\d+$/ && $_ >= $uid } @uids;
+    splice @uids, $o{limit} if defined $o{limit} && @uids > $o{limit};
+    return \@uids;
+}
+# the names of the subscribed folders (LSUB), raw; an empty list when the server keeps no subscriptions
+sub subscribed ($self) { my $c = $self->_client; my $l = $c->subscribed; return [ grep { defined && length } @{ ref $l eq 'ARRAY' ? $l : [] } ] }
 
 sub _open ($self, $folder, $write) {
     my $c = $self->_client;
@@ -378,7 +409,11 @@ sub parse_message ($raw) {
 }
 
 # a message to send: text/plain in UTF-8, the headers encoded, Date and Message-ID set; returns ($raw, $message_id).
-#   compose(from => { address, name }, to => [..], cc => [..], subject => ..., text => ..., in_reply_to => ..., references => ..., now => epoch, host => for the Message-ID)
+#   compose(from => { address, name }, to => [..], cc => [..], subject => ..., text => ..., in_reply_to => ..., references => ..., now => epoch, host => for the Message-ID,
+#           attachments => [ { name, type, body (bytes) }, ... ])
+# With attachments the message is multipart/mixed: the text first, then each file as its own part, base64, with the
+# name on the Content-Type and the Content-Disposition (RFC 2231 `filename*=` beside an ASCII `filename=` when the
+# name has characters outside ASCII, as mail-attachment serves one).
 sub compose (%m) {
     require Email::MIME; require Email::MessageID; require Email::Date::Format;
     my $from = ref $m{from} eq 'HASH' ? $m{from} : { address => $m{from} };
@@ -392,8 +427,28 @@ sub compose (%m) {
     my $text = $m{text} // '';
     $text =~ s/\r?\n/\n/g;
     $text .= "\n" unless $text eq '' || $text =~ /\n\z/;
-    my $mime = Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'text/plain', charset => 'UTF-8', encoding => 'quoted-printable' }, body_str => $text);
+    my @att = @{ ref $m{attachments} eq 'ARRAY' ? $m{attachments} : [] };
+    unless (@att) {
+        my $mime = Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'text/plain', charset => 'UTF-8', encoding => 'quoted-printable' }, body_str => $text);
+        return ($mime->as_string, $mid);
+    }
+    my @parts = Email::MIME->create(attributes => { content_type => 'text/plain', charset => 'UTF-8', encoding => 'quoted-printable' }, body_str => $text);
+    for my $a (@att) {
+        my $type = ($a->{type} // '') =~ m{^[\w.+-]+/[\w.+-]+$} ? lc $a->{type} : 'application/octet-stream';
+        my ($plain, $disp) = disposition_of($a->{name});
+        push @parts, Email::MIME->create(header => [ 'Content-Disposition' => $disp ], attributes => { content_type => $type, name => $plain, encoding => 'base64' }, body => $a->{body} // '');
+    }
+    my $mime = Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'multipart/mixed' }, parts => \@parts);
     return ($mime->as_string, $mid);
+}
+# an attachment's name on the wire: ($ascii, $content_disposition) -- control characters, quotes and slashes out, the ASCII
+# form in filename=, and the real name percent-encoded in filename*= when it holds a character outside ASCII (RFC 2231)
+sub disposition_of ($name) {
+    (my $plain = (defined $name && length $name) ? $name : 'attachment') =~ s/[\x00-\x1f\x7f"\\\/]/_/g;
+    my $ascii = $plain =~ s/[^\x20-\x7e]/_/gr;
+    my $disp = qq{attachment; filename="$ascii"};
+    $disp .= "; filename*=UTF-8''" . (Encode::encode('UTF-8', $plain) =~ s/([^A-Za-z0-9._~-])/sprintf('%%%02X', ord $1)/ger) if $plain ne $ascii;
+    return ($ascii, $disp);
 }
 # a To/Cc/From line from addresses: a bare address, or { address, name } with the name quoted when it needs it
 sub address_line ($list) {

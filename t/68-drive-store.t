@@ -102,6 +102,46 @@ is $S->blob_path($rep), undef, 'a folder has no blob';
 ok -d "$sroot/$ann/tmp" && -d "$sroot/$ann/blobs", 'tmp/ and blobs/ under the account folder';
 is((stat $S->blob_path($q3))[2] & 0777, 0640, 'a blob: the daemon\'s, readable by nginx\'s group, written by nobody else'); is((stat "$sroot/$ann/blobs")[2] & 0777, 0750, 'blobs/ 0750'); is((stat($S->blob_path($q3) =~ s{/[^/]+$}{}r))[2] & 0777, 0750, 'a bucket 0750');
 is((stat "$sroot/$ann/tmp")[2] & 0777, 0700, 'tmp/ is the daemon\'s alone'); is((stat $S->lost_dir($ann))[2] & 0777, 0700, 'lost/ too');
+# ---- uploads in parts: a manifest under tmp/uploads, parts in any order (one twice), finish into a blob with the sha256, cancel, the purge --
+{
+    require Digest::SHA;
+    my $bytes = join '', map { chr($_ % 251) } 1 .. 2_500_000;     # 2.5 MB: three parts of a megabyte, the last 402,848 bytes
+    my $sha = Digest::SHA::sha256_hex($bytes);
+    my $m = $S->upload_start($rep, 'big.bin', length $bytes, part_size => 1048576, sha256 => uc $sha);
+    like $m->{upload_id}, qr/^[A-Za-z0-9]{24}$/, 'an upload id'; is $m->{parts}, 3, 'three parts'; is $m->{part_size}, 1048576; is $m->{expires} - $m->{created}, 86400, 'kept a day'; is $m->{sha256}, $sha, 'the sha lower-cased';
+    ok -d "$sroot/$ann/tmp/uploads/$m->{upload_id}", 'its directory under tmp/uploads'; is((stat "$sroot/$ann/tmp/uploads")[2] & 0777, 0700, 'the daemon\'s alone'); is((stat "$sroot/$ann/tmp/uploads/$m->{upload_id}/manifest.json")[2] & 0777, 0600, 'the manifest too');
+    my $got = $S->upload($ann, $m->{upload_id}); is $got->{name}, 'big.bin'; is $got->{expired}, 0; is $got->{parent_id}, $rep->{item_id};
+    ok !$S->upload($bob, $m->{upload_id}), 'another account sees nothing of it'; ok !$S->upload($ann, 'x' x 24), 'an unknown id is nothing'; ok !$S->upload($ann, 'short'), 'a bad id too';
+    my $part = sub ($n) { my $p = "$d/part.$n"; spew_atomic($p, substr($bytes, ($n - 1) * 1048576, 1048576)); return $p };
+    is_deeply $S->upload_missing($got), [1, 2, 3], 'nothing yet';
+    ok $S->upload_part($got, 3, $part->(3)), 'the last part first'; is_deeply $S->upload_received($got), [3]; is_deeply $S->upload_missing($got), [1, 2];
+    ok $S->upload_part($got, 1, $part->(1)); ok $S->upload_part($got, 1, $part->(1)), 'a part sent twice is the same part'; is_deeply $S->upload_received($got), [1, 3];
+    eval { $S->upload_part($got, 4, $part->(1)) }; is $@, "no part 4: the upload has 3\n", 'a part number out of range';
+    eval { $S->upload_part($got, 2, $part->(3)) }; is $@, "part 2 is 1048576 bytes, got 402848\n", 'a part of the wrong length is refused'; is_deeply $S->upload_received($got), [1, 3], 'and not kept';
+    eval { $S->upload_finish($got) }; is $@, "missing parts: 2\n", 'finish names what is missing';
+    ok $S->upload_part($got, 2, $part->(2));
+    my $row = $S->upload_finish($got);
+    ok $row->{item_id} && !$row->{is_dir}, 'the file row'; is $row->{size}, 2_500_000; is $row->{rel}, 'Work/Reports/big.bin'; is $row->{sha256}, $sha, 'the sha256 computed on the way';
+    is slurp($S->blob_path($row)), $bytes, 'the bytes whole, in order'; ok !-d "$sroot/$ann/tmp/uploads/$m->{upload_id}", 'the parts gone'; ok !-e $S->tmp_path($ann, $row->{blob}), 'nothing left in tmp';
+    is(($dbh->selectrow_array('SELECT encode(sha256, \'hex\') FROM drive.items WHERE item_id = ?', undef, $row->{item_id})), $sha, 'and the sha kept on the row');
+    # a sha that does not match: refused, the upload stays for another try, the file as it was
+    my $m2 = $S->upload_start($rep, 'big.bin', 3, sha256 => 'ab' x 32); spew_atomic("$d/p3", 'xyz'); $S->upload_part($m2, 1, "$d/p3");
+    eval { $S->upload_finish($S->upload($ann, $m2->{upload_id})) }; is $@, "the bytes do not match the sha256 given\n", 'a sha that does not match';
+    ok $S->upload($ann, $m2->{upload_id}), 'the upload stays'; is slurp($S->blob_path($S->resolve($ann, 'Work/Reports/big.bin'))), $bytes, 'the file as it was';
+    ok $S->upload_cancel($S->upload($ann, $m2->{upload_id})); ok !$S->upload($ann, $m2->{upload_id}), 'cancelled: gone';
+    # a finish over a file of the name replaces it and keeps the row; a folder in the way, a bad size or sha are refused at the start
+    my $old_blob = $S->blob_path($row);
+    my $m3 = $S->upload_start($rep, 'big.bin', 3); $S->upload_part($S->upload($ann, $m3->{upload_id}), 1, "$d/p3"); my $r3 = $S->upload_finish($S->upload($ann, $m3->{upload_id}));
+    is $r3->{item_id}, $row->{item_id}, 'the same row'; is slurp($S->blob_path($r3)), 'xyz', 'the new bytes'; ok !-e $old_blob, 'the old blob gone'; ok !-d "$sroot/$bob/tmp", 'a look at an upload of another account made no directory there';
+    my $sub = $S->make_folder($rep, 'Sub');
+    eval { $S->upload_start($rep, 'Sub', 3) }; is $@, "a folder stands where the file would go\n"; eval { $S->upload_start($rep, 'x', 0) }; is $@, "bad size\n"; eval { $S->upload_start($rep, 'x', 3, sha256 => 'zz') }; is $@, "bad sha256\n"; eval { $S->upload_start($rep, 'a/b', 3) }; is $@, "bad name\n";
+    # the purge: one run out, one fresh; the sweep over the root
+    my $old = $S->upload_start($rep, 'old.bin', 3, now => time - 90000); my $fresh = $S->upload_start($rep, 'fresh.bin', 3);
+    is $S->upload($ann, $old->{upload_id})->{expired}, 1, 'run out';
+    is $S->purge_uploads($ann), 1, 'the purge drops the run-out one'; ok !$S->upload($ann, $old->{upload_id}); ok $S->upload($ann, $fresh->{upload_id}), 'the fresh one stays';
+    is $S->sweep_uploads(now => time + 90000), 1, 'the sweep over every folder: the fresh one is old by then'; ok !$S->upload($ann, $fresh->{upload_id});
+    $S->destroy($S->trash($r3)); $S->destroy($sub);     # tidy, so the counts below stand
+}
 {   # check_modes: what is loose, and tightened with fix
     chmod 0660, $S->blob_path($q3); chmod 0770, "$sroot/$ann/blobs";
     is_deeply [ $S->check_modes($ann) ], [ 3, 0 ], 'three loose modes (the home made 0770 by the test, as an upgrade finds it), nothing fixed without fix';
