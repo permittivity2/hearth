@@ -251,3 +251,35 @@ def test_login_a_spent_attempt_is_said(api, run, secrets):
         assert e.status == 410 and "sign in again" in e.message
     else:
         raise AssertionError("a spent attempt was accepted")
+
+
+def test_login_within_the_grace_notes_the_second_factor(api, run, secrets):
+    """The account must have a second factor and has none (identity 014): the token comes, and a note on stderr says how long is left."""
+    api.grace["ann@example.com"] = {"ends_at": "2027-01-01T10:00:00Z", "days_left": 6}
+    secrets.append("ann-password-1")
+    code, out, err = run("login", "--api", api.url, "ann@example.com")
+    assert code == 0, err
+    assert "signed in as ann@example.com on example.com" in out
+    assert "note: your account must have a second factor within 6 days (by 2027-01-01T10:00:00Z): hearth-cli 2fa enrol (then 2fa confirm), or the account page's Security block." in err
+    assert "After that a sign-in without one may do nothing but set one up." in err
+    assert store.load_tokens("example.com")["token"].startswith("session-")
+
+
+def test_login_within_the_grace_json_carries_the_word(api, run, secrets):
+    api.grace["ann@example.com"] = {"ends_at": "2027-01-01T10:00:00Z", "days_left": 1}
+    secrets.append("ann-password-1")
+    code, out, err = run("-j", "login", "--api", api.url, "ann@example.com")
+    assert code == 0, err
+    assert json.loads(out)["second_factor"] == {"required": True, "enrolled": [], "grace_ends_at": "2027-01-01T10:00:00Z", "days_left": 1}
+    assert "within 1 day (by 2027-01-01T10:00:00Z)" in err
+
+
+def test_login_after_the_grace_is_refused_and_says_where_to_enrol(api, run, secrets):
+    """Past the grace the server mints nothing: the error says where the factor is set up (a browser), and no token is kept."""
+    api.grace["ann@example.com"] = {"ends_at": "2026-12-01T10:00:00Z", "over": True}
+    secrets.append("ann-password-1")
+    code, out, err = run("login", "--api", api.url, "ann@example.com")
+    assert code == 1
+    assert "signed in" not in out
+    assert "set up a second factor first: open https://account.example.com/#security in a browser and set one up (the grace to enrol ended 2026-12-01T10:00:00Z); then sign in again" in err
+    assert not (store.load_tokens("example.com") or {}).get("token")

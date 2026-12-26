@@ -421,7 +421,36 @@ Approve button was pressed (`GET /api/v1/auth/second-factor` shows `challenge.st
 
 An operator may mark an account as needing a factor: `sudo hearth account 2fa require <email>` (`--off` lifts it) --
 the sign-in of such an account without one lands on the Security block with a sentence why, and the API's `required`
-says so. `sudo hearth account 2fa reset <email>` removes every factor, the recovery codes, the trusted browsers and the
+says so. **The admin role brings the mark with it** on a suite that asks its administrators for the factor
+(`features.login.admin_second_factor`, the default): granting it -- `hearth account role <email> grant admin`, `hearth
+account add --role admin`, the admin page's Make admin, the API's grant-role -- marks the account, and the login
+feature's `hearth apply` marks every administrator not marked yet (`Hearth::Login::reconcile`, idempotent), so the
+suite's administrators of today are marked by the upgrade that brought the rule, on every suite, with the grace running
+from that apply. Revoking the role leaves the mark; `2fa require --off` lifts it (the next apply puts it back on an
+account that still holds the role).
+
+**The grace, and the enrolment-only session (identity 014).** The mark has a clock,
+`identity.accounts.second_factor_required_since`, and a grace: `features.login.second_factor_grace_days` (7; 0 = none).
+While the grace runs, the sign-in of a marked account without a factor works as before and lands on the Security block
+with a notice saying how long is left (*Your account must have a second factor within 6 days (by 2027-01-01 10:00)*);
+the block carries the same as a banner and the state in words (*required since ...; the grace ends ... (6 days left)*);
+the API's sign-in hands out the token with `second_factor: {required, enrolled, grace_ends_at, days_left}` beside it and
+hearth-cli prints the same note; `GET /auth/second-factor` says `required_since` and `grace_ends_at`. **Once the grace
+has run**, the page sign-in makes an **enrolment-only session** (`identity.sessions.enrol_only`): `/auth` and `/whoami`
+answer it `401 {"error": "this sign-in may only set up a second factor"}`, so every site behind the login sends the person
+to the login, and the login -- seeing such a session -- sends them to the Security block instead of showing the form
+(*Your sign-in is limited to setting up a second factor*); every Hearth app reading the cookie itself treats the session
+as nobody the same way, and so do the OAuth door and the API's reference. The account page is served by the login daemon
+from the session directly, so it is the one place that opens; the moment a factor is confirmed on that session (the
+app's first code, or the code by mail turned on) the mark on the session is cleared in the same request and the person
+is through -- the notice says so. The API's sign-in answers `403 {"error": "set up a second factor first", "how":
+"https://account.<base_domain>/#security", "grace_ended_at": ...}` and mints nothing (audited `login.refused`, not a
+failure: the throttle does not count it); a token minted earlier keeps working until it expires. The admin step-up is
+untouched by all this. The admin page's Accounts list marks such an account (*second factor missing: the grace ends ...*
+/ *ended ...*), its account page says *required since ...; the grace ends ...*, `sudo hearth account 2fa status <email>`
+says the same, and the API's `list-accounts` / `show-account` rows carry `second_factor: {required, enrolled,
+grace_ends_at}`. Every mark is an audit row, `second_factor.required`, with its reason (*the admin role*, or an
+operator's). `sudo hearth account 2fa reset <email>` removes every factor, the recovery codes, the trusted browsers and the
 open challenges (audited, the person mailed). Every step leaves an audit row: `second_factor.mailed`, `.approved`,
 `.refused`, `recovery.confirmed`, `recovery_codes.renewed`, `browser.trusted`, `browser.forgotten`,
 `browsers.forgotten`, `second_factor.required` / `.optional`, and `second_factor.enrolled` / `.removed` carry `kind`.
@@ -449,7 +478,10 @@ features:
     mail_from: noreply@example.com
     reset_hours: 2                  # a reset link's life; an invitation's is invite_days
     invite_days: 7
-    admin_second_factor: true       # the admin page (and the API's admin token) ask administrators for an authenticator app's code once an hour
+    admin_second_factor: true       # the admin page (and the API's admin token) ask administrators for an authenticator app's code once an hour,
+                                    #  and every administrator must have a factor (the admin role marks the account; apply marks today's)
+    second_factor_grace_days: 7     # the days a marked account has to enrol a factor; then a sign-in without one may only do that (0: no grace)
+                                    #  (the api daemon reads max_failures, session_days, admin_second_factor and this: apply restarts it too on a change)
     oauth_access_seconds: 3600      # the suite's own OAuth clients' access tokens (Roundcube's), and the fallback for oauth.access_seconds
     oauth:                          # OAuth 2.1 for apps and AI clients ("Apps and AI clients", above)
       registration: true            #   may apps register themselves (POST /oauth/register); false: an operator registers every client

@@ -433,6 +433,14 @@ sub mod (%o) {
     $m->{wait_tries} = 1; $m->{identity} = $o{identity} // $ids; return $m;
 }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
+# the daemon reads the login block's settings too: its config view carries those (and those alone), so hearth apply restarts it when they change
+{
+    spew_atomic("$d/login-view.conf", "base_domain: example.com\nfeatures: { api: { enabled: true }, identity: { enabled: true }, web: { enabled: true }, login: { enabled: true, max_failures: 3, second_factor_grace_days: 0, smtp: 'mail.example.com:25' } }\n");
+    my $v = mod(config => Hearth::Config->new(conf_path => "$d/login-view.conf"))->config_view;
+    is_deeply $v->{login_settings}, { max_failures => 3, second_factor_grace_days => 0 }, 'the config view carries the login settings the API reads, not the rest of the block';
+    is_deeply $v->{features}{login}, { enabled => 1 }, 'the login block itself stays as every other feature\'s: its enabled flag';
+    ok !exists mod()->config_view->{login_settings}, 'no login block in the config: no login settings in the view';
+}
 my $m = mod();
 is_deeply [ $m->http_sites ], [ { name => 'api', host => 'api', proxy => 'http://127.0.0.1:8087', metrics => 'http://127.0.0.1:8087', extra => "    client_max_body_size 64m;\n",
                                   limit => { zone => 'hearth_api', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 } } } },

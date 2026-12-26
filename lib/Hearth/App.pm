@@ -72,6 +72,9 @@ sub hearth_startup ($self, $class) {
         if (!$id && (my $auth = $c->req->headers->authorization)) { ($bearer) = $auth =~ /^Bearer\s+([A-Za-z0-9]+)$/; $id = $bearer }
         my $s = ($id && $id =~ /^[A-Za-z0-9]{32,128}$/) ? eval { $self->identity->session($id) } : undef;
         eval { $self->identity->touch_session($id) } if $s;
+        # a session that may only set up a second factor (identity 014, enrol_only) is nobody here: the app sends the person to
+        # the login, which sends them to the account page's Security block -- the one place such a session may go
+        $s = undef if $s && $s->{enrol_only};
         $s //= current_from_token($self->identity, $bearer) if defined $bearer;
         return $c->stash->{current} = $s;
     });

@@ -67,8 +67,10 @@ my $T = JSON::PP::true; my $F = JSON::PP::false;
     sub set_password ($self, $id, $hash) { $self->{hashes}{$id} = $hash; $self->_audit($id, 'password.set', {}); 1 }
     sub set_display_name ($self, $id, $name) { $self->{accounts}{$id}{display_name} = (defined $name && length $name) ? $name : undef; 1 }
     sub set_recovery_email ($self, $id, $email) { $self->{accounts}{$id}{recovery_email} = $email; $self->_audit($id, defined $email ? 'recovery.set' : 'recovery.cleared', { (defined $email ? (address => $email) : ()) }); 1 }
-    sub grant ($self, $id, $role) { my %r = map { $_ => 1 } split /,/, $self->{accounts}{$id}{roles}; $r{$role} = 1; $self->{accounts}{$id}{roles} = join(',', sort keys %r); $self->_audit($id, 'role.granted', { role => $role }); 1 }
-    sub revoke ($self, $id, $role) { $self->{accounts}{$id}{roles} = join(',', sort grep { $_ ne $role } split /,/, $self->{accounts}{$id}{roles}); $self->_audit($id, 'role.revoked', { role => $role }); 1 }
+    # grant: the admin role marks the account as needing a second factor (identity 014) unless admin_second_factor => 0, as the store does
+    sub grant ($self, $id, $role, %o) { my %r = map { $_ => 1 } split /,/, $self->{accounts}{$id}{roles}; $r{$role} = 1; $self->{accounts}{$id}{roles} = join(',', sort keys %r); $self->_audit($id, 'role.granted', { role => $role, %o }); push @{ $self->{grants} }, [ $id, $role, { %o } ];
+                                          if ($role eq 'admin' && ($o{admin_second_factor} // 1) && !$self->{accounts}{$id}{second_factor_required}) { @{ $self->{accounts}{$id} }{qw(second_factor_required second_factor_required_epoch)} = (1, 1_800_000_000) } 1 }
+    sub revoke ($self, $id, $role, %o) { $self->{accounts}{$id}{roles} = join(',', sort grep { $_ ne $role } split /,/, $self->{accounts}{$id}{roles}); $self->_audit($id, 'role.revoked', { role => $role, %o }); 1 }
     sub create_token ($self, $id, $kind, $hours) { my $raw = "tok$kind" . ++$self->{ntok} . ('x' x 30); $self->{tokens}{$raw} = { account_id => $id, kind => $kind, hours => $hours }; $self->_audit($id, "token.$kind", { hours => $hours }); return $raw }
     sub mail_failed ($self, $id, $what, $error) { $self->_audit($id, 'mail.failed', { what => $what, error => "$error" =~ s/\s+$//r }); 1 }
     sub create_session ($self, %s) { $self->{sessions}{ $s{session_id} } = { %s, expires_at => '2027-01-01 00:00:00+00', created_at => '2026-12-20 10:00:00+00', last_seen_at => '2026-12-24 10:00:00+00' }; 1 }
@@ -424,7 +426,8 @@ SKIP: {
     my $A = $H->('admin');
     # ---- accounts: search and lists
     $t->get_ok('/api/v1/admin/accounts' => $A)->status_is(200)->json_is('/total' => 3)->json_is('/items/0/email' => 'ann@example.com')->json_is('/items/0/roles' => ['admin', 'user'])->json_is('/items/0/created_at' => '2026-12-01T09:00:00Z')
-      ->json_is('/items/2/status_word' => 'suspended')->json_is('/counts' => { active => 2, disabled => 1, archived => 0, deleted => 0 });
+      ->json_is('/items/2/status_word' => 'suspended')->json_is('/counts' => { active => 2, disabled => 1, archived => 0, deleted => 0 })
+      ->json_is('/items/0/second_factor' => { required => Mojo::JSON->false, enrolled => [], grace_ends_at => undef }, 'every row says where the second factor stands (identity 014)');
     $t->get_ok('/api/v1/admin/accounts?q=bo' => $A)->status_is(200)->json_is('/total' => 1)->json_is('/items/0/email' => 'bob@example.com');
     $t->get_ok('/api/v1/admin/accounts?q=zz' => $A)->status_is(200)->json_is('/items' => [])->json_is('/total' => 0);
     $t->get_ok('/api/v1/admin/accounts?archived=1' => $A)->status_is(200)->json_is('/items' => []);
@@ -473,7 +476,10 @@ SKIP: {
     $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => { reset_link => 1, mail => 1 })->status_is(200)->json_is('/kind' => 'reset'); like $M->{sent}[-1]{subject}, qr/^Reset your password at example\.com$/;
     $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => {})->status_is(400);
     # roles
-    $t->post_ok('/api/v1/admin/accounts/2/roles' => $A => json => { role => 'admin' })->status_is(200)->json_is('/roles' => ['admin', 'user']);
+    $t->post_ok('/api/v1/admin/accounts/2/roles' => $A => json => { role => 'admin' })->status_is(200)->json_is('/roles' => ['admin', 'user'])
+      ->json_is('/second_factor/required' => Mojo::JSON->true, 'the admin role marks the account as needing a second factor')->json_is('/second_factor/enrolled' => [])->json_like('/second_factor/grace_ends_at' => qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'with the grace\'s end');
+    $t->get_ok('/api/v1/admin/accounts/2' => $A)->status_is(200)->json_is('/second_factor/required' => Mojo::JSON->true)->json_like('/second_factor/grace_ends_at' => qr/^2027-/, 'show-account says the same');
+    $t->get_ok('/api/v1/admin/accounts?q=bo' => $A)->status_is(200)->json_is('/items/0/second_factor/required' => Mojo::JSON->true, 'and so does the list row');
     $t->post_ok('/api/v1/admin/accounts/2/roles' => $A => json => { role => 'king' })->status_is(400)->json_is('/error' => "unknown role 'king'");
     $t->delete_ok('/api/v1/admin/accounts/2/roles/admin' => $A)->status_is(200)->json_is('/roles' => ['user']);
     $t->delete_ok('/api/v1/admin/accounts/1/roles/admin' => $A)->status_is(400)->json_is('/error' => 'you cannot take the admin role from your own account');

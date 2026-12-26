@@ -157,6 +157,7 @@ class FakeApi:
         self.spent_refresh = set()
         self.blocks = {"ann@example.com": ["deals@ann.example.com"], "bob@example.com": []}
         self.factor = {}      # email -> {"enrolled": bool, "recovery": [...], "mail": bool, "recovery_email": ..., "confirmed": bool}
+        self.grace = {}       # email -> {"ends_at": iso, "days_left": n, "over": bool}: the account must have a factor and has none (identity 014)
         self.code_tries = collections.Counter()
         # the second factor at the sign-in (identity 013): the attempts a sign-in with a factor answered, the mailed codes, a
         # session's challenge, the trusted browsers (token -> {email, id, name}); auto_approve makes the first poll find the
@@ -339,7 +340,14 @@ class Handler(BaseHTTPRequestHandler):
                 if "mail" in methods:
                     ans["mail_to"] = "a***@example.net"
                 return self.answer(403, ans)
-            return self.answer(200, api.pair(email))
+            # the account must have a factor and has none (identity 014): past the grace no token at all; within it a word beside the token
+            g = api.grace.get(email)
+            if g and g.get("over"):
+                return self.answer(403, {"error": "set up a second factor first", "how": "https://account.example.com/#security", "grace_ended_at": g["ends_at"]})
+            ans = api.pair(email)
+            if g:
+                ans["second_factor"] = {"required": True, "enrolled": [], "grace_ends_at": g["ends_at"], "days_left": g.get("days_left")}
+            return self.answer(200, ans)
         if method == "POST" and path == "/api/v1/auth/login/second-factor":
             att = api.attempts.get(body.get("attempt") or "")
             if not att or att["status"] == "used":

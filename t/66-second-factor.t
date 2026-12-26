@@ -159,6 +159,10 @@ like exception(sub { Hearth::Identity::TOTP::seal($secret, '') }), qr/no login s
         if ($sql =~ /FROM identity\.trusted_browsers WHERE account_id = \? AND expires_at > now\(\) ORDER BY last_seen_at DESC, token_hash/) {
             return [ map { $self->_browser_row($_, $self->{browsers}{$_}) } sort { $self->{browsers}{$b}{last_seen} <=> $self->{browsers}{$a}{last_seen} || $a cmp $b } grep { $self->{browsers}{$_}{account_id} == $b[0] && $self->{browsers}{$_}{expires} > $self->{now} } keys %{ $self->{browsers} } ];
         }
+        # identity 014: the administrators not marked yet (the login's apply)
+        if ($sql =~ /^SELECT a\.account_id, a\.email FROM identity\.accounts a\n WHERE NOT a\.second_factor_required AND a\.status <> 'deleted'\n   AND EXISTS \(SELECT 1 FROM identity\.account_roles r WHERE r\.account_id = a\.account_id AND r\.role = 'admin'\)\n ORDER BY lower\(a\.email\)/) {
+            return [ map { { account_id => $_, email => $self->{accounts}{$_}{email} } } sort { lc $self->{accounts}{$a}{email} cmp lc $self->{accounts}{$b}{email} } grep { my $a = $self->{accounts}{$_}; !$a->{required} && ($a->{status} // 'active') ne 'deleted' && grep { $_ eq 'admin' } split /,/, ($a->{roles} // '') } keys %{ $self->{accounts} } ];
+        }
         die "unexpected selectall_arrayref: $sql";
     }
     sub do ($self, $sql, $attr = undef, @b) {
@@ -189,6 +193,20 @@ like exception(sub { Hearth::Identity::TOTP::seal($secret, '') }), qr/no login s
         if ($sql =~ /^UPDATE identity\.accounts SET recovery_email_confirmed_at = NULL WHERE account_id = \?/) { delete $self->{accounts}{ $b[0] }{recovery_confirmed}; return 1 }
         if ($sql =~ /^UPDATE identity\.accounts SET recovery_email_confirmed_at = now\(\), updated_at = now\(\) WHERE account_id = \? AND recovery_email IS NOT NULL/) { my $a = $self->{accounts}{ $b[0] }; return '0E0' unless defined $a->{recovery_email}; $a->{recovery_confirmed} = $self->{now}; return 1 }
         if ($sql =~ /^UPDATE identity\.accounts SET second_factor_required = \?, updated_at = now\(\) WHERE account_id = \?/) { $self->{accounts}{ $b[1] }{required} = $b[0]; return 1 }
+        # identity 014: the mark with its clock (set once, kept while on, cleared when off), the admin role's mark (only where off), the enrolment-only session
+        if ($sql =~ /^UPDATE identity\.accounts SET second_factor_required = true, second_factor_required_since = coalesce\(CASE WHEN second_factor_required THEN second_factor_required_since END, now\(\)\), updated_at = now\(\) WHERE account_id = \?/) {
+            my $a = $self->{accounts}{ $b[0] } or return '0E0'; $a->{since} = $self->{now} unless $a->{required}; $a->{required} = 1; return 1;
+        }
+        if ($sql =~ /^UPDATE identity\.accounts SET second_factor_required = false, second_factor_required_since = NULL, updated_at = now\(\) WHERE account_id = \?/) { my $a = $self->{accounts}{ $b[0] } or return '0E0'; @$a{qw(required since)} = (0, undef); return 1 }
+        if ($sql =~ /^UPDATE identity\.accounts SET second_factor_required = true, second_factor_required_since = now\(\), updated_at = now\(\) WHERE account_id = \? AND NOT second_factor_required/) {
+            my $a = $self->{accounts}{ $b[0] } or return '0E0'; return '0E0' if $a->{required}; @$a{qw(required since)} = (1, $self->{now}); return 1;
+        }
+        if ($sql =~ /^INSERT INTO identity\.account_roles \(account_id, role\) VALUES \(\?, \?\) ON CONFLICT DO NOTHING/) { my $a = $self->{accounts}{ $b[0] } or die "no account $b[0]\n"; my %r = map { $_ => 1 } split /,/, ($a->{roles} // ''); $r{ $b[1] } = 1; $a->{roles} = join(',', sort keys %r); return 1 }
+        if ($sql =~ /^DELETE FROM identity\.account_roles WHERE account_id = \? AND role = \?/) { my $a = $self->{accounts}{ $b[0] } or return '0E0'; $a->{roles} = join(',', grep { $_ ne $b[1] } split /,/, ($a->{roles} // '')); return 1 }
+        if ($sql =~ /^UPDATE identity\.sessions SET enrol_only = false WHERE session_id = \? AND enrol_only/) { my $s = $self->{sessions}{ $b[0] } or return '0E0'; return '0E0' unless $s->{enrol_only}; $s->{enrol_only} = 0; return 1 }
+        if ($sql =~ /^INSERT INTO identity\.sessions \(session_id, account_id, expires_at, client(, via, user_agent)?(, enrol_only)?\) VALUES/) {
+            $self->{sessions}{ $b[0] } = { account_id => $b[1], expires => $self->{now} + $b[2] * 86400, sf_at => undef, client => $b[3], enrol_only => ($2 ? 1 : 0) }; return 1;
+        }
         if ($sql =~ /^UPDATE identity\.tokens SET used_at = now\(\) WHERE account_id = \? AND kind = (\?|'confirm') AND used_at IS NULL/) { my $kind = $1 eq '?' ? $b[1] : 'confirm'; $_->{used} = $self->{now} for grep { $_->{account_id} == $b[0] && $_->{kind} eq $kind && !defined $_->{used} } values %{ $self->{links} }; return 1 }
         if ($sql =~ /^INSERT INTO identity\.tokens \(token_hash, account_id, kind, expires_at\) VALUES \(\?, \?, \?, now\(\) \+ make_interval\(hours => \?\)\)/) { die "a link's kind is reset, invite or confirm\n" unless $b[2] =~ /^(?:reset|invite|confirm)$/; $self->{links}{ $b[0] } = { account_id => $b[1], kind => $b[2], expires => $self->{now} + $b[3] * 3600 }; return 1 }
         if ($sql =~ /^INSERT INTO identity\.second_factors \(account_id, kind, secret, enrolled_at, confirmed_at, last_used_at, last_code_at\) VALUES \(\?, 'mail', \?, now\(\), now\(\), NULL, NULL\)\nON CONFLICT \(account_id, kind\) DO UPDATE SET secret = EXCLUDED\.secret, enrolled_at = now\(\), confirmed_at = now\(\), last_used_at = NULL, last_code_at = NULL/) {
@@ -397,6 +415,38 @@ is $st->remove_second_factor(1, via => 'page'), 1; is_deeply last_event(), { acc
     my $codes = $st->new_recovery_codes(1, via => 'api'); is scalar @$codes, 10; is $st->recovery_codes_left(1), 10; is $st->spend_recovery_code(1, $e->{recovery_codes}[0]), 0, 'the old codes are void'; is $st->spend_recovery_code(1, $codes->[0]), 1, 'a new one works';
     is_deeply [ map { $_->{event} } @{ $dbh->{audit} }[-2, -1] ], [qw(recovery_codes.renewed recovery_code.used)];
     ok $st->set_second_factor_required(1, 1, via => 'cli'); is $dbh->{accounts}{1}{required}, 1; is last_event()->{event}, 'second_factor.required'; ok $st->set_second_factor_required(1, 0); is last_event()->{event}, 'second_factor.optional';
+    # identity 014: the mark's clock, the admin role's mark, the administrators marked at apply, the grace arithmetic, the enrolment-only session
+    is $dbh->{accounts}{1}{since}, undef, 'off: no clock';
+    ok $st->set_second_factor_required(1, 1, via => 'cli'); is $dbh->{accounts}{1}{since}, $dbh->now, 'the mark starts the clock';
+    $dbh->{accounts}{1}{since} = 123; ok $st->set_second_factor_required(1, 1, via => 'cli'); is $dbh->{accounts}{1}{since}, 123, 'marked again: the clock is kept (a second require does not restart the grace)';
+    ok $st->set_second_factor_required(1, 0); is $dbh->{accounts}{1}{required}, 0; is $dbh->{accounts}{1}{since}, undef, 'off: the clock is cleared';
+    is $st->require_second_factor(1, reason => 'the admin role', via => 'apply'), 1, 'the role marks an unmarked account'; is $dbh->{accounts}{1}{since}, $dbh->now; is_deeply last_event(), { account_id => 1, event => 'second_factor.required', details => { reason => 'the admin role', via => 'apply' } }, 'audited with the reason';
+    my $n_audit = scalar @{ $dbh->{audit} };
+    is $st->require_second_factor(1, reason => 'the admin role'), 0, 'marked already: nothing happens'; is scalar @{ $dbh->{audit} }, $n_audit, 'and no audit row';
+    $dbh->{accounts}{2} = { email => 'bob@example.com', display_name => 'Bob', status => 'active', roles => 'user' };
+    ok $st->grant(2, 'user', via => 'api'); is $dbh->{accounts}{2}{required} // 0, 0, 'the user role brings no mark'; is_deeply last_event()->{details}, { role => 'user', via => 'api' }, 'the grant is audited with via';
+    ok $st->grant(2, 'admin', via => 'api'); is $dbh->{accounts}{2}{roles}, 'admin,user'; is $dbh->{accounts}{2}{required}, 1, 'the admin role brings the mark'; is $dbh->{accounts}{2}{since}, $dbh->now;
+    is_deeply [ map { $_->{event} } @{ $dbh->{audit} }[-2, -1] ], [qw(role.granted second_factor.required)], 'audited: the role, then the mark'; is last_event()->{details}{reason}, 'the admin role';
+    ok $st->revoke(2, 'admin', via => 'api'); is $dbh->{accounts}{2}{required}, 1, 'revoking the role leaves the mark (2fa require --off lifts it)';
+    $dbh->{accounts}{3} = { email => 'cat@example.com', display_name => 'Cat', status => 'active', roles => 'user' };
+    ok $st->grant(3, 'admin', admin_second_factor => 0); is $dbh->{accounts}{3}{required} // 0, 0, 'a suite that asks its administrators for no factor: no mark';
+    $dbh->{accounts}{4} = { email => 'dan@example.com', display_name => 'Dan', status => 'deleted', roles => 'admin' };
+    is_deeply [ $st->require_admins(dry_run => 1) ], ['cat@example.com'], 'the apply\'s sweep, dry: the administrators without the mark (cat; dan is deleted, ann and bob are marked)';
+    is $dbh->{accounts}{3}{required} // 0, 0, 'and marked nothing';
+    is_deeply [ $st->require_admins(via => 'apply') ], ['cat@example.com'], 'the sweep marks cat'; is $dbh->{accounts}{3}{required}, 1; is_deeply last_event()->{details}, { reason => 'the admin role', via => 'apply' };
+    is_deeply [ $st->require_admins(via => 'apply') ], [], 'the second sweep finds nothing: idempotent';
+    my $now = 1_800_000_000;
+    is Hearth::Identity::Store::second_factor_grace({ second_factor_required => 0 }, 7, $now), undef, 'nothing required: no grace';
+    is_deeply Hearth::Identity::Store::second_factor_grace({ second_factor_required => 1 }, 7, $now), { open => 1, over => 0, days_left => undef, since_epoch => undef, ends_epoch => undef }, 'marked before the clock existed: open, never over';
+    is_deeply Hearth::Identity::Store::second_factor_grace({ second_factor_required => 1, second_factor_required_epoch => $now - 86400 }, 7, $now), { since_epoch => $now - 86400, ends_epoch => $now + 6 * 86400, days_left => 6, over => 0, open => 0 }, 'a day in: six left';
+    is Hearth::Identity::Store::second_factor_grace({ second_factor_required => 1, second_factor_required_epoch => $now - 86400 - 1 }, 7, $now)->{days_left}, 6, 'a second past the day: still six (whole days, rounded up)';
+    is_deeply [ @{ Hearth::Identity::Store::second_factor_grace({ second_factor_required => 1, second_factor_required_epoch => $now - 7 * 86400 }, 7, $now) }{qw(over days_left)} ], [ 1, 0 ], 'seven days in: over';
+    is Hearth::Identity::Store::second_factor_grace({ second_factor_required => 1, second_factor_required_epoch => $now }, 0, $now)->{over}, 1, 'no grace: over at once';
+    is Hearth::Identity::Store::second_factor_grace({ second_factor_required => 1, second_factor_required_epoch => $now }, 'soon', $now)->{ends_epoch}, $now + 7 * 86400, 'a grace that is not a number: the default seven';
+    ok $st->create_session(session_id => 'e' x 48, account_id => 2, days => 7, client => '203.0.113.9', enrol_only => 1); is $dbh->{sessions}{'e' x 48}{enrol_only}, 1, 'an enrolment-only session: written when asked for'; is last_event()->{details}{enrol_only}, 1, 'and the login.ok row says so';
+    ok $st->create_session(session_id => 'f' x 48, account_id => 2, days => 7, client => '203.0.113.9'); is $dbh->{sessions}{'f' x 48}{enrol_only}, 0, 'a plain session is not'; ok !exists last_event()->{details}{enrol_only};
+    is $st->clear_enrol_only('e' x 48), 1, 'cleared'; is $dbh->{sessions}{'e' x 48}{enrol_only}, 0; is $st->clear_enrol_only('e' x 48), 0, 'once'; is $st->clear_enrol_only('f' x 48), 0, 'a plain session: nothing to clear';
+    delete $dbh->{sessions}{$_} for 'e' x 48, 'f' x 48; delete $dbh->{accounts}{$_} for 2, 3, 4; ok $st->set_second_factor_required(1, 0);
     is $st->remove_mail_factor(1, via => 'api'), 1; is_deeply last_event(), { account_id => 1, event => 'second_factor.removed', details => { kind => 'mail', via => 'api' } }; is $st->remove_mail_factor(1), 0, 'once'; is_deeply [ $st->factor_kinds(1) ], ['totp'], 'the app stays';
     $st->enrol_mail_factor(1, domains => $suite);
     is $st->remove_totp(1, via => 'page'), 1; is_deeply last_event(), { account_id => 1, event => 'second_factor.removed', details => { kind => 'totp', via => 'page' } }; is_deeply [ $st->factor_kinds(1) ], ['mail'], 'the mail factor stays'; is $st->recovery_codes_left(1), 0, 'the codes went with the app';
@@ -433,6 +483,7 @@ SKIP: {
         }
         sub count_sessions ($self) { 1 }
         sub _audit ($self, $id, $event, $details) { push @{ $self->{audit} }, { account_id => $id, event => $event, details => { %$details } }; 1 }
+        sub audit ($self, $id, $event, $details = {}) { $self->_audit($id, $event, $details); 1 }
         sub api_token_resolve ($self, $raw) { my $t = $self->{tokens}{ $raw // '' } or return undef; return undef if $t->{expires} && $t->{expires} <= $self->{now}; my $a = $self->{accounts}{ $t->{account_id} };
                                               return { %$a, roles => [ @{ $a->{roles} } ], kind => ($t->{kind} eq 'access' ? 'session' : $t->{kind}), scope => $t->{scope}, session_id => $t->{session_id}, name => $t->{name}, expires_at => $t->{expires}, token_hash => Digest::SHA::sha256_hex($raw) } }
         sub second_factor_of ($self, $id) { my $f = $self->{factors}{$id} or return undef; return { kind => 'totp', enrolled_at => 'e', confirmed_at => $f->{confirmed}, last_used_at => undef, confirmed => $f->{confirmed} ? 1 : 0 } }
@@ -590,7 +641,8 @@ SKIP: {
         $t->app->hearth({ base_domain => 'example.com', features => { api => {}, login => {}, identity => {}, web => {}, mail => { domains => ['mail.example.net'] } } });
         # bob (a plain user): nothing enrolled, nothing required, no address
         my $sf = $t->get_ok('/api/v1/auth/second-factor' => $auth->($BOB))->status_is(200)->json_is('/required', $F)->json_is('/enrolled', [])->json_is('/recovery_email', undef)->json_is('/recovery_email_confirmed', $F)->json_is('/challenge', undef)->json_is('/trusted_browsers', 0)->tx->res->json;
-        is_deeply [ sort keys %$sf ], [qw(challenge enrolled pending recovery_codes_left recovery_email recovery_email_confirmed required trusted_browsers)], 'the answer\'s keys (mail_to only with the factor)';
+        is_deeply [ sort keys %$sf ], [qw(challenge enrolled grace_ends_at pending recovery_codes_left recovery_email recovery_email_confirmed required required_since trusted_browsers)], 'the answer\'s keys (mail_to only with the factor)';
+        is $sf->{grace_ends_at}, undef, 'nothing required: no grace'; is $sf->{required_since}, undef;
         $t->post_ok('/api/v1/auth/second-factor/mail' => $auth->($BOB))->status_is(400)->json_is('/error', 'set a recovery address first (Recovery address on the account page)');
         $t->post_ok('/api/v1/auth/recovery-address/confirm' => $auth->($BOB))->status_is(400)->json_is('/error', 'no recovery address is set: set-account with recovery_email first');
         # set-account mails the confirmation link and tells the mailbox here; the address is unconfirmed until the link's button
@@ -700,6 +752,34 @@ SKIP: {
         is $fs->{audit}[-1]{details}{factor}, 'totp';
         $need = $t->post_ok('/api/v1/auth/login' => $abasic)->status_is(403)->tx->res->json;
         $t->post_ok('/api/v1/auth/login/second-factor' => \%from => json => { attempt => $need->{attempt}, recovery_code => $en2->{recovery_codes}[0] })->status_is(200, 'a recovery code too'); is $fs->{audit}[-1]{details}{factor}, 'recovery';
+        $t->app->hearth({ base_domain => 'example.com', features => { api => {}, login => {}, identity => {}, web => {} } });
+    }
+    # identity 014 through the API: the sign-in of an account that must have a factor and has none -- a word beside the token
+    # while the grace runs, 403 and no token once it has run; GET second-factor says since when and until when
+    {
+        $t->app->hearth({ base_domain => 'example.com', features => { api => {}, login => { second_factor_grace_days => 7 }, identity => {}, web => {} } });
+        delete $fs->{mail}{2}; delete $fs->{factors}{2}; $fs->{browsers} = {};
+        @{ $fs->{accounts}{2} }{qw(second_factor_required second_factor_required_epoch)} = (1, time - 86400);
+        my $basic = { Authorization => 'Basic ' . Mojo::Util::b64_encode('bob@example.com:open sesame', ''), %from };
+        my $in = $t->post_ok('/api/v1/auth/login' => $basic)->status_is(200)->json_is('/second_factor/required', $T)->json_is('/second_factor/enrolled', [])->json_is('/second_factor/days_left', 6, 'within the grace: the token, and a word beside it')->tx->res->json;
+        like $in->{second_factor}{grace_ends_at}, qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'when the grace ends'; like $in->{token}, qr/^ses/, 'a token';
+        my $sf = $t->get_ok('/api/v1/auth/second-factor' => $auth->($in->{token}))->status_is(200)->json_is('/required', $T)->json_is('/grace_ends_at', $in->{second_factor}{grace_ends_at}, 'second-factor says when the grace ends')->tx->res->json;
+        like $sf->{required_since}, qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'and since when';
+        $fs->{accounts}{2}{second_factor_required_epoch} = time - 8 * 86400;
+        my $ntok = scalar keys %{ $fs->{tokens} };
+        my $no = $t->post_ok('/api/v1/auth/login' => $basic)->status_is(403)->json_is('/error', 'set up a second factor first')->json_is('/how', 'https://account.example.com/#security')->header_is('Cache-Control', 'no-store')->tx->res->json;
+        like $no->{grace_ended_at}, qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'past the grace: refused, and when it ended'; is_deeply [ sort keys %$no ], [qw(error grace_ended_at how)], 'nothing else: no attempt, no token';
+        is scalar(keys %{ $fs->{tokens} }), $ntok, 'no token minted';
+        is $fs->{audit}[-1]{event}, 'login.refused', 'audited as a refusal, not a failure (the throttle does not count it)'; is $fs->{audit}[-1]{details}{reason}, 'no second factor after the grace';
+        $t->get_ok('/api/v1/auth/second-factor' => $auth->($in->{token}))->status_is(200)->json_is('/required', $T, 'the token minted before keeps working');
+        ok(($t->tx->res->json->{grace_ends_at} // '') lt Hearth::Util::iso_time(time), 'and says the grace has ended');
+        $t->post_ok('/api/v1/auth/login' => { Authorization => 'Basic ' . Mojo::Util::b64_encode('bob@example.com:wrong', ''), %from })->status_is(401, 'a wrong password is still 401: nothing learnt before the password checks');
+        { local $t->app->hearth->{features}{login}{second_factor_grace_days} = 30; $t->post_ok('/api/v1/auth/login' => $basic)->status_is(200)->json_is('/second_factor/days_left', 22, 'a longer grace in the config: in again, 22 days left') }
+        $fs->{factors}{2} = { secret => Hearth::Identity::TOTP::new_secret(), confirmed => 1, last => undef, codes => {} };
+        $t->post_ok('/api/v1/auth/login' => $basic)->status_is(403)->json_is('/error', 'needs a second factor', 'with a factor enrolled the grace does not matter: the second step as usual');
+        $t->get_ok('/api/v1/auth/second-factor' => $auth->($in->{token}))->json_is('/enrolled', ['totp'])->json_is('/grace_ends_at', undef, 'enrolled: no grace to speak of')->json_like('/required_since', qr/^\d{4}/, 'but still since when');
+        delete $fs->{factors}{2}; delete @{ $fs->{accounts}{2} }{qw(second_factor_required second_factor_required_epoch)};
+        my $plain = $t->post_ok('/api/v1/auth/login' => $basic)->status_is(200)->tx->res->json; ok !exists $plain->{second_factor}, 'an account that needs none: the answer as before';
         $t->app->hearth({ base_domain => 'example.com', features => { api => {}, login => {}, identity => {}, web => {} } });
     }
     # a suite that switched the factor off: the admin token on the sign-in token alone

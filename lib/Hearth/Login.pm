@@ -8,6 +8,7 @@ use Hearth::Util ();
 use Hearth::Login::OAuth ();
 use Hearth::Login::Connect ();
 use Hearth::Identity::Store ();
+use Hearth::Identity::Admin ();
 
 # Feature module `login` (CLI side; the daemon is Hearth::Login::App behind
 # /usr/bin/hearth-login and hearth-login.service). Everything a Hearth daemon
@@ -25,7 +26,10 @@ use Hearth::Identity::Store ();
 #                                       #  here, else mail.<base_domain>:25); mail_from: noreply@<base_domain>
 #       reset_hours: 2                  # a reset link's life; invite_days: 7
 #       admin_second_factor: true       # the admin page asks administrators for an authenticator app's code once an hour
-#                                       #  (docs/login.md "The second factor"); false switches the step-up off for the suite
+#                                       #  (docs/login.md "The second factor"); false switches the step-up off for the suite --
+#                                       #  and every administrator must have a factor: apply marks the ones not marked yet
+#       second_factor_grace_days: 7     # the days an account that must have a factor has to enrol one; then a sign-in without
+#                                       #  one may do nothing but that (0: no grace)
 #       oauth:                          # OAuth 2.1 for apps and AI clients (Hearth::Login::OAuth; docs/login.md "Apps and AI clients")
 #         registration: true            #   may apps register themselves (POST /oauth/register)
 #         registrations_per_hour: 10    #   how many one client address may register in an hour
@@ -120,10 +124,34 @@ sub cmd_app ($self, @args) {
     return 0;
 }
 
+# After the daemon is up: every administrator must have a second factor (docs/login.md "The second factor") -- with
+# features.login.admin_second_factor on, the accounts holding the admin role that are not marked yet are marked here, so
+# the grace runs from this apply for the suite's administrators of today, on every suite, by the upgrade itself. Once
+# marked, never touched again; a database without identity 014 yet (the identity feature migrates first in the same
+# apply, but a login node may run ahead of the leader) is left for the next apply.
+sub reconcile ($self) {
+    my @changed = $self->SUPER::reconcile;
+    push @changed, $self->require_admins;
+    return @changed;
+}
+sub require_admins ($self) {
+    my $cfg = eval { $self->config->load } // {};
+    return () unless ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    return () unless Hearth::Identity::Admin::admin_second_factor($cfg);
+    my $store = eval { $self->identity } or return ();
+    return () unless $store->can('require_admins') && eval { $store->grace_cols };
+    my @who = $store->require_admins(via => 'apply', dry_run => $self->dry_run);
+    return () unless @who;
+    my $days = Hearth::Identity::Admin::grace_days($cfg);
+    return (($self->dry_run ? 'would require' : 'required') . ' a second factor of ' . scalar(@who) . ' administrator' . (@who == 1 ? '' : 's') . ' (features.login.admin_second_factor): ' . join(', ', @who)
+            . ($days ? '; ' . Hearth::Identity::Admin::days_word($days) . ' of grace to enrol one' : '; no grace: a sign-in without one may only enrol one'));
+}
+
 sub check ($self) {
     my $r = $self->SUPER::check;
     push @{ $r->{problems} }, 'session_days must be a whole number of days' if defined $self->fcfg->{session_days} && $self->fcfg->{session_days} !~ /^\d+$/;
-    push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(reset_hours invite_days);
+    push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(reset_hours invite_days second_factor_grace_days);
+    push @{ $r->{notes} }, 'no grace for a second factor (features.login.second_factor_grace_days: 0): an account that must have one and has none may do nothing but enrol it at its next sign-in' if defined $self->fcfg->{second_factor_grace_days} && $self->fcfg->{second_factor_grace_days} =~ /^0+$/;
     push @{ $r->{problems} }, "smtp must be host:port (got '" . $self->fcfg->{smtp} . "')" if defined $self->fcfg->{smtp} && $self->fcfg->{smtp} !~ /^[A-Za-z0-9.\[\]:_-]+:\d+$/;
     push @{ $r->{problems} }, "admin_second_factor must be true or false (got '" . $self->fcfg->{admin_second_factor} . "')" if defined $self->fcfg->{admin_second_factor} && !ref $self->fcfg->{admin_second_factor} && $self->fcfg->{admin_second_factor} !~ /^\s*(?:1|0|true|false|yes|no|on|off)\s*$/i;
     push @{ $r->{notes} }, 'the second factor is switched off for administrators (features.login.admin_second_factor: false): the admin page runs on the password alone' if defined $self->fcfg->{admin_second_factor} && !Hearth::Util::bool($self->fcfg->{admin_second_factor});

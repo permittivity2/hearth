@@ -73,6 +73,19 @@ sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new
 # the application, for its abilities (the reference is written from them); a fake in tests
 sub app ($self) { return $self->{app} //= do { require Hearth::API::App; Hearth::API::App->new } }
 
+# The daemon reads the login feature's settings too -- the sign-in throttle (max_failures), the session's life
+# (session_days), whether administrators need the second factor (admin_second_factor) and the grace to enrol one
+# (second_factor_grace_days) -- so a change to that block restarts it at apply, as a change to its own block does
+# (Hearth::Daemon::config_view keeps only enabled/host/server of the other features).
+use constant LOGIN_SETTINGS => [qw(max_failures session_days admin_second_factor second_factor_grace_days)];
+sub config_view ($self) {
+    my $v = $self->SUPER::config_view;
+    my $cfg = eval { $self->config->load } // {};
+    my $l = ref $cfg->{features} eq 'HASH' ? $cfg->{features}{login} : undef;
+    $v->{login_settings} = { map { $_ => $l->{$_} } grep { exists $l->{$_} } @{ LOGIN_SETTINGS() } } if ref $l eq 'HASH';
+    return $v;
+}
+
 # the site: api.<base_domain>, a reverse proxy to the daemon with no auth_request (the daemon checks the token);
 # bodies up to 64 MB for the uploads the relay carries. A request limit per client address, kept by nginx itself
 # (the web feature's limit, docs/web.md "Rate limits"): 20 a second with a burst of 60 on the site, and on the

@@ -51,6 +51,25 @@ sub vnum ($v) { my @p = ($v // '') =~ /(\d+)/g; return join '', map { sprintf '%
 # "in 12 days" / "expired 3 days ago" / "expires today"
 sub days_text ($d) { return 'unknown' unless defined $d; $d = int $d; return $d < 0 ? 'expired ' . (-$d) . ' day' . ($d == -1 ? '' : 's') . ' ago' : $d == 0 ? 'expires today' : "in $d day" . ($d == 1 ? '' : 's') }
 
+# ---- the second factor's requirement (docs/login.md "The second factor"), as every door reads it from the config ----
+
+# does the suite ask its administrators for the factor (features.login.admin_second_factor; on unless it says false)
+sub admin_second_factor ($cfg) { my $f = ref $cfg eq 'HASH' && ref $cfg->{features} eq 'HASH' ? $cfg->{features}{login} : undef; my $v = ref $f eq 'HASH' ? $f->{admin_second_factor} : undef; return defined $v ? Hearth::Util::bool($v) : 1 }
+# the days an account that must have a factor has to enrol one before its sign-in may do nothing else
+# (features.login.second_factor_grace_days; 7; 0 = none)
+sub grace_days ($cfg) { my $f = ref $cfg eq 'HASH' && ref $cfg->{features} eq 'HASH' ? $cfg->{features}{login} : undef; my $d = ref $f eq 'HASH' ? $f->{second_factor_grace_days} : undef; return (defined $d && $d =~ /^\d+$/) ? $d + 0 : 7 }
+# "N days" / "1 day"
+sub days_word ($n) { return "$n day" . ($n == 1 ? '' : 's') }
+# the grace of an account (Hearth::Identity::Store::second_factor_grace) in words, for the pages, the API's account rows and the
+# terminal: "required since 2026-12-25 10:00; the grace ends 2027-01-01 10:00 (6 days left)" / "...; the grace ended 2027-01-01
+# 10:00" / "required" (marked before the clock existed)
+sub grace_words ($g) {
+    return '' unless ref $g eq 'HASH';
+    return 'required' if $g->{open};
+    my ($since, $ends) = (when_text($g->{since_epoch}), when_text($g->{ends_epoch}));
+    return $g->{over} ? "required since $since; the grace ended $ends" : "required since $since; the grace ends $ends (" . days_word($g->{days_left}) . ' left)';
+}
+
 # the request kinds the page knows (docs/fleet.md, "Admin requests"): the ones a button queues (fields: the form fields
 # that become args, target: the form names the node), and the purge-account kinds the Delete action queues itself
 my %KIND = (
@@ -90,6 +109,7 @@ sub event_words ($event, $d) {
     $d = {} unless ref $d eq 'HASH';
     my %w = (
         'login.ok' => 'signed in', 'login.basic' => 'signed in with a password (an app)', 'login.failed' => 'sign-in failed', 'login.throttled' => 'sign-in refused: too many failures',
+        'login.refused' => 'sign-in refused: a second factor must be set up first (the grace has run)',
         'password.set' => 'password set', 'account.created' => 'account created', 'account.disabled' => 'suspended', 'account.active' => 'active again',
         'account.archived' => 'archived', 'account.deleted' => 'deleted', 'account.purged' => 'removed for good', 'account.renamed' => 'display name changed',
         'recovery.set' => 'recovery address set', 'recovery.cleared' => 'recovery address cleared', 'account.invited' => 'invited',
@@ -120,6 +140,8 @@ sub event_words ($event, $d) {
     $w .= ": $d->{tool}" . (defined $d->{status} ? " ($d->{status})" : '') if $event eq 'mcp.call' && defined $d->{tool};
     $w .= " -- $d->{reason}" if $event eq 'token.revoked' && defined $d->{reason};
     $w .= ' with a recovery code' if $event eq 'admin.step_up' && ($d->{method} // '') eq 'recovery';
+    $w =~ s/\(an operator\)$/($d->{reason})/ if $event eq 'second_factor.required' && defined $d->{reason};
+    $w .= ' (a session that may only set up a second factor)' if $event eq 'login.ok' && $d->{enrol_only};
     $w .= " ($d->{left} left)" if $event eq 'recovery_code.used' && defined $d->{left};
     $w = 'a mail could not be sent' . (defined $d->{what} ? " ($d->{what})" : '') . (defined $d->{error} ? ": $d->{error}" : '') if $event eq 'mail.failed';
     $w .= " through the API" . (defined $d->{token} ? " (token $d->{token})" : '') if ($d->{via} // '') eq 'api' && $event !~ /^alias\.blocked$/;

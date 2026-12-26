@@ -181,6 +181,9 @@ has oauth_access_seconds => sub ($self) { my $f = $self->hearth->{features}{logi
 has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
 # does the admin page ask administrators for the second factor (on unless features.login.admin_second_factor says false)
 has admin_second_factor => sub ($self) { my $f = $self->hearth->{features}{login}; my $v = ref $f eq 'HASH' ? $f->{admin_second_factor} : undef; defined $v ? Hearth::Util::bool($v) : 1 };
+# the days an account that must have a second factor gets to enrol one (features.login.second_factor_grace_days, 7; 0 = none):
+# past them a sign-in without a factor is a session that may only enrol one (docs/login.md "The second factor")
+has second_factor_grace_days => sub ($self) { Hearth::Identity::Admin::grace_days($self->hearth) };
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
 # ---- app connect ----
 sub app_settings ($self) { return Hearth::Login::Connect::settings($self->hearth) }    # features.login.app with its defaults (docs/login.md "The phone app")
@@ -387,6 +390,9 @@ use constant NEED_FACTOR    => 'The admin page needs a second factor: set up an 
 use constant CODE_WRONG     => 'That code is not right. Enter the six digits the app shows now, the ten from the mail, or a recovery code.';
 use constant CODE_THROTTLED => 'Too many wrong codes. Wait ten minutes and try again.';
 use constant CODE_BROKEN    => 'The second factor could not be checked on this node; its log says why.';
+# the enrolment-only session (identity 014): the account must have a factor, the grace has run, it has none
+use constant LIMITED_NOTICE => 'Your sign-in is limited to setting up a second factor: set up an authenticator app or the code by mail here, and you are through.';
+use constant LIMITED_JSON   => 'this sign-in may only set up a second factor';
 
 sub healthz ($c) {
     my $db = eval { $c->app->store->count_sessions; 'ok' } // 'error';
@@ -440,6 +446,8 @@ sub account ($c, %o) {
     my @browsers = map { +{ %$_, mine => (defined $mine && $_->{id} eq $mine) ? 1 : 0 } } eval { $store->trusted_browsers_of($s->{account_id}) };
     my $ch = eval { $store->challenge_of_session($s->{session_id}) };
     my $any = (($sf && $sf->{confirmed}) || $mf) ? 1 : 0;
+    # the requirement's clock (identity 014): the grace left, or run -- this session may be the enrolment-only kind
+    my $grace = Hearth::Identity::Store::second_factor_grace($s, $c->app->second_factor_grace_days);
     my @step_ups = $any ? map { audit_row($_) } eval { $store->step_ups($s->{email}, 5) } : ();
     # the Tokens block says what the identity 011 migration did to a personal token of scope admin, while that row is recent
     my @revoked_admin = grep { ($_->{detail}{reason} // '') =~ /admin token/ } map { audit_row($_) } eval { $store->audit_rows(email => $s->{email}, event => 'token.revoked', limit => 20) };
@@ -447,7 +455,7 @@ sub account ($c, %o) {
               sf => $sf, pending_key => $pending, otpauth => $otpauth, qr => (defined $otpauth ? qr_data_uri($otpauth) : undef),
               recovery_codes => $o{recovery_codes}, recovery_left => (($sf && $sf->{confirmed}) ? eval { $store->recovery_codes_left($s->{account_id}) } // 0 : 0),
               mf => $mf, rec => $rec, rec_in_suite => $in_suite, rec_masked => ($rec ? Hearth::Identity::Store::mask_address($rec->{address}) : ''), browsers => \@browsers,
-              code_out => (($ch && $ch->{status} eq 'sent') ? $ch : undef), any_factor => $any, required => ($s->{second_factor_required} ? 1 : 0),
+              code_out => (($ch && $ch->{status} eq 'sent') ? $ch : undef), any_factor => $any, required => ($s->{second_factor_required} ? 1 : 0), grace => $grace, limited => ($s->{enrol_only} ? 1 : 0),
               step_ups => \@step_ups, admin_factor => ((is_admin($s) && $c->app->admin_second_factor) ? 1 : 0), revoked_admin => \@revoked_admin,
               connect => $c->connect_data($s->{email}),     # ---- app connect ---- the "Get the app" block (undef: off)
               nav => $c->account_nav(\%d), nav_label => 'Your account', nav_anchors => 1);
@@ -825,18 +833,31 @@ sub login_factor_status ($c) {
     return $c->render(json => { status => $ch ? $ch->{status} : 'none' });
 }
 # the session, once the password (and the factor, when there is one) checked: the cookie, and off to next -- or to the
-# Security block when an operator requires a factor of the account and none is enrolled
+# Security block when the account must have a factor and none is enrolled: within the grace a full session with a notice
+# saying how long is left; past it (identity 014) an enrolment-only session, good for the account page and nothing else,
+# until a factor is confirmed on it
 sub start_session ($c, $a, $next, %o) {
     my $store = $c->app->store;
     my $id = Hearth::Login::App::_random(48);
-    $store->create_session(session_id => $id, account_id => $a->{account_id}, days => $c->app->session_days, client => $c->tx->remote_address, (defined $o{factor} ? (factor => $o{factor}) : ()));
+    my $grace = $c->any_factor($a->{account_id}) ? undef : Hearth::Identity::Store::second_factor_grace($a, $c->app->second_factor_grace_days);
+    my $limited = ($grace && $grace->{over}) ? 1 : 0;
+    $store->create_session(session_id => $id, account_id => $a->{account_id}, days => $c->app->session_days, client => $c->tx->remote_address, (defined $o{factor} ? (factor => $o{factor}) : ()), ($limited ? (enrol_only => 1) : ()));
     eval { $store->session_proved($id) } if $o{proved} && $store->can('session_proved');
     $c->cookie($c->app->cookie_name => $id, { %{ $c->_cookie_opts }, expires => time + $c->app->session_days * 86400 });
-    if ($a->{second_factor_required} && !$c->any_factor($a->{account_id})) {
-        $c->flash(notice => 'Your account must have a second factor: set up an authenticator app or the code by mail here.');
+    if ($grace) {
+        $c->app->log->info('sign-in of ' . Hearth::Util::one_line($a->{email}) . ' from ' . $c->tx->remote_address . ' limited to enrolling a second factor: the grace ended ' . when_text($grace->{ends_epoch})) if $limited;
+        $c->flash(notice => $limited ? LIMITED_NOTICE
+                          : $grace->{open} ? 'Your account must have a second factor: set up an authenticator app or the code by mail here.'
+                          : 'Your account must have a second factor within ' . Hearth::Identity::Admin::days_word($grace->{days_left}) . ' (by ' . when_text($grace->{ends_epoch}) . '): set up an authenticator app or the code by mail here.');
         return $c->redirect_to('/account#security');
     }
     return $c->redirect_to($c->_safe_next($next));
+}
+# a factor was just confirmed on this session: an enrolment-only session is through (the same request)
+sub session_through ($c, $s) {
+    return 0 unless $s->{enrol_only} && $c->app->store->can('clear_enrol_only');
+    eval { $c->app->store->clear_enrol_only($s->{session_id}) };
+    return 1;
 }
 # the trusted browser the cookie names, for this account, or undef
 sub trusted_browser_of ($c, $id) {
@@ -910,7 +931,8 @@ sub totp_confirm ($c) {
     my $ok = eval { $store->confirm_totp($s->{account_id}, $c->param('code') // '', via => 'page') };
     if (my $e = $@) { $c->app->log->error('second factor: ' . Hearth::Util::errmsg($e)); return $c->account(error => CODE_BROKEN) }
     unless ($ok) { $c->code_wrong($s); return $c->account(error => CODE_WRONG) }
-    $c->flash(notice => 'Your authenticator app is enrolled.' . ((is_admin($s) && $c->app->admin_second_factor) ? ' The admin page asks for a code from it once an hour.' : ''));
+    my $through = $c->session_through($s);
+    $c->flash(notice => 'Your authenticator app is enrolled.' . ($through ? ' Your sign-in is no longer limited: everything is open to you again.' : '') . ((is_admin($s) && $c->app->admin_second_factor) ? ' The admin page asks for a code from it once an hour.' : ''));
     return $c->redirect_to('/account#security');
 }
 # POST /account/second-factor/off: a current code (the app's, a mailed one, or a recovery code), and the app with its codes
@@ -980,7 +1002,8 @@ sub mail_factor_on ($c) {
     my $f = $c->factor_of($s->{account_id});
     eval { $c->app->mailer->send(to => $s->{email}, Hearth::Identity::FactorMail::mail_factor_on(bd => $c->app->base_domain, email => $s->{email}, address => $r->{address}, also_totp => ($f && $f->{confirmed}) ? 1 : 0)); 1 }
         or $c->app->log->warn("the mail-factor notice to $s->{email} could not be sent: " . Hearth::Util::errmsg($@));
-    $c->flash(notice => "A code mailed to $r->{address} is your second factor from now on" . (($f && $f->{confirmed}) ? ', beside the authenticator app' : '') . '. A browser you have not trusted asks for it at sign-in.');
+    my $through = $c->session_through($s);
+    $c->flash(notice => "A code mailed to $r->{address} is your second factor from now on" . (($f && $f->{confirmed}) ? ', beside the authenticator app' : '') . '. A browser you have not trusted asks for it at sign-in.' . ($through ? ' Your sign-in is no longer limited: everything is open to you again.' : ''));
     return $c->redirect_to('/account#security');
 }
 # POST /account/second-factor/mail/off: a current code of any kind
@@ -1124,6 +1147,7 @@ sub admin_only ($c) {
     my $s = $c->current;
     if (!$s) { $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string)); return undef }
     unless (is_admin($s)) { $c->render(text => "The admin page is for accounts with the admin role.\n", status => 403); return undef }
+    if ($s->{enrol_only}) { $c->flash(notice => LIMITED_NOTICE); $c->redirect_to('/account#security'); return undef }
     return 1 unless $c->app->admin_second_factor;
     unless ($c->any_factor($s->{account_id})) { $c->flash(notice => NEED_FACTOR); $c->redirect_to('/account#security'); return undef }
     return 1 if stepped_up($s);
@@ -1300,6 +1324,14 @@ sub admin_accounts ($c, %o) {
     $c->admin_render('admin_accounts', active => 'accounts', q => $q, filter => $status, rows => $rows, listing => $listing,
                      counts => (eval { $store->counts } // { active => 0, disabled => 0, archived => 0, deleted => 0 }), over_count => scalar(keys %over_who), %o);
 }
+# the small mark a list row gets when the account must have a second factor and has none enrolled (identity 014: the list rows
+# carry second_factor_required, its clock and the confirmed kinds): "second factor missing: the grace ends ..." / "... ended ..."
+sub sf_mark ($c, $a) {
+    return undef unless $a->{second_factor_required};
+    return undef if exists $a->{second_factor_kinds} ? length($a->{second_factor_kinds} // '') : $c->any_factor($a->{account_id});     # a row without the column: ask
+    my $g = Hearth::Identity::Store::second_factor_grace($a, $c->app->second_factor_grace_days) or return undef;
+    return 'second factor missing' . ($g->{open} ? '' : $g->{over} ? ': the grace ended ' . when_text($g->{ends_epoch}) : ': the grace ends ' . when_text($g->{ends_epoch}));
+}
 
 # GET /admin/accounts/suggest?q=  -> [ { email, display_name, status } ], from two characters, ten at most
 sub admin_suggest ($c) {
@@ -1331,7 +1363,8 @@ sub admin_account_page ($c, $a, %o) {
     return $c->admin_render('admin_account', active => 'accounts', a => $a, roles => \@roles, sessions => scalar @sessions, last_login => $last_login, recent => \@recent,
                             limits => $c->limits, has_password => (eval { $store->password_hash($a->{account_id}) } ? 1 : 0), me => ($a->{account_id} == $s->{account_id} ? 1 : 0),
                             store_features => [ $c->store_features ], sf => $c->factor_of($a->{account_id}), mf => $c->mail_factor_of($a->{account_id}),
-                            browsers => scalar(my @b = eval { $store->trusted_browsers_of($a->{account_id}) }), required => ($a->{second_factor_required} ? 1 : 0), %o);
+                            browsers => scalar(my @b = eval { $store->trusted_browsers_of($a->{account_id}) }), required => ($a->{second_factor_required} ? 1 : 0),
+                            grace => Hearth::Identity::Store::second_factor_grace($a, $c->app->second_factor_grace_days), %o);
 }
 
 # POST /admin/accounts: a new account with a password (the Invite page's second form)
@@ -1344,9 +1377,9 @@ sub admin_add ($c) {
     return $c->admin_invite_page(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     return $c->admin_invite_page(error => 'The password must be at least 10 characters.') if length($pw) < 10;
     return $c->admin_invite_page(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
-    my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => Hearth::Identity::Password::hash($pw), roles => [ 'user', ($admin ? 'admin' : ()) ]) };
+    my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => Hearth::Identity::Password::hash($pw), roles => [ 'user', ($admin ? 'admin' : ()) ], admin_second_factor => $c->app->admin_second_factor) };
     return $c->admin_invite_page(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
-    $c->flash(notice => "$email added" . ($admin ? ' with the admin role.' : '.'));
+    $c->flash(notice => "$email added" . ($admin ? ' with the admin role.' . $c->required_words : '.'));
     return $c->redirect_to(account_url({ email => $email }));
 }
 
@@ -1386,9 +1419,15 @@ sub admin_role ($c) {
     return $c->admin_account_page($a, error => "Unknown role '$role'.") unless grep { $_->{role} eq $role } $store->known_roles;
     return $c->admin_account_page($a, error => 'action must be grant or revoke.') unless $what =~ /^(grant|revoke)$/;
     return $c->admin_account_page($a, error => 'You cannot take the admin role from your own account from here.') if $what eq 'revoke' && $role eq 'admin' && $a->{account_id} == $s->{account_id};
-    $what eq 'grant' ? $store->grant($a->{account_id}, $role) : $store->revoke($a->{account_id}, $role);
-    $c->flash(notice => "$a->{email}: $role " . ($what eq 'grant' ? 'granted.' : 'revoked.'));
+    $what eq 'grant' ? $store->grant($a->{account_id}, $role, admin_second_factor => $c->app->admin_second_factor) : $store->revoke($a->{account_id}, $role);
+    $c->flash(notice => "$a->{email}: $role " . ($what eq 'grant' ? 'granted.' . ($role eq 'admin' ? $c->required_words : '') : 'revoked.'));
     return $c->redirect_to(account_url($a));
+}
+# what the admin role brings with it, for a notice: the second factor's requirement and the grace -- '' when the suite asks none
+sub required_words ($c) {
+    return '' unless $c->app->admin_second_factor && $c->app->store->can('grace_cols') && eval { $c->app->store->grace_cols };
+    my $d = $c->app->second_factor_grace_days;
+    return ' A second factor is required of an administrator: ' . ($d ? Hearth::Identity::Admin::days_word($d) . ' of grace to set one up, then a sign-in without one may only do that.' : 'without one a sign-in may only set one up.');
 }
 
 # the features that keep something of an account outside identity, as far as the suite has them (Hearth::Identity::Admin)
@@ -1444,7 +1483,7 @@ sub admin_invite ($c) {
     my $how   = ($c->param('how') // 'mail') eq 'show' ? 'show' : 'mail';
     return $c->admin_invite_page(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     return $c->admin_invite_page(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
-    my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => undef, roles => [ 'user', ($admin ? 'admin' : ()) ]) };
+    my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => undef, roles => [ 'user', ($admin ? 'admin' : ()) ], admin_second_factor => $c->app->admin_second_factor) };
     return $c->admin_invite_page(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
     my $a = { account_id => $id, email => $email, display_name => (length $name ? $name : undef) };
     my $raw  = $store->create_token($id, 'invite', $c->app->invite_days * 24);
@@ -1547,6 +1586,9 @@ sub admin_request_cancel ($c) {
 }
 
 sub form ($c) {
+    # a session that may only set up a second factor (identity 014) is sent where that is done, not shown the form: an app that
+    # bounced the person here lands them on the Security block, and the Security block alone
+    if (my $s = $c->current) { if ($s->{enrol_only}) { $c->flash(notice => LIMITED_NOTICE); return $c->redirect_to('/account#security') } }
     $c->stash(error => undef, email => '', next => $c->param('next') // '', notice => $c->flash('notice'));
     $c->render('form');
 }
@@ -1776,6 +1818,8 @@ sub logout ($c) {
 sub whoami ($c) {
     $c->res->headers->cache_control('no-store');
     my $s = $c->current or return $c->render(json => { error => 'not signed in' }, status => 401);
+    # an enrolment-only session (identity 014) is nobody to every other site: 401, and the login sends them to enrol
+    return $c->render(json => { error => LIMITED_JSON }, status => 401) if $s->{enrol_only};
     # a site for one role asks for it (?role=admin, from the web feature's role => on the site): 403 keeps the door
     # shut without sending the account to sign in again (it is signed in; it is just not that)
     if (my $need = $c->param('role')) { return $c->render(json => { error => "needs the $need role" }, status => 403) unless grep { $_ eq $need } split /,/, ($s->{roles} // '') }
@@ -1817,7 +1861,9 @@ sub oauth_authorize ($c) {
     my %p = map { $_ => ($c->param($_) // '') } qw(response_type client_id redirect_uri scope state);
     return $c->render(text => "The redirect URI is not the one registered for this client.\n", status => 400) unless $p{redirect_uri} eq $client->{redirect_uri};
     return $c->_oauth_redirect($p{redirect_uri}, error => 'unsupported_response_type', state => $p{state}) unless $p{response_type} eq 'code';
-    my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->to_string));
+    my $s = $c->current;
+    $s = undef if $s && $s->{enrol_only};      # a session that may only enrol a factor opens no app (the login then sends it to enrol)
+    $s or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->to_string));
     my $code = Hearth::Login::App::_random(48);
     $c->app->store->create_oauth_code(code => $code, client_id => $client->{client_id}, session_id => $s->{session_id}, account_id => $s->{account_id}, redirect_uri => $p{redirect_uri}, minutes => 5);
     return $c->_oauth_redirect($p{redirect_uri}, code => $code, state => $p{state});
@@ -1900,6 +1946,9 @@ sub auth ($c) {
         $c->res->headers->www_authenticate('Basic realm="' . $c->app->base_domain . '"');
         return $c->render(json => { error => 'not signed in' }, status => 401);
     }
+    # an enrolment-only session (identity 014): 401 to every site behind the login, which sends the person to the login and the
+    # login to the Security block -- the one place such a session may go
+    return $c->render(json => { error => LIMITED_JSON }, status => 401) if $s->{enrol_only};
     # a site for one role asks for it (?role=admin, from the web feature's role => on the site): 403 keeps the door
     # shut without sending the account to sign in again (it is signed in; it is just not that)
     if (my $need = $c->param('role')) { return $c->render(json => { error => "needs the $need role" }, status => 403) unless grep { $_ eq $need } split /,/, ($s->{roles} // '') }
@@ -2554,10 +2603,13 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 
 <section class="panel" id="security"><div class="panel__head"><h2 class="panel__title">Security</h2></div><div class="panel__body">
 % my $code_hint = 'a current code: the app\'s six digits' . ($mf ? ', the ten from a mailed code' : '') . ($sf && $sf->{confirmed} ? ', or a recovery code' : '');
+% if ($grace && !$any_factor && !$grace->{open}) {
+<p class="banner banner--<%= $grace->{over} ? 'error' : 'warn' %>" id="grace"><%= $grace->{over} ? ($limited ? 'Your sign-in is limited to setting up a second factor: it has been required of this account since ' . when_text($grace->{since_epoch}) . ' and the grace ended ' . when_text($grace->{ends_epoch}) . '. Set one up below and you are through.' : 'A second factor has been required of this account since ' . when_text($grace->{since_epoch}) . ' and the grace ended ' . when_text($grace->{ends_epoch}) . ': your next sign-in may do nothing but set one up. Do it below.') : 'Your account must have a second factor within ' . Hearth::Identity::Admin::days_word($grace->{days_left}) . ' (by ' . when_text($grace->{ends_epoch}) . '): set one up below. After that a sign-in without one may only do that.' %></p>
+% }
 % if ($any_factor) {
-<p>Second factor: <%= join(' and ', ($sf && $sf->{confirmed} ? 'an authenticator app' : ()), ($mf ? "a code by mail to $mf->{address}" : ())) %>. A browser you have not trusted asks for it when you sign in<%= $admin_factor ? '; the admin page and the API\'s admin abilities ask for it once an hour, every browser' : '' %>.<%= $required ? ' An operator requires a second factor of this account.' : '' %></p>
+<p>Second factor: <%= join(' and ', ($sf && $sf->{confirmed} ? 'an authenticator app' : ()), ($mf ? "a code by mail to $mf->{address}" : ())) %>. A browser you have not trusted asks for it when you sign in<%= $admin_factor ? '; the admin page and the API\'s admin abilities ask for it once an hour, every browser' : '' %>.<%= $required ? ' A second factor is required of this account' . (($grace && !$grace->{open}) ? ' since ' . when_text($grace->{since_epoch}) : '') . '.' : '' %></p>
 % } elsif (!defined $pending_key) {
-<p>Second factor: none.<%= $required ? ' An operator requires one of this account: set one up below.' : $admin_factor ? ' As an administrator you need one: the admin page and the API\'s admin abilities ask for a six-digit code from an authenticator app, or a code mailed to your recovery address, once an hour, on top of your password.' : ' An authenticator app on your phone, or a code mailed to your recovery address, adds a second step to your password when you sign in from a browser you have not trusted.' %></p>
+<p>Second factor: none.<%= $required ? (($grace && !$grace->{open}) ? ' A second factor is ' . Hearth::Identity::Admin::grace_words($grace) . ': set one up below.' : ' An operator requires one of this account: set one up below.') : $admin_factor ? ' As an administrator you need one: the admin page and the API\'s admin abilities ask for a six-digit code from an authenticator app, or a code mailed to your recovery address, once an hour, on top of your password.' : ' An authenticator app on your phone, or a code mailed to your recovery address, adds a second step to your password when you sign in from a browser you have not trusted.' %></p>
 % }
 % if ($code_out) {
 <p class="banner banner--ok">A code was mailed to <%= $rec_masked %> <%= ago_text($code_out->{sent_epoch}) %>; it works for ten minutes here and on the admin page.</p>
@@ -2867,7 +2919,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <div class="rows">
 %     for my $a (@$rows) {
 %       my $url = Hearth::Login::App::Controller::Main::account_url($a);
-  <div class="item <%= $a->{status} %>"><div class="who"><a class="addr" href="<%= $url %>"><%= $a->{email} %></a><small><%= join(' · ', grep { defined && length } ($a->{display_name}, status_word($a->{status}), $a->{roles}, ($a->{created_at} ? 'since ' . substr($a->{created_at}, 0, 10) : undef), @{ $a->{over} // [] })) %></small></div><div class="acts"><a class="btn btn-sm" href="<%= $url %>">Open</a></div></div>
+  <div class="item <%= $a->{status} %>"><div class="who"><a class="addr" href="<%= $url %>"><%= $a->{email} %></a><small><%= join(' · ', grep { defined && length } ($a->{display_name}, status_word($a->{status}), $a->{roles}, ($a->{created_at} ? 'since ' . substr($a->{created_at}, 0, 10) : undef), @{ $a->{over} // [] }, $c->sf_mark($a))) %></small></div><div class="acts"><a class="btn btn-sm" href="<%= $url %>">Open</a></div></div>
 %     }
 </div>
 %   } else {
@@ -2902,7 +2954,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <dt>Last sign-in</dt><dd><%= $last_login ? when_text($last_login->{at}) : 'none among the last 200 events of this account' %></dd>
   <dt>Sessions</dt><dd><%= $sessions %> open</dd>
   <dt>Password</dt><dd><%= $has_password ? 'set' : 'none yet: an invitation link sets the first one' %></dd>
-  <dt>Second factor</dt><dd><%= join('; ', ($sf && $sf->{confirmed} ? 'authenticator app since ' . when_text($sf->{enrolled_at}) . ($sf->{last_used_at} ? ', last used ' . when_text($sf->{last_used_at}) : '') : $sf ? 'an authenticator app enrolment was started, not confirmed' : ()), ($mf ? 'a code by mail to ' . $mf->{address} . ' since ' . when_text($mf->{enrolled_at}) : ())) || 'none' . ($has_admin ? ' -- the admin page and the API\'s admin abilities will ask for one' : '') %><%= $browsers ? "; $browsers trusted browser" . ($browsers == 1 ? '' : 's') : '' %><%= $required ? '; required of this account by an operator' : '' %><% if (($sf || $mf) && !$me) { %> (<code>sudo hearth account 2fa reset <%= $a->{email} %></code> on the administrator box removes everything)<% } %></dd>
+  <dt>Second factor</dt><dd><%= join('; ', ($sf && $sf->{confirmed} ? 'authenticator app since ' . when_text($sf->{enrolled_at}) . ($sf->{last_used_at} ? ', last used ' . when_text($sf->{last_used_at}) : '') : $sf ? 'an authenticator app enrolment was started, not confirmed' : ()), ($mf ? 'a code by mail to ' . $mf->{address} . ' since ' . when_text($mf->{enrolled_at}) : ())) || 'none' . ($has_admin ? ' -- the admin page and the API\'s admin abilities will ask for one' : '') %><%= $browsers ? "; $browsers trusted browser" . ($browsers == 1 ? '' : 's') : '' %><%= $required ? '; ' . (($grace && !$grace->{open}) ? Hearth::Identity::Admin::grace_words($grace) : 'required of this account by an operator') : '' %><% if (($sf || $mf) && !$me) { %> (<code>sudo hearth account 2fa reset <%= $a->{email} %></code> on the administrator box removes everything)<% } %></dd>
 </dl>
 </div></section>
 

@@ -80,8 +80,9 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
                                         { audit_id => 2, at => '2026-12-07 02:30:00-06', event => 'login.ok', account_id => 1, details => '{"client":"203.0.113.9"}', email => 'ann@example.test' },
                                         { audit_id => 1, at => '2026-12-06 23:00:00-06', event => 'account.created', account_id => 2, details => '{"email":"bob@example.test","roles":[]}', email => 'bob@example.test' });
                                  @r = grep { ($_->{email} // '') eq lc $o{email} || $_->{details} =~ /"email":"\Q$o{email}\E"/ } @r if defined $o{email}; $self->_rec('audit_rows', $o{limit}); my $lim = $o{limit} // 50; return @r[0 .. ($lim - 1 < $#r ? $lim - 1 : $#r)] }
-    sub grant ($self, $id, $r) { push @{ $self->{accounts}{$id}{roles} }, $r; $self->_rec('grant', $id, $r); 1 }
-    sub revoke ($self, $id, $r) { $self->{accounts}{$id}{roles} = [ grep { $_ ne $r } @{ $self->{accounts}{$id}{roles} } ]; $self->_rec('revoke', $id, $r); 1 }
+    # grant takes the suite's admin_second_factor (identity 014): recorded, so the verb's call is checked; the mark itself is the store's business
+    sub grant ($self, $id, $r, %o) { push @{ $self->{accounts}{$id}{roles} }, $r; $self->_rec('grant', $id, $r, { %o }); 1 }
+    sub revoke ($self, $id, $r, %o) { $self->{accounts}{$id}{roles} = [ grep { $_ ne $r } @{ $self->{accounts}{$id}{roles} } ]; $self->_rec('revoke', $id, $r); 1 }
     sub purge_sessions ($self) { $self->_rec('purge_sessions'); return $self->{sessions_purged} }
     sub purge_tokens ($self) { $self->_rec('purge_tokens'); return 2 }
     sub password_hash ($self, $id) { return $self->{accounts}{$id}{hash} }
@@ -90,6 +91,10 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
     # the second factor (identity 011) as `hearth account 2fa` reads and resets it
     sub second_factor_of ($self, $id) { my $f = $self->{factors}{$id} or return undef; return { %$f, confirmed => defined $f->{confirmed_at} ? 1 : 0 } }
     sub recovery_codes_left ($self, $id) { return $self->{factors}{$id}{left} // 0 }
+    # the operator's mark with its clock (identity 013/014), as `hearth account 2fa require` sets it
+    sub mf_cols ($self) { 1 }
+    sub grace_cols ($self) { 1 }
+    sub set_second_factor_required ($self, $id, $on, %o) { my $a = $self->{accounts}{$id}; if ($on) { $a->{second_factor_required} = 1; $a->{second_factor_required_epoch} //= time } else { delete @$a{qw(second_factor_required second_factor_required_epoch)} } $self->_rec('require', $id, $on, $o{via}); 1 }
     sub step_ups ($self, $email, $limit = 5) { return ({ audit_id => 9, at => '2026-12-24 10:00:00+00', event => 'admin.step_up', details => '{"client":"203.0.113.9","method":"totp","via":"api"}', email => $email }) }
     sub remove_second_factor ($self, $id, %o) { $self->_rec('remove_second_factor', $id, $o{reset} ? 'reset' : 'removed', $o{via}); return delete $self->{factors}{$id} ? 1 : 0 }
     sub owned_rows ($self, $id) { return [ map { { %$_, rows => ($id ? 2 : 0) } } @{ $self->{walk} } ] }
@@ -160,6 +165,7 @@ is $rc, 1, 'unknown account'; like $err, qr/no account with the email zed/, 'say
 
 ($rc, $out, $err) = run('account', 'role', 'bob@example.test', 'grant', 'user');
 is $rc, 0, 'grant'; is_deeply $store->{accounts}{2}{roles}, ['user'], 'role granted';
+is_deeply $store->{calls}[-1], [ 'grant', 2, 'user', { admin_second_factor => 1 } ], 'the verb tells the store the suite asks its administrators for the factor (on unless the config says no)';
 ($rc, $out, $err) = run('account', 'role', 'bob@example.test', 'revoke', 'user');
 is_deeply $store->{accounts}{2}{roles}, [], 'role revoked';
 ($rc, $out, $err) = run('account', 'role', 'bob@example.test', 'grant', 'king');
@@ -400,6 +406,27 @@ our $mailer = Hearth::Mailer->new(from => 'noreply@example.test', transport => s
     is_deeply $store->{calls}[-1], [ 'remove_second_factor', $ann->{account_id}, 'reset', 'cli' ], 'the store removed it as a reset, via cli';
     is scalar @mails, 1, 'the person is mailed'; is $mails[0]{to}, 'ann@example.test'; like $mails[0]{msg}, qr/^Subject: Your second factor at home\.test was reset\r$/m; like $mails[0]{msg}, qr/set a second factor up again at https:\/\/login\.example\.test\/account#security/, 'and told where to enrol again';
     ok !$store->{factors}{ $ann->{account_id} }, 'gone';
+    # identity 014: the mark's clock and the grace in the status line and in --json; require says the grace; --off on an administrator warns
+    ($rc, $out, $err) = run('account', '2fa', 'require', 'ann@example.test');
+    is $rc, 0, 'require ok' or diag $err; like $out, qr/required of ann\@example\.test from now on: without one the sign-in lands on the account page's Security block, and after 7 days of grace a sign-in without one may do nothing but set one up$/m, 'require says the grace';
+    is_deeply $store->{calls}[-1], [ 'require', $ann->{account_id}, 1, 'cli' ], 'the store marked it via cli';
+    $ann->{second_factor_required_epoch} = time - 86400;
+    ($rc, $out, $err) = run('account', '2fa', 'status', 'ann@example.test');
+    like $out, qr/^ann\@example\.test: no second factor enrolled \(required of this account\)\n  second factor required since \d{4}-\d\d-\d\d \d\d:\d\d; the grace ends \d{4}-\d\d-\d\d \d\d:\d\d \(6 days left\)\n/m, 'status: none enrolled, the grace left' or diag $out;
+    ($rc, $out, $err) = run('--json', 'account', '2fa', 'status', 'ann@example.test');
+    $j = JSON::PP->new->decode($out); ok $j->{required}; like $j->{required_since}, qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/; like $j->{grace_ends_at}, qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/; ok !$j->{grace_over}, '--json: the clock, the grace not over';
+    $ann->{second_factor_required_epoch} = time - 8 * 86400;
+    ($rc, $out, $err) = run('account', '2fa', 'status', 'ann@example.test');
+    like $out, qr/the grace ended \d{4}-\d\d-\d\d \d\d:\d\d: a sign-in without one may do nothing but set one up$/m, 'status: the grace run';
+    ($rc, $out, $err) = run('--json', 'account', '2fa', 'status', 'ann@example.test'); ok JSON::PP->new->decode($out)->{grace_over}, '--json: over';
+    $store->{factors}{ $ann->{account_id} } = { kind => 'totp', enrolled_at => '2026-12-24 09:00:00+00', confirmed_at => '2026-12-24 09:01:00+00', last_used_at => undef, left => 10 };
+    ($rc, $out, $err) = run('account', '2fa', 'status', 'ann@example.test');
+    like $out, qr/10 recovery codes left \(required of this account\)\n  required since \d{4}-\d\d-\d\d \d\d:\d\d \(a factor is enrolled: the grace does not matter\)\n/m, 'status with a factor: since when, no grace talk';
+    ($rc, $out, $err) = run('--json', 'account', '2fa', 'status', 'ann@example.test'); $j = JSON::PP->new->decode($out); is $j->{grace_ends_at}, undef, '--json: no grace once enrolled'; ok !$j->{grace_over};
+    delete $store->{factors}{ $ann->{account_id} };
+    ($rc, $out, $err) = run('account', '2fa', 'require', '--off', 'ann@example.test');
+    is $rc, 0, '--off ok' or diag $err; like $out, qr/optional for ann\@example\.test again\nidentity: ann\@example\.test holds the admin role: the next hearth apply on a login node marks it again while features\.login\.admin_second_factor is on$/m, '--off on an administrator says apply marks it again';
+    ok !$ann->{second_factor_required}, 'lifted';
     ($rc, $out, $err) = run('account', '2fa', 'status'); is $rc, 2, 'usage'; like $err, qr/usage: hearth account 2fa status\|reset\|require \[--off\] <email>/;
     ($rc, $out, $err) = run('account', '2fa', 'frob', 'ann@example.test'); is $rc, 2, 'an unknown action is usage too';
 }

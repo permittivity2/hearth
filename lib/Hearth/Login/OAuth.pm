@@ -244,7 +244,9 @@ sub scope_lines ($scope) { return [ map { $SCOPE_WORDS{$_} } grep { $SCOPE_WORDS
 # session is), a consent that covers the scopes skips the page unless prompt=consent, else the page
 sub authorize ($c, $client) {
     my $r = authorize_request($c, $client) or return;
-    my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path_query));
+    my $s = $c->current;
+    $s = undef if $s && $s->{enrol_only};      # a session that may only set up a second factor allows no app in (the login sends it to enrol)
+    $s or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path_query));
     return plain($c, 403, 'Consent is given in a browser, signed in as yourself; an API token cannot allow an app.') if $s->{api_token};
     my $have = eval { $c->app->store->consent($s->{account_id}, $client->{client_id}) };
     return issue_code($c, $s, $r) if $r->{prompt} ne 'consent' && Hearth::Identity::Store::consent_covers($have, $r->{scope});
@@ -259,7 +261,9 @@ sub consent_page ($c, $s, $r, %o) {
 # POST /oauth/authorize (from a page of ours): the decision
 sub consent ($c, $client) {
     my $r = authorize_request($c, $client) or return;
-    my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape('/oauth/authorize?' . $c->req->url->query->to_string));
+    my $s = $c->current;
+    $s = undef if $s && $s->{enrol_only};
+    $s or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape('/oauth/authorize?' . $c->req->url->query->to_string));
     return plain($c, 403, 'Consent is given in a browser, signed in as yourself; an API token cannot allow an app.') if $s->{api_token};
     my $decision = $c->param('decision') // '';
     if ($decision eq 'allow') {
