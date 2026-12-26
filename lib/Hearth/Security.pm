@@ -5,6 +5,7 @@ use JSON::PP ();
 use Digest::SHA qw(sha256_hex);
 use POSIX ();
 use Time::HiRes ();
+use Socket ();
 use Hearth;
 use Hearth::Util qw(run_cmd slurp spew_atomic errmsg table);
 
@@ -70,7 +71,7 @@ sub new ($class, %o) {
 }
 # the knobs a test turns: runner (every command), root (a directory stood in for /), proc, now, euid, cache_file, firewall
 # (an object with all_ports), journal_since (the journal's window), hostname
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner root proc now euid cache_file firewall journal_since hostname) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner root proc now euid cache_file firewall journal_since hostname resolver) }
 
 sub verbs ($self) {
     return (
@@ -737,8 +738,23 @@ sub inside_addresses ($self) {
             if (ref $fc->{cluster} eq 'HASH') { $in{ $fc->{cluster}{vip} } = 1 if defined $fc->{cluster}{vip}; $in{$_} = 1 for grep { defined && !ref } @{ $fc->{cluster}{members} // [] } }
         }
     }
+    # the suite's own public addresses: the dns feature's public_ip where this node has it, and what <base_domain> and
+    # login.<base_domain> resolve to -- a node reaches its own suite through the gateway (Dovecot's XOAUTH2 check asks
+    # login.<base_domain>, which answers with the edges' public addresses), and that is inside, not outside
+    if (ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{dns} eq 'HASH' && defined(my $pi = $cfg->{features}{dns}{public_ip})) {
+        $in{$_} = 1 for grep { defined && !ref && length } (ref $pi eq 'ARRAY' ? @$pi : ($pi));
+    }
+    if (my $bd = $cfg->{base_domain}) { $in{$_} = 1 for map { $self->resolve($_) } ($bd, "login.$bd") }
     delete $in{''};
     return %in;
+}
+# the IPv4 addresses a name resolves to (none when it does not resolve); tests inject a resolver
+sub resolve ($self, $name) {
+    return $self->{resolver}->($name) if $self->{resolver};
+    my ($err, @res) = Socket::getaddrinfo($name, undef, { socktype => Socket::SOCK_STREAM(), family => Socket::AF_INET() });
+    return () if $err;
+    my %seen;
+    return grep { !$seen{$_}++ } map { my ($e, $host) = Socket::getnameinfo($_->{addr}, Socket::NI_NUMERICHOST(), Socket::NIx_NOSERV()); $e ? () : $host } @res;
 }
 
 # ---- files ---------------------------------------------------------------------------------------------------------

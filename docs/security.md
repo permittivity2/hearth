@@ -93,7 +93,9 @@ rest -- a socket nobody asked for; `process`/`pid` name the socket's owner -- th
 at one of this node's listening ports (`inbound`: a client of nginx, the metrics node scraping an exporter, an
 ssh session -- not this node's doing), how many of the rest stay inside the suite (`inside`: loopback,
 link-local, this node's own networks, `fleet.nodes`/`edges`/`dns`/`metrics`/`ai`, the database host, every
-feature's vip and cluster members; an IPv4-mapped IPv6 peer `::ffff:a.b.c.d` is read as `a.b.c.d`) and
+feature's vip and cluster members, and the suite's own public addresses -- `features.dns.public_ip` where the node has
+it, and what `<base_domain>` and `login.<base_domain>` resolve to, since a node reaches its own suite through the
+gateway (Dovecot's XOAUTH2 check asks `login.<base_domain>`); an IPv4-mapped IPv6 peer `::ffff:a.b.c.d` is read as `a.b.c.d`) and
 `outside`: the connections this node opened to anywhere else, aggregated as `{ peer, port, process, pid,
 count }`. `nft` -- `firewall_feature` (on or off here), `ruleset_sha256` (of the ruleset's structure: set elements and counters left out, so bad-ips's bans and passing traffic do not move it),
 `tables`, `foreign_tables` (anything but `inet hearth` and `inet badips`), `note` (the doctor's words when a

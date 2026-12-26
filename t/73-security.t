@@ -35,6 +35,7 @@ spew_atomic("$d/features/identity.yml", "name: identity\nsummary: i\nmodule: Hea
 spew_atomic("$d/features/calendar.yml", "name: calendar\nsummary: c\npackages: [radicale]\nports: [8085]\nunits: [radicale.service]\n");
 spew_atomic("$d/features/metrics.yml", "name: metrics\nsummary: m\npackages: [prometheus-node-exporter]\nports: [9100]\n");
 spew_atomic("$d/config.d/on.yml", "features:\n  login: { enabled: true }\n  db: { enabled: true }\n  antispam: { enabled: true }\n  web: { enabled: true }\n  api: { enabled: true, listen: 'http://127.0.0.1:8087' }\n  identity: { enabled: true }\n  calendar: { enabled: true }\n  metrics: { enabled: true }\n");
+spew_atomic("$d/config.d/public.yml", "features:\n  dns: { enabled: false, public_ip: [203.0.113.11] }\n");   # the suite's public addresses, known here without the dns feature running
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/proc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 $ENV{HEARTH_APPLIED_STAMP} = "$R/run/hearth/applied"; $ENV{HEARTH_FLEET_SEEN} = "$R/var/lib/hearth/fleet/seen.json";
@@ -165,7 +166,9 @@ my $runner = sub (@cmd) {
             '0 0 10.20.3.52:22 10.20.0.5:51000 users:(("sshd",pid=101,fd=4))',
             '0 0 [::ffff:10.11.0.52]:9113 [::ffff:10.11.0.41]:40000 users:(("prometheus-ngin",pid=1100,fd=5))',
             '0 0 10.11.0.52:443 198.51.100.7:52000 users:(("nginx",pid=201,fd=12))',
-            '0 0 [::ffff:10.11.0.52]:40001 [::ffff:10.11.0.53]:8470 users:(("perl",pid=300,fd=12))'), '');
+            '0 0 [::ffff:10.11.0.52]:40001 [::ffff:10.11.0.53]:8470 users:(("perl",pid=300,fd=12))',
+            '0 0 10.11.0.52:40002 203.0.113.10:443 users:(("auth",pid=1500,fd=7))',
+            '0 0 10.11.0.52:40003 203.0.113.11:25 users:(("smtp",pid=1501,fd=3))'), '');
     }
     return (0, "table inet badips {\n\tset bad4 {\n\t\ttype ipv4_addr\n\t\telements = { 198.51.100.1, 198.51.100.2 }\n\t}\n\tchain in {\n\t\ttype filter hook input priority -10;\n\t\tip saddr \@bad4 counter packets 12 bytes 480 drop\n\t}\n}\ntable ip evil {\n\tchain x {\n\t\ttype filter hook input priority 0;\n\t}\n}\n", '') if $c eq 'nft list ruleset';
     return (0, "default via 10.11.0.254 dev eth1 proto static\n10.11.0.0/24 dev eth1 proto kernel scope link src 10.11.0.52\n10.20.0.0/22 dev eth0 proto kernel scope link src 10.20.3.52\n", '') if $c eq 'ip -4 route show';
@@ -245,7 +248,7 @@ sub cli_for (%o) {
     $cli->{module}{identity} = Hearth::Identity->new(cli => $cli, name => 'identity', command => 'account', config => $cli->config, fcfg => { enabled => 1 }, store => $fake_store);
     return $cli;
 }
-sub sec_for (%o) { my $cli = cli_for(%o); return Hearth::Security->new(cli => $cli, runner => $runner, root => $R, proc => "$d/proc", now => sub { $now }, euid => $o{euid} // 0, cache_file => "$d/state/security-cache.json", firewall => $fw, hostname => 'sb52') }
+sub sec_for (%o) { my $cli = cli_for(%o); return Hearth::Security->new(cli => $cli, runner => $runner, root => $R, proc => "$d/proc", now => sub { $now }, euid => $o{euid} // 0, cache_file => "$d/state/security-cache.json", firewall => $fw, hostname => 'sb52', resolver => sub ($name) { $name =~ /^(?:login\.)?home\.test$/ ? ('203.0.113.10') : () }) }
 require Hearth::Node;
 my $sec = sec_for();
 @cmds = ();
@@ -334,8 +337,9 @@ ok !$by{'7777/tcp/127.0.0.1'}{expected}, 'another python on the loopback, in a u
 ok !$by{'4444/tcp/0.0.0.0'}{expected}, '4444: unexpected'; is $by{'4444/tcp/0.0.0.0'}{process}, 'nc'; is $by{'4444/tcp/0.0.0.0'}{package}, 'netcat-openbsd'; ok !defined $by{'4444/tcp/0.0.0.0'}{why};
 ok !$by{'9999/tcp/0.0.0.0'}{expected}, '9999: unexpected'; ok !defined $by{'9999/tcp/0.0.0.0'}{package}, '... its binary is no package\'s'; is $by{'9999/tcp/0.0.0.0'}{exe}, '/opt/miner/xmrig';
 is_deeply [ map { $_->{port} } @{ $ne->{unexpected} } ], [ 4444, 7777, 9999 ], 'the unexpected list';
-is $ne->{outbound}{connections}, 10; is $ne->{outbound}{inbound}, 3, 'the ssh session, the metrics node scraping the exporter (an IPv4-mapped peer), a client of nginx: arrived at a listening port, inbound';
-is $ne->{outbound}{inside}, 4, 'loopback, the fleet node (once as ::ffff:10.11.0.53), the database host: inside';
+is $ne->{outbound}{connections}, 12; is $ne->{outbound}{inbound}, 3, 'the ssh session, the metrics node scraping the exporter (an IPv4-mapped peer), a client of nginx: arrived at a listening port, inbound';
+is $ne->{outbound}{inside}, 6, 'loopback, the fleet node (once as ::ffff:10.11.0.53), the database host, what login.<bd> resolves to, the dns public_ip: inside';
+{ my %in = $sec->inside_addresses; ok $in{'203.0.113.10'}, 'what <bd> and login.<bd> resolve to is inside (the injected resolver)'; ok $in{'203.0.113.11'}, 'the dns feature\'s public_ip is inside, enabled or not'; ok !$in{'1.1.1.1'}; }
 is_deeply $ne->{outbound}{outside}, [ { peer => '1.1.1.1', port => 443, process => 'nc', pid => 401, count => 2 }, { peer => '203.0.113.9', port => 4444, process => 'xmrig', pid => 800, count => 1 } ], 'outbound outside the suite, aggregated';
 like $ne->{nft}{ruleset_sha256}, qr/^[0-9a-f]{64}$/;
 is Hearth::Security::_nft_structure("set s {\n\telements = { 1.1.1.1, 2.2.2.2 }\n}\nip saddr \@s counter packets 1 bytes 2 drop\n"), Hearth::Security::_nft_structure("set s {\n\telements = { 3.3.3.3 }\n}\nip saddr \@s counter packets 999 bytes 9 drop\n"), 'the hash is of the structure: set elements and counters left out';
