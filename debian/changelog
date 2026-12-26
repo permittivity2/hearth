@@ -1,3 +1,26 @@
+hearthd (0.110.0) unstable; urgency=medium
+
+  [ api ]
+  * Drafts over the mailbox's Drafts folder, as webmail keeps them:
+    mail-drafts lists them (uid, subject, to, cc, bcc, date, size), never
+    the text; mail-draft-save stores one (mail-send's fields, all optional)
+    and with uid replaces an earlier one -- the new uid is answered;
+    mail-draft-delete throws one away. Text only in this version: a file
+    part is refused with a sentence.
+  * mail-send takes draft_uid alone: the saved draft goes as it is (its own
+    attachments too), with a new Date and Message-ID and the Bcc line moved
+    into the envelope, then the draft is deleted.
+  * drive-upload-status says which parts of an upload in parts are there
+    and which are missing, with the size and sha256 it was started with.
+
+  [ hearth-cli ]
+  * mail drafts, mail draft-save [--uid], mail draft-rm, mail send --draft.
+  * drive put --resume <upload_id> <file> goes on with an upload in parts
+    that stopped: only the missing parts, then the finish. The id and the
+    --resume line are printed when an upload starts and when it stops.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 26 Dec 2026 11:16:24 -0600
+
 hearthd (0.109.1) unstable; urgency=medium
 
   [ api ]
