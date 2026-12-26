@@ -66,16 +66,8 @@ Laid out like Google Contacts, on the suite's shared look (`docs/theme.md`):
 - **Labels** are the vCard's `CATEGORIES`, which phones show as groups. `/labels` lists them with counts;
   **Rename** and **Remove** change every card that carries the label. The `+` in the sidebar makes a label by
   name; it shows in the list once a contact carries it (there is nowhere to keep an empty one).
-- **Merge & fix** (`/merge`) lists pairs of cards that share an email address, a phone number (compared by
-  their last ten digits) or a name. **Merge** keeps the older card (the earlier `REV`; a card without one
-  counts as older) and adds the other's emails, phones, addresses, websites, labels and notes to it, filling
-  in a missing name, company, title, birthday or photo; the other card goes to the trash. **Not duplicates**,
-  next to Merge, says the pair is two people: each card gets a line `X-HEARTH-NOT-DUP:<the other card's UID>` (a
-  card may hold several), and a pair is not proposed again while either card names the other -- so the memory
-  survives an edit from a phone that strips `X-` lines from one of them. It lives on the cards because the page
-  keeps nothing of its own; the UID of a card since trashed or deleted is a harmless leftover. Both cards are
-  written with `If-Match` like every other change here. A third card sharing the same address is still proposed
-  with each of the two.
+- **Merge & fix** (`/merge`): the pairs of cards that may be one person, in three tiers, each with why; Merge,
+  Not duplicates, Merge all sure pairs, and the AI behind the account's agreement -- its own section below.
 - **Import** (`/import`): a `.vcf` (vCard 3.0 or 4.0, any number of cards: what a phone, Outlook, Thunderbird
   or Apple Contacts exports) or **Google's CSV** (contacts.google.com: Export, "Google CSV"; both the old
   shape with *Given Name* / *E-mail 1 - Type* and the 2023 one with *First Name* / *E-mail 1 - Label* are
@@ -96,6 +88,81 @@ Laid out like Google Contacts, on the suite's shared look (`docs/theme.md`):
   marker would stay on every phone for thirty days. A phone that syncs every address book of the account
   shows the trash as a list called "Trash"; leave it unticked there (DAVx5 does by default for new books).
 
+## Merge & fix
+
+The page `/merge` lists the pairs of cards that may be one person in **three tiers**, each pair with the card to
+keep (the older one: the earlier `REV`; a card without one counts as older), the other, and **why** in a sentence a
+person understands. **Merge** keeps the older card and adds the other's emails, phones, addresses, websites, labels
+and notes to it, filling in a missing name, company, title, birthday or photo; the other card goes to the trash.
+**Not duplicates**, next to Merge, says the pair is two people: each card gets a line `X-HEARTH-NOT-DUP:<the other
+card's UID>` (a card may hold several), and the pair is not proposed again in any tier while either card names the
+other -- so the memory survives an edit from a phone that strips `X-` lines from one of them. It lives on the cards
+because the page keeps nothing of its own; the UID of a card since trashed or deleted is a harmless leftover. Every
+write carries `If-Match` like every other change here. A third card sharing the same address is still proposed with
+each of the two.
+
+**Sure** -- the rule the page has always had: the same email address, the same phone number (its last ten digits,
+so a country code or a trunk prefix in front is tolerated and `(816) 204-5705` is `+1 816 204 5705`), or the same
+name once case and punctuation are set aside. **Merge all sure pairs** (behind a confirm) does every pair of the
+tier in order, re-reading the cards as it goes: a card that is in two pairs is merged into whichever card survives
+(a card folded away points at the one it went into), a pair whose two cards became one card already is skipped, so
+is one a card of which is gone or was changed meanwhile -- the banner counts and explains every one.
+
+**Likely** -- rules of thumb (`Hearth::Contacts::Duplicates`), one sentence each:
+
+| rule | the sentence |
+|---|---|
+| the names equal once accents and punctuation are set aside (`Zoë Example` / `Zoe Example`) | the same name once accents and punctuation are set aside |
+| the same words of the name in another order (`Kelly Kristine` / `Kristine Kelly`) | the same words of the name in another order |
+| an initial against a first name, with the same last name (`A. Becker` / `Aaron Becker`) | the initial A. Becker could stand for Aaron, with the same last name |
+| a short form of a first name, with the same last name (a built-in table of a few dozen: William/Bill/Will, Robert/Bob/Rob, Elizabeth/Liz/Beth, Margaret/Peggy/Maggie, James/Jim, Richard/Dick/Rick, Jennifer/Jen, Michael/Mike, Katherine/Kate/Kathy, Thomas/Tom ...) | Bill is a short form of William, with the same last name |
+| a seven-digit number against the last seven of a longer one | the same phone number without the area code |
+| the same email name at different domains (role names like `info@` do not count) | the same email name, pat.one@, at different domains |
+| the same last name and the same birthday (the year may be missing on one) | the same last name and the same birthday |
+| the same first name at the same company | the same first name at the same company, Example Ltd |
+
+A pair several rules match is listed once with every reason; a pair a sure rule matches is sure. Each rule carries a
+confidence (sure 1, the exact name 0.9, the folded name 0.8, a swapped name, a short form or a last name with a
+birthday 0.7, an initial or a local number 0.6, an email name or a first name at a company 0.5) and the strongest
+is the pair's. Merge all merges the likely tier only when asked for by name (the API and hearth-cli; the page has
+the button for the sure tier alone).
+
+**The AI thinks** -- the third tier, behind two gates: this node reaches the suite's AI service (`fleet.ai`, or
+the `ai` feature here; `docs/ai.md`) and the account **agreed to the contacts' AI notice**. The notice is shown
+in the section with **Agree**; it says what is sent (for every contact: the name, the nickname, the email addresses,
+the phone numbers, the company and the birthday -- never the notes, the postal addresses, the photo, the labels or
+the websites), to whom (this server's AI service, which is Anthropic's API, a third party), that nothing is merged
+by the AI (every merge happens when the person presses Merge; a suggestion is only shown), that personal
+information is not removed first and that it can be turned off at any time without recalling what was sent. The
+agreement is recorded by the sha256 of the words read (`contacts.ai_consent`, `schema/contacts/001`,
+`Hearth::Contacts::AI::Consent`), so a changed notice asks everyone again; **Turn the AI off** withdraws it. Once
+agreed, **Ask the AI** sends the cards in batches of 120, sorted by name so alike ones share a batch, 600 cards at
+most (the page says when the book was cut), and the model answers with the pairs it thinks are one person -- each
+with how sure it is and a sentence -- and with a verdict on the pairs the rules found (one person, two people, not
+sure), written under them. What comes back is data: both uids must be live cards, the pair not marked Not
+duplicates and not one the rules have, the confidence a number between 0 and 1, the sentence cut short. **Suggest
+the merged card**, on any pair once agreed, sends the two cards and shows which name, nickname, emails, phones,
+company and birthday the model would keep and why -- only values that are on one of the two cards (a made-up one
+is dropped), shown and never applied. Every call carries the consent tag `contacts:merge:<sha16>` or
+`contacts:suggest:<sha16>` and an opaque account key, so the AI service's accounting (`ai.requests`) shows which
+words it was made under; the daemon logs one line per call with no address in it. `features.contacts.ai.enabled:
+false` hides the tier; `model` picks the model (`claude-sonnet-5-5`).
+
+```
+features:
+  contacts:
+    ai: {enabled: true, model: claude-sonnet-5-5}   # the AI tier; needs fleet.ai (docs/ai.md) and the account's agreement
+```
+
+Through the API (`docs/api.md`, "Contacts"): `contacts-duplicates` (`GET /api/v1/contacts/duplicates?tier=sure|likely|ai|all`),
+`contacts-merge` (`POST /contacts/merge {keep, drop}`), `contacts-merge-all` (`POST /contacts/merge/all {tier}`),
+`contacts-not-duplicates` (`POST /contacts/not-duplicates {a, b}`), `contacts-merge-suggestion` (`POST
+/contacts/merge/suggest {a, b}`), `contacts-ai-consent` / `contacts-ai-agree` / `contacts-ai-withdraw` (`GET`,
+`POST {sha}`, `DELETE /contacts/ai-consent`); every one an MCP tool too. hearth-cli: `contacts dups [--tier
+sure|likely|ai|all]` (a table: keep, drop, tier, why), `contacts merge <keep> <drop>`, `contacts merge-all [--tier
+sure|likely] [--yes]` (shows the pairs and asks first), `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
+`contacts ai-consent [--agree|--withdraw]` (prints the notice and asks before agreeing).
+
 ## The JSON routes
 
 Beside its pages the app answers a JSON family under `/api/` -- the same CardDAV reads and writes as the account,
@@ -110,8 +177,11 @@ replaces its list, everything else -- a phone's own properties too -- stays; `et
 with 409 and the stored card in `current`); `DELETE /api/contacts/<uid>` (to the Trash book), `GET /api/trash`, `POST
 /api/contacts/<uid>/restore`; `GET /api/labels`, `POST /api/contacts/<uid>/labels {labels}`, `DELETE
 /api/contacts/<uid>/labels/<name>`; `POST|DELETE /api/contacts/<uid>/star`; `POST /api/import` (a .vcf or a Google
-CSV as a multipart `file`, as JSON `{text, book, name}`, or as the raw body). Every error is `{"error": "..."}`: 400
-with the form's own sentence, 404, 409, 503 when Radicale did not answer. The full list is in the header of
+CSV as a multipart `file`, as JSON `{text, book, name}`, or as the raw body); Merge & fix: `GET
+/api/duplicates?tier=sure|likely|ai|all` (sure and likely when left out; `ai` asks the model: 409 with the notice and
+its `sha` before the account agreed, 503 without an AI), `POST /api/merge {keep, drop}`, `POST /api/merge/all {tier}`,
+`POST /api/not-duplicates {a, b}`, `POST /api/merge/suggest {a, b}`, `GET|POST|DELETE /api/ai/consent`. Every error
+is `{"error": "..."}`: 400 with the form's own sentence, 404, 409, 503 when Radicale did not answer. The full list is in the header of
 `lib/Hearth/Contacts/App.pm` and on the API's reference pages.
 
 ## How it writes

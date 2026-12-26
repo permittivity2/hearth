@@ -83,7 +83,7 @@ def manpage(version, index=None):
     out += section("SYNOPSIS")
     out += ".B hearth\\-cli\n[\\fB\\-j\\fR] [\\fB\\-p\\fR \\fI<bd>\\fR] \\fIcommand\\fR [\\fIarguments\\fR]\n.br\n"
     out += ".B hearth\\-cli login\n[\\fB\\-\\-profile\\fR \\fI<bd>\\fR] [\\fB\\-\\-api\\fR \\fI<url>\\fR] [\\fB\\-\\-ca\\fR \\fI<file>\\fR] \\fI<email>\\fR\n.br\n"
-    out += ".B hearth\\-cli\n\\fBlogout\\fR | \\fBwhoami\\fR | \\fBupdate\\fR | \\fBprofile\\fR \\fIlist\\fR|\\fIuse\\fR|\\fIremove\\fR | \\fBadmin status\\fR | \\fB2fa\\fR \\fIstatus\\fR|\\fIenrol\\fR|\\fIconfirm\\fR|\\fIdisable\\fR\n.br\n"
+    out += ".B hearth\\-cli\n\\fBlogout\\fR | \\fBwhoami\\fR | \\fBupdate\\fR | \\fBprofile\\fR \\fIlist\\fR|\\fIuse\\fR|\\fIremove\\fR | \\fBadmin status\\fR | \\fB2fa\\fR \\fIstatus\\fR|\\fIenrol\\fR|\\fIconfirm\\fR|\\fIdisable\\fR | \\fBcontacts merge-all\\fR | \\fBcontacts ai-consent\\fR\n.br\n"
     out += ".B hearth\\-cli\n\\fI<group>\\fR \\fI<command>\\fR [\\fI<arguments>\\fR] [\\fB\\-\\-\\fR\\fI<field>\\fR \\fI<value>\\fR ...] [\\fB\\-\\-body\\fR \\fI<json>\\fR] [\\fB\\-\\-body\\-file\\fR \\fI<path>\\fR] [\\fB\\-o\\fR \\fI<file>\\fR]\n"
     out += section("DESCRIPTION")
     out += para("hearth-cli talks to the API of a Hearth suite, https://api.<base domain>/api/v1: what a script or a person at a terminal does instead of a browser page. "
@@ -142,6 +142,10 @@ def manpage(version, index=None):
     out += item(bold("hearth-cli 2fa enrol"), "Enrol an authenticator app: the key, the otpauth URI, a QR code when python3-qrcode is installed, the recovery codes (shown once).")
     out += item(bold("hearth-cli 2fa confirm") + " [" + italic("<code>") + "]", "Confirm the enrolment with a code the app shows (asked for when left out).")
     out += item(bold("hearth-cli 2fa disable"), "Turn the second factor off; a current code is asked for.")
+    # ---- contacts-merge ----
+    out += item(bold("hearth-cli contacts merge-all") + " [" + bold("--tier") + " " + italic("sure|likely") + "] [" + bold("--yes") + "]", "Merge & fix's best effort: every pair of the tier (sure by default) merged in order, the older card kept each time; the pairs are shown and a yes asked for unless --yes. The AI's pairs are never merged in bulk.")
+    out += item(bold("hearth-cli contacts ai-consent") + " [" + bold("--agree") + "|" + bold("--withdraw") + "]", "The contacts' AI notice (what Merge & fix's Ask the AI sends, and to whom): printed, then a yes asked for; --agree skips the question, --withdraw takes the agreement back.")
+    # ---- end contacts-merge ----
     # the abilities that are a command of their own at the top of the tree (search)
     for c in cmds:
         if c.group == ():

@@ -353,9 +353,9 @@ $dav->add('ann@home.test', 'contacts', 'kris2.vcf', vcf('VERSION:3.0', 'UID:kris
 $dav->add('ann@home.test', 'contacts', 'aaron2.vcf', vcf('VERSION:3.0', 'UID:aaron2', 'FN:A. Becker', 'EMAIL:AARON@example.org', 'REV:20200101T000000Z'));
 $ann->get_ok('/')->text_is('nav.sidenav a[href="/merge"] .badge' => '2', 'two pairs flagged');
 $ann->get_ok('/merge')->status_is(200); is head($ann), 'Merge & fix (2)'; $ann->element_count_is('ul.pairs > li', 2)
-    ->text_like('ul.pairs li:nth-child(1) .why' => qr/^Shares: the email aaron\@example\.org\.$/)->text_is('ul.pairs li:nth-child(1) .two > div:nth-child(1) a' => 'A. Becker', 'the older by REV is kept (none counts as older than a stamp)')->content_like(qr/A\. Becker<\/a> \(kept\)/)
+    ->text_like('ul.pairs li:nth-child(1) .why' => qr/^Why: the same email address, aaron\@example\.org; the initial A\. Becker could stand for Aaron, with the same last name\.$/)->text_is('ul.pairs li:nth-child(1) .two > div:nth-child(1) a' => 'A. Becker', 'the older by REV is kept (none counts as older than a stamp)')->content_like(qr/A\. Becker<\/a> \(kept\)/)
     ->element_exists('ul.pairs li:nth-child(1) form[action="/merge"] input[name=keep][value=aaron2]')->element_exists(qq{ul.pairs li:nth-child(1) form[action="/merge"] input[name=drop][value=$aaron_uid]})
-    ->text_like('ul.pairs li:nth-child(2) .why' => qr/^Shares: the same name, a phone number\.$/, 'the name, and the phone despite the punctuation')->element_exists('ul.pairs li:nth-child(2) input[name=keep][value=kris]')->element_exists('ul.pairs li:nth-child(2) input[name=drop][value=kris2]');
+    ->text_like('ul.pairs li:nth-child(2) .why' => qr/^Why: the same name; the same phone number once the punctuation and a country code are set aside\.$/, 'the name, and the phone despite the punctuation')->element_exists('ul.pairs li:nth-child(2) input[name=keep][value=kris]')->element_exists('ul.pairs li:nth-child(2) input[name=drop][value=kris2]');
 $ann->post_ok('/merge' => \%origin => form => { keep => 'kris', drop => 'kris' })->status_is(400);
 $ann->post_ok('/merge' => \%origin => form => { keep => 'kris', drop => 'kris2' })->status_is(302)->header_is(Location => '/merge');
 my $merged = $dav->item('ann@home.test', 'contacts', 'kris.vcf')->{vcf};
@@ -364,7 +364,7 @@ unlike $merged, qr/X-OTHER/, 'the other card\'s unknown properties are not carri
 $ann->get_ok('/merge')->content_like(qr/Merged Kristine Kelly into Kristine Kelly; Kristine Kelly is in the trash\./)->status_is(200); is head($ann), 'Merge & fix (1)';
 $ann->post_ok('/merge' => \%origin => form => { keep => 'aaron2', drop => $aaron_uid })->status_is(302);
 like $dav->item('ann@home.test', 'contacts', 'aaron2.vcf')->{vcf}, qr/\r\nN:Becker;Aaron;;;\r\nORG:Acme\r\nTITLE:Engineer\r\nBDAY:1985-04-12\r\n/, 'name parts, company, title, birthday filled into the kept card';
-$ann->get_ok('/merge')->text_is('.empty__title' => 'Nothing to fix.');
+$ann->get_ok('/merge')->text_is('section#sure .empty-tier' => 'Nothing in this tier.')->text_is('section#likely .empty-tier' => 'Nothing in this tier.', 'both tiers empty');
 
 # ---- not duplicates: the decision is written on both cards (If-Match), the pair is not proposed again, a third card still is
 $dav->add('ann@home.test', 'contacts', 'trio1.vcf', vcf('VERSION:3.0', 'UID:trio1', 'FN:Pat One', 'EMAIL:shared@example.org', 'REV:2020-01-01T00:00:00Z'));
@@ -396,7 +396,7 @@ $ann->get_ok('/c/trio1.vcf')->status_is(200)->content_like(qr/FN:Pat One/)->cont
 $ann->get_ok('/export')->status_is(200)->content_unlike(qr/X-HEARTH-NOT-DUP/, 'so does the export')->content_like(qr/FN:Pat One\r\n.*FN:Pat Two/s, 'with both cards in it');
 # merging the pair that is left: the kept card does not inherit the other's memory (absorb takes the fields it knows)
 $ann->post_ok('/merge' => \%origin => form => { keep => 'trio2', drop => 'trio3' })->status_is(302); $ann->get_ok('/merge'); is head($ann), 'Merge & fix (0)'; ok $dav->item('ann@home.test', 'trash', 'trio3.vcf'), 'the third card in the trash';
-$ann->text_like('.empty p + p' => qr/pairs marked Not duplicates are left alone/);
+$ann->text_like('section#sure .empty-tier' => qr/pairs marked Not duplicates are left alone/);
 
 # ---- a photo that is a link: shown for http(s) only, the browser fetches it (never Hearth), without a referrer
 $dav->add('ann@home.test', 'contacts', 'linked.vcf', vcf('VERSION:4.0', 'UID:linked', 'FN:Linked Photo', 'PHOTO;VALUE=URI:https://photos.example/linked.jpg'));

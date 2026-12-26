@@ -70,6 +70,11 @@ NAMES = {
     "contacts-update": ("contacts", "edit"), "contacts-delete": ("contacts", "rm"), "contacts-trash": ("contacts", "trash"), "contacts-restore": ("contacts", "restore"),
     "contacts-labels": ("contacts", "labels"), "contacts-label": ("contacts", "label"), "contacts-unlabel": ("contacts", "unlabel"),
     "contacts-star": ("contacts", "star"), "contacts-unstar": ("contacts", "unstar"), "contacts-vcard": ("contacts", "vcard"), "contacts-import": ("contacts", "import"),
+    # ---- contacts-merge: Merge & fix (docs/contacts.md); merge-all and ai-consent are built-ins (cli.py: a confirm, the notice read first) ----
+    "contacts-duplicates": ("contacts", "dups"), "contacts-merge": ("contacts", "merge"), "contacts-not-duplicates": ("contacts", "not-dups"),
+    "contacts-merge-suggestion": ("contacts", "merge-suggest"),
+    "contacts-merge-all": None, "contacts-ai-consent": None, "contacts-ai-agree": None, "contacts-ai-withdraw": None,
+    # ---- end contacts-merge ----
     # the search: one command at the top of the tree
     "search": ("search",),
     # mail, as the person: IMAP and SMTP behind the API
@@ -105,7 +110,7 @@ GROUP_HELP = {
     ("notes",): "your notes: list, new, show, edit, trash and restore, versions, notebooks, an export",
     ("mail",): "your mail, as you: mailboxes, messages, one message and its attachments, send, move, flag, trash, usage",
     ("cal",): "your calendar: the calendars, the events of a range of days, one event, new, edit, rm (a series or one occurrence), the settings, the AI's suggestions",
-    ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import",
+    ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import; Merge & fix (dups, merge, merge-all, not-dups, merge-suggest, ai-consent)",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
     ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete",
     ("admin", "fleet"): "the fleet: the overview, one node, problems, features, certificates, backups, mail, versions",
@@ -128,6 +133,9 @@ ARGUMENTS = {
     "mail-list": [("mailbox", "?")], "mail-move": [("to", "1")], "mail-send": [],
     "calendar-add": [("title", "1")], "calendar-update": [], "calendar-create": [("name", "1")],
     "contacts-create": [], "contacts-update": [], "contacts-label": [("labels", "+")], "contacts-import": [("text", "1")],
+    # ---- contacts-merge ----
+    "contacts-merge": [("keep", "1"), ("drop", "1")], "contacts-not-duplicates": [("a", "1"), ("b", "1")], "contacts-merge-suggestion": [("a", "1"), ("b", "1")],
+    # ---- end contacts-merge ----
 }
 # fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
 LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "ids"), ("drive-zip", "ids"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc"),
@@ -148,6 +156,9 @@ TABLE_COLUMNS = {
     "calendar-suggestions": ("token", "when", "title", "where", "sender"),
     "contacts-list": ("uid", "name", "email", "tel", "org", "starred", "labels"), "contacts-trash": ("uid", "name", "email", "tel", "trashed"),
     "contacts-labels": ("name", "count"),
+    # ---- contacts-merge ----
+    "contacts-duplicates": ("keep", "keep_name", "drop", "drop_name", "tier", "why"),
+    # ---- end contacts-merge ----
     "list-domains": ("domain", "accounts", "aliases", "blocked", "dkim_selector", "mail_host", "dmarc_policy"),
     "list-apps": ("client_id", "name", "scope", "granted_at", "last_used_at", "tokens"),
     "oauth-clients": ("client_id", "name", "accounts", "tokens", "registered_by", "created_at", "last_used_at"),

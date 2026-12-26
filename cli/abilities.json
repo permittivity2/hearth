@@ -1972,6 +1972,146 @@
       "who" : "signed-in"
     },
     {
+      "id" : "contacts-duplicates",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "sure, likely, ai or all; several with commas (tier=sure,likely). sure and likely when left out.",
+          "in" : "query",
+          "name" : "tier",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/contacts/duplicates",
+      "scope" : "read",
+      "summary" : "The pairs of cards that look like one person, in tiers: sure (the rules the page has always had), likely (rules of thumb), ai (the model's view, behind your agreement).",
+      "title" : "Find contacts that may be one person",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-merge",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The uid of the card to keep.",
+          "in" : "body",
+          "name" : "keep",
+          "required" : true
+        },
+        {
+          "about" : "The uid of the card to fold into it; it goes to the trash.",
+          "in" : "body",
+          "name" : "drop",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/merge",
+      "scope" : "write",
+      "summary" : "The kept card gains the other's emails, phones, addresses, websites, labels and notes; the other goes to the trash.",
+      "title" : "Merge two contacts",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-merge-all",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "sure (the default) or likely.",
+          "in" : "body",
+          "name" : "tier",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/contacts/merge/all",
+      "scope" : "write",
+      "summary" : "Best effort: every pair of the sure tier (or the likely tier, when named) merged in order, the older card kept each time.",
+      "title" : "Merge every pair of a tier",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-not-duplicates",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "One card's uid.",
+          "in" : "body",
+          "name" : "a",
+          "required" : true
+        },
+        {
+          "about" : "The other's.",
+          "in" : "body",
+          "name" : "b",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/not-duplicates",
+      "scope" : "write",
+      "summary" : "The pair is two people: both cards remember it and the pair is not proposed again, in any tier.",
+      "title" : "Mark two contacts as not duplicates",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-merge-suggestion",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "One card's uid.",
+          "in" : "body",
+          "name" : "a",
+          "required" : true
+        },
+        {
+          "about" : "The other's.",
+          "in" : "body",
+          "name" : "b",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/merge/suggest",
+      "scope" : "write",
+      "summary" : "For one pair, the AI says which name, emails, phones, company and birthday it would keep, and why; shown, never applied.",
+      "title" : "Ask the AI for the merged card",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-ai-consent",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/contacts/ai-consent",
+      "scope" : "read",
+      "summary" : "The notice that says what the contacts' AI sends and to whom, its sha, and whether this account agreed to today's words.",
+      "title" : "Show the contacts' AI notice and whether I agreed",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-ai-agree",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The notice's sha256, from contacts-ai-consent.",
+          "in" : "body",
+          "name" : "sha",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/ai-consent",
+      "scope" : "write",
+      "summary" : "Record the agreement to the notice, by the sha of the words read; the AI tier and the merged-card suggestion open up.",
+      "title" : "Agree to the contacts' AI notice",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-ai-withdraw",
+      "method" : "DELETE",
+      "params" : [],
+      "path" : "/api/v1/contacts/ai-consent",
+      "scope" : "write",
+      "summary" : "The agreement goes: nothing more is sent to the AI for this account (what was sent is not recalled).",
+      "title" : "Withdraw from the contacts' AI",
+      "who" : "signed-in"
+    },
+    {
       "id" : "contacts-get",
       "method" : "GET",
       "params" : [

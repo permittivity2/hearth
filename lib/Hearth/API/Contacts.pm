@@ -15,6 +15,12 @@ use Hearth::API::Abilities ();
 #   GET    /api/v1/contacts/trash                    contacts-trash   -> GET    /api/trash
 #   GET    /api/v1/contacts/labels                   contacts-labels  -> GET    /api/labels
 #   POST   /api/v1/contacts/import                   contacts-import  -> POST   /api/import   (the body as it came: JSON {text}, a .vcf, multipart)
+#   GET    /api/v1/contacts/duplicates?tier=         contacts-duplicates      -> GET  /api/duplicates   (tier=ai: the AI's answer may take a while -- the long timeout)
+#   POST   /api/v1/contacts/merge {keep, drop}       contacts-merge           -> POST /api/merge
+#   POST   /api/v1/contacts/merge/all {tier}         contacts-merge-all       -> POST /api/merge/all
+#   POST   /api/v1/contacts/merge/suggest {a, b}     contacts-merge-suggestion -> POST /api/merge/suggest   (the long timeout)
+#   POST   /api/v1/contacts/not-duplicates {a, b}    contacts-not-duplicates  -> POST /api/not-duplicates
+#   GET|POST|DELETE /api/v1/contacts/ai-consent      contacts-ai-consent | contacts-ai-agree | contacts-ai-withdraw -> /api/ai/consent
 #   GET    /api/v1/contacts/<uid>                    contacts-get     -> GET    /api/contacts/<uid>   (Accept: text/vcard passes through: the .vcf)
 #   PATCH  /api/v1/contacts/<uid> {...}              contacts-update  -> PATCH  /api/contacts/<uid>
 #   DELETE /api/v1/contacts/<uid>                    contacts-delete  -> DELETE /api/contacts/<uid>
@@ -25,8 +31,8 @@ use Hearth::API::Abilities ();
 #   DELETE /api/v1/contacts/<uid>/star               contacts-unstar  -> DELETE /api/contacts/<uid>/star
 #   GET    /api/v1/contacts/<uid>/vcard              contacts-vcard   -> GET    /api/contacts/<uid>/vcard   (text/vcard, a download)
 #
-# books, trash, labels and import are registered before contacts-get, so /contacts/trash is never read as a uid (a card
-# whose uid is one of those four words is reached through the page).
+# books, trash, labels, import, duplicates, merge, not-duplicates and ai-consent are registered before contacts-get, so
+# /contacts/trash is never read as a uid (a card whose uid is one of those words is reached through the page).
 
 sub register ($class, $app) {
     $app->ability(%$_, handler => Hearth::API::Abilities::handler_of(__PACKAGE__, $_->{id})) for Hearth::API::Abilities::contacts();
@@ -52,6 +58,16 @@ sub contacts_create ($c) { return relay($c, path => '/api/contacts', method => '
 sub contacts_trash ($c) { return relay($c, path => '/api/trash') }
 sub contacts_labels ($c) { return relay($c, path => '/api/labels') }
 sub contacts_import ($c) { return relay($c, path => '/api/import', method => 'POST', body => 1) }
+# Merge & fix (docs/contacts.md "Merge & fix"): the tiers, a merge, a tier merged whole, not duplicates, the AI's merged card, the consent.
+# An AI call waits on the model: stream => 1 gives the relay its long timeout (the app's own is 240 s)
+sub contacts_duplicates ($c) { my $q = query($c); return relay($c, path => '/api/duplicates', query => $q, ($q =~ /\b(?:ai|all)\b/ ? (stream => 1) : ())) }
+sub contacts_merge ($c) { return relay($c, path => '/api/merge', method => 'POST', body => 1) }
+sub contacts_merge_all ($c) { return relay($c, path => '/api/merge/all', method => 'POST', body => 1) }
+sub contacts_not_duplicates ($c) { return relay($c, path => '/api/not-duplicates', method => 'POST', body => 1) }
+sub contacts_merge_suggestion ($c) { return relay($c, path => '/api/merge/suggest', method => 'POST', body => 1, stream => 1) }
+sub contacts_ai_consent ($c) { return relay($c, path => '/api/ai/consent') }
+sub contacts_ai_agree ($c) { return relay($c, path => '/api/ai/consent', method => 'POST', body => 1) }
+sub contacts_ai_withdraw ($c) { return relay($c, path => '/api/ai/consent', method => 'DELETE') }
 sub contacts_get ($c) { my $u = uid($c) // return; return relay($c, path => '/api/contacts/' . esc($u), accept_vcard($c)) }
 sub contacts_update ($c) { my $u = uid($c) // return; return relay($c, path => '/api/contacts/' . esc($u), method => 'PATCH', body => 1) }
 sub contacts_delete ($c) { my $u = uid($c) // return; return relay($c, path => '/api/contacts/' . esc($u), method => 'DELETE') }

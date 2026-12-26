@@ -792,6 +792,68 @@ my @CONTACTS = (
         response => '{"ok": true, "cards": 3, "added": 2, "existed": 1, "failed": 0, "book": {"slug": "contacts", "name": "Contacts"}}',
         notes => [ 'Text with no card in it (and not a Google CSV) answers 400; an address book that is not yours 404.' ],
     },
+    # ---- contacts-merge: Merge & fix through the API (docs/contacts.md "Merge & fix"); registered before contacts-get, so
+    # /contacts/duplicates, /contacts/merge, /contacts/not-duplicates and /contacts/ai-consent are never read as a uid ----
+    {
+        id => 'contacts-duplicates', title => 'Find contacts that may be one person', method => 'GET', path => '/contacts/duplicates', who => 'signed-in', scope => 'read',
+        summary => 'The pairs of cards that look like one person, in tiers: sure (the rules the page has always had), likely (rules of thumb), ai (the model\'s view, behind your agreement).',
+        description => 'What the Merge & fix page shows, as JSON. Every pair names the card to keep (`keep`: the older one, as the page chooses) and the one to fold into it (`drop`), both in brief under `a` and `b`, its `tier`, a `confidence` from 0 to 1 and `why`: short sentences a person understands ("the same phone number without the area code", "Bill is a short form of William, with the same last name"). `sure` is a shared email address, phone number (the last ten digits) or name; `likely` the rules of Hearth::Contacts::Duplicates -- accents and punctuation set aside, the name\'s words in another order, an initial against a first name, a short form of a first name, a local number, the same email name at another domain, the same last name and birthday, the same first name at the same company. A pair marked Not duplicates (contacts-not-duplicates) is left out of every tier. `tier=ai` sends the name, nickname, emails, phones, company and birthday of every card to the suite\'s AI (nothing else of them) and answers the pairs it found that the rules did not, plus `ai_verdict` (same, different or unsure, with why) on the rules\' pairs; it needs the account\'s agreement to the contacts\' AI notice (contacts-ai-consent).',
+        params => [ { name => 'tier', in => 'query', about => 'sure, likely, ai or all; several with commas (tier=sure,likely). sure and likely when left out.', example => 'sure,likely' } ],
+        response => '{"items": [{"keep": "8d2e1f", "keep_name": "Ann Other", "drop": "9a7b3c", "drop_name": "A. Other", "a": {"uid": "8d2e1f", "name": "Ann Other", "email": "ann@example.com", "tel": "+1 555 0100", "org": "Example Ltd", "updated": "2026-12-20T10:00:00Z"}, "b": {"uid": "9a7b3c", "name": "A. Other", "email": "ann@example.com", "tel": "", "org": "", "updated": "2026-12-22T10:00:00Z"}, "tier": "sure", "confidence": 1, "why": ["the same email address, ann@example.com"]}], "total": 1, "tiers": {"sure": 1, "likely": 0, "ai": 0}, "ai": {"asked": false}}',
+        notes => [ 'With `tier=ai`: 409 `{"error": "consent needed: ...", "consent_required": true, "notice": "...", "sha": "..."}` before the account agreed (contacts-ai-agree takes the sha), 503 `{"error": "no AI here: ..."}` on a suite without an AI service, 502 when the AI did not answer (the budget spent, an unusable answer). The AI\'s pairs are never merged by contacts-merge-all.',
+                   'The AI call may take a while on a big address book: cards go in batches of 120, 600 at most (`ai.truncated` says when the book was cut).' ],
+    },
+    {
+        id => 'contacts-merge', title => 'Merge two contacts', method => 'POST', path => '/contacts/merge', who => 'signed-in', scope => 'write',
+        summary => 'The kept card gains the other\'s emails, phones, addresses, websites, labels and notes; the other goes to the trash.',
+        description => 'What the page\'s Merge button does: the card named `keep` absorbs the one named `drop` -- a missing name, company, title, birthday or photo is filled in, nothing of the kept card is overwritten -- written over CardDAV with If-Match, and `drop` moves to the Trash address book (contacts-restore brings it back within features.contacts.trash_days). Any two of your cards may be merged, not only a pair the tiers propose.',
+        params => [ { name => 'keep', in => 'body', required => 1, about => 'The uid of the card to keep.', example => '8d2e1f' }, { name => 'drop', in => 'body', required => 1, about => 'The uid of the card to fold into it; it goes to the trash.', example => '9a7b3c' } ],
+        response => '{"ok": true, "kept": ' . $CARD . ', "dropped": "9a7b3c", "trashed": true, "days": 30}',
+        notes => [ 'A uid that is not one of your live cards answers 400; the kept card changed meanwhile (on a phone, say) 409 -- read it again.' ],
+    },
+    {
+        id => 'contacts-merge-all', title => 'Merge every pair of a tier', method => 'POST', path => '/contacts/merge/all', who => 'signed-in', scope => 'write',
+        summary => 'Best effort: every pair of the sure tier (or the likely tier, when named) merged in order, the older card kept each time.',
+        description => 'The page\'s "Merge all sure pairs". The pairs are taken in the order contacts-duplicates lists them, the cards read again as it goes: a card that is in two pairs is merged into whichever card survives, a pair whose cards became one card already is skipped, so is one a card of which is gone or was changed meanwhile -- the answer counts and explains every one. Nothing of the `ai` tier is merged here; `likely` must be asked for by name.',
+        params => [ { name => 'tier', in => 'body', about => 'sure (the default) or likely.', example => 'sure' } ],
+        response => '{"ok": true, "tier": "sure", "merged": 2, "skipped": 1, "reasons": ["Pat Three into Pat One: one card already (merged earlier in this run)"], "pairs": [{"keep": "8d2e1f", "drop": "9a7b3c", "result": "merged", "why": "the same email address, ann@example.com"}, {"keep": "trio1", "drop": "trio2", "result": "merged", "why": "the same email address, shared@example.com"}, {"keep": "trio1", "drop": "trio3", "result": "skipped", "why": "one card already"}]}',
+        notes => [ 'A tier other than sure or likely answers 400.' ],
+    },
+    {
+        id => 'contacts-not-duplicates', title => 'Mark two contacts as not duplicates', method => 'POST', path => '/contacts/not-duplicates', who => 'signed-in', scope => 'write',
+        summary => 'The pair is two people: both cards remember it and the pair is not proposed again, in any tier.',
+        description => 'Each card gets a line X-HEARTH-NOT-DUP with the other\'s uid (written with If-Match), as the page\'s Not duplicates does; the memory lives on the cards, travels with a sync and survives an edit from a phone that strips X- lines from one of them. The AI is not asked about such a pair either.',
+        params => [ { name => 'a', in => 'body', required => 1, about => 'One card\'s uid.', example => '8d2e1f' }, { name => 'b', in => 'body', required => 1, about => 'The other\'s.', example => '9a7b3c' } ],
+        response => '{"ok": true, "a": "8d2e1f", "b": "9a7b3c"}',
+    },
+    {
+        id => 'contacts-merge-suggestion', title => 'Ask the AI for the merged card', method => 'POST', path => '/contacts/merge/suggest', who => 'signed-in', scope => 'write',
+        summary => 'For one pair, the AI says which name, emails, phones, company and birthday it would keep, and why; shown, never applied.',
+        description => 'Sends the name, nickname, emails, phones, company and birthday of the two cards (nothing else of them) to the suite\'s AI and answers its suggested merged card: a name, a nickname, the emails and phones to keep (only values that are on one of the two cards; one the model made up is dropped), the company, the birthday and a sentence on what it kept and left out. Nothing is written: contacts-merge does the merge, as the page\'s Merge button does. Needs the account\'s agreement to the contacts\' AI notice (contacts-ai-consent).',
+        params => [ { name => 'a', in => 'body', required => 1, about => 'One card\'s uid.', example => '8d2e1f' }, { name => 'b', in => 'body', required => 1, about => 'The other\'s.', example => '9a7b3c' } ],
+        response => '{"ok": true, "a": "8d2e1f", "b": "9a7b3c", "suggestion": {"name": "Ann Other", "nickname": null, "emails": ["ann@example.com", "a.other@example.com"], "tels": ["+1 555 0100"], "org": "Example Ltd", "birthday": "1990-04-12", "why": "The full name and the birthday come from card A; card B adds the work address. The numbers are one number written twice."}}',
+        notes => [ '409 with `consent_required` before the account agreed (the notice and its sha ride along), 503 on a suite without an AI service, 502 when the AI did not answer; a pair marked Not duplicates answers 409.' ],
+    },
+    {
+        id => 'contacts-ai-consent', title => 'Show the contacts\' AI notice and whether I agreed', method => 'GET', path => '/contacts/ai-consent', who => 'signed-in', scope => 'read',
+        summary => 'The notice that says what the contacts\' AI sends and to whom, its sha, and whether this account agreed to today\'s words.',
+        description => '`available` says whether this suite has an AI for the contacts at all; `agreed` whether the account agreed to the notice as it reads today (a changed notice asks again); `mode` is off, unconfigured, unavailable (the database did not answer), consent (not agreed yet) or on. The notice is the one the Merge & fix page shows; its `sha` is what contacts-ai-agree takes, so nobody agrees to words they did not read.',
+        response => '{"available": true, "agreed": false, "mode": "consent", "notice": "The contacts\' AI sends parts of your address book to Anthropic, a third party. ...", "sha": "..."}',
+    },
+    {
+        id => 'contacts-ai-agree', title => 'Agree to the contacts\' AI notice', method => 'POST', path => '/contacts/ai-consent', who => 'signed-in', scope => 'write',
+        summary => 'Record the agreement to the notice, by the sha of the words read; the AI tier and the merged-card suggestion open up.',
+        description => 'The same Agree as the Merge & fix page\'s: the record keeps the sha256 of the notice the person saw, so a stale copy cannot agree to words it never showed (400 then: read it again with contacts-ai-consent). hearth-cli prints the notice and asks before sending the sha.',
+        params => [ { name => 'sha', in => 'body', required => 1, about => 'The notice\'s sha256, from contacts-ai-consent.', example => '...' } ],
+        response => '{"ok": true, "agreed": true, "mode": "on", "notice": "...", "sha": "..."}',
+        notes => [ '503 `{"error": "no AI here: ..."}` on a suite without an AI service: there is nothing to agree to.' ],
+    },
+    {
+        id => 'contacts-ai-withdraw', title => 'Withdraw from the contacts\' AI', method => 'DELETE', path => '/contacts/ai-consent', who => 'signed-in', scope => 'write',
+        summary => 'The agreement goes: nothing more is sent to the AI for this account (what was sent is not recalled).',
+        response => '{"ok": true, "agreed": false, "mode": "consent", "notice": "...", "sha": "..."}',
+    },
+    # ---- end contacts-merge ----
     {
         id => 'contacts-get', title => 'Show a contact', method => 'GET', path => '/contacts/#uid', who => 'signed-in', scope => 'read',
         summary => 'One card with every field the page knows -- or the card itself as a .vcf with `Accept: text/vcard`.',

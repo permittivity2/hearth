@@ -441,7 +441,7 @@ sub seen_count () { return scalar @FakeApps::SEEN }
 $t->get_ok('/api/v1' => \%read)->status_is(200);
 my %idx = map { $_->{id} => $_ } @{ $t->tx->res->json->{abilities} };
 is scalar(grep { /^(?:calendars|calendar-|set-calendar|save-suggestion|dismiss-suggestion)/ } keys %idx), 12, 'twelve calendar abilities in a plain account\'s index';
-is scalar(grep { /^(?:address-books|contacts-)/ } keys %idx), 15, 'fifteen contacts abilities';
+is scalar(grep { /^(?:address-books|contacts-)/ } keys %idx), 23, 'twenty-three contacts abilities (Merge & fix\'s eight among them)';
 is $idx{'calendar-event'}{path}, '/api/v1/calendar/events/{calendar}/{file}', 'an event is named by its calendar and its file'; is $idx{'contacts-get'}{path}, '/api/v1/contacts/{uid}'; is $idx{'contacts-unlabel'}{path}, '/api/v1/contacts/{uid}/labels/{label}';
 is $idx{'calendar-update'}{method}, 'PATCH'; is $idx{'calendar-update'}{scope}, 'write'; is $idx{'contacts-vcard'}{scope}, 'read';
 ok !$idx{'list-domains'}, 'a plain account\'s index has no mail domains';
@@ -496,6 +496,22 @@ $t->post_ok('/api/v1/contacts/8d2e1f/labels' => \%write => json => { labels => [
 $t->delete_ok('/api/v1/contacts/8d2e1f/labels/Old%20Friends' => \%write)->status_is(200)->json_is('/seen/path' => '/api/contacts/8d2e1f/labels/Old%20Friends')->json_is('/seen/method' => 'DELETE');
 $t->post_ok('/api/v1/contacts/8d2e1f/star' => \%write)->status_is(200)->json_is('/seen/path' => '/api/contacts/8d2e1f/star')->json_is('/seen/method' => 'POST');
 $t->delete_ok('/api/v1/contacts/8d2e1f/star' => \%write)->status_is(200)->json_is('/seen/method' => 'DELETE');
+# Merge & fix: the tiers, a merge, a tier merged whole, not duplicates, the AI's merged card, the consent -- each to its JSON route
+$t->get_ok('/api/v1/contacts/duplicates' => \%read)->status_is(200)->json_is('/seen/path' => '/api/duplicates')->json_is('/seen/query' => '', 'duplicates is a route, not a uid');
+$t->get_ok('/api/v1/contacts/duplicates?tier=sure,likely' => \%read)->status_is(200)->json_is('/seen/query' => 'tier=sure,likely');
+$t->get_ok('/api/v1/contacts/duplicates?tier=ai' => \%read)->status_is(200)->json_is('/seen/query' => 'tier=ai', 'the AI tier rides in the query (the relay gives it the long timeout)');
+$t->post_ok('/api/v1/contacts/merge' => \%write => json => { keep => '8d2e1f', drop => '9a7b3c' })->status_is(200)->json_is('/seen/path' => '/api/merge')->json_is('/seen/method' => 'POST'); is_deeply Mojo::JSON::decode_json(last_seen()->{body}), { keep => '8d2e1f', drop => '9a7b3c' }, 'the body as it came';
+$t->post_ok('/api/v1/contacts/merge/all' => \%write => json => { tier => 'likely' })->status_is(200)->json_is('/seen/path' => '/api/merge/all'); is_deeply Mojo::JSON::decode_json(last_seen()->{body}), { tier => 'likely' };
+$t->post_ok('/api/v1/contacts/merge/suggest' => \%write => json => { a => '8d2e1f', b => '9a7b3c' })->status_is(200)->json_is('/seen/path' => '/api/merge/suggest')->json_is('/seen/method' => 'POST');
+$t->post_ok('/api/v1/contacts/not-duplicates' => \%write => json => { a => '8d2e1f', b => '9a7b3c' })->status_is(200)->json_is('/seen/path' => '/api/not-duplicates');
+$t->get_ok('/api/v1/contacts/ai-consent' => \%read)->status_is(200)->json_is('/seen/path' => '/api/ai/consent')->json_is('/seen/method' => 'GET');
+$t->post_ok('/api/v1/contacts/ai-consent' => \%write => json => { sha => 'e' x 64 })->status_is(200)->json_is('/seen/path' => '/api/ai/consent')->json_is('/seen/method' => 'POST');
+$t->delete_ok('/api/v1/contacts/ai-consent' => \%write)->status_is(200)->json_is('/seen/path' => '/api/ai/consent')->json_is('/seen/method' => 'DELETE');
+$n = seen_count();
+$t->post_ok('/api/v1/contacts/merge' => \%read => json => { keep => 'a', drop => 'b' })->status_is(403, 'a read token may not merge');
+$t->post_ok('/api/v1/contacts/ai-consent' => \%read => json => { sha => 'x' })->status_is(403, 'nor agree');
+$t->post_ok('/api/v1/contacts/merge/all' => \%read => json => {})->status_is(403);
+is seen_count(), $n, 'nothing relayed';
 $n = seen_count();
 $t->delete_ok('/api/v1/contacts/8d2e1f/star' => \%read)->status_is(403); $t->post_ok('/api/v1/contacts' => \%read => json => {})->status_is(403);
 $t->get_ok('/api/v1/contacts/x%01y' => \%read)->status_is(400)->json_like('/error' => qr/one path segment/, 'a uid with a control character: refused here');

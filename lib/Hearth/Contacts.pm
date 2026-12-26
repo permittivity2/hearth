@@ -18,7 +18,9 @@ use Hearth::Util qw(slurp spew_atomic table errmsg);
 # is what the phone synced, and what the page changes the phone sees next time it syncs. The daemon
 # is Hearth::Contacts::App behind /usr/bin/hearth-contacts (hearth-contacts.service, user
 # hearth-contacts); its daemon half -- the service account, /healthz, the restart after an upgrade,
-# the site behind the login -- is Hearth::Daemon's. It has no database and no files of its own.
+# the site behind the login -- is Hearth::Daemon's. It has no files of its own; of the database it
+# has one table, contacts.ai_consent (schema/contacts/001: who agreed to the AI notice of Merge & fix,
+# Hearth::Contacts::AI::Consent), migrated on every apply as the calendar's is.
 #
 # The data is the calendar feature's: /var/lib/radicale/collections/..., which the backup feature
 # archives through Hearth::Calendar::backup_paths and `hearth account deprovision --purge` removes
@@ -36,8 +38,15 @@ use Hearth::Util qw(slurp spew_atomic table errmsg);
 #   hearth contacts import <email> <file>       a .vcf (vCard 3.0 or 4.0) or Google's CSV export into the account's address book
 #   hearth contacts export <email> [<file>]     every contact of the account as one .vcf (to stdout without a file)
 #   hearth contacts purge                       drop what has sat in the trash longer than trash_days (the timer)
+#
+#   features:
+#     contacts:
+#       ai: {enabled: true, model: claude-sonnet-5-5}   # Merge & fix's AI tier (docs/contacts.md "Merge & fix"): on wherever the
+#                                                       # suite's AI service is reachable (fleet.ai, docs/ai.md); enabled: false turns it off
 
-sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{dav} = $o{dav} }
+use Hearth::DB::Schema;
+
+sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{dav} = $o{dav}; $self->{migrate} = $o{migrate} }
 sub default_port ($self) { return 8086 }
 sub site_auth    ($self) { return 1 }
 sub trash_days   ($self) { return $self->fcfg->{trash_days} // 30 }
@@ -63,14 +72,47 @@ sub _calendar ($self) { my $f = $self->config->load->{features}; return bless { 
 sub calendar_vip  ($self) { return Hearth::VIP::of($self->_calendar) }
 sub calendar_held ($self) { return Hearth::VIP::held($self->_calendar) }
 
-# the daemon talks to Radicale, not to the database: the address and the trash setting are what can be wrong
+# the schema (schema/contacts/*.sql: the AI consent), applied before the daemon starts and again on every apply for the
+# migrations a newer hearthd brings, the calendar's way: a database that is not there (yet) is not an apply's failure --
+# the error is kept and `check` says so, since the page's AI tier needs the table
+sub migrate ($self) {
+    return $self->{migrate}->($self) if $self->{migrate};
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh, cfg => $self->config->load);
+    if ($self->dry_run) {
+        my @p = $schema->pending('contacts');
+        return @p ? ('would migrate contacts to ' . sprintf('%03d', $p[-1]{version})) : ();
+    }
+    $schema->ensure;
+    my @d = $schema->apply('contacts');
+    return @d ? ('migrated contacts to ' . sprintf('%03d', $d[-1]{version})) : ();
+}
+sub migrate_quietly ($self) {
+    my @m = eval { $self->migrate };
+    if ($@) { $self->{migrate_error} = errmsg($@); return () }
+    delete $self->{migrate_error};
+    $self->{migrated} = 1;
+    return @m;
+}
+sub prepare ($self) { return ($self->SUPER::prepare, $self->migrate_quietly) }
+sub reconcile ($self) {
+    my @changed = $self->SUPER::reconcile;
+    push @changed, $self->migrate_quietly unless delete $self->{migrated};
+    return @changed;
+}
+
+# the daemon talks to Radicale for the cards and to the database for the AI consent: the address, the trash setting and
+# the schema are what can be wrong
 sub check ($self) {
     my @problems;
     push @problems, "listen must be http://host:port (got '" . $self->listen . "')" unless $self->listen =~ m{^http://[A-Za-z0-9.\[\]:_-]+:\d+/?$};
     push @problems, 'trash_days must be a whole number' if defined $self->fcfg->{trash_days} && $self->fcfg->{trash_days} !~ /^\d+$/;
+    my $ai = $self->fcfg->{ai};
+    push @problems, 'ai must be a mapping (enabled, model)' if defined $ai && ref $ai ne 'HASH';
     my $h = $self->health;
     push @problems, 'the contacts daemon answers but Radicale does not (hearth calendar status)' if $h->{answers} && !$h->{up};
-    return { problems => \@problems, notes => [] };
+    my @notes;
+    push @notes, "the contacts schema is not migrated ($self->{migrate_error}; hearth apply tries again): Merge & fix's AI tier needs it" if $self->{migrate_error};
+    return { problems => \@problems, notes => \@notes };
 }
 # /healthz says {"ok":true,"hearthd":"...","radicale":"ok"}: up when both are
 sub health ($self) {

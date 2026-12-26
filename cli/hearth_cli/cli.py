@@ -5,6 +5,8 @@
     hearth-cli profile list | use <bd> | remove <bd>                        the suites this box knows
     hearth-cli admin status                                                 how long the admin token has left
     hearth-cli 2fa status | enrol | confirm [<code>] | disable              the second factor an administrator needs
+    hearth-cli contacts merge-all [--tier sure|likely] [--yes]              Merge & fix: every pair of a tier, after a confirm
+    hearth-cli contacts ai-consent [--agree|--withdraw]                      the contacts' AI notice: read it, agree, withdraw
     hearth-cli <group> <command> [<arguments>] [--<field> <value>] [--body <json>] [--body-file <path>] [-o <file>]
                                                                             every ability of the suite, from its index
 
@@ -55,6 +57,23 @@ def read_secret(prompt):
     if not value:
         raise ApiError(1, f"{prompt.strip().rstrip(':')}: nothing was given")
     return value
+
+
+def read_answer(prompt):
+    """A yes-or-no question: from the terminal, or one line of standard input when there is no terminal (a script says y).
+    Empty is no."""
+    if sys.stdin.isatty():
+        try:
+            return input(prompt)
+        except EOFError:
+            return ""
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    return sys.stdin.readline().rstrip("\n")
+
+
+def confirmed(prompt):
+    return read_answer(prompt).strip().lower() in ("y", "yes")
 
 
 def ask_code():
@@ -303,6 +322,70 @@ def cmd_2fa_disable(args, ctx):
 
 
 # ---- the generated commands --------------------------------------------------------------------------------------------------
+
+# ---- Merge & fix's built-ins (the contacts group): a bulk merge behind a confirm, the AI notice read before agreeing ------------
+# ---- contacts-merge ----
+
+def cmd_contacts_merge_all(args, ctx):
+    tier = args.tier or "sure"
+    session = ctx.session()
+    if not args.yes:
+        _, dups, _ = session.call("GET", "/api/v1/contacts/duplicates", params={"tier": tier})
+        pairs = [p for p in (dups.get("items") or []) if p.get("tier") == tier]
+        if not pairs:
+            ctx.say(f"no {tier} pairs to merge", {"ok": True, "tier": tier, "merged": 0, "skipped": 0, "reasons": [], "pairs": []})
+            return 0
+        for p in pairs:
+            why = p.get("why")
+            print(f"  {p.get('drop_name')} -> {p.get('keep_name')} (kept): {'; '.join(why) if isinstance(why, list) else why or ''}")
+        if not confirmed(f"Merge these {len(pairs)} {tier} pair{'s' if len(pairs) != 1 else ''}? The older card of each is kept, the other goes to the trash [y/N] "):
+            ctx.say("nothing merged", {"ok": True, "tier": tier, "merged": 0, "skipped": 0, "reasons": [], "pairs": [], "cancelled": True})
+            return 0
+    _, body, _ = session.call("POST", "/api/v1/contacts/merge/all", json={"tier": tier})
+    if ctx.json:
+        ctx.emit(body)
+        return 0
+    merged, skipped = body.get("merged", 0), body.get("skipped", 0)
+    print(f"merged {merged} pair{'s' if merged != 1 else ''} of the {tier} tier" + (f", skipped {skipped}" if skipped else ""))
+    for r in body.get("reasons") or []:
+        print(f"  skipped: {r}")
+    return 0
+
+
+def cmd_contacts_ai_consent(args, ctx):
+    session = ctx.session()
+    if args.withdraw:
+        _, body, _ = session.call("DELETE", "/api/v1/contacts/ai-consent")
+        ctx.say("the AI is off for you: nothing more of your contacts is sent", body)
+        return 0
+    _, state, _ = session.call("GET", "/api/v1/contacts/ai-consent")
+    if not state.get("available"):
+        if ctx.json:
+            ctx.emit(state)
+            return 0
+        raise ApiError(1, "no AI here: this suite has no AI service for the contacts" if state.get("mode") in ("off", "unconfigured") else "the AI is not available right now (the database that keeps your agreement did not answer)")
+    if state.get("agreed"):
+        if ctx.json:
+            ctx.emit(state)
+        else:
+            print(state.get("notice", "").rstrip("\n"))
+            print("\nYou have agreed to these words. hearth-cli contacts dups --tier ai asks the AI; --withdraw takes the agreement back.")
+        return 0
+    if ctx.json and not args.agree:
+        ctx.emit(state)
+        return 0
+    if not ctx.json:
+        print(state.get("notice", "").rstrip("\n"))
+        print()
+    if not args.agree and not confirmed("Agree to this notice? [y/N] "):
+        ctx.say("not agreed: nothing is sent to the AI", {"ok": True, "agreed": False})
+        return 0
+    _, body, _ = session.call("POST", "/api/v1/contacts/ai-consent", json={"sha": state.get("sha")})
+    ctx.say("you agreed to the notice: hearth-cli contacts dups --tier ai asks the AI, contacts merge-suggest <a> <b> for one pair", body)
+    return 0
+
+# ---- end contacts-merge ----
+
 
 class UsageError(ApiError):
     """A command line that could not be understood once parsed (a required option left out): exit 2, like argparse."""
@@ -574,6 +657,20 @@ def build_parser(index=None, profile_names=None):
         parsers[g] = p.add_subparsers(dest=f"{'_'.join(g)}_command", metavar="<command>", required=True)
     if ("admin",) in parsers:
         parsers[("admin",)].add_parser("status", help="how long the admin token has left").set_defaults(func=cmd_admin_status)
+    # ---- contacts-merge: the built-ins of Merge & fix, where the suite has the abilities (an older hearthd has not)
+    ids = {a.get("id") for a in (index or {}).get("abilities") or []}
+    if ("contacts",) in parsers and "contacts-merge-all" in ids:
+        p = parsers[("contacts",)].add_parser("merge-all", help="merge every pair of a tier (sure by default), after showing them and asking", description="Merge & fix's best effort: every pair of the tier merged in order, the older card kept each time. The pairs are shown and a yes asked for, unless --yes.")
+        p.add_argument("--tier", choices=["sure", "likely"], default="sure", help="sure (the default) or likely; the AI's pairs are never merged in bulk")
+        p.add_argument("--yes", action="store_true", help="do not ask")
+        p.set_defaults(func=cmd_contacts_merge_all)
+    if ("contacts",) in parsers and "contacts-ai-consent" in ids:
+        p = parsers[("contacts",)].add_parser("ai-consent", help="the contacts' AI notice: print it and ask to agree; --agree, --withdraw", description="The notice that says what the contacts' AI sends and to whom. Printed, then a yes asked for (--agree skips the question); --withdraw takes the agreement back.")
+        g = p.add_mutually_exclusive_group()
+        g.add_argument("--agree", action="store_true", help="agree without being asked")
+        g.add_argument("--withdraw", action="store_true", help="withdraw the agreement: nothing more is sent")
+        p.set_defaults(func=cmd_contacts_ai_consent)
+    # ---- end contacts-merge ----
     for c in cmds:
         add_ability_parser(parsers[c.group], c)
     return parser

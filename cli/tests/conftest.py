@@ -163,6 +163,10 @@ class FakeApi:
         self.uploads = []
         self.notes = collections.defaultdict(list)
         self.sent = []
+        # contacts-merge: who agreed to the contacts' AI notice, what was merged and marked
+        self.consent = set()
+        self.merged = []
+        self.not_dups = []
         self.mail = {4123: {"uid": 4123, "date": "2026-12-24T09:12:00Z", "from": "Ann Other <other@example.com>", "to": ["ann@example.com"], "subject": "The plan",
                             "flags": ["\\Seen"], "size": 48213, "has_attachments": True, "text": "Here is the plan.\n\nSee the attachment.\n",
                             "attachments": [{"n": 1, "name": "plan.pdf", "size": 44100, "content_type": "application/pdf", "data": b"%PDF-1.4 fake\r\n\x00\x01 plan"}]},
@@ -368,9 +372,72 @@ class Handler(BaseHTTPRequestHandler):
             return self.search(method, query, email)
         if path.startswith("/api/v1/mail/"):
             return self.mail(method, path, query, body, email)
+        if path.startswith("/api/v1/contacts/"):
+            return self.contacts(method, path, query, body, email)
         if api.step_up and path.startswith("/api/v1/auth/second-factor") or path == "/api/v1/auth/admin-token":
             return self.second_factor(method, path, body, me, email)
         return self.answer(404, {"error": "no such ability"})
+
+    # ---- contacts-merge: Merge & fix as the server answers it (docs/contacts.md "Merge & fix"); the consent per account, the merges recorded
+    def contacts(self, method, path, query, body, email):
+        api = self.api
+        notice = "The contacts' AI sends parts of your address book to Anthropic, a third party.\n\nFake notice for the tests."
+        sha = "a" * 64
+        agreed = email in api.consent
+
+        def consent_state():
+            return {"available": True, "agreed": agreed, "mode": "on" if agreed else "consent", "notice": notice, "sha": sha}
+
+        def pair(keep, keep_name, drop, drop_name, tier, confidence, why, **more):
+            return dict({"keep": keep, "keep_name": keep_name, "drop": drop, "drop_name": drop_name, "tier": tier, "confidence": confidence, "why": why,
+                         "a": {"uid": keep, "name": keep_name, "email": "", "tel": "", "org": "", "updated": ""}, "b": {"uid": drop, "name": drop_name, "email": "", "tel": "", "org": "", "updated": ""}}, **more)
+        rules = [pair("8d2e1f", "Ann Other", "9a7b3c", "A. Other", "sure", 1, ["the same email address, ann@example.com"]),
+                 pair("k1", "William Jones", "k2", "Bill Jones", "likely", 0.7, ["Bill is a short form of William, with the same last name"])]
+        if path == "/api/v1/contacts/duplicates" and method == "GET":
+            tiers = set((query.get("tier") or "sure,likely").split(","))
+            if "all" in tiers:
+                tiers = {"sure", "likely", "ai"}
+            if tiers - {"sure", "likely", "ai"}:
+                return self.answer(400, {"error": "tier is sure, likely, ai or all (several with commas); sure and likely when left out"})
+            items = [p for p in rules if p["tier"] in tiers]
+            meta = {"asked": "ai" in tiers}
+            if "ai" in tiers:
+                if not agreed:
+                    return self.answer(409, {"error": "consent needed: agree to the notice first (POST /api/ai/consent with its sha)", "consent_required": True, "notice": notice, "sha": sha})
+                items.append(pair("lone", "Lone Card", "zoe2", "Zoe Example", "ai", 0.66, ["a maiden name, the same street"]))
+                meta.update({"considered": 9, "truncated": False, "batches": 1})
+            return self.answer(200, {"items": items, "total": len(items), "tiers": {t: len([p for p in items if p["tier"] == t]) for t in ("sure", "likely", "ai")}, "ai": meta})
+        if path == "/api/v1/contacts/merge" and method == "POST":
+            if not body.get("keep") or not body.get("drop"):
+                return self.answer(400, {"error": "keep and drop must name two of your contacts by uid"})
+            api.merged.append((body["keep"], body["drop"]))
+            return self.answer(200, {"ok": True, "kept": {"uid": body["keep"], "name": "Ann Other", "emails": [{"value": "ann@example.com", "type": "home", "pref": True}]}, "dropped": body["drop"], "trashed": True, "days": 30})
+        if path == "/api/v1/contacts/merge/all" and method == "POST":
+            tier = body.get("tier") or "sure"
+            if tier not in ("sure", "likely"):
+                return self.answer(400, {"error": "tier is sure (the default) or likely; the AI's pairs are never merged in bulk"})
+            done = [p for p in rules if p["tier"] == tier]
+            api.merged += [(p["keep"], p["drop"]) for p in done]
+            return self.answer(200, {"ok": True, "tier": tier, "merged": len(done), "skipped": 0, "reasons": [], "pairs": [{"keep": p["keep"], "drop": p["drop"], "result": "merged", "why": "; ".join(p["why"])} for p in done]})
+        if path == "/api/v1/contacts/not-duplicates" and method == "POST":
+            api.not_dups.append((body.get("a"), body.get("b")))
+            return self.answer(200, {"ok": True, "a": body.get("a"), "b": body.get("b")})
+        if path == "/api/v1/contacts/merge/suggest" and method == "POST":
+            if not agreed:
+                return self.answer(409, {"error": "consent needed: agree to the notice first", "consent_required": True, "notice": notice, "sha": sha})
+            return self.answer(200, {"ok": True, "a": body.get("a"), "b": body.get("b"), "suggestion": {"name": "Ann Other", "nickname": None, "emails": ["ann@example.com", "a.other@example.com"], "tels": ["+1 555 0100"], "org": "Example Ltd", "birthday": "1990-04-12", "why": "Card A has the full name; card B adds the work address."}})
+        if path == "/api/v1/contacts/ai-consent":
+            if method == "GET":
+                return self.answer(200, consent_state())
+            if method == "DELETE":
+                api.consent.discard(email)
+                return self.answer(200, {"ok": True, "agreed": False, "mode": "consent", "notice": notice, "sha": sha})
+            if body.get("sha") != sha:
+                return self.answer(400, {"error": "the notice has changed: read it again (GET /api/ai/consent) and send its sha", "notice": notice, "sha": sha})
+            api.consent.add(email)
+            return self.answer(200, {"ok": True, "agreed": True, "mode": "on", "notice": notice, "sha": sha})
+        return self.answer(404, {"error": "no such ability"})
+    # ---- end contacts-merge
 
     # ---- the drive: files in memory, folders as a set, the trash as a list
     def drive(self, method, path, query, body, email):

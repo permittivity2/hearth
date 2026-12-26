@@ -48,6 +48,11 @@ my %NAMES = (
     'contacts-update' => [qw(contacts edit)], 'contacts-delete' => [qw(contacts rm)], 'contacts-trash' => [qw(contacts trash)], 'contacts-restore' => [qw(contacts restore)],
     'contacts-labels' => [qw(contacts labels)], 'contacts-label' => [qw(contacts label)], 'contacts-unlabel' => [qw(contacts unlabel)],
     'contacts-star' => [qw(contacts star)], 'contacts-unstar' => [qw(contacts unstar)], 'contacts-vcard' => [qw(contacts vcard)], 'contacts-import' => [qw(contacts import)],
+    # ---- contacts-merge: Merge & fix (docs/contacts.md); merge-all and ai-consent are built-ins of hearth-cli (a confirm, the notice read first) ----
+    'contacts-duplicates' => [qw(contacts dups)], 'contacts-merge' => [qw(contacts merge)], 'contacts-not-duplicates' => [qw(contacts not-dups)],
+    'contacts-merge-suggestion' => [qw(contacts merge-suggest)],
+    'contacts-merge-all' => undef, 'contacts-ai-consent' => undef, 'contacts-ai-agree' => undef, 'contacts-ai-withdraw' => undef,
+    # ---- end contacts-merge ----
     'search' => [qw(search)],
     'mailboxes' => [qw(mail boxes)], 'mail-list' => [qw(mail ls)], 'mail-read' => [qw(mail read)], 'mail-attachment' => [qw(mail attachment)],
     'mail-send' => [qw(mail send)], 'mail-move' => [qw(mail mv)], 'mail-flag' => [qw(mail flag)], 'mail-delete' => [qw(mail rm)], 'mail-usage' => [qw(mail usage)],
@@ -75,6 +80,9 @@ my %ARGUMENTS = (
     'mail-list' => [ [ mailbox => '?' ] ], 'mail-move' => [ [ to => '1' ] ], 'mail-send' => [],
     'calendar-add' => [ [ title => '1' ] ], 'calendar-update' => [], 'calendar-create' => [ [ name => '1' ] ],
     'contacts-create' => [], 'contacts-update' => [], 'contacts-label' => [ [ labels => '+' ] ], 'contacts-import' => [ [ text => '1' ] ],
+    # ---- contacts-merge ----
+    'contacts-merge' => [ [ keep => '1' ], [ drop => '1' ] ], 'contacts-not-duplicates' => [ [ a => '1' ], [ b => '1' ] ], 'contacts-merge-suggestion' => [ [ a => '1' ], [ b => '1' ] ],
+    # ---- end contacts-merge ----
 );
 my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive-move ids', 'drive-zip ids', 'mail-send to', 'mail-send cc', 'mail-send bcc',
     'contacts-create emails', 'contacts-create tels', 'contacts-create urls', 'contacts-create labels',
@@ -89,6 +97,11 @@ my %BUILTIN = (
     'refresh-token' => '(no command: hearth-cli refreshes the token by itself when a call answers 401)',
     'admin-token' => '(no command: hearth-cli asks for the authenticator code by itself when an admin command needs the token; `hearth-cli admin status` says how long it has left)',
     'second-factor' => 'hearth-cli 2fa status', 'enrol-totp' => 'hearth-cli 2fa enrol', 'confirm-totp' => 'hearth-cli 2fa confirm', 'remove-totp' => 'hearth-cli 2fa disable',
+    # ---- contacts-merge ----
+    'contacts-merge-all' => 'hearth-cli contacts merge-all [--tier sure|likely] [--yes]   # says how many pairs and asks first, unless --yes',
+    'contacts-ai-consent' => 'hearth-cli contacts ai-consent', 'contacts-ai-agree' => 'hearth-cli contacts ai-consent --agree   # prints the notice and asks before agreeing',
+    'contacts-ai-withdraw' => 'hearth-cli contacts ai-consent --withdraw',
+    # ---- end contacts-merge ----
 );
 # a hand-written example where the generated one would mislead (the upload's positionals are local files, not form parts)
 my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg',

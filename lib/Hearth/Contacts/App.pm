@@ -2,6 +2,8 @@ package Hearth::Contacts::App;
 use Mojo::Base 'Hearth::App', -signatures;
 use Hearth;
 use Hearth::Contacts::DAV;
+use Hearth::Contacts::AI;
+use Hearth::Contacts::AI::Consent;
 
 # The contacts app: the signed-in account's address book on a page shaped like contacts.google.com --
 # Favorites first, then everyone alphabetically, a search box, labels down the side with counts,
@@ -27,10 +29,17 @@ use Hearth::Contacts::DAV;
 #   GET  /birthdays            everyone with a BDAY, the next time it comes round first: Today / This week / This month /
 #                              Later (the rest of the year, then past New Year); the age they turn when the card has the year
 #   GET  /labels  POST /labels action=new|rename|delete: a label is the CATEGORIES of the cards that carry it
-#   GET  /merge   POST /merge  Merge & fix: cards sharing an email, a phone or a name; keep=<uid>&drop=<uid> joins
-#                              the second into the first and moves it to the trash
+#   GET  /merge   POST /merge  Merge & fix (docs/contacts.md "Merge & fix"): the pairs that may be one person in tiers --
+#                              Sure (the same email, phone or name), Likely (Hearth::Contacts::Duplicates' rules: accents and
+#                              punctuation, swapped names, an initial, a short form of a first name, a local number, an email
+#                              name at another domain, a last name with a birthday, a first name at a company), The AI thinks
+#                              (Hearth::Contacts::AI, behind the account's consent) -- each with why; keep=<uid>&drop=<uid>
+#                              joins the second into the first and moves it to the trash
+#   POST /merge/all            tier=sure|likely&confirm=yes: every pair of the tier merged in order, re-reading as it goes
 #   POST /merge/not            a=<uid>&b=<uid>: not duplicates -- each card remembers the other (X-HEARTH-NOT-DUP), the
-#                              pair is not proposed again
+#                              pair is not proposed again, in every tier
+#   POST /ai/consent           sha=<the notice's sha256> records the agreement to the contacts' AI notice (action=withdraw takes
+#                              it back); Hearth::Contacts::AI::Consent, contacts.ai_consent
 #   GET  /import  POST /import a .vcf (vCard 3.0 or 4.0) or Google's CSV export, uploaded; cards there already (by UID) skipped
 #   GET  /export               every contact as one .vcf;  GET /p/<book>/<file>  a card's photo (for the list's avatars)
 #   The JSON family, /api/... (docs/contacts.md "The JSON routes"): what the page does, as JSON -- for the API (Hearth::API::Contacts
@@ -50,6 +59,16 @@ use Hearth::Contacts::DAV;
 #   POST   /api/contacts/<uid>/star          a favorite;  DELETE .../star  not
 #   POST   /api/import                       a .vcf or a Google CSV: a multipart `file` (and `book`), JSON { text, book, name }, or the raw
 #                                            body; { ok, cards, added, existed, failed, book }
+#   GET    /api/duplicates?tier=sure|likely|ai|all   { items: [ { keep, keep_name, drop, drop_name, a, b, tier, confidence, why: [...], ai_verdict } ],
+#                                            total, tiers: { sure, likely, ai }, ai: { asked, considered, truncated, batches } }; sure+likely when
+#                                            tier is left out (several: tier=sure,likely); `ai` asks the model -- 409 { error, consent_required,
+#                                            notice, sha } before the account agreed, 503 when this server has no AI
+#   POST   /api/merge {keep, drop}           the kept card gains the other's fields, the other goes to the trash: { ok, kept: card, dropped, trashed }
+#   POST   /api/merge/all {tier}             sure (the default) or likely: { ok, tier, merged, skipped, reasons: [...], pairs: [ { keep, drop, result, why } ] }
+#   POST   /api/not-duplicates {a, b}        both cards remember: { ok, a, b }
+#   POST   /api/merge/suggest {a, b}         the AI's merged card for one pair, shown and never applied: { ok, a, b, suggestion: { name, nickname,
+#                                            emails, tels, org, birthday, why } } (409 / 503 as /api/duplicates?tier=ai)
+#   GET    /api/ai/consent                   { available, agreed, mode, notice, sha };  POST /api/ai/consent {sha}  agrees;  DELETE  withdraws
 # POSTs must come from a page under base_domain (Origin or Referer). The form knows FN, N, NICKNAME, EMAIL, TEL,
 # ADR, ORG, TITLE, BDAY, URL, NOTE, CATEGORIES and PHOTO; everything else a phone wrote stays as it was. A PHOTO that
 # is a link is shown as the picture only for http(s): the browser fetches it (Hearth never does), sending no referrer.
@@ -68,6 +87,24 @@ sub dav ($self, @set) {
     return $self->{dav} if $self->{dav} && ($self->{dav_pinned} || $self->{dav}->base eq $self->radicale);
     return $self->{dav} = Hearth::Contacts::DAV->new(base => $self->radicale);
 }
+
+# The contacts' AI (Merge & fix's third tier): a Hearth::Contacts::AI on Hearth::AI::Client (the suite's AI service, docs/ai.md),
+# built from the config when first asked and kept for a minute; a test sets one with ->ai($obj). On wherever the client is
+# configured (fleet.ai or the ai feature here) unless features.contacts.ai.enabled says false; the account's agreement to the
+# notice (Hearth::Contacts::AI::Consent, contacts.ai_consent) is asked for before anything is sent.
+sub ai_config ($self) { my $a = $self->fcfg->{ai}; return ref $a eq 'HASH' ? $a : {} }
+sub ai_enabled ($self) { my $v = $self->ai_config->{enabled}; return (defined $v && "$v" =~ /^(?:false|no|off|0)$/i) ? 0 : 1 }
+sub ai ($self, @set) {
+    if (@set) { $self->{ai} = $set[0]; $self->{ai_pinned} = 1; return $self }
+    return $self->{ai} if $self->{ai} && ($self->{ai_pinned} || ($self->{ai_at} // 0) > time - 60);
+    my $c = $self->ai_config;
+    my $client = eval { require Hearth::AI::Client; Hearth::AI::Client->new(cfg => $self->hearth) };
+    $self->{ai_at} = time;
+    return $self->{ai} = Hearth::Contacts::AI->new(client => $client, log => $self->log,
+        (map { defined $c->{$_} && $c->{$_} =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ ? ($_ => $c->{$_}) : () } qw(model)),
+        (map { defined $c->{$_} && $c->{$_} =~ /^\d+$/ ? ($_ => $c->{$_}) : () } qw(batch max_cards max_tokens)));
+}
+sub consent ($self) { return $self->store_for('contacts_ai', 'Hearth::Contacts::AI::Consent') }
 
 sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
@@ -107,7 +144,9 @@ sub startup ($self) {
     $act->post('/trash/empty')->to('main#empty_trash');
     $act->post('/labels')->to('main#labels_act');
     $act->post('/merge')->to('main#merge');
+    $act->post('/merge/all')->to('main#merge_all');
     $act->post('/merge/not')->to('main#not_duplicates');
+    $act->post('/ai/consent')->to('main#ai_consent');
     $act->post("/import")->to("main#do_import");
     # the JSON family under /api/ (the API's contacts abilities relay here; a script of one's own may call it with a token)
     $me->get('/api/books')->to('main#api_books');
@@ -125,6 +164,14 @@ sub startup ($self) {
     $act->post('/api/contacts/#uid/star')->to('main#api_star');
     $act->delete('/api/contacts/#uid/star')->to('main#api_unstar');
     $act->post('/api/import')->to('main#api_import');
+    $me->get('/api/duplicates')->to('main#api_duplicates');
+    $act->post('/api/merge')->to('main#api_merge');
+    $act->post('/api/merge/all')->to('main#api_merge_all');
+    $act->post('/api/merge/suggest')->to('main#api_merge_suggest');
+    $act->post('/api/not-duplicates')->to('main#api_not_duplicates');
+    $me->get('/api/ai/consent')->to('main#api_ai_consent');
+    $act->post('/api/ai/consent')->to('main#api_ai_consent');
+    $act->delete('/api/ai/consent')->to('main#api_ai_consent');
 }
 
 package Hearth::Contacts::App::Controller::Main;
@@ -136,6 +183,7 @@ use Hearth::Calendar::DAV ();
 use Hearth::Calendar::ICal qw(days_from_ymd ymd_from_days days_in_month epoch_local);
 use Hearth::Contacts::Book;
 use Hearth::Contacts::VCard qw(parse_vcards from_google_csv normal_phone normal_email);
+use Hearth::Contacts::Duplicates ();
 use Hearth::Util qw(random_token);
 
 my @COLORS = ('#2F6DB5', '#2E8B57', '#C0392B', '#8E44AD', '#D35400', '#16A085', '#7F8C8D', '#B7950B');
@@ -188,29 +236,9 @@ sub label_counts ($c) {
     my %n; for my $r (@{ $c->rows }) { $n{$_}++ for @{ $r->{labels} } }
     return [ map { { name => $_, count => $n{$_} } } sort { lc $a cmp lc $b } keys %n ];
 }
-# pairs of cards that look like one person: the same email, the same phone, the same name
-sub duplicates ($c) {
-    my (%by, %pair);
-    for my $r (@{ $c->rows }) {
-        push @{ $by{ 'email ' . normal_email($_->{value}) } }, $r for grep { length $_->{value} } @{ $r->{emails} };
-        push @{ $by{ 'phone ' . normal_phone($_->{value}) } }, $r for grep { length normal_phone($_->{value}) >= 7 } @{ $r->{tels} };
-        my $n = Hearth::Contacts::VCard::normal_name($r->{name});
-        push @{ $by{"name $n"} }, $r if $r->{named} && length $n >= 2;
-    }
-    for my $k (sort keys %by) {
-        my @g = @{ $by{$k} };
-        my %seen; @g = grep { !$seen{ $_->{uid} }++ } @g;
-        next if @g < 2;
-        for my $i (0 .. $#g) { for my $j ($i + 1 .. $#g) {
-            # a pair someone said is not one person: either card naming the other is enough (one write may have failed)
-            next if $g[$i]{not_dup}{ $g[$j]{uid} } || $g[$j]{not_dup}{ $g[$i]{uid} };
-            my ($keep, $drop) = sort { ($a->{card}->rev // "") cmp ($b->{card}->rev // "") || $a->{uid} cmp $b->{uid} } $g[$i], $g[$j];
-            my $p = $pair{"$keep->{uid}\0$drop->{uid}"} //= { keep => $keep, drop => $drop, why => [] };
-            push @{ $p->{why} }, $k =~ /^name / ? 'the same name' : $k =~ /^email (.*)/ ? "the email $1" : 'a phone number';
-        } }
-    }
-    return [ sort { $a->{keep}{sort} cmp $b->{keep}{sort} || $a->{drop}{sort} cmp $b->{drop}{sort} || $a->{drop}{uid} cmp $b->{drop}{uid} } values %pair ];    # the same order on every load
-}
+# the pairs of cards that look like one person, by the rules (Hearth::Contacts::Duplicates): sure and likely, the not-duplicates
+# memory applied, in a steady order; each { a (the card to keep: the older), b, tier, why => [...], confidence }
+sub duplicates ($c, @tiers) { return [ Hearth::Contacts::Duplicates::pairs($c->rows, (@tiers ? (tiers => \@tiers) : ())) ] }
 sub _common ($c) {
     $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), count => scalar @{ $c->rows }, labels => $c->label_counts, dups => scalar @{ $c->duplicates },
               bdays => scalar(grep { $_->{in} <= 30 } @{ $c->birthdays }), label => undef, q => undef);
@@ -581,15 +609,71 @@ sub labels_act ($c) {
     });
 }
 # ---- merge & fix --------------------------------------------------------------------------------------------
-sub merge_page ($c) { return $c->_page(sub { $c->stash(pairs => $c->duplicates, marked => scalar(grep { %{ $_->{not_dup} } } @{ $c->rows })); return $c->render('merge') }) }
+# The page: the pairs in three sections -- Sure and Likely from the rules (duplicates), The AI thinks from the model once the
+# account agreed to the notice (the box, the consent, Ask the AI); Merge / Not duplicates on every pair; Merge all sure pairs
+# behind a confirm. The AI parts of the page talk to the JSON routes below (fetch with the session cookie), as the
+# calendar's propose box does: nothing is sent to the model before the person presses the button.
+sub merge_page ($c) {
+    return $c->_page(sub {
+        my $pairs = $c->duplicates;
+        my %by; push @{ $by{ $_->{tier} } }, $_ for @$pairs;
+        $c->stash(pairs => $pairs, sure => $by{sure} // [], likely => $by{likely} // [], marked => scalar(grep { %{ $_->{not_dup} } } @{ $c->rows }), ai => $c->ai_state);
+        return $c->render('merge');
+    });
+}
+# the kept card gains the other's fields (If-Match), the other goes to the trash; dies with a sentence, returns 1
+sub _absorb_and_trash ($c, $keep, $drop) {
+    $keep->{card}->absorb($drop->{card});
+    $keep->{card}->touch;
+    my $res = eval { $c->app->dav->put($c->me, $keep->{href}, $keep->{card}->to_string, etag => $keep->{etag}) };
+    die 'The contacts server refused the change: ' . _clean($@) . "\n" unless $res;
+    die "$keep->{name} was changed somewhere else meanwhile; look at it again first.\n" if $res->{stale};
+    $keep->{etag} = $res->{etag};
+    $c->_to_trash($drop);
+    return 1;
+}
 sub merge ($c) {
     return $c->_page(sub {
         my ($keep, $drop) = map { $c->_find($c->param($_) // '') } qw(keep drop);
         return $c->render(text => "keep and drop must name two contacts.\n", status => 400) unless $keep && $drop && $keep->{uid} ne $drop->{uid};
-        my $ok = $c->_rewrite($keep, $keep->{etag}, sub ($card) { $card->absorb($drop->{card}) }, undef);
-        return $c->redirect_to('/merge') unless $ok;
-        my $t = eval { $c->_to_trash($drop) };
-        $c->flash($t ? (notice => "Merged $drop->{name} into $keep->{name}; $drop->{name} is in the trash.") : (error => "Merged, but $drop->{name} could not be moved to the trash: " . _clean($@)));
+        my $ok = eval { $c->_absorb_and_trash($keep, $drop) };
+        $c->flash($ok ? (notice => "Merged $drop->{name} into $keep->{name}; $drop->{name} is in the trash.") : (error => _clean($@)));
+        return $c->redirect_to('/merge');
+    });
+}
+# Every pair of one tier merged in order (sure, or likely when asked for by name), re-reading the cards as it goes: a card
+# in two pairs is merged into whichever card survives (a card folded away points at the one it went into); a pair whose
+# two cards are one card already is skipped, so is one a card of which is gone or was changed meanwhile. Nothing of the AI
+# tier is ever merged here. Returns { tier, merged, skipped, reasons => [ sentences ], pairs => [ { keep, drop, result, why } ] }.
+sub _merge_all ($c, $tier) {
+    my @pairs = @{ $c->duplicates($tier) };
+    my ($merged, $skipped, @reasons, @done, %into, $dirty) = (0, 0);
+    my $survivor = sub ($uid) { my %seen; $uid = $into{$uid} while $into{$uid} && !$seen{$uid}++; return $uid };
+    for my $p (@pairs) {
+        my ($ua, $ub) = map { $survivor->($_->{uid}) } @$p{qw(a b)};
+        my $names = "$p->{b}{name} into $p->{a}{name}";
+        if ($ua eq $ub) { $skipped++; push @reasons, "$names: one card already (merged earlier in this run)"; push @done, { keep => $ua, drop => $ub, result => 'skipped', why => 'one card already' }; next }
+        if ($dirty) { delete $c->stash->{rows}; my $ok = eval { $c->rows; 1 }; die 'The contacts server did not answer: ' . _clean($@) . "\n" unless $ok; $dirty = 0 }
+        # the pair's older card (or the card it was folded into) is kept: a merge stamps the kept card's REV with now, so the
+        # REVs are not compared again here -- the order the list was made in stands
+        my ($keep, $drop) = map { $c->_find($_) } $ua, $ub;
+        if (!$keep || !$drop) { $skipped++; push @reasons, "$names: a card is gone"; push @done, { keep => $ua, drop => $ub, result => 'skipped', why => 'a card is gone' }; next }
+        my $ok = eval { $c->_absorb_and_trash($keep, $drop) };
+        $dirty = 1;
+        if ($ok) { $merged++; $into{ $drop->{uid} } = $keep->{uid}; push @done, { keep => $keep->{uid}, drop => $drop->{uid}, result => 'merged', why => join('; ', @{ $p->{why} }) } }
+        else { $skipped++; my $why = _clean($@); push @reasons, "$drop->{name} into $keep->{name}: $why"; push @done, { keep => $keep->{uid}, drop => $drop->{uid}, result => 'skipped', why => $why } }
+    }
+    return { tier => $tier, merged => $merged, skipped => $skipped, reasons => \@reasons, pairs => \@done };
+}
+sub _tier_param ($v) { return (defined $v && lc($v) =~ /^(sure|likely)$/) ? $1 : undef }
+sub merge_all ($c) {
+    return $c->_page(sub {
+        my $tier = _tier_param($c->param('tier')) // 'sure';
+        return $c->render(text => "Confirm the merge first.\n", status => 400) unless ($c->param('confirm') // '') eq 'yes';
+        my $r = eval { $c->_merge_all($tier) };
+        unless ($r) { $c->flash(error => _clean($@)); return $c->redirect_to('/merge') }
+        my $n = sub ($k, $w) { "$r->{$k} $w" . ($r->{$k} == 1 ? '' : 's') };
+        $c->flash(notice => "Merged " . $n->(merged => 'pair') . " of the $tier tier" . ($r->{skipped} ? '; skipped ' . $n->(skipped => 'pair') . ': ' . join('; ', @{ $r->{reasons} }) : '') . '.');
         return $c->redirect_to('/merge');
     });
 }
@@ -605,6 +689,60 @@ sub not_duplicates ($c) {
         $c->flash(notice => "$one->{name} and $two->{name} are not the same person; they will not be proposed again.") if $ok;
         return $c->redirect_to('/merge');
     });
+}
+# ---- the contacts' AI: the state, the checks, the consent ---------------------------------------------------------------
+# what the page shows of the AI: off (features.contacts.ai.enabled false: nothing), unconfigured (no AI service for this node),
+# unavailable (the database that keeps the agreement did not answer), consent (the notice with Agree), on (Ask the AI)
+sub ai_state ($c) {
+    return { mode => 'off' } unless $c->app->ai_enabled;
+    my $ai = $c->app->ai;
+    return { mode => 'unconfigured' } unless $ai->configured;
+    my $id = $c->current->{account_id};
+    return { mode => 'unavailable' } unless defined $id && $id =~ /^\d+$/;
+    my $st = eval { $c->app->consent->state($id) } or return { mode => 'unavailable' };
+    return { mode => 'on' } if $st->{agreed};
+    return { mode => 'consent', notice => Hearth::Contacts::AI::Consent::notice_body(), sha => Hearth::Contacts::AI::Consent::notice_sha256() };
+}
+# the checks every AI call passes first, answering JSON in sentences: 503 no AI here, 409 consent needed (the notice and its
+# sha ride along, so a client can show it and agree); returns ($ai, $account_id) or answers and returns nothing
+sub _ai_ready ($c, $need_consent = 1) {
+    my $fail = sub (@a) { $c->_jerr(@a); return () };      # an empty list, so `my ($ai, $id) = $c->_ai_ready or return` returns
+    return $fail->(503, 'no AI here: this server has no AI service for the contacts') unless $c->app->ai_enabled;
+    my $ai = $c->app->ai;
+    return $fail->(503, 'no AI here: this server has no AI service (fleet.ai, or hearth enable ai)') unless $ai->configured;
+    my $id = $c->current->{account_id};
+    return $fail->(403, 'no account for this request') unless defined $id && $id =~ /^\d+$/;
+    if ($need_consent) {
+        my $st = eval { $c->app->consent->state($id) } or return $fail->(503, 'the database that keeps your agreement did not answer; try again in a moment');
+        return $fail->(409, 'consent needed: agree to the notice first (POST /api/ai/consent with its sha)', consent_required => \1,
+                       notice => Hearth::Contacts::AI::Consent::notice_body(), sha => Hearth::Contacts::AI::Consent::notice_sha256()) unless $st->{agreed};
+    }
+    return ($ai, $id);
+}
+# the page's Agree / Withdraw (POST /ai/consent, back to /merge)
+sub ai_consent ($c) {
+    return $c->_page(sub {
+        my $id = $c->current->{account_id};
+        return $c->render(text => "No account for this request.\n", status => 403) unless defined $id && $id =~ /^\d+$/;
+        my $store = eval { $c->app->consent } or do { $c->flash(error => 'The database that keeps your agreement did not answer; try again in a moment.'); return $c->redirect_to('/merge') };
+        my $withdraw = ($c->param('action') // '') eq 'withdraw';
+        my $ok = eval { $withdraw ? $store->withdraw($id) : $store->record($id, $c->param('sha') // '') };
+        if ($@) { $c->flash(error => 'The database that keeps your agreement did not answer; try again in a moment.') }
+        elsif (!$ok) { $c->flash(error => 'The notice has changed: read it again before agreeing.') }
+        else { $c->flash(notice => $withdraw ? 'The AI is off for you: nothing more is sent.' : 'You agreed to the notice. Ask the AI is ready.') }
+        return $c->redirect_to('/merge');
+    });
+}
+# a card as the model gets it: the fields the notice names and nothing else
+sub _ai_card ($r) {
+    return { uid => $r->{uid}, name => $r->{name}, nickname => $r->{nickname}, emails => [ map { $_->{value} } @{ $r->{emails} } ], tels => [ map { $_->{value} } @{ $r->{tels} } ],
+             org => $r->{org}, birthday => ($r->{bday} // '') };
+}
+# a pair as JSON: the two cards in brief, keep/drop by uid, the tier, the reasons
+sub _pair_json ($p) {
+    my $brief = sub ($r) { { uid => $r->{uid}, name => $r->{name}, email => $r->{email}, tel => $r->{tel}, org => $r->{org}, updated => ($r->{card}->rev // '') } };
+    return { keep => $p->{a}{uid}, keep_name => $p->{a}{name}, drop => $p->{b}{uid}, drop_name => $p->{b}{name}, a => $brief->($p->{a}), b => $brief->($p->{b}),
+             tier => $p->{tier}, confidence => $p->{confidence} + 0, why => $p->{why}, (exists $p->{ai_verdict} ? (ai_verdict => $p->{ai_verdict}) : ()) };
 }
 # ---- import and export ---------------------------------------------------------------------------------------
 sub import_form ($c) { return $c->_page(sub { $c->stash(books => $c->books); return $c->render('import') }) }
@@ -936,6 +1074,128 @@ sub api_import ($c) {
     });
 }
 
+# ---- Merge & fix as JSON: the tiers, a merge, every pair of a tier, not duplicates, the AI's suggestion, the consent -------------
+# tier=sure|likely|ai|all, several with commas or repeated; sure and likely when left out. The ai tier asks the model (after
+# the checks: 503 no AI here, 409 consent needed) for pairs the rules missed and for a verdict on the ones they found; what
+# comes back is checked against the cards: both uids must be live cards, the pair not marked Not duplicates and not one the
+# rules have, the confidence a number -- then it is the `ai` tier, marked as the AI's opinion.
+sub _tiers_param ($c) {
+    my %t; $t{ lc $_ }++ for grep { length } map { split /[,\s]+/ } @{ $c->every_param('tier') };
+    return { sure => 1, likely => 1 } unless %t;
+    return undef if grep { !/^(?:sure|likely|ai|all)$/ } keys %t;
+    return { sure => 1, likely => 1, ai => 1 } if $t{all};
+    return \%t;
+}
+sub api_duplicates ($c) {
+    return $c->_api_page(sub {
+        my $want = $c->_tiers_param // return $c->_jerr(400, 'tier is sure, likely, ai or all (several with commas); sure and likely when left out');
+        my @rules = @{ $c->duplicates };
+        my $answer = sub ($ai_pairs = undef, $meta = undef) {
+            my @items = ((grep { $want->{ $_->{tier} } } @rules), @{ $ai_pairs // [] });
+            my %n; $n{ $_->{tier} }++ for @items;
+            $c->render(json => { items => [ map { _pair_json($_) } @items ], total => scalar @items, tiers => { sure => ($n{sure} // 0) + 0, likely => ($n{likely} // 0) + 0, ai => ($n{ai} // 0) + 0 },
+                                 ai => { asked => ($want->{ai} ? \1 : \0), %{ $meta // {} } } });
+        };
+        return $answer->() unless $want->{ai};
+        my ($ai, $id) = $c->_ai_ready or return;
+        my $rows = $c->rows;
+        my %row = map { $_->{uid} => $_ } @$rows;
+        my %known = map { join("\0", sort $_->{a}{uid}, $_->{b}{uid}) => $_ } @rules;
+        $c->inactivity_timeout(240);
+        $c->render_later;
+        $ai->find_pairs_p(cards => [ map { _ai_card($_) } @$rows ], known => [ map { { a => $_->{a}{uid}, b => $_->{b}{uid}, why => join('; ', @{ $_->{why} }) } } @rules ], account_key => $id)->then(sub ($r) {
+            return $c->_jerr(502, $r->{error}) unless $r->{ok};
+            my @ai_pairs;
+            for my $m (@{ $r->{pairs} }) {
+                my ($x, $y) = @row{ $m->{a}, $m->{b} };
+                next unless $x && $y && $x->{uid} ne $y->{uid};
+                next if $x->{not_dup}{ $y->{uid} } || $y->{not_dup}{ $x->{uid} };       # the memory applies to the AI's pairs too
+                next if $known{ join("\0", sort $x->{uid}, $y->{uid}) };
+                my ($keep, $drop) = sort { ($a->{card}->rev // '') cmp ($b->{card}->rev // '') || $a->{uid} cmp $b->{uid} } $x, $y;
+                push @ai_pairs, { a => $keep, b => $drop, tier => 'ai', confidence => $m->{confidence}, why => [ length $m->{why} ? $m->{why} : 'the AI thinks these are one person' ] };
+            }
+            for my $v (@{ $r->{verdicts} }) { my $p = $known{ join("\0", sort $v->{a}, $v->{b}) } or next; $p->{ai_verdict} = { verdict => $v->{verdict}, why => $v->{why} } }
+            $c->app->log->info(sprintf 'contacts ai: pairs asked for %s: %d cards in %d batch%s, %d pairs from the model (%d kept), %d verdicts%s',
+                Mojo::Util::sha1_sum($c->me), $r->{considered}, $r->{batches}, $r->{batches} == 1 ? '' : 'es', scalar @{ $r->{pairs} }, scalar @ai_pairs, scalar @{ $r->{verdicts} }, $r->{truncated} ? ' (the book was cut to the cap)' : '');
+            $c->res->headers->cache_control('no-store');
+            $answer->(\@ai_pairs, { considered => $r->{considered}, truncated => ($r->{truncated} ? \1 : \0), batches => $r->{batches} });
+        })->catch(sub ($e) { $c->_jerr(502, 'the AI service could not be reached') });
+    });
+}
+# two live cards from the body, by the names given: ($one, $two), or an answer and the empty list
+sub _two_cards ($c, $b, $k1, $k2) {
+    my @c = map { defined $b->{$_} && !ref $b->{$_} ? $c->_find("$b->{$_}") : undef } $k1, $k2;
+    if (!$c[0] || !$c[1]) { $c->_jerr(400, "$k1 and $k2 must name two of your contacts by uid"); return () }
+    if ($c[0]{uid} eq $c[1]{uid}) { $c->_jerr(400, "$k1 and $k2 name the same contact"); return () }
+    return @c;
+}
+sub api_merge ($c) {
+    return $c->_api_page(sub {
+        my $b = $c->_jbody // return;
+        my ($keep, $drop) = $c->_two_cards($b, 'keep', 'drop') or return;
+        my $ok = eval { $c->_absorb_and_trash($keep, $drop) };
+        return $c->_jerr(($@ =~ /changed somewhere else/ ? 409 : 503), _clean($@)) unless $ok;
+        return $c->render(json => { ok => \1, kept => _card_json(_row({ %$keep })), dropped => $drop->{uid}, trashed => \1, days => $c->app->trash_days });
+    });
+}
+sub api_merge_all ($c) {
+    return $c->_api_page(sub {
+        my $b = $c->_jbody // return;
+        my $tier = _tier_param($b->{tier} // 'sure') // return $c->_jerr(400, 'tier is sure (the default) or likely; the AI\'s pairs are never merged in bulk');
+        my $r = eval { $c->_merge_all($tier) };
+        return $c->_jerr(503, _clean($@)) unless $r;
+        return $c->render(json => { ok => \1, %$r });
+    });
+}
+sub api_not_duplicates ($c) {
+    return $c->_api_page(sub {
+        my $b = $c->_jbody // return;
+        my ($one, $two) = $c->_two_cards($b, 'a', 'b') or return;
+        $c->_json_rewrite($one, sub ($card) { $card->add_not_dup($two->{uid}) }) // return;
+        $c->_json_rewrite($two, sub ($card) { $card->add_not_dup($one->{uid}) }) // return;
+        return $c->render(json => { ok => \1, a => $one->{uid}, b => $two->{uid} });
+    });
+}
+sub api_merge_suggest ($c) {
+    return $c->_api_page(sub {
+        my $b = $c->_jbody // return;
+        my ($one, $two) = $c->_two_cards($b, 'a', 'b') or return;
+        return $c->_jerr(409, "$one->{name} and $two->{name} are marked Not duplicates; nothing is asked about them") if $one->{not_dup}{ $two->{uid} } || $two->{not_dup}{ $one->{uid} };
+        my ($ai, $id) = $c->_ai_ready or return;
+        $c->inactivity_timeout(240);
+        $c->render_later;
+        $ai->suggest_p(a => _ai_card($one), b => _ai_card($two), account_key => $id)->then(sub ($r) {
+            return $c->_jerr(502, $r->{error}) unless $r->{ok};
+            $c->app->log->info('contacts ai: a merged card suggested for ' . Mojo::Util::sha1_sum($c->me));
+            $c->res->headers->cache_control('no-store');
+            $c->render(json => { ok => \1, a => $one->{uid}, b => $two->{uid}, suggestion => $r->{suggestion} });
+        })->catch(sub ($e) { $c->_jerr(502, 'the AI service could not be reached') });
+    });
+}
+# GET the state and the notice; POST {sha} agrees to today's words; DELETE withdraws. Answered without the cards (no Radicale needed)
+sub api_ai_consent ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $m = $c->req->method;
+    my $st = $c->ai_state;
+    my $notice = { notice => Hearth::Contacts::AI::Consent::notice_body(), sha => Hearth::Contacts::AI::Consent::notice_sha256() };
+    if ($m eq 'GET') {
+        return $c->render(json => { available => (($st->{mode} eq 'on' || $st->{mode} eq 'consent') ? \1 : \0), agreed => ($st->{mode} eq 'on' ? \1 : \0), mode => $st->{mode}, %$notice });
+    }
+    return $c->_jerr(503, 'no AI here: this server has no AI service for the contacts') if $st->{mode} eq 'off' || $st->{mode} eq 'unconfigured';
+    my $id = $c->current->{account_id};
+    return $c->_jerr(403, 'no account for this request') unless defined $id && $id =~ /^\d+$/;
+    my $store = eval { $c->app->consent } or return $c->_jerr(503, 'the database that keeps your agreement did not answer; try again in a moment');
+    if ($m eq 'DELETE') {
+        eval { $store->withdraw($id); 1 } or return $c->_jerr(503, 'the database that keeps your agreement did not answer; try again in a moment');
+        return $c->render(json => { ok => \1, agreed => \0, mode => 'consent', %$notice });
+    }
+    my $b = $c->_jbody // return;
+    my $ok = eval { $store->record($id, defined $b->{sha} && !ref $b->{sha} ? "$b->{sha}" : ($c->param('sha') // '')) };
+    return $c->_jerr(503, 'the database that keeps your agreement did not answer; try again in a moment') if $@;
+    return $c->_jerr(400, 'the notice has changed: read it again (GET /api/ai/consent) and send its sha', %$notice) unless $ok;
+    return $c->render(json => { ok => \1, agreed => \1, mode => 'on', %$notice });
+}
+
 1;
 
 package Hearth::Contacts::App;   # the templates below belong to the app class, not the controller
@@ -977,7 +1237,11 @@ form.ct .photo{display:flex;align-items:center;gap:var(--space-4);flex-wrap:wrap
 .conflict{border-left:3px solid var(--error);max-width:44rem;margin:var(--space-4) 0}.conflict h3{margin-bottom:var(--space-1)}.conflict p{color:var(--text-secondary)}
 .pairs{list-style:none;max-width:60rem}.pairs>li{border:1px solid var(--border);border-radius:var(--radius-md);padding:var(--space-3) var(--space-4);margin-bottom:var(--space-3)}
 .pairs .two{display:flex;gap:var(--space-4);flex-wrap:wrap}.pairs .two>div{flex:1 1 16rem;display:flex;gap:var(--space-3);align-items:flex-start;min-width:0}.pairs .two .d{color:var(--text-secondary);font-size:var(--app-sm);overflow-wrap:anywhere}.pairs .why{color:var(--text-muted);font-size:var(--app-sm);margin:var(--space-2) 0}
-.pairs .bar{margin:var(--space-2) 0 0}
+.pairs .bar{margin:var(--space-2) 0 0}.pairs .why.verdict{color:var(--text-secondary)}
+section.tier{margin-bottom:var(--space-5);max-width:60rem}section.tier h3{display:flex;align-items:baseline;gap:var(--space-2);margin-bottom:var(--space-2)}section.tier h3 small{color:var(--text-muted);font-weight:var(--weight-normal);font-size:var(--app-sm)}
+section.tier form.all{margin-bottom:var(--space-3)}section.tier .empty-tier{color:var(--text-muted)}
+pre.ai-notice{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:var(--app-sm);color:var(--text-secondary);border-left:3px solid var(--border);padding:var(--space-2) var(--space-3);margin:var(--space-3) 0;max-width:44rem}
+.pairs .sugg{border-top:1px solid var(--border);margin-top:var(--space-3);padding-top:var(--space-2);font-size:var(--app-sm)}.pairs .sugg h4{margin-bottom:var(--space-1)}.pairs .sugg dl.kv{margin:var(--space-2) 0}.pairs .sugg dt{color:var(--text-muted)}
 table.bdays td.dt{white-space:nowrap}table.bdays td.age,table.bdays td.in{color:var(--text-secondary);white-space:nowrap}table.bdays td.age{font-variant-numeric:tabular-nums}
 p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);overflow-wrap:anywhere}
 .empty a{color:var(--silver-medium);text-decoration:underline}
@@ -1281,24 +1545,133 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 <main class="app__main">
 %= include '_toolbar'
 <h2 class="hd">Merge &amp; fix <small>(<%= scalar @$pairs %>)</small></h2>
-<p class="meta">Contacts that share an email address, a phone number or a name may be one person. Merge keeps the older card and adds the other's emails, phones, addresses, labels and notes to it; the other goes to the trash. Not duplicates remembers that on both cards, and the pair is not proposed again.</p>
-% if (@$pairs) {
+<p class="meta">Contacts that may be one person, in three tiers. Merge keeps the older card and adds the other's emails, phones, addresses, labels and notes to it; the other goes to the trash. Not duplicates remembers that on both cards, and the pair is not proposed again in any tier.</p>
+% my %intro = (sure => 'They share an email address, a phone number or a name.', likely => 'A rule of thumb says they look like one person; read why before merging.');
+% for my $tier (qw(sure likely)) {
+% my $list = $tier eq 'sure' ? $sure : $likely;
+<section class="tier" id="<%= $tier %>" aria-labelledby="tier-<%= $tier %>">
+<h3 id="tier-<%= $tier %>"><%= ucfirst $tier %> <small>(<%= scalar @$list %>)</small></h3>
+<p class="hint"><%= $intro{$tier} %><%= $tier eq 'sure' && @$list > 1 ? ' Merge all sure pairs does every one of them in order, the older card kept each time.' : '' %></p>
+% if ($tier eq 'sure' && @$list > 1) {
+<form method="post" action="/merge/all" class="all" onsubmit="return confirm('Merge all <%= scalar @$list %> sure pairs? The older card of each pair is kept; the other goes to the trash.')"><input type="hidden" name="tier" value="sure"><input type="hidden" name="confirm" value="yes"><button type="submit" class="btn btn-sm">Merge all <%= scalar @$list %> sure pairs</button></form>
+% }
+% if (@$list) {
 <ul class="pairs">
-% for my $p (@$pairs) {
-<li><div class="two">
-% for my $r ($p->{keep}, $p->{drop}) {
-<div><%= include '_avatar', r => $r %><div><a href="<%= card_url($r) %>?back=/merge"><%= $r->{name} %></a><%= $r eq $p->{keep} ? ' (kept)' : '' %><div class="d"><%= join ' · ', grep { length } (map { $_->{value} } @{ $r->{emails} }, @{ $r->{tels} }), $r->{job} %></div></div></div>
+% for my $p (@$list) {
+<li data-a="<%= $p->{a}{uid} %>" data-b="<%= $p->{b}{uid} %>"><div class="two">
+% for my $r ($p->{a}, $p->{b}) {
+<div><%= include '_avatar', r => $r %><div><a href="<%= card_url($r) %>?back=/merge"><%= $r->{name} %></a><%= $r eq $p->{a} ? ' (kept)' : '' %><div class="d"><%= join ' · ', grep { length } (map { $_->{value} } @{ $r->{emails} }, @{ $r->{tels} }), $r->{job} %></div></div></div>
 % }
 </div>
-<p class="why">Shares: <%= join ', ', @{ $p->{why} } %>.</p>
-<div class="bar"><form method="post" action="/merge"><input type="hidden" name="keep" value="<%= $p->{keep}{uid} %>"><input type="hidden" name="drop" value="<%= $p->{drop}{uid} %>"><button type="submit" class="btn btn-primary btn-sm">Merge into <%= $p->{keep}{name} %></button></form>
-<form method="post" action="/merge/not"><input type="hidden" name="a" value="<%= $p->{keep}{uid} %>"><input type="hidden" name="b" value="<%= $p->{drop}{uid} %>"><button type="submit" class="btn btn-ghost btn-sm">Not duplicates</button></form></div></li>
+<p class="why">Why: <%= join('; ', @{ $p->{why} }) %>.</p>
+<p class="why verdict" hidden></p>
+<div class="bar"><form method="post" action="/merge"><input type="hidden" name="keep" value="<%= $p->{a}{uid} %>"><input type="hidden" name="drop" value="<%= $p->{b}{uid} %>"><button type="submit" class="btn btn-primary btn-sm">Merge into <%= $p->{a}{name} %></button></form>
+<form method="post" action="/merge/not"><input type="hidden" name="a" value="<%= $p->{a}{uid} %>"><input type="hidden" name="b" value="<%= $p->{b}{uid} %>"><button type="submit" class="btn btn-ghost btn-sm">Not duplicates</button></form>
+% if ($ai->{mode} eq 'on') {
+<button type="button" class="btn btn-ghost btn-sm suggest" data-a="<%= $p->{a}{uid} %>" data-b="<%= $p->{b}{uid} %>">Suggest the merged card</button>
+% }
+</div><div class="sugg" hidden></div></li>
 % }
 </ul>
 % } else {
-<div class="empty"><p class="empty__title">Nothing to fix.</p><p>No two contacts share an email address, a phone number or a name<%= $marked ? ' (pairs marked Not duplicates are left alone)' : '' %>.</p></div>
+<p class="hint empty-tier">Nothing in this tier<%= $tier eq 'sure' && $marked ? ' (pairs marked Not duplicates are left alone)' : '' %>.</p>
+% }
+</section>
+% }
+% if ($ai->{mode} ne 'off') {
+<section class="tier ai" id="ai" aria-labelledby="tier-ai">
+<h3 id="tier-ai">The AI thinks <small id="ai-count"></small></h3>
+% if ($ai->{mode} eq 'unconfigured') {
+<p class="hint ai-off">The AI is not set up on this server, so there is no third tier here: the two above are the rules' work.</p>
+% } elsif ($ai->{mode} eq 'unavailable') {
+<p class="hint ai-off">The AI is not available right now (the database that keeps your agreement did not answer).</p>
+% } elsif ($ai->{mode} eq 'consent') {
+<p class="hint">The AI can look at your contacts for pairs the rules miss -- a misspelt name, a maiden name, a typo in a number -- and give its view of the pairs above. Before the first use, please read what it sends and to whom.</p>
+<pre class="ai-notice"><%= $ai->{notice} %></pre>
+<form method="post" action="/ai/consent" class="ai-agree"><input type="hidden" name="sha" value="<%= $ai->{sha} %>"><button type="submit" class="btn btn-primary">Agree</button></form>
+% } else {
+<p class="hint">Ask the AI sends the name, nickname, emails, phones, company and birthday of every contact to the AI, which answers with the pairs it thinks are one person and its view of the pairs above. It merges nothing: you do, pair by pair.</p>
+<div class="bar"><button type="button" class="btn" id="ai-go">Ask the AI</button><span id="ai-status" class="hint" role="status"></span><span class="sp"></span>
+<form method="post" action="/ai/consent"><input type="hidden" name="action" value="withdraw"><button type="submit" class="btn btn-ghost btn-sm" title="Stop sending your contacts to the AI">Turn the AI off</button></form></div>
+<ul class="pairs" id="ai-pairs" hidden></ul>
+% }
+</section>
 % }
 </main>
+% if ($ai->{mode} eq 'on') {
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var el = function (tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  var hidden = function (form, name, value) { var i = el('input'); i.type = 'hidden'; i.name = name; i.value = value; form.appendChild(i); };
+  var cardUrl = function (uid) { return '/c/' + encodeURIComponent(uid) + '?back=/merge'; };
+  var ask = function (method, url, body) {
+    var o = { method: method, headers: { 'Accept': 'application/json' }, credentials: 'same-origin' };
+    if (body) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
+    return fetch(url, o).then(function (r) { return r.json().then(function (j) { j._status = r.status; return j; }); });
+  };
+  // "Suggest the merged card": the AI's merged card under the pair, shown, never applied
+  var suggest = function (btn) {
+    var li = btn.closest('li'), box = li.querySelector('.sugg');
+    btn.disabled = true; box.hidden = false; box.textContent = 'Asking the AI ...';
+    ask('POST', '/api/merge/suggest', { a: btn.dataset.a, b: btn.dataset.b }).then(function (j) {
+      btn.disabled = false; box.textContent = '';
+      if (!j.ok) { box.appendChild(el('p', 'hint', j.error || 'The AI did not answer.')); return; }
+      var s = j.suggestion;
+      box.appendChild(el('h4', null, 'The AI would keep'));
+      var dl = el('dl', 'kv');
+      var row = function (k, v) { if (v == null || v === '' || (Array.isArray(v) && !v.length)) return; dl.appendChild(el('dt', null, k)); dl.appendChild(el('dd', null, Array.isArray(v) ? v.join(', ') : v)); };
+      row('Name', s.name); row('Nickname', s.nickname); row('Emails', s.emails); row('Phones', s.tels); row('Company', s.org); row('Birthday', s.birthday);
+      box.appendChild(dl);
+      if (s.why) box.appendChild(el('p', 'hint', s.why));
+      box.appendChild(el('p', 'hint', 'Shown, not applied: Merge keeps the older card and adds the other\'s fields; edit the card afterwards to match.'));
+    }).catch(function () { btn.disabled = false; box.textContent = 'The AI could not be reached.'; });
+  };
+  document.querySelectorAll('button.suggest').forEach(function (b) { b.addEventListener('click', function () { suggest(b); }); });
+  var pairItem = function (p) {
+    var li = el('li'); li.dataset.a = p.keep; li.dataset.b = p.drop;
+    var two = el('div', 'two');
+    [p.a, p.b].forEach(function (c, i) {
+      var d = el('div'), who = el('div');
+      var a = el('a', null, c.name); a.href = cardUrl(c.uid); who.appendChild(a);
+      if (i === 0) who.appendChild(document.createTextNode(' (kept)'));
+      who.appendChild(el('div', 'd', [c.email, c.tel, c.org].filter(function (x) { return x; }).join(' · ')));
+      d.appendChild(who); two.appendChild(d);
+    });
+    li.appendChild(two);
+    li.appendChild(el('p', 'why', 'The AI thinks: ' + (p.why || []).join('; ') + ' (' + Math.round((p.confidence || 0) * 100) + ' % sure).'));
+    var bar = el('div', 'bar');
+    var f1 = el('form'); f1.method = 'post'; f1.action = '/merge'; hidden(f1, 'keep', p.keep); hidden(f1, 'drop', p.drop); f1.appendChild(el('button', 'btn btn-primary btn-sm', 'Merge into ' + p.keep_name)); bar.appendChild(f1);
+    var f2 = el('form'); f2.method = 'post'; f2.action = '/merge/not'; hidden(f2, 'a', p.keep); hidden(f2, 'b', p.drop); f2.appendChild(el('button', 'btn btn-ghost btn-sm', 'Not duplicates')); bar.appendChild(f2);
+    var sb = el('button', 'btn btn-ghost btn-sm suggest', 'Suggest the merged card'); sb.type = 'button'; sb.dataset.a = p.keep; sb.dataset.b = p.drop; sb.addEventListener('click', function () { suggest(sb); }); bar.appendChild(sb);
+    li.appendChild(bar); li.appendChild(el('div', 'sugg')); li.lastChild.hidden = true;
+    return li;
+  };
+  // "Ask the AI": the third tier filled in, the AI's verdict written under every pair of the first two
+  $('ai-go').addEventListener('click', function () {
+    var go = $('ai-go'), st = $('ai-status'), list = $('ai-pairs');
+    go.disabled = true; st.textContent = 'Asking the AI about your contacts ...'; list.hidden = true; list.textContent = '';
+    ask('GET', '/api/duplicates?tier=ai').then(function (j) {
+      go.disabled = false;
+      if (j._status !== 200) { st.textContent = j.error || 'The AI did not answer.'; if (j.consent_required) location.reload(); return; }
+      var pairs = j.items.filter(function (p) { return p.tier === 'ai'; });
+      $('ai-count').textContent = '(' + pairs.length + ')';
+      st.textContent = pairs.length ? '' : 'The AI found no pair the rules missed' + (j.ai && j.ai.truncated ? ' in the first ' + j.ai.considered + ' contacts' : '') + '.';
+      if (j.ai && j.ai.truncated && pairs.length) st.textContent = 'The first ' + j.ai.considered + ' contacts were looked at.';
+      pairs.forEach(function (p) { list.appendChild(pairItem(p)); });
+      list.hidden = !pairs.length;
+      j.items.forEach(function (p) {
+        if (!p.ai_verdict) return;
+        document.querySelectorAll('section.tier li[data-a="' + CSS.escape(p.keep) + '"][data-b="' + CSS.escape(p.drop) + '"] .verdict').forEach(function (v) {
+          var word = { same: 'one person', different: 'two people', unsure: 'not sure' }[p.ai_verdict.verdict] || p.ai_verdict.verdict;
+          v.textContent = 'The AI thinks: ' + word + (p.ai_verdict.why ? ' -- ' + p.ai_verdict.why : '') + '.'; v.hidden = false;
+        });
+      });
+    }).catch(function () { go.disabled = false; st.textContent = 'The AI could not be reached.'; });
+  });
+})();
+</script>
+% }
 
 @@ birthdays.html.ep
 % layout 'contacts', title => 'Birthdays', where => 'birthdays';

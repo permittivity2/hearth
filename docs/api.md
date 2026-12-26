@@ -149,7 +149,7 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | drive | the account's files, relayed to the drive app (below): list, tree, item, find, download, upload, mkdir, rename, move, trash (list, restore, destroy, empty), shares and grants, shared with me, zip |
 | notes | the account's notes, relayed to the notes app: list, create, get, update, delete, restore, versions, notebooks, export |
 | calendar | the account's calendars and events, relayed to the calendar app's JSON family ("Calendar", below): calendars list/create, the events of a range (one row per occurrence), one event or one occurrence of a series, add, change, delete, the settings, the AI's suggestions |
-| contacts | the account's address book, relayed to the contacts app's JSON family ("Contacts", below): the books, the paged list with its filters, one card (as JSON or as a .vcf), add, change, trash and restore, labels, favorites, an import |
+| contacts | the account's address book, relayed to the contacts app's JSON family ("Contacts", below): the books, the paged list with its filters, one card (as JSON or as a .vcf), add, change, trash and restore, labels, favorites, an import; Merge & fix -- the pairs that may be one person in tiers, a merge, a tier merged whole, not duplicates, the AI's merged card and the consent it needs |
 | search | one search over everything the suite runs, relayed to the search app |
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use |
 | admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below), the OAuth clients -- the registered apps, and removing one ("Apps and AI clients", below) |
@@ -343,8 +343,19 @@ over a phone's with 409 and the stored card in `current`), `DELETE /contacts/{ui
 /contacts/{uid}/labels {labels}`, `DELETE /contacts/{uid}/labels/{label}`, `POST|DELETE /contacts/{uid}/star` (the
 Favorites: the category Starred, a group on a phone), `GET /contacts/{uid}/vcard` (text/vcard, a download), `POST
 /contacts/import` (a .vcf or a Google CSV: `{text, book, name}` as JSON, the file as the body with its type, or a
-multipart `file`; a card there already is left alone). `/contacts/books`, `trash`, `labels` and `import` are routed
-before `/contacts/{uid}`, so a card whose uid is one of those four words is reached through the page only.
+multipart `file`; a card there already is left alone). **Merge & fix** (`docs/contacts.md`, "Merge & fix"): `GET
+/contacts/duplicates?tier=sure|likely|ai|all` (the pairs of cards that may be one person, each with the card to keep,
+the other, the tier, a confidence and why in sentences; sure and likely when `tier` is left out; `ai` sends the
+name, nickname, emails, phones, company and birthday of every card to the suite's AI and answers its pairs plus a
+verdict on the rules' pairs -- 409 `{"error": "consent needed ...", "consent_required": true, "notice", "sha"}` before
+the account agreed, 503 on a suite without an AI, 502 when the AI did not answer), `POST /contacts/merge {keep, drop}`
+(the kept card absorbs the other, which goes to the trash), `POST /contacts/merge/all {tier}` (every pair of the sure
+tier -- or the likely tier, by name -- merged in order with the counts and the reasons for what was skipped; never
+the AI's), `POST /contacts/not-duplicates {a, b}` (both cards remember), `POST /contacts/merge/suggest {a, b}` (the
+AI's merged card, shown and never applied), `GET /contacts/ai-consent` (the notice, its sha, whether the account
+agreed), `POST /contacts/ai-consent {sha}` (agree to the words read), `DELETE /contacts/ai-consent` (withdraw).
+`/contacts/books`, `trash`, `labels`, `import`, `duplicates`, `merge`, `not-duplicates` and `ai-consent` are routed
+before `/contacts/{uid}`, so a card whose uid is one of those words is reached through the page only.
 
 **Search** (`Hearth::API::Search`; `docs/search.md`): `GET /search?q=&in=&from=&to=` -- the app's `/api/search`:
 the sources the node has, the range, and per source the total, the hits and an error line when one could not be
@@ -561,7 +572,9 @@ unshare|grant|revoke-grant|shared|zip`, `notes ls|new|show|edit|rm|restore|versi
 (`cal new "Dentist" --start 2026-01-20T16:00 --calendar family`; `cal events --from 2026-01-01 --to 2026-01-31`; `cal rm family 7f3a9c.ics
 --recurrence-id 20260121T090000` takes one occurrence out), `contacts books|ls|show|new|edit|rm|trash|restore|labels|label|unlabel|star|unstar|vcard|import`
 (`contacts new --given Ann --family Other --emails ann@example.com --labels Friends`; `contacts label <uid> Work Friends`; `contacts import @contacts.vcf`;
-`contacts vcard <uid> -o ann.vcf`); and for an administrator `admin accounts
+`contacts vcard <uid> -o ann.vcf`), Merge & fix as `contacts dups [--tier sure|likely|ai|all]` (a table: keep, drop, tier, why), `contacts merge <keep> <drop>`,
+`contacts merge-all [--tier sure|likely] [--yes]` (a built-in: shows the pairs and asks first), `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
+`contacts ai-consent [--agree|--withdraw]` (a built-in: prints the notice and asks before agreeing); and for an administrator `admin accounts
 list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
 show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains [--check 1]`, `admin domain <domain>`.
 A placeholder in the path (`{address}`) is an argument, a required body field is one too (`blocks add <address>`),

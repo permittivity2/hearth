@@ -38,12 +38,12 @@ $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";     # the fleet overview
 {
     my @all = Hearth::API::Abilities::all();
     is scalar @all, scalar(Hearth::API::Abilities::auth()) + scalar(Hearth::API::Abilities::account()) + scalar(Hearth::API::Abilities::mail()) + scalar(Hearth::API::Abilities::drive()) + scalar(Hearth::API::Abilities::notes()) + scalar(Hearth::API::Abilities::calendar()) + scalar(Hearth::API::Abilities::contacts()) + scalar(Hearth::API::Abilities::search()) + scalar(Hearth::API::Abilities::admin()), 'all = auth, account, mail, drive, notes, calendar, contacts, search, admin';
-    is scalar(Hearth::API::Abilities::calendar()), 12, 'twelve calendar abilities'; is scalar(Hearth::API::Abilities::contacts()), 15, 'fifteen contacts abilities';
+    is scalar(Hearth::API::Abilities::calendar()), 12, 'twelve calendar abilities'; is scalar(Hearth::API::Abilities::contacts()), 23, 'twenty-three contacts abilities (fifteen, and Merge & fix\'s eight)';
     my %order; my $n = 0; $order{ $_->{id} } = $n++ for @all;
     ok $order{'mailboxes'} > $order{'set-block-link'} && $order{'drive-list'} > $order{'mail-usage'} && $order{'notes-list'} > $order{'drive-zip'} && $order{'search'} > $order{'notebooks'} && $order{'list-accounts'} > $order{'search'}, 'mail and the relayed groups sit between the account and the admin';
     ok $order{'notes-export'} < $order{'notes-get'}, 'notes-export is registered before notes-get: /notes/export is never read as an id';
     ok $order{'calendars'} > $order{'notebooks'} && $order{'address-books'} > $order{'dismiss-suggestion'} && $order{'search'} > $order{'contacts-vcard'}, 'the calendar and the contacts sit between the notes and the search';
-    ok $order{'contacts-trash'} < $order{'contacts-get'} && $order{'contacts-labels'} < $order{'contacts-get'} && $order{'address-books'} < $order{'contacts-get'} && $order{'contacts-import'} < $order{'contacts-get'}, 'books, trash, labels and import are registered before contacts-get: never read as a uid';
+    ok $order{'contacts-trash'} < $order{'contacts-get'} && $order{'contacts-labels'} < $order{'contacts-get'} && $order{'address-books'} < $order{'contacts-get'} && $order{'contacts-import'} < $order{'contacts-get'} && $order{'contacts-duplicates'} < $order{'contacts-get'} && $order{'contacts-ai-withdraw'} < $order{'contacts-get'}, 'books, trash, labels, import and the Merge & fix routes are registered before contacts-get: never read as a uid';
     ok((grep { $_->{id} eq 'list-domains' && $_->{who} eq 'admin' } @all), 'the mail domains are the administrator\'s');
     is_deeply [ map { $_->{id} } @all[0 .. 2] ], [qw(sign-in refresh-token sign-out)], 'in the order the reference shows: the door first';
     ok((grep { $_->{id} eq 'fleet' && $_->{who} eq 'admin' } @all), 'the admin abilities are among them');

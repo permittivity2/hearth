@@ -15,8 +15,10 @@ say plainly that the AI is not set up, and nothing is ever sent anywhere.
 
 The service logs an assertion; it does not collect consent. Each app that sends something to a model
 shows the person its own notice (the wording of what is sent, and to whom), stores the person's agreement
-(search: `search.ai_consent`, per account) and names the notice in `X-Hearth-Consent` -- the sha256 of its
-wording is the usual tag. A request without a consent tag is refused with 400. The service never learns who
+(search: `search.ai_consent`; the calendar: `calendar.ai_consent` and the arrival notice in its settings; the
+contacts' Merge & fix: `contacts.ai_consent`, `docs/contacts.md` "Merge & fix" -- per account, every one) and names
+the notice in `X-Hearth-Consent` -- the sha256 of its wording is the usual tag (`contacts:merge:<sha16>`,
+`calendar:propose:<sha16>` ...). A request without a consent tag is refused with 400. The service never learns who
 the person is: an app may add `X-Hearth-Account: <opaque key>` (a hash is enough) for per-account totals.
 **No prompt and no answer is ever stored or logged here**: `ai.requests` is accounting only.
 
