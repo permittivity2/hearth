@@ -20,6 +20,8 @@ use Hearth;
 #
 # Beside NAMES and ARGUMENTS the mapping has FLAGS (a body field that is a switch: `--replace`, no value), EXTRA (options of
 # hearth-cli's own that are no field of the record: `--wait`) and MULTIPART (the positionals are local files): all mirrored.
+# A body parameter of `type => 'file'` on a command that is not MULTIPART (mail-send's `file`) is `--attach <path>`, repeatable:
+# the command then goes up as multipart/form-data with the other fields as form fields (file_fields in shape()).
 
 # NAMES of cli/hearth_cli/abilities.py: where an id goes. undef: a built-in covers it.
 my %NAMES = (
@@ -123,6 +125,8 @@ my %BUILTIN = (
 );
 # a hand-written example where the generated one would mislead (the upload's positionals are local files, not form parts)
 my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg',
+               'mail-send' => "hearth-cli mail send --to ann\@example.com --subject 'Lunch on Friday?' --text 'The menu is attached.' --attach menu.pdf   # or --drive-id 57: a file already in your drive",
+
                'calendar-import' => 'hearth-cli cal import export.zip --wait   # or --calendar family, --replace',
                'set-password' => 'hearth-cli admin accounts password 12 --reset-link true   # or --password: the new password is asked for at the prompt',
                'add-request' => 'hearth-cli admin requests add backup.run --node node-a');
@@ -132,6 +136,7 @@ sub is_secret ($p) { return lc("$p->{name} " . ($p->{about} // '')) =~ /password
 sub is_list ($id, $p) { return 1 if $LIST_FIELDS{"$id $p->{name}"}; return lc($p->{about} // '') =~ /\b(?:a list of|one or more|repeatable)\b/ ? 1 : 0 }
 sub is_text ($p) { return ($p->{in} // '') eq 'body' && $TEXT_FIELDS{ $p->{name} } ? 1 : 0 }
 sub is_flag ($id, $p) { return $FLAGS{"$id $p->{name}"} ? 1 : 0 }
+sub is_file ($p) { return ($p->{type} // '') eq 'file' ? 1 : 0 }
 sub extras ($id) { return @{ $EXTRA{$id} // [] } }
 sub option_name ($p) { return '--' . ($p->{name} =~ tr/_/-/r) }
 sub hidden ($a) { for my $h (@HIDDEN_PREFIXES) { return 1 if index($a->{path}, $h) == 0 } return 0 }
@@ -176,7 +181,8 @@ sub shape ($a) {
     my @params = @{ $a->{params} // [] };
     my %by_name = map { $_->{name} => $_ } @params;
     my @path_records = map { $by_name{$_} // { name => $_, in => 'path', required => 1 } } @path;
-    my @fields = grep { ($_->{in} // '') =~ /^(?:body|query)$/ && !$is_path{ $_->{name} } } @params;
+    my @fields = grep { ($_->{in} // '') =~ /^(?:body|query)$/ && !$is_path{ $_->{name} } && !is_file($_) } @params;
+    my @files = $MULTIPART{$id} ? () : grep { is_file($_) } @params;
     my @secret_required = grep { is_secret($_) && $_->{required} } @fields;
     my @secret_optional = grep { is_secret($_) && !$_->{required} } @fields;
     my @plain = map { +{ %$_, list => is_list($id, $_), flag => is_flag($id, $_) } } grep { !is_secret($_) } @fields;
@@ -193,7 +199,7 @@ sub shape ($a) {
         @opt = map { +{ %$_, required => 0 } } grep { !(($_->{in} // '') eq 'body' && $_->{required}) } @plain;
     }
     return { path => \@path_records, positionals => \@pos, options => \@opt, secret_required => \@secret_required, secret_optional => \@secret_optional,
-             bytes => ($BYTES{$id} ? 1 : 0), multipart => ($MULTIPART{$id} ? 1 : 0), extras => [ extras($id) ] };
+             bytes => ($BYTES{$id} ? 1 : 0), multipart => ($MULTIPART{$id} ? 1 : 0), extras => [ extras($id) ], file_fields => \@files };
 }
 sub positional_usage ($p) { my $w = "<$p->{name}>"; return $p->{nargs} eq '+' ? "$w..." : $p->{nargs} eq '*' ? "[$w...]" : $p->{nargs} eq '?' ? "[$w]" : $w }
 
@@ -205,6 +211,7 @@ sub usage ($a, $all = undef) {
     push @parts, map { "<$_->{name}>" } @{ $s->{path} };
     push @parts, map { positional_usage($_) } @{ $s->{positionals} };
     push @parts, map { $_->{flag} ? '[' . option_name($_) . ']' : $_->{required} ? option_name($_) . ' <value>' : '[' . option_name($_) . ' <value>]' } @{ $s->{options} };
+    push @parts, map { '[--attach <path>]' } @{ $s->{file_fields} };
     push @parts, map { '[' . option_name($_) . ']' } @{ $s->{secret_optional} };
     push @parts, map { '[--' . $_->[0] . ']' } @{ $s->{extras} };
     push @parts, '[-o <file>]' if $s->{bytes};

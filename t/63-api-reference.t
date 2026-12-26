@@ -118,6 +118,26 @@ if (@shipped) { check_records(@shipped) } else { pass 'no shipped ability yet: t
     like $f->{'drive-download.md'}, qr/\$res->save_to\('a\.jpg'\)/, 'and Perl saves to a file';
     like $f->{'drive-zip.md'}, qr/^curl -s -X POST -OJ /m, 'the zip page too';
     like $f->{'drive-list.md'}, qr/^curl -s 'https:\/\/api\.example\.com\/api\/v1\/drive\/list\?path=Photos&id=12&viewable=1&all=1' \\\n  -H "Authorization: Bearer \$TOKEN"$/m, 'a plain record keeps the generated example';
+    # a body parameter of type file (the upload's parts, the send's attachments): typed `file` on the page and in reference.json, left out of the MCP tool
+    my $ref = Hearth::API::Reference->new(abilities => [ grep { $_->{id} =~ /^(?:mail-send|drive-upload)$/ } @shipped ], base_domain => 'example.com');
+    my ($send) = grep { $_->{id} eq 'mail-send' } @shipped;
+    like $ref->page($send), qr/^\| `file` \| body \| file \| no \| A file to attach, as a multipart part named file/m, 'the send\'s file parameter is typed file on the page';
+    like $ref->page($send), qr/^\| `drive_id` \| body \| integer \| no \| The id of a file in your drive/m, 'drive_id an integer';
+    like $ref->page($send), qr/^Request body:\n\n```json\n\{"to": \["ann\@example\.com"\], "subject": "Lunch on Friday\?", "text": "The menu is attached\.", "attachments": \[\{"drive_id": 57\}\]\}\n```/m, 'its own JSON body with attachments by drive id';
+    like $ref->page($send), qr/-d '\{"to": \["ann\@example\.com"\], .*"attachments": \[\{"drive_id": 57\}\]\}'\n# a file from this machine goes as a form.*\n(?:.*\n){2}  -F to=ann\@example\.com -F 'subject=Lunch on Friday\?' -F 'text=The menu is attached\.' -F file=\@menu\.pdf$/m, 'its own cURL: the JSON form and the multipart form';
+    my $rj = JSON::PP->new->decode($ref->reference_json);
+    my %rp = map { $_->{name} => $_ } @{ (grep { $_->{id} eq 'mail-send' } @{ $rj->{abilities} })[0]{params} };
+    is $rp{file}{type}, 'file', 'reference.json: the type file'; is $rp{drive_id}{type}, 'integer';
+    is((map { $_->{type} // '' } grep { $_->{name} eq 'file' } @{ (grep { $_->{id} eq 'drive-upload' } @{ $rj->{abilities} })[0]{params} })[0], 'file', 'the upload\'s file parts too');
+    require Hearth::API::MCP;
+    my $schema = Hearth::API::MCP::schema_for($send);
+    ok !exists $schema->{properties}{file}, 'the MCP tool has no file argument (a tool carries no bytes)'; ok exists $schema->{properties}{drive_id} && exists $schema->{properties}{to}, 'but drive_id and the rest';
+    my $args = Hearth::API::Reference::mcp_arguments($send);
+    ok !exists $args->{file} && $args->{drive_id} == 57, 'nor does the example tools/call';
+    my ($path, $q, $body) = Hearth::API::MCP::request_parts($send, { to => ['ann@example.com'], drive_id => 57 });
+    is_deeply $body, { to => ['ann@example.com'], drive_id => 57 }, 'a call with drive_id is built';
+    eval { Hearth::API::MCP::request_parts($send, { to => ['ann@example.com'], file => 'x' }) }; like $@->{message} // $@, qr/unknown argument file/, 'a call with file is refused';
+    is Hearth::API::App::index_record($send)->{params}[7]{type}, 'file', 'the index says type file for the part'; ok !exists Hearth::API::App::index_record($send)->{params}[0]{type}, 'and nothing for the others';
 }
 
 # ---- a sample set, to exercise the writer and the rules on records of every shape
@@ -282,7 +302,10 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
     like Hearth::API::CLI::example($by{'change-password'}, \@shipped), qr/^hearth-cli password change   # the current password and the new password is asked for at the prompt$/, 'a password is asked for, never on the line';
     is Hearth::API::CLI::example($by{'drive-upload'}, \@shipped), 'hearth-cli drive put --dir Photos a.jpg b.jpg', 'the upload: local files';
     is Hearth::API::CLI::example($by{'drive-download'}, \@shipped), 'hearth-cli drive get Photos/a.jpg -o a.jpg', 'a download saves to a file; the alternative parameter (id) is left out';
-    is Hearth::API::CLI::example($by{'mail-send'}, \@shipped), "hearth-cli mail send --to ann\@example.com --subject 'Lunch on Friday?' --text 'Are you free at noon?' --from shop\@you.example.com --in-reply-to '<a1b2c3\@example.com>'", 'a list written as JSON in the record is the option repeated, an empty one left out';
+    is Hearth::API::CLI::example($by{'mail-send'}, \@shipped), "hearth-cli mail send --to ann\@example.com --subject 'Lunch on Friday?' --text 'The menu is attached.' --attach menu.pdf   # or --drive-id 57: a file already in your drive", 'the send: its own example, a local file as --attach';
+    is $u->{'mail-send'}, 'hearth-cli mail send --to <value> [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>] [--drive-id <value>] [--attach <path>]', 'a body parameter of type file is --attach <path> on a command that is not an upload; drive_id (repeatable) an option';
+    is $u->{'drive-upload'}, 'hearth-cli drive put <file>... [--dir <value>] [--id <value>] [--tree <value>] [--folder <value>]', 'the upload keeps its positionals: no --attach on a multipart command';
+    is Hearth::API::CLI::example($by{'mail-move'}, \@shipped), 'hearth-cli mail mv 4120 Archive --mailbox INBOX', 'a list written as JSON in the record would be the option repeated (the move: a plain example)';
     like Hearth::API::CLI::example($by{'contacts-import'}, \@shipped), qr/^hearth-cli contacts import \@contacts\.vcf /, 'a text of several lines comes from a file';
     is Hearth::API::CLI::example($by{'accept-invitation'}, \@shipped), 'hearth-cli invitation accept <token>   # the password is asked for at the prompt', 'a "..." example is a placeholder';
     is Hearth::API::CLI::example($by{'fleet'}, \@shipped), 'hearth-cli admin fleet show', 'an admin command';

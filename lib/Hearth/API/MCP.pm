@@ -210,6 +210,7 @@ sub type_of ($ex) {
 sub schema_for ($a) {
     my (%prop, @req);
     for my $p (@{ $a->{params} // [] }) {
+        next if ($p->{type} // '') eq 'file';     # a multipart part carrying a file: a tool sends no bytes (the record's other fields stand)
         my $type = type_of($p->{example});
         my %s = (type => $type, description => ($p->{about} // '') . " (in the $p->{in})");
         $s{items} = { type => 'string' } if $type eq 'array';
@@ -236,12 +237,12 @@ sub tool_json ($a) {
 # (required), a query parameter as ?name=value, a body parameter in a JSON object; `body` as the whole body when the record
 # takes one. Dies -32602 on what is missing or wrong.
 sub request_parts ($a, $args) {
-    my %known = map { $_->{name} => $_ } @{ $a->{params} // [] };
+    my %known = map { $_->{name} => $_ } grep { ($_->{type} // '') ne 'file' } @{ $a->{params} // [] };
     my $raw_body = !@{ $a->{params} // [] } && defined $a->{body} && length $a->{body} ? 1 : 0;
     for my $k (sort keys %$args) { fail(-32602, "Invalid params: unknown argument $k") unless $known{$k} || ($raw_body && $k eq 'body') }
     my $path = $a->{path};
     my (@q, %body);
-    for my $p (@{ $a->{params} // [] }) {
+    for my $p (grep { ($_->{type} // '') ne 'file' } @{ $a->{params} // [] }) {
         my $v = $args->{ $p->{name} };
         fail(-32602, "Invalid params: $p->{name} is required") if $p->{required} && (!defined $v || (!ref $v && !length $v));
         next unless defined $v;

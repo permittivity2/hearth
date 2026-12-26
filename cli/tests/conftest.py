@@ -748,6 +748,14 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/api/v1/mail/usage":
             return self.answer(200, {"used_mb": 12, "limit_mb": 1048576, "messages": len(api.mail), "percent": 0})
         if method == "POST" and path == "/api/v1/mail/send":
+            files = []
+            if "fields" in body:
+                # the multipart shape (hearth-cli --attach): the fields repeated are lists, the file parts the attachments
+                form = {}
+                for k, v in body["fields"]:
+                    form.setdefault(k, []).append(v)
+                files = [f for f in body.get("files") or [] if f["name"] == "file"]
+                body = {k: (v if k in ("to", "cc", "bcc", "drive_id") else v[0]) for k, v in form.items()}
             if not body.get("to") or not isinstance(body["to"], list):
                 return self.answer(400, {"error": "to must be a list of addresses"})
             if not body.get("subject") or body.get("text") is None:
@@ -756,8 +764,11 @@ class Handler(BaseHTTPRequestHandler):
             frm = body.get("from") or email
             if frm != email and not frm.endswith("@" + own):
                 return self.answer(400, {"error": f"{frm} is not one of your addresses"})
-            api.sent.append(body)
-            return self.answer(202, {"ok": True, "message_id": f"<{len(api.sent)}.fake@example.com>", "from": frm, "to": body["to"], "queued": True})
+            ids = body.get("drive_id") or []
+            ids = ids if isinstance(ids, list) else [ids]
+            att = [{"name": f["filename"], "type": f["content_type"], "size": len(f["data"])} for f in files] + [{"name": f"file-{i}", "type": "application/octet-stream", "size": 3, "drive_id": int(i)} for i in ids]
+            api.sent.append({**body, "attachments": [f["filename"] for f in files]})
+            return self.answer(202, {"ok": True, "message_id": f"<{len(api.sent)}.fake@example.com>", "from": frm, "to": body["to"], "queued": True, "attachments": att})
         m = re.fullmatch(r"/api/v1/mail/messages/(\d+)(?:/(move|flags)|/attachments/(\d+))?", path)
         if not m:
             return self.answer(404, {"error": "no such ability"})

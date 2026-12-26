@@ -277,7 +277,9 @@ domains, `Hearth::Util::own_domain` is the same rule in Perl):
   (`554 5.7.1 Sender address rejected: not owned by user`). A blocked address can still be written from: it is
   still hers. New in this version: before it, an authenticated account could send from any address at all.
   The API's `mail-send` checks the same rule before it hands a message to the submission port, and says which addresses
-  are the account's when it refuses one (`docs/api.md`, "Mail").
+  are the account's when it refuses one (`docs/api.md`, "Mail"); it sends plain text, or `multipart/mixed` with files
+  attached (uploaded with the call, or taken from the account's drive by id), up to 36 MB of files in one message -- what
+  fits under the `message_size_limit` of 50 MB Hearth sets on Postfix once they are base64.
 - **DKIM** -- the SigningTable gets `*@*.<domain>` next to `*@<domain>`, so mail from `shop@ann.example.com`
   is signed with example.com's key, `d=example.com`. DMARC's relaxed alignment (its default, and
   what Hearth publishes) counts that as aligned. No key per account.

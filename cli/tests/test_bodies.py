@@ -36,7 +36,8 @@ def test_the_arguments_read_as_a_command_line():
     assert cmds["drive-download"].usage_words() == "drive get [<path>] [--id <value>] [-o <file>]"
     assert cmds["drive-item"].usage_words() == "drive show [<path>] [--id <value>]", "an item by its id (the drive's row model)"
     assert cmds["drive-restore"].usage_words() == "drive restore [<name>] [--id <value>]"
-    assert cmds["mail-send"].usage_words() == "mail send --to <value> [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>]"
+    assert cmds["mail-send"].usage_words() == "mail send --to <value> [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>] [--drive-id <value>] [--attach <path>]", "a file parameter is --attach, repeatable; drive_id an option"
+    assert cmds["mail-send"].file_fields and cmds["mail-send"].file_fields[0]["name"] == "file" and not cmds["drive-upload"].file_fields, "an upload's file parts stay its positionals"
     assert cmds["notes-create"].usage_words() == "notes new <title> [--body <value>] [--format <value>] [--notebook <value>] [--folder <value>] [--pinned <value>]"
     assert cmds["mail-list"].usage_words() == "mail ls [<mailbox>] [--limit <value>] [--before <value>] [--q <value>]"
     assert not cmds["notes-create"].raw_body_option and cmds["notes-create"].takes_body, "the note's body is --body; the raw JSON is --body-file alone"
@@ -296,6 +297,33 @@ def test_mail_send_takes_to_repeated_and_text_from_a_file_or_stdin(signed_in, ru
     assert code == 0 and signed_in.log[-1][3]["to"] == ["z@example.com"], "unless the raw body carries it"
     code, out, err = run("mail", "send", "--to", "a@example.com", "--subject", "Hi", "--text", f"@{tmp_path / 'missing.txt'}")
     assert code == 1 and "missing.txt" in err
+
+
+def test_mail_send_with_attachments(signed_in, run, tmp_path, monkeypatch):
+    """--attach sends the call as multipart/form-data: the text fields as form fields (a list repeated), every file as a part
+    named file; --drive-id repeated is a list in the JSON body (no file: no multipart)."""
+    api = signed_in
+    menu = tmp_path / "menu.pdf"
+    menu.write_bytes(b"%PDF-1.4 fake menu\r\n\x00\xff")
+    code, out, err = run("-j", "mail", "send", "--to", "ann@example.com", "--to", "bob@example.com", "--subject", "Lunch", "--text", "See the menu.", "--attach", str(menu), "--drive-id", "57")
+    assert code == 0, err
+    method, path, headers, body, _ = api.log[-1]
+    assert (method, path) == ("POST", "/api/v1/mail/send") and headers["Content-Type"].startswith("multipart/form-data; boundary=hearth-cli-")
+    assert sorted(body["fields"]) == [("drive_id", "57"), ("subject", "Lunch"), ("text", "See the menu."), ("to", "ann@example.com"), ("to", "bob@example.com")], "the fields as the form, the list repeated"
+    assert [(f["name"], f["filename"], f["content_type"], f["data"]) for f in body["files"]] == [("file", "menu.pdf", "application/pdf", menu.read_bytes())]
+    sent = api.sent[-1]
+    assert sent["to"] == ["ann@example.com", "bob@example.com"] and sent["attachments"] == ["menu.pdf"] and sent["drive_id"] == ["57"]
+    assert json.loads(out)["attachments"] == [{"name": "menu.pdf", "type": "application/pdf", "size": menu.stat().st_size}, {"name": "file-57", "type": "application/octet-stream", "size": 3, "drive_id": 57}]
+    # by drive id alone: JSON, the ids a list
+    code, out, err = run("mail", "send", "--to", "ann@example.com", "--subject", "The plan", "--text", "Attached.", "--drive-id", "57", "--drive-id", "58")
+    assert code == 0, err
+    method, path, headers, body, _ = api.log[-1]
+    assert headers["Content-Type"] == "application/json" and body == {"to": ["ann@example.com"], "subject": "The plan", "text": "Attached.", "drive_id": [57, 58]}
+    assert "drive_id" in out and "58" in out
+    code, out, err = run("mail", "send", "--to", "ann@example.com", "--subject", "x", "--text", "y", "--attach", str(tmp_path / "nope.pdf"))
+    assert code == 1 and err.strip().endswith("nope.pdf: no such file")
+    code, out, err = run("mail", "send", "--subject", "x", "--attach", str(menu))
+    assert code == 2 and "the following arguments are required: --to" in err, "the required option is still checked before anything goes up"
 
 
 def test_mail_mv_flag_rm_usage(signed_in, run):

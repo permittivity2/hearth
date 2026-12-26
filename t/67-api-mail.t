@@ -119,6 +119,19 @@ like $lines, qr/^Content-Type: text\/plain; charset=UTF-8$/mi, 'plain text in UT
     is $m->{subject}, "H\x{e9}llo", 'parsed back: the subject decoded'; is $m->{from}, 'Ann <shop@ann.example.com>'; is $m->{text}, "Caf\x{e9}?\nYes\n", 'the text, line ends normalised';
     is $m->{text_from}, 'plain'; is_deeply $m->{attachments}, [], 'no attachments'; is $m->{date_epoch}, $EPOCH, 'the date as an epoch'; is $m->{in_reply_to}, '<p1@example.com>';
 }
+# composed with attachments: multipart/mixed, the text first, each file base64 with its name (RFC 2231 for one outside ASCII), read back
+{
+    my ($r2) = Hearth::Mail::Client::compose(from => { address => 'ann@example.com', name => 'Ann' }, to => ['bob@example.com'], subject => 'Files', text => "Two files.\n", now => $EPOCH,
+                                             attachments => [ { name => 'a.pdf', type => 'application/pdf', body => "%PDF-1.4\n\x00\xff" }, { name => "r\x{e9}sum\x{e9}.txt", type => 'text/plain', body => 'cv' }, { name => undef, type => 'nonsense', body => 'z' } ]);
+    my $m = Hearth::Mail::Client::parse_message($r2);
+    is $m->{text}, "Two files.\n", 'the text part first'; is $m->{text_from}, 'plain';
+    is_deeply $m->{attachments}, [ { index => 1, name => 'a.pdf', type => 'application/pdf', size => 11 }, { index => 2, name => "r\x{e9}sum\x{e9}.txt", type => 'text/plain', size => 2 }, { index => 3, name => 'attachment', type => 'application/octet-stream', size => 1 } ], 'three attachments: names decoded, a bad type is octet-stream, no name is "attachment"';
+    is $m->{parts}[0]->body, "%PDF-1.4\n\x00\xff", 'the bytes survive base64';
+    (my $flat = $r2) =~ s/\r?\n[ \t]+/ /g;     # the headers unfolded (Email::MIME folds a long one at the semicolon)
+    like $flat, qr/^Content-Disposition: attachment; filename="r_sum_\.txt"; filename\*=UTF-8''r%C3%A9sum%C3%A9\.txt\r?$/m, 'RFC 2231 beside an ASCII filename';
+    like $flat, qr/^Content-Type: application\/pdf; name="?a\.pdf"?/m, 'the name on the Content-Type too';
+    is_deeply [ Hearth::Mail::Client::disposition_of("a/b\\c\"d\x{e9}.txt") ], [ 'a_b_c_d_.txt', "attachment; filename=\"a_b_c_d_.txt\"; filename*=UTF-8''a_b_c_d%C3%A9.txt" ], 'slashes, backslashes and quotes become underscores';
+}
 # a multipart message: text and html alternatives, a PDF attached, an inline image with a name -- the text is the plain part, the files are listed
 my $mixed = join "\r\n",
     'From: Ann <ann@example.com>', 'To: you@example.com', 'Subject: Menu', 'Date: Thu, 24 Dec 2026 10:40:12 +0100', 'Message-ID: <m1@example.com>', 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary="outer"', '',
@@ -197,7 +210,7 @@ my $mixed = join "\r\n",
     sub destroy ($s, $uid) { delete $s->{folders}{ $s->{cur} }{messages}{$uid}; push @{ $s->{log} }, "destroy $uid"; 1 }
     sub append ($s, $folder, $raw, @flags) { $s->ensure_folder($folder); $s->{folders}{$folder}{messages}{ 500 + keys %{ $s->{folders}{$folder}{messages} } } = { raw => $raw, flags => [@flags] }; push @{ $s->{log} }, "append $folder"; return 501 }
     sub quota ($s) { return $s->{quota} }
-    sub send ($s, %m) { push @{ $s->{log} }, 'send'; die "the mail server refused a recipient: 550 5.1.1 <nobody\@example.com>: Recipient address rejected\n" if grep { $_ eq 'nobody@example.com' } @{ $m{to} }; die "the mail server did not answer on the submission port\n" if $s->{smtp_down}; push @{ $s->{sent} }, { %m }; return { queued => '2.0.0 Ok: queued as 4F2B1C0D3E' } }
+    sub send ($s, %m) { push @{ $s->{log} }, 'send'; die "the mail server refused a recipient: 550 5.1.1 <nobody\@example.com>: Recipient address rejected\n" if grep { $_ eq 'nobody@example.com' } @{ $m{to} }; die "the mail server did not answer on the submission port\n" if $s->{smtp_down}; die "the mail server did not take the message: 552 5.3.4 Message size exceeds fixed limit\n" if $s->{too_big}; push @{ $s->{sent} }, { %m }; return { queued => '2.0.0 Ok: queued as 4F2B1C0D3E' } }
 }
 my $msg1 = "From: Bob <bob\@example.com>\r\nTo: ann\@example.com\r\nSubject: =?UTF-8?B?THVuY2g/?=\r\nDate: Thu, 24 Dec 2026 10:40:12 +0100\r\nMessage-ID: <l1\@example.com>\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nNoon?\r\n";
 sub mailbox () {
@@ -207,6 +220,7 @@ sub mailbox () {
              Lists => { attrs => [], messages => {} } };
 }
 
+{ package FakeRelay; sub new ($class, $ov) { bless { ov => $ov }, $class } sub overview ($self) { return $self->{ov} } }
 my $store = FakeStore->new;
 my $mail = FakeMail->new(folders => mailbox(), quota => { bytes => 3145728, limit_bytes => 1073741824 });
 my @made;
@@ -299,6 +313,74 @@ is $store->{dropped}[-1], $store->{minted}[-1]{token}, 'the token is dropped on 
 # a copy that cannot be saved does not unsend the message
 { local $mail->{bad_login} = 1; $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x' })->status_is(202)->json_is('/saved_to', undef, 'sent, no copy: saved_to is null') }
 
+# ---- attachments: file parts in a multipart body, files of the drive by id (through the relay, as the person), the caps
+{
+    package FakeDriveRelay;
+    # Hearth::API::Relay's fetch as the send uses it: GET /i/<id> on the drive, with the caller's token -- a canned drive of two files
+    sub new ($class, %o) { bless { ov => {}, fetched => [], files => { 57 => { name => 'menu.pdf', type => 'application/pdf', body => "%PDF-1.4\n" x 3 }, 58 => { name => "Caf\x{e9} list.txt", type => 'text/plain; charset=UTF-8', body => 'tea' } }, %o }, $class }
+    sub overview ($self) { return $self->{ov} }
+    sub fetch ($self, $c, %o) {
+        push @{ $self->{fetched} }, { %o, auth => $c->req->headers->authorization };
+        die "no node runs drive in this suite\n" if $self->{no_node};
+        die "drive is not reachable: Connection refused\n" if $self->{dead};
+        my ($id) = $o{path} =~ m{^/i/(\d+)$} or return { code => 400, headers => Mojo::Headers->new, body => '{"error":"bad"}' };
+        my $f = $self->{files}{$id} or return { code => 404, headers => Mojo::Headers->new->content_type('application/json'), body => '{"error":"no such file"}' };
+        return { code => 413, headers => Mojo::Headers->new, body => '', too_big => 1 } if $o{max_bytes} && length($f->{body}) > $o{max_bytes};
+        my $h = Mojo::Headers->new->content_type($f->{type});
+        my ($plain, $disp) = Hearth::Mail::Client::disposition_of($f->{name});
+        $h->content_disposition($disp);
+        return { code => 200, headers => $h, body => $f->{body} };
+    }
+}
+require Mojo::Headers;
+my $drive = FakeDriveRelay->new;
+$app->relay($drive);
+$mail->{folders} = mailbox();
+# a multipart body: the fields as a form (to repeated and with commas), two file parts
+$t->post_ok('/api/v1/mail/send' => $W => form => { to => ['bob@example.com', 'carol@example.com, dave@example.com'], subject => 'Menu', text => 'See the files.', file => [ { content => "%PDF-1.4\nx", filename => 'menu.pdf', 'Content-Type' => 'application/pdf' }, { content => 'a,b', filename => "/tmp/odd/caf\x{e9}.csv", 'Content-Type' => 'text/csv' } ] })
+  ->status_is(202)->json_is('/to', ['bob@example.com', 'carol@example.com', 'dave@example.com'])->json_is('/attachments/0/name', 'menu.pdf')->json_is('/attachments/0/type', 'application/pdf')->json_is('/attachments/0/size', 10)
+  ->json_is('/attachments/1/name', "caf\x{e9}.csv")->json_is('/attachments/1/type', 'text/csv')->json_like('/size', qr/^\d{3,}$/);
+ok !exists $t->tx->res->json->{attachments}[0]{drive_id}, 'a file part carries no drive id';
+{
+    my $m = Hearth::Mail::Client::parse_message($mail->{sent}[-1]{message});
+    is $m->{text}, "See the files.\n", 'the text is the first part'; is $m->{text_from}, 'plain';
+    is_deeply $m->{attachments}, [ { index => 1, name => 'menu.pdf', type => 'application/pdf', size => 10 }, { index => 2, name => "caf\x{e9}.csv", type => 'text/csv', size => 3 } ], 'the attachments, read back as mail-read lists them';
+    is $m->{parts}[0]->body, "%PDF-1.4\nx", 'the bytes'; is $m->{parts}[1]->body, 'a,b';
+    like $mail->{sent}[-1]{message}, qr/^Content-Type: multipart\/mixed; boundary=/m, 'multipart/mixed'; like $mail->{sent}[-1]{message}, qr/^Content-Transfer-Encoding: base64/m, 'base64';
+    (my $flat = $mail->{sent}[-1]{message}) =~ s/\r?\n[ \t]+/ /g;
+    like $flat, qr/^Content-Disposition: attachment; filename="caf_\.csv"; filename\*=UTF-8''caf%C3%A9\.csv/m, 'a name outside ASCII: an ASCII filename= and the real one in filename*= (RFC 2231)';
+    is $store->{audit}[-1]{details}{attachments}, 2, 'the audit counts the attachments';
+}
+# files of the drive by id: JSON with attachments, or drive_id (a list, one, or a form field repeated); fetched as the person through the relay
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', subject => 'Menu', text => 'Attached.', attachments => [ { drive_id => 57 } ], drive_id => '58' })
+  ->status_is(202)->json_is('/attachments/0/name', 'menu.pdf')->json_is('/attachments/0/drive_id', 57)->json_is('/attachments/0/size', 27)->json_is('/attachments/1/name', "Caf\x{e9} list.txt")->json_is('/attachments/1/type', 'text/plain')->json_is('/attachments/1/drive_id', 58);
+is_deeply [ map { $_->{path} } @{ $drive->{fetched} } ], [ '/i/57', '/i/58' ], 'each file fetched by its id (GET /i/<id> on the drive)'; is $drive->{fetched}[0]{feature}, 'drive'; is $drive->{fetched}[0]{auth}, 'Bearer ' . ('w' x 48), 'with the caller\'s token: the drive answers as the person';
+ok $drive->{fetched}[0]{max_bytes} > 30 * 1048576, 'capped at what still fits the message';
+{
+    my $m = Hearth::Mail::Client::parse_message($mail->{sent}[-1]{message});
+    is_deeply [ map { $_->{name} } @{ $m->{attachments} } ], [ 'menu.pdf', "Caf\x{e9} list.txt" ], 'both in the message'; is $m->{parts}[1]->body, 'tea', 'the drive\'s bytes';
+}
+$t->post_ok('/api/v1/mail/send' => $W => form => { to => 'bob@example.com', text => 'x', drive_id => [57, 58] })->status_is(202)->json_is('/attachments/1/drive_id', 58, 'drive_id repeated in a form');
+$t->post_ok('/api/v1/mail/send' => $W => form => { to => 'bob@example.com', text => 'x', attachments => '[{"drive_id": 57}]' })->status_is(202)->json_is('/attachments/0/drive_id', 57, 'attachments as JSON text in a form');
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', drive_id => 99 })->status_is(404)->json_is('/error', 'no file with the id 99 in your drive');
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', drive_id => 'abc' })->status_is(400)->json_is('/error', "drive_id: 'abc' is not the id of a file in your drive");
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', attachments => [ 57 ] })->status_is(400)->json_is('/error', 'attachments is a list of {"drive_id": <id>}');
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', attachments => { drive_id => 57 } })->status_is(400)->json_like('/error', qr/^attachments is a list/);
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', drive_id => [ 1 .. 51 ] })->status_is(400)->json_is('/error', 'at most 50 attachments');
+{ local $drive->{no_node} = 1; $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', drive_id => 57 })->status_is(503)->json_is('/error', 'no node runs drive in this suite') }
+{ local $drive->{dead} = 1; $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', drive_id => 57 })->status_is(502)->json_is('/error', 'the drive did not answer for the file 57: drive is not reachable: Connection refused') }
+# the caps: a part too big for what the mail server takes once encoded (50 MB), a drive file the relay would not read whole
+is Hearth::API::Mail::room_for(0), int((50 * 1048576 - 4096) * 57 / 78), 'the room for files: 36 MB in a 50 MB message';
+$t->post_ok('/api/v1/mail/send' => $W => form => { to => 'bob@example.com', text => 'x', file => { content => 'x' x (37 * 1048576), filename => 'big.bin' } })->status_is(413)->json_like('/error', qr/^the file big\.bin is too big: the attachments may add up to 36 MB in one message \(the mail server takes 50 MB once they are encoded\)$/);
+{ local $drive->{files}{57}{body} = 'x' x (37 * 1048576); $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', drive_id => 57 })->status_is(413)->json_like('/error', qr/^the file 57 is too big to attach: the attachments may add up to 36 MB$/) }
+# the sum counts: two files that fit alone do not fit together
+$t->post_ok('/api/v1/mail/send' => $W => form => { to => 'bob@example.com', text => 'x', file => [ { content => 'x' x (20 * 1048576), filename => 'a.bin' }, { content => 'y' x (20 * 1048576), filename => 'b.bin' } ] })->status_is(413)->json_like('/error', qr/^the file b\.bin is too big/);
+# the mail server's own refusal of the size is a 413 with its words
+{ local $mail->{too_big} = 1; $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x' })->status_is(413)->json_like('/error', qr/^the message is too big for the mail server: the mail server did not take the message: 552 5\.3\.4 Message size exceeds fixed limit$/) }
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'plain again' })->status_is(202)->json_is('/attachments', [], 'no attachments: an empty list, the message plain');
+unlike $mail->{sent}[-1]{message}, qr/multipart/, 'text/plain as before';
+$app->relay(FakeRelay->new({}));     # the send's own relay stand-in is done with; the connection tests below set theirs
+
 # ---- move, flags, delete
 $mail->{folders} = mailbox();
 $t->post_ok('/api/v1/mail/messages/2/move' => $R => json => { to => 'Lists' })->status_is(403);
@@ -332,7 +414,6 @@ $t->get_ok('/api/v1/mail/usage' => $R)->status_is(200)->json_is('/bytes', 314572
 { local $mail->{bad_login} = 1; $t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(502)->json_is('/error', 'could not open your mailbox: could not sign in to the mail server'); is $store->{dropped}[-1], $store->{minted}[-1]{token}, 'the token is dropped when the sign-in fails' }
 { local $store->{no_db} = 1; $t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(500)->json_like('/error', qr/^could not make a token for the mailbox: no database/) }
 # nothing names a mail server and the fleet overview knows no mail node: 503 on every mail ability
-{ package FakeRelay; sub new ($class, $ov) { bless { ov => $ov }, $class } sub overview ($self) { return $self->{ov} } }
 $app->hearth({ base_domain => 'example.com', features => { api => { enabled => 1 }, identity => {}, web => {} } });
 $app->relay(FakeRelay->new({ nodes => [ { node => '198.51.100.11', reachable => JSON::PP::true, features => { web => { state => 'ok' } } } ] }));
 Hearth::API::Mail::forget_fleet();

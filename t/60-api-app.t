@@ -96,6 +96,8 @@ my %rec = map { $_->{id} => $_ } @{ $t->tx->res->json->{abilities} };
 is_deeply $rec{poke}{params}, [ { name => 'what', in => 'body', required => Mojo::JSON->true, about => 'What to poke.' } ], 'the index: the body parameters with name, in, required and about';
 is_deeply $rec{'end-test-session'}{params}, [ { name => 'id', in => 'path', required => Mojo::JSON->true, about => 'The session.' } ], 'the index: a path parameter';
 is_deeply $rec{ping}{params}, [], 'the index: an ability without parameters says so with an empty list';
+is_deeply Hearth::API::App::index_record({ id => 'up', title => 'Up', method => 'POST', path => '/up', who => 'signed-in', scope => 'write', summary => 's', params => [ { name => 'file', in => 'body', type => 'file', required => 1, about => 'A part.' }, { name => 'dir', in => 'body', about => 'Where.' } ] })->{params},
+          [ { name => 'file', in => 'body', required => \1, about => 'A part.', type => 'file' }, { name => 'dir', in => 'body', required => \0, about => 'Where.' } ], 'the index: a parameter\'s type only where the record names one (file: a multipart part)';
 is_deeply [ sort keys %{ $rec{poke} } ], [ sort qw(id title method path who scope summary params) ], 'the index: nothing else of the record (no prose, no code)';
 # a placeholder shows in braces, as the reference spells it, whether the route says :id or #address
 my %path = map { $_->{id} => $_->{path} } @{ $t->tx->res->json->{abilities} };

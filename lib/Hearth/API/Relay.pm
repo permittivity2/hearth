@@ -23,6 +23,7 @@ use Hearth::Util qw(errmsg);
 #   $relay->relay($c, feature => 'drive', path => '/mkdir', method => 'POST', form => { dir => '', name => 'New' });
 #   $relay->relay($c, feature => 'drive', path => '/upload', method => 'POST', body => 1);        # the request's own body, as it came
 #   $relay->relay($c, feature => 'drive', path => '/d/Photos/a.jpg', stream => 1);                # a download: the long timeout
+#   $relay->fetch($c, feature => 'drive', path => '/i/57', max_bytes => 64 * 1048576);           # the answer whole, for the handler itself (fetch, below)
 #
 # Which node. The fleet overview a master keeps in the suite's database (Hearth::Fleet::Overview::load -- the row
 # fleet.overview, else the file on a master; read again every overview_ttl seconds) says which nodes run the
@@ -134,6 +135,37 @@ sub build_tx ($self, $ua, $c, $o) {
         else { $tx->req->content->asset($content->asset) }
     }
     return $tx;
+}
+
+# ---- a fetch: the app's answer whole, for a handler that needs the bytes itself ---------------------------------------------------
+# GET the app's route on a node that runs the feature and answer { code, headers, body } -- for a handler that works on the
+# bytes rather than streaming them to the client (the mail abilities attaching a file of the drive to a message). Blocking:
+# the handler holds its worker as the IMAP calls do, so a caller caps it (max_bytes: a body over it is the error "too big").
+# A node whose connection fails is passed over for the next; when no node answers it dies with the relay's own words
+# ("no node runs drive in this suite", "drive is not reachable: ..."); a node's own refusal (404, 503) comes back as its code.
+sub fetch ($self, $c, %o) {
+    my $feature = $o{feature} // die "fetch: feature is required\n";
+    my @nodes = $self->order($feature);
+    die "no node runs $feature in this suite\n" unless @nodes;
+    my $why = 'no answer';
+    my $t0 = [ Time::HiRes::gettimeofday ];
+    for my $node (@nodes) {
+        my $ua = eval { $self->ua_for($node, 1) } or do { $why = errmsg($@); next };
+        $ua->max_response_size($o{max_bytes}) if $o{max_bytes};
+        my $tx = $self->build_tx($ua, $c, { %o, method => 'GET', body => 0, form => undef });
+        $ua->start($tx);
+        my $res = $tx->res;
+        if (my $err = $tx->error) {
+            $why = $err->{message} // 'no answer';
+            if (!defined $res->code && $why =~ /Maximum message size/) { $self->_log($c, { %o, method => 'GET' }, $node, 413, $t0, 'too big'); return { code => 413, headers => $res->headers, body => '', too_big => 1 } }
+            next unless defined $res->code;
+        }
+        $self->_log($c, { %o, method => 'GET' }, $node, $res->code // 502, $t0);
+        return { code => $res->code, headers => $res->headers, body => $res->body };
+    }
+    $why =~ s/\s+$//;
+    $self->_log($c, { %o, method => 'GET' }, $nodes[-1], 502, $t0, $why);
+    die "$feature is not reachable: $why\n";
 }
 
 # ---- the relay ---------------------------------------------------------------------------------------------------------

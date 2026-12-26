@@ -453,16 +453,30 @@ What a client sees:
   name, type and size. Reading does not mark the message read.
 - `GET /mail/messages/{uid}/attachments/{n}?mailbox=` -- **the bytes**, not JSON: the attachment's own
   `Content-Type` and a `Content-Disposition` naming it (`curl -OJ`, or `hearth-cli mail attachment -o`).
-- `POST /mail/send` `{to[], cc[], bcc[], subject, text, from?, in_reply_to?}` -- plain text out through the
-  suite's submission port as the person, the Date and Message-ID set here, a copy appended to the Sent folder;
-  `202` with the Message-ID and the server's "queued as" line. **The addresses it may send as** are the
-  account's own, by the rule Postfix enforces at the door (`smtpd_sender_login_maps`, `docs/mail.md`,
-  "Sending"): the account's address, anything at its own domain (`<local>.<domain>`), an alias or a catch-all
-  of its -- what `my-addresses` lists; a blocked address of its own may still be written from; anything else is
-  `400`. `from` left out is the account's address; the display name on the From line is the account's. A reply
-  (`in_reply_to`) to mail that came to a masked address leaves from that address by the reply identity when the
-  suite has it on. No attachments in this version. Audited as `mail.sent` (from, how many recipients, the
-  Message-ID -- never the text).
+- `POST /mail/send` `{to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments?: [{drive_id}]}` -- plain
+  text out through the suite's submission port as the person, the Date and Message-ID set here, a copy appended
+  to the Sent folder; `202` with the Message-ID, the server's "queued as" line, what was attached and the
+  message's size. **The addresses it may send as** are the account's own, by the rule Postfix enforces at the door
+  (`smtpd_sender_login_maps`, `docs/mail.md`, "Sending"): the account's address, anything at its own domain
+  (`<local>.<domain>`), an alias or a catch-all of its -- what `my-addresses` lists; a blocked address of its own
+  may still be written from; anything else is `400`. `from` left out is the account's address; the display name
+  on the From line is the account's. A reply (`in_reply_to`) to mail that came to a masked address leaves from
+  that address by the reply identity when the suite has it on. **Attachments** come two ways, together or apart:
+  the body as `multipart/form-data` (what `drive-upload` takes) with the same text fields and one or more parts
+  named `file` -- each part's filename and content type are the attachment's -- and files already in the drive
+  by their id (`drive-list` says them): `attachments`, a list of `{"drive_id": <id>}`, or `drive_id` repeated (a
+  form field or a JSON list). A drive file is read through the relay as the person (`GET drive.<bd>/i/<id>` with
+  the caller's token, `Hearth::API::Relay::fetch`), so the API node needs no drive of its own; an id that is not
+  a file of the account's is `404`. With attachments the message is `multipart/mixed`, the text first, each file
+  base64 with its name (RFC 2231 `filename*=` beside an ASCII `filename=` for a name outside ASCII, as
+  `mail-attachment` serves one). The caps: 36 MB of files in one message (the mail feature's Postfix takes 50 MB
+  once they are encoded; a 413 with a sentence names the file that did not fit), 50 files, and the request itself
+  64 MB (the site's `client_max_body_size`). The record lists `file` as a body parameter of type `file` and
+  `drive_id` as repeatable -- a client that reads the index (the phone app) learns from that alone that attaching
+  is possible; the MCP tool carries no `file` (a tool sends no bytes) but takes `drive_id`. hearth-cli:
+  `mail send --to ann@example.com --subject Menu --text @body.txt --attach menu.pdf --drive-id 57` (`--attach`
+  repeats; with it the call goes up as multipart). Audited as `mail.sent` (from, how many recipients, how many
+  attachments, the Message-ID -- never the text).
 - `POST /mail/messages/{uid}/move` `{mailbox, to}`, `POST /mail/messages/{uid}/flags` `{seen, flagged,
   answered}`, `DELETE /mail/messages/{uid}?mailbox=` (to the Trash, made when missing; from the Trash itself the
   message is gone for good, audited as `mail.deleted`). Moving and flagging are mailbox housekeeping, as a mail
@@ -669,7 +683,10 @@ otherwise) and `EXTRA_OPTIONS` an option of hearth-cli's own that is no field of
 names a multipart command that takes one local file as the part `file` (`cal import`, against `drive put`'s many files and
 folders). `Hearth::API::CLI` mirrors all three, so the reference's usage lines show `[--replace] [--wait]` as the help does.<!-- END calendar import -->
 
-**Files and prose.** An ability whose answer is a file -- `drive get` (the bytes of `/drive/file`), `drive zip`,
+**Files and prose.** A body parameter the record types `file` (the send's attachments) is `--attach <path>`, repeatable,
+on a command that is not an upload: the call then goes up as `multipart/form-data`, the other fields as form fields (a list
+repeated) and every file as a part named after the parameter (`mail send --to ann@example.com --subject Menu --text @body.txt
+--attach menu.pdf`). An ability whose answer is a file -- `drive get` (the bytes of `/drive/file`), `drive zip`,
 `mail attachment`, `notes export`; anything the server answers with a `Content-Type` that is not JSON or a
 `Content-Disposition: attachment` -- is streamed to a file, never held in memory: `-o <path>` says where, else the
 name the server gives in `Content-Disposition` goes in the current directory (never over a file that is there),

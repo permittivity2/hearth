@@ -766,11 +766,24 @@
           "in" : "body",
           "name" : "in_reply_to",
           "required" : false
+        },
+        {
+          "about" : "A file to attach, as a multipart part named file (the body is then multipart/form-data); one or more.",
+          "in" : "body",
+          "name" : "file",
+          "required" : false,
+          "type" : "file"
+        },
+        {
+          "about" : "The id of a file in your drive to attach as it is (from drive-list), repeatable; `attachments`, a JSON list of {\"drive_id\": <id>}, says the same.",
+          "in" : "body",
+          "name" : "drive_id",
+          "required" : false
         }
       ],
       "path" : "/api/v1/mail/send",
       "scope" : "write",
-      "summary" : "Send plain text from one of your own addresses; a copy lands in Sent.",
+      "summary" : "Send plain text from one of your own addresses, with files attached or not; a copy lands in Sent.",
       "title" : "Send a message",
       "who" : "signed-in"
     },
@@ -1060,7 +1073,8 @@
           "about" : "The file(s): one or more multipart parts named file.",
           "in" : "body",
           "name" : "file",
-          "required" : true
+          "required" : true,
+          "type" : "file"
         },
         {
           "about" : "1: the filenames carry paths inside the folder.",
@@ -1968,7 +1982,8 @@
           "about" : "The .ics, .ical or .zip, as a multipart part.",
           "in" : "body",
           "name" : "file",
-          "required" : true
+          "required" : true,
+          "type" : "file"
         },
         {
           "about" : "The slug of one of your calendars to import into; left out, new calendars from the file.",

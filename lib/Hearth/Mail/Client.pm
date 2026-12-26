@@ -35,8 +35,8 @@ use Time::Local qw(timegm);
 #   $m->logout;
 #   $m->send(email => ..., token => ..., from => ..., to => [..], message => $raw);   # over submission as the person; dies with the server's words
 #
-# And the pure helpers both daemons share (no connection): parse_headers, parse_message, compose, strip_html,
-# parse_date, utf7_decode, utf7_encode, imap_word.
+# And the pure helpers both daemons share (no connection): parse_headers, parse_message, compose (text alone, or with
+# attachments as multipart/mixed), strip_html, parse_date, utf7_decode, utf7_encode, imap_word.
 
 sub new ($class, %o) { return bless { timeout => 8, port => 993, smtp_port => 587, %o }, $class }
 
@@ -378,7 +378,11 @@ sub parse_message ($raw) {
 }
 
 # a message to send: text/plain in UTF-8, the headers encoded, Date and Message-ID set; returns ($raw, $message_id).
-#   compose(from => { address, name }, to => [..], cc => [..], subject => ..., text => ..., in_reply_to => ..., references => ..., now => epoch, host => for the Message-ID)
+#   compose(from => { address, name }, to => [..], cc => [..], subject => ..., text => ..., in_reply_to => ..., references => ..., now => epoch, host => for the Message-ID,
+#           attachments => [ { name, type, body (bytes) }, ... ])
+# With attachments the message is multipart/mixed: the text first, then each file as its own part, base64, with the
+# name on the Content-Type and the Content-Disposition (RFC 2231 `filename*=` beside an ASCII `filename=` when the
+# name has characters outside ASCII, as mail-attachment serves one).
 sub compose (%m) {
     require Email::MIME; require Email::MessageID; require Email::Date::Format;
     my $from = ref $m{from} eq 'HASH' ? $m{from} : { address => $m{from} };
@@ -392,8 +396,28 @@ sub compose (%m) {
     my $text = $m{text} // '';
     $text =~ s/\r?\n/\n/g;
     $text .= "\n" unless $text eq '' || $text =~ /\n\z/;
-    my $mime = Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'text/plain', charset => 'UTF-8', encoding => 'quoted-printable' }, body_str => $text);
+    my @att = @{ ref $m{attachments} eq 'ARRAY' ? $m{attachments} : [] };
+    unless (@att) {
+        my $mime = Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'text/plain', charset => 'UTF-8', encoding => 'quoted-printable' }, body_str => $text);
+        return ($mime->as_string, $mid);
+    }
+    my @parts = Email::MIME->create(attributes => { content_type => 'text/plain', charset => 'UTF-8', encoding => 'quoted-printable' }, body_str => $text);
+    for my $a (@att) {
+        my $type = ($a->{type} // '') =~ m{^[\w.+-]+/[\w.+-]+$} ? lc $a->{type} : 'application/octet-stream';
+        my ($plain, $disp) = disposition_of($a->{name});
+        push @parts, Email::MIME->create(header => [ 'Content-Disposition' => $disp ], attributes => { content_type => $type, name => $plain, encoding => 'base64' }, body => $a->{body} // '');
+    }
+    my $mime = Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'multipart/mixed' }, parts => \@parts);
     return ($mime->as_string, $mid);
+}
+# an attachment's name on the wire: ($ascii, $content_disposition) -- control characters, quotes and slashes out, the ASCII
+# form in filename=, and the real name percent-encoded in filename*= when it holds a character outside ASCII (RFC 2231)
+sub disposition_of ($name) {
+    (my $plain = (defined $name && length $name) ? $name : 'attachment') =~ s/[\x00-\x1f\x7f"\\\/]/_/g;
+    my $ascii = $plain =~ s/[^\x20-\x7e]/_/gr;
+    my $disp = qq{attachment; filename="$ascii"};
+    $disp .= "; filename*=UTF-8''" . (Encode::encode('UTF-8', $plain) =~ s/([^A-Za-z0-9._~-])/sprintf('%%%02X', ord $1)/ger) if $plain ne $ascii;
+    return ($ascii, $disp);
 }
 # a To/Cc/From line from addresses: a bare address, or { address, name } with the name quoted when it needs it
 sub address_line ($list) {

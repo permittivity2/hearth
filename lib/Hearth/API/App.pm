@@ -130,15 +130,19 @@ use constant NOT_FOR_APPS => 'an app\'s token may not do this: the account\'s ow
 sub not_for_apps ($a) { return ($a->{path} =~ m{^/auth(?:/|$)} && $a->{id} ne 'check-token') || $a->{id} eq 'set-account' ? 1 : 0 }
 # what the index says of one ability (GET /api/v1, and the copy hearth-cli ships as cli/abilities.json -- t/64-cli-abilities.t keeps
 # it current): the record without its prose and code, the path with placeholders in braces, and the parameters with name, in,
-# required and about, enough for a client to build the call -- a path parameter is an argument, a body one a field, a query one a ?name=
+# required and about, enough for a client to build the call -- a path parameter is an argument, a body one a field, a query one a ?name=;
+# `type` only where the record names one (`file`: a multipart part carrying a file, which a client sends as a part, not a field)
 sub index_record ($a) {
     return { id => $a->{id}, title => $a->{title}, method => $a->{method}, path => Hearth::API::Reference::show_path($a), who => $a->{who}, scope => $a->{scope}, summary => $a->{summary},
-             params => [ map { { name => $_->{name}, in => $_->{in}, required => ($_->{required} ? \1 : \0), about => $_->{about} } } @{ $a->{params} // [] } ] };
+             params => [ map { { name => $_->{name}, in => $_->{in}, required => ($_->{required} ? \1 : \0), about => $_->{about}, (defined $_->{type} ? (type => $_->{type}) : ()) } } @{ $a->{params} // [] } ] };
 }
 
 sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
     $self->controller_class('Hearth::API::App::Controller::Main');
+    # a body up to the site's cap (Hearth::API: client_max_body_size 64m -- an upload the relay carries, a message with files
+    # attached, a part of a chunked upload); Mojolicious would otherwise stop at its own 16 MB
+    $self->max_request_size(65 * 1048576);
     # the daemon's own counters beside the request counts, at /metrics for the metrics node (docs/api.md "Metrics it exposes";
     # the ApiTokenRefusals and ApiSignInThrottles alerts read them)
     Hearth::App::Metrics::counter($self, hearth_api_refused_total => 'Calls whose credential opened nothing: no such token, expired, or its session ended.');

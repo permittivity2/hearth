@@ -21,7 +21,9 @@ use JSON::PP ();
 #
 # A record's fields are Hearth::API::App's (the comment over ability() there): who is anyone, signed-in or admin;
 # an admin ability runs on the one-hour admin token (POST /api/v1/auth/admin-token) of an account holding the admin
-# role; a path placeholder is :name, or #name for a segment that may hold a dot (an address). The examples name
+# role; a path placeholder is :name, or #name for a segment that may hold a dot (an address). A body parameter of
+# `type => 'file'` is a multipart part carrying a file (an upload, an attachment): the index and reference.json say so,
+# the MCP tool leaves it out (a tool carries no bytes) and hearth-cli takes it as a local path. The examples name
 # you@example.com and nothing that looks like a token: t/63 holds the rules. A record whose generated examples would
 # mislead (a multipart upload, a download of bytes) carries its own `curl` and `perl` text ($b stands for the API's
 # base) and `body_type` names a body that is not JSON (Hearth::API::Reference).
@@ -405,19 +407,28 @@ my @MAIL = (
     },
     {
         id => 'mail-send', title => 'Send a message', method => 'POST', path => '/mail/send', who => 'signed-in', scope => 'write', status => 202,
-        summary => 'Send plain text from one of your own addresses; a copy lands in Sent.',
-        description => 'The message goes out through the suite\'s submission port as you: the Date and Message-ID set here, the text as UTF-8, no attachments in this version. `from` is one of the addresses that are yours -- your address, anything at your own domain, an alias or a catch-all of yours (what my-addresses lists) -- or left out for your address; any other answers 400. A blocked address of yours may still be written from. The display name on the From line is your account\'s.',
+        summary => 'Send plain text from one of your own addresses, with files attached or not; a copy lands in Sent.',
+        description => 'The message goes out through the suite\'s submission port as you: the Date and Message-ID set here, the text as UTF-8, and with attachments as multipart/mixed, each file its own part. '
+                     . 'The body has two shapes. A JSON object with the fields below, plus `attachments` -- a list of `{"drive_id": <id>}` naming files already in your drive (drive-list says the ids), attached as they are -- or `drive_id` repeated; '
+                     . 'or `multipart/form-data` (as drive-upload takes it) with the same text fields, one or more parts named `file` (each part\'s filename and content type are the attachment\'s) and `drive_id` fields beside them. '
+                     . '`from` is one of the addresses that are yours -- your address, anything at your own domain, an alias or a catch-all of yours (what my-addresses lists) -- or left out for your address; any other answers 400. A blocked address of yours may still be written from. The display name on the From line is your account\'s.',
         params => [ { name => 'to', in => 'body', required => 1, about => 'The recipients: a list of addresses, or one.', example => '["ann@example.com"]' },
                     { name => 'cc', in => 'body', about => 'Copy recipients, a list.', example => '[]' },
                     { name => 'bcc', in => 'body', about => 'Blind copies, a list (delivered, not written in the headers).', example => '[]' },
                     { name => 'subject', in => 'body', about => 'The subject line.', example => 'Lunch on Friday?' },
-                    { name => 'text', in => 'body', about => 'The message, plain text.', example => 'Are you free at noon?' },
+                    { name => 'text', in => 'body', about => 'The message, plain text.', example => 'The menu is attached.' },
                     { name => 'from', in => 'body', about => 'One of your own addresses; yours when left out.', example => 'shop@you.example.com' },
-                    { name => 'in_reply_to', in => 'body', about => 'The Message-ID this answers, for a reply.', example => '<a1b2c3@example.com>' } ],
-        response => '{"message_id": "<1766572812.8f3a@you.example.com>", "from": "shop@you.example.com", "to": ["ann@example.com"], "cc": [], "bcc": [], "queued": "2.0.0 Ok: queued as 4F2B1C0D3E", "saved_to": "Sent"}',
+                    { name => 'in_reply_to', in => 'body', about => 'The Message-ID this answers, for a reply.', example => '<a1b2c3@example.com>' },
+                    { name => 'file', in => 'body', type => 'file', about => 'A file to attach, as a multipart part named file (the body is then multipart/form-data); one or more.', example => '@menu.pdf' },
+                    { name => 'drive_id', in => 'body', about => 'The id of a file in your drive to attach as it is (from drive-list), repeatable; `attachments`, a JSON list of {"drive_id": <id>}, says the same.', example => 57 } ],
+        body => '{"to": ["ann@example.com"], "subject": "Lunch on Friday?", "text": "The menu is attached.", "attachments": [{"drive_id": 57}]}',
+        curl => "curl -s -X POST '\$b/api/v1/mail/send' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"to\": [\"ann\@example.com\"], \"subject\": \"Lunch on Friday?\", \"text\": \"The menu is attached.\", \"attachments\": [{\"drive_id\": 57}]}'\n# a file from this machine goes as a form: the same fields, the file as a part named file (-F file=\@... may repeat)\ncurl -s -X POST '\$b/api/v1/mail/send' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -F to=ann\@example.com -F 'subject=Lunch on Friday?' -F 'text=The menu is attached.' -F file=\@menu.pdf",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->post('\$b/api/v1/mail/send' => {Authorization => \"Bearer \$ENV{TOKEN}\"} => form => {to => 'ann\@example.com', subject => 'Lunch on Friday?', text => 'The menu is attached.', file => {file => 'menu.pdf'}})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
+        response => '{"message_id": "<1766572812.8f3a@you.example.com>", "from": "shop@you.example.com", "to": ["ann@example.com"], "cc": [], "bcc": [], "queued": "2.0.0 Ok: queued as 4F2B1C0D3E", "saved_to": "Sent", "attachments": [{"name": "menu.pdf", "type": "application/pdf", "size": 20480, "drive_id": 57}], "size": 28912}',
         notes => [ 'Up to 100 recipients in all; an address that is not an address answers 400; one the server refuses answers 400 with the server\'s words.',
+                   'The attachments may add up to 36 MB in one message (the mail server takes 50 MB once they are encoded) and 50 files; beyond that 413 with a sentence. The request itself is capped at 64 MB by the site. A `drive_id` that is not a file of yours answers 404; the answer lists what was attached (`attachments`: name, type, size, the drive id) and the message\'s size on the wire.',
                    'A reply to mail that came to one of your masked addresses leaves from that address by itself when `in_reply_to` names it and the reply identity is on in the suite (docs/mail.md, "Reply from the alias").',
-                   'The send is audited (`mail.sent`: from, how many recipients, the Message-ID -- never the text).' ],
+                   'The send is audited (`mail.sent`: from, how many recipients, how many attachments, the Message-ID -- never the text).' ],
     },
     {
         id => 'mail-move', title => 'Move a message', method => 'POST', path => '/mail/messages/:uid/move', who => 'signed-in', scope => 'write',
@@ -522,7 +533,7 @@ my @DRIVE = (
         description => 'The body is `multipart/form-data`, as a browser sends a form: `dir` the folder (empty for the top), one `file` part per file, and with `tree=1` a part\'s filename may carry a path inside the folder (`Trip/Day 1/a.jpg`: the folders are made on the way; `folder` parts name empty folders to make). A file bigger than the drive allows (`features.drive.max_file_mb`), over your quota, or with a name that will not do is skipped and named in `skipped`; the rest go in. The API takes bodies up to 64 MB in one request.',
         params => [ { name => 'dir', in => 'body', about => 'The folder to upload into; empty for the top (this or id).', example => 'Photos' },
                     { name => 'id', in => 'body', about => 'The folder\'s id instead of its path.', example => '12' },
-                    { name => 'file', in => 'body', required => 1, about => 'The file(s): one or more multipart parts named file.', example => '@a.jpg' },
+                    { name => 'file', in => 'body', type => 'file', required => 1, about => 'The file(s): one or more multipart parts named file.', example => '@a.jpg' },
                     { name => 'tree', in => 'body', about => '1: the filenames carry paths inside the folder.', example => '0' },
                     { name => 'folder', in => 'body', about => 'With tree=1: an empty folder to make (may repeat).', example => 'Trip/Empty' } ],
         body_type => 'multipart/form-data', body => "dir=Photos\nfile=\@a.jpg\nfile=\@b.jpg",
@@ -827,7 +838,7 @@ my @CALENDAR = (
         mcp => 0,                 # bytes in: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'An .ics (or .ical) file, or a .zip of them (a Google Calendar export), into your calendars -- at once when small, in the background when big.',
         description => 'Send the file as a multipart part named `file`, with the fields `calendar` (a slug from calendars: everything goes into that one; left out, every calendar in the file becomes a new calendar named as the file names it, " (2)" when you have one of that name already) and `replace` (true: an event that is here already, by UID, is replaced by the file\'s; off: it is skipped and counted). Or send the file itself as the body with `?name=<its name>&calendar=&replace=`. A series\' master and its changed occurrences are one event; alarms, attendees, attachments and every X- property come along. A file of a few hundred components or fewer is written now and the answer is 200 with the counts; a bigger one is queued -- 202 with the row, `state` queued -- and a calendar node imports it within the minute: calendar-import-status follows it. Importing the same file twice adds nothing. The size cap is features.calendar.import_max_mb (50 MB); a zip may not unpack to more than twice it.',
-        params => [ { name => 'file', in => 'body', required => 1, about => 'The .ics, .ical or .zip, as a multipart part.', example => '@export.zip' },
+        params => [ { name => 'file', in => 'body', type => 'file', required => 1, about => 'The .ics, .ical or .zip, as a multipart part.', example => '@export.zip' },
                     { name => 'calendar', in => 'body', about => 'The slug of one of your calendars to import into; left out, new calendars from the file.', example => 'family' },
                     { name => 'replace', in => 'body', about => 'true: an event already here (by UID) is replaced by the file\'s; the default skips it.', example => 'false' } ],
         body_type => 'multipart/form-data', body => "file=\@export.zip\ncalendar=family",

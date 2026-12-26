@@ -12,8 +12,9 @@
     hearth-cli 2fa browsers | forget <id> | forget --all                    the trusted browsers
     hearth-cli contacts merge-all [--tier sure|likely] [--yes]              Merge & fix: every pair of a tier, after a confirm
     hearth-cli contacts ai-consent [--agree|--withdraw]                      the contacts' AI notice: read it, agree, withdraw
-    hearth-cli <group> <command> [<arguments>] [--<field> <value>] [--body <json>] [--body-file <path>] [-o <file>]
-                                                                            every ability of the suite, from its index
+    hearth-cli <group> <command> [<arguments>] [--<field> <value>] [--body <json>] [--body-file <path>] [-o <file>] [--attach <path>]
+                                                                            every ability of the suite, from its index (--attach: a local file
+                                                                            on an ability that takes one, mail send; the call goes up as multipart)
 
 The groups and commands come from the ability index (hearth_cli/abilities.py) as the account sees it: GET /api/v1
 answers a bearer token alone and lists what that account may use -- an administrator's index has the admin
@@ -526,6 +527,8 @@ def run_ability(cmd, args, ctx):
     missing = abilities.missing_required(cmd, query, body)
     if missing:
         raise UsageError(f"{' '.join(cmd.words)}: the following arguments are required: {', '.join(missing)}")
+    if cmd.file_fields and getattr(args, "x_attach", None):
+        return run_with_files(cmd, args, ctx, method, path, query, body)
     output = getattr(args, "output", None)
     # a file ability is asked for the bytes, JSON first so a refusal still comes in the server's words
     _, data, _ = ctx.session().call(method, path, who=cmd.ability.get("who") or "signed-in", json=body or None, params=query or None,
@@ -533,6 +536,26 @@ def run_ability(cmd, args, ctx):
     if isinstance(data, Bytes):
         return save_bytes(data, output, ctx, fallback=_fallback_name(path, query))
     ctx.emit(data, columns=cmd.columns)
+    return 0
+
+
+def run_with_files(cmd, args, ctx, method, path, query, body):
+    """A command with --attach (mail send): the fields go up as multipart/form-data -- a list repeated, a boolean as true/false,
+    an object as JSON -- and every local file as a part named after the record's file parameter (`file`), streamed from disk."""
+    paths = list(args.x_attach)
+    for local in paths:
+        if not os.path.isfile(local):
+            raise ApiError(1, f"{local}: no such file")
+    fields = []
+    for name, value in body.items():
+        if value is None:
+            continue
+        for v in (value if isinstance(value, list) else [value]):
+            fields.append((name, "true" if v is True else "false" if v is False else json.dumps(v) if isinstance(v, (dict, list)) else str(v)))
+    part = cmd.file_fields[0]["name"]
+    data = MultipartBody(fields, [(part, local, os.path.basename(local)) for local in paths])
+    _, answer, _ = ctx.session().call(method, path, who=cmd.ability.get("who") or "signed-in", params=query or None, data=data)
+    ctx.emit(answer, columns=cmd.columns)
     return 0
 
 
@@ -787,6 +810,9 @@ def add_ability_parser(parent, cmd):
         p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "o"), metavar="<value>", help=_field_help(rec), action="append" if rec.get("list") else "store")
     for name, help_text in cmd.extras:
         p.add_argument(f"--{name}", dest=f"x_{name}", action="store_true", help=help_text)
+    if cmd.file_fields:
+        p.add_argument("--attach", dest="x_attach", action="append", metavar="<path>",
+                       help=f"a local file to send as the part `{cmd.file_fields[0]['name']}` (the call then goes up as multipart/form-data); repeat for several. " + (cmd.file_fields[0].get("about") or ""))
     for rec in cmd.secret_optional:
         p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "s"), action="store_true", help=(rec.get("about") or "") + " (asked for at the prompt)")
     if cmd.takes_body:
