@@ -173,6 +173,17 @@ sub firewall_ports ($self) {
 # the firewall opens these ports to the edges alone). `hearth status --json` tells the edge the ports.
 my %EDGE_PORT = (25 => 10025, 587 => 10587, 143 => 10143, 993 => 10993);
 sub edges ($self) { return $self->config->edges }
+# the addresses Postfix relays for without a sign-in (mynetworks): loopback, plus features.mail.relay_from -- the suite's own
+# nodes, so the login trio's invitation, recovery and confirmation mails to an outside address go out through the mail vip
+# (a recipient in the suite's domains was always accepted; an outside one answered "Relay access denied"). An address or
+# a CIDR each; the edges' PROXY listener judges the real client, so nothing here opens the door to the internet.
+sub relay_from ($self) { my $v = $self->fcfg->{relay_from}; return grep { defined && length } (ref $v eq 'ARRAY' ? @$v : defined $v ? ($v) : ()) }
+sub relay_from_problem ($v) {
+    return "relay_from: '$v' is not an IPv4/IPv6 address or network (a.b.c.d, a.b.c.d/nn, [x::y], [x::y]/nn)"
+        unless $v =~ m{^\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?$} || $v =~ m{^\[[0-9A-Fa-f:.]+\](?:/\d{1,3})?$};
+    return undef;
+}
+sub mynetworks ($self) { return join ' ', '127.0.0.0/8', '[::1]/128', grep { !relay_from_problem($_) } $self->relay_from }
 sub edge_ports ($self) {
     return () unless $self->edges;
     return map { $_ => $EDGE_PORT{$_} } (25, ($self->submission ? (587) : ()), 143, 993);
@@ -335,6 +346,7 @@ sub _size_text ($mb) { return Hearth::Util::size_text($mb) }
 
 sub check ($self) {
     my (@problems, @notes);
+    push @problems, grep { defined } map { relay_from_problem($_) } $self->relay_from;
     my $q = $self->fcfg->{quota} // DEFAULT_QUOTA;
     push @problems, "quota must be like 500M, 2G, 1T or 0 (got '$q')" unless $q =~ /^(0|unlimited|none)$/i || defined _parse_size($q);
     push @problems, "hostname '" . $self->mail_host . "' is not a host name" unless valid_hostname($self->mail_host);
@@ -802,7 +814,7 @@ sub postfix_settings ($self) {
     my %s = (
         myhostname => $self->mail_host, mydomain => $bd, myorigin => $bd,
         inet_interfaces => 'all', inet_protocols => 'all', smtp_address_preference => 'ipv4',
-        mydestination => '', local_recipient_maps => '', mynetworks => '127.0.0.0/8 [::1]/128',
+        mydestination => '', local_recipient_maps => '', mynetworks => $self->mynetworks,
         # the mail domains, and every account's own domain under them (hearth-domain.cf asks the database)
         virtual_mailbox_domains => join(', ', $self->domains, 'proxy:pgsql:' . $self->postfix_dir . '/hearth-domain.cf'),
         virtual_mailbox_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-mailbox.cf',

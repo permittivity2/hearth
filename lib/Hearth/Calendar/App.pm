@@ -1470,8 +1470,10 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 % for my $cal (@$cals) {
 <label class="check"><input type="checkbox" name="show" value="<%= $cal->{slug} %>"<%== $hidden->{ $cal->{slug} } ? '' : ' checked' %>><span class="dot" style="--c:<%= $cal->{color} %>"></span><%= $cal->{name} %></label>
 % }
-<button type="submit" class="btn btn-sm">Show</button>
+<button type="submit" class="btn btn-sm cals__show">Show</button>
 </form>
+%# ticking a calendar is enough: the form goes by itself (the Show button stays for a page without scripts)
+<script>(function(){var f=document.querySelector('.cals form');if(!f||!f.requestSubmit)return;var b=f.querySelector('.cals__show');if(b)b.hidden=true;f.addEventListener('change',function(){f.requestSubmit()})})();</script>
 % for my $e (@$errors) {
 <p class="banner banner--error error"><%= $e %></p>
 % }

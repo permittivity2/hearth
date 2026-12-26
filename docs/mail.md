@@ -10,6 +10,12 @@ features:
   mail:
     enabled: true
     hostname: mail                 # the MX host under base_domain (mail.<base_domain>)
+    relay_from: [10.12.0.0/24]     # addresses or networks that may relay without a sign-in (Postfix mynetworks, beside
+                                   # loopback): the suite's own nodes, so the login's invitation, recovery and
+                                   # confirmation mails from another node reach an outside address through this pool.
+                                   # Empty = loopback alone (a recipient in the suite's domains is always accepted; an
+                                   # outside one from another node is "Relay access denied"). The edges' PROXY listener
+                                   # judges the real client, so an edge address here opens nothing to the internet.
     domains: [other.example]       # more mail domains (accounts with those emails are mailboxes too)
     mailbox_root: /var/mail/vhosts
     submission: true               # port 587: TLS required, then AUTH with the account password

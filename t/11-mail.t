@@ -182,6 +182,14 @@ is $two->sender_query, "SELECT email FROM identity.accounts WHERE lower(email) =
   . " UNION SELECT email FROM identity.accounts WHERE status = 'active' AND $own_arm",
     'sender query: who may send from an address -- the account, the account behind an alias or catch-all, the account whose own domain it is under';
 is mail()->own_domains_in, "IN ('home.test')", 'one mail domain: one entry';
+# relay_from: the suite's own nodes may relay through this Postfix (the login's mails to an outside address from another node
+# answered "Relay access denied"); loopback always, each entry an address or a network, a bad one is a problem of the check
+is mail()->postfix_settings->{mynetworks}, '127.0.0.0/8 [::1]/128', 'mynetworks: loopback alone without relay_from';
+is mail(relay_from => ['10.12.0.0/24', '10.11.0.41', '[fd00:1::]/64'])->postfix_settings->{mynetworks}, '127.0.0.0/8 [::1]/128 10.12.0.0/24 10.11.0.41 [fd00:1::]/64', 'relay_from: addresses and networks, v4 and v6, after loopback';
+is mail(relay_from => '10.12.0.0/24')->postfix_settings->{mynetworks}, '127.0.0.0/8 [::1]/128 10.12.0.0/24', 'one entry as a plain string';
+{ my $m = mail(relay_from => ['10.12.0.0/24', 'everyone', 'mail.example.com']);
+  is $m->postfix_settings->{mynetworks}, '127.0.0.0/8 [::1]/128 10.12.0.0/24', 'a bad entry is left out of mynetworks';
+  is_deeply [ grep { /relay_from/ } @{ $m->check->{problems} } ], [ "relay_from: 'everyone' is not an IPv4/IPv6 address or network (a.b.c.d, a.b.c.d/nn, [x::y], [x::y]/nn)", "relay_from: 'mail.example.com' is not an IPv4/IPv6 address or network (a.b.c.d, a.b.c.d/nn, [x::y], [x::y]/nn)" ], '... and named by the check'; }
 is Hearth::Mail::blocked_query(), "SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.aliases WHERE lower(address) = lower('%s') AND NOT enabled", 'blocked query: a paused alias is refused at RCPT time (a blocked address at an own domain is such a row)';
 is $set->{smtpd_recipient_restrictions}, "check_recipient_access proxy:pgsql:$d/postfix/hearth-blocked.cf, permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname", 'the paused-alias check comes before the permits (local senders too)';
 is $set->{smtpd_sender_login_maps}, "proxy:pgsql:$d/postfix/hearth-sender.cf", 'postfix: who owns a sender address, from the database';

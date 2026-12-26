@@ -1,3 +1,23 @@
+hearthd (0.107.1) unstable; urgency=medium
+
+  [ mail ]
+  * features.mail.relay_from: addresses or networks Postfix relays for
+    without a sign-in, added to mynetworks beside loopback (validated by
+    check). The login's invitation, recovery and confirmation mails from
+    another node went through the mail vip's port 25 and an outside
+    recipient answered "Relay access denied" -- a recipient in the
+    suite's own domains had always been accepted, so it showed only when
+    a recovery address outside the suite was confirmed. The edges' PROXY
+    listener judges the real client address, so nothing opens to the
+    internet. Found by Gardner. docs/mail.md, docs/login.md.
+
+  [ calendar ]
+  * Ticking a calendar in the page's list is enough: the list applies
+    itself (the Show button stays for a page without scripts). Gardner's
+    note after importing his calendar.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 26 Dec 2026 00:27:52 -0600
+
 hearthd (0.107.0) unstable; urgency=medium
 
   [ login ]

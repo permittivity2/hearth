@@ -474,7 +474,9 @@ features:
     enabled: true
     listen: http://127.0.0.1:8081   # where the daemon listens; nginx proxies login.<base_domain> to it
     session_days: 30
-    smtp: 127.0.0.1:25              # where reset and invitation mails go out (default: see above)
+    smtp: 127.0.0.1:25              # where reset and invitation mails go out (default: see above). A mail host on
+                                    # another node must list this node in features.mail.relay_from (docs/mail.md),
+                                    # or a mail to an address outside the suite is refused ("Relay access denied")
     mail_from: noreply@example.com
     reset_hours: 2                  # a reset link's life; an invitation's is invite_days
     invite_days: 7
