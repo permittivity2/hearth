@@ -5,7 +5,7 @@ import json
 import os
 import stat
 
-from hearth_cli import store
+from hearth_cli import cli, store
 
 
 def test_login_sends_basic_and_keeps_the_tokens_private(api, run, secrets):
@@ -159,3 +159,95 @@ def test_an_administrators_tree_has_the_admin_group_a_plain_accounts_not(admin_s
     with pytest.raises(SystemExit) as e:
         run("-p", "ann", "admin", "status")
     assert e.value.code == 2, "ann's tree has no admin group: the server never listed those abilities to her"
+
+
+# ---- the second factor at the sign-in (identity 013): a code at the prompt, a mailed code, the approval waited for, a trusted device
+
+def test_login_with_an_authenticator_asks_for_the_code(api, run, secrets):
+    api.factor["ann@example.com"] = {"enrolled": True, "recovery": ["rc00-aaaa-bbbb"]}
+    secrets.extend(["ann-password-1", "123 456"])
+    code, out, err = run("login", "--api", api.url, "ann@example.com")
+    assert code == 0, err
+    assert secrets.prompts == ["password for ann@example.com: ", "authenticator code, or a recovery code: "]
+    first = next(r for r in api.log if r[1] == "/api/v1/auth/login")
+    assert first[3] == {}, "no trusted-device token yet"
+    step = next(r for r in api.log if r[1] == "/api/v1/auth/login/second-factor")
+    assert step[3] == {"attempt": step[3]["attempt"], "code": "123456"} and step[3]["attempt"].startswith("attempt-")
+    assert store.load_tokens("example.com")["token"].startswith("session-") and "signed in as ann@example.com" in out
+    assert store.load_browser("example.com") is None
+    # a wrong code is the server's words, and nothing is kept
+    secrets.extend(["ann-password-1", "000000"])
+    code, out, err = run("login", "--api", api.url, "ann@example.com")
+    assert code == 1 and err.strip() == "hearth-cli: that code is not right"
+
+
+def test_login_with_the_mail_factor_alone_mails_a_code_and_takes_it(api, run, secrets, monkeypatch):
+    api.factor["ann@example.com"] = {"enrolled": False, "recovery": [], "mail": True, "recovery_email": "ann.backup@example.net", "confirmed": True}
+    secrets.append("ann-password-1")
+    monkeypatch.setattr(cli, "read_code_or_wait", lambda prompt: "1234567890")
+    code, out, err = run("login", "--api", api.url, "ann@example.com")
+    assert code == 0, err
+    assert "a code was mailed to a***@example.net" in err, "said on stderr, not in the JSON-able output"
+    steps = [r for r in api.log if r[1] == "/api/v1/auth/login/second-factor"]
+    assert [s[3].get("send") for s in steps] == ["mail", None] and steps[1][3]["code"] == "1234567890"
+    assert api.mailed == [("login", "ann@example.com", "1234567890")]
+    assert store.load_tokens("example.com")["token"].startswith("session-")
+
+
+def test_login_mail_waits_for_the_approval_and_trusts_the_device(api, run, secrets, monkeypatch):
+    api.factor["ann@example.com"] = {"enrolled": True, "recovery": [], "mail": True, "recovery_email": "ann.backup@example.net", "confirmed": True}
+    secrets.append("ann-password-1")
+    monkeypatch.setattr(cli, "read_code_or_wait", lambda prompt: "")     # Enter: wait for the mail's Approve button
+    monkeypatch.setattr(cli, "SLEEP", lambda s: None)
+    api.auto_approve = True
+    code, out, err = run("login", "--api", api.url, "--mail", "--trust", "ann@example.com")
+    assert code == 0, err
+    assert secrets.prompts == ["password for ann@example.com: "], "--mail: no code asked for"
+    assert "waiting for the mail's Approve button" in err
+    steps = [r for r in api.log if r[1] == "/api/v1/auth/login/second-factor"]
+    assert steps[0][3].get("send") == "mail" and steps[-1][3].get("trust") is True and "code" not in steps[-1][3]
+    browser = store.load_browser("example.com")
+    assert browser and browser.startswith("browser-") and browser not in out and browser not in err
+    assert stat.S_IMODE(os.stat(store.browser_path("example.com")).st_mode) == 0o600
+    # the next sign-in sends the device token and skips the factor; a logout keeps the trust
+    code, out, err = run("logout")
+    assert code == 0 and store.load_browser("example.com") == browser
+    secrets.append("ann-password-1")
+    n = len(api.log)
+    code, out, err = run("login", "--api", api.url, "ann@example.com")
+    assert code == 0, err
+    first = next(r for r in api.log[n:] if r[1] == "/api/v1/auth/login")
+    assert first[3] == {"browser": browser}
+    assert not any(r[1] == "/api/v1/auth/login/second-factor" for r in api.log[n:]), "no second step on a trusted device"
+    assert secrets.prompts[-1] == "password for ann@example.com: "
+    # 2fa browsers marks this device; forget --all drops the token here too
+    code, out, err = run("-j", "2fa", "browsers")
+    items = json.loads(out)["items"]
+    assert len(items) == 1 and items[0]["current"] is True
+    code, out, err = run("2fa", "forget", "--all")
+    assert code == 0 and store.load_browser("example.com") is None
+
+
+def test_login_the_word_mail_at_the_prompt_mails_a_code(api, run, secrets, monkeypatch):
+    api.factor["ann@example.com"] = {"enrolled": True, "recovery": [], "mail": True, "recovery_email": "ann.backup@example.net", "confirmed": True}
+    secrets.extend(["ann-password-1", "mail"])
+    monkeypatch.setattr(cli, "read_code_or_wait", lambda prompt: "1234567890")
+    code, out, err = run("login", "--api", api.url, "ann@example.com")
+    assert code == 0, err
+    assert secrets.prompts[1] == "authenticator code, or a recovery code; `mail` to have one mailed: "
+    assert api.mailed == [("login", "ann@example.com", "1234567890")]
+
+
+def test_login_a_spent_attempt_is_said(api, run, secrets):
+    api.factor["ann@example.com"] = {"enrolled": True, "recovery": []}
+    secrets.extend(["ann-password-1", "123456"])
+    assert run("login", "--api", api.url, "ann@example.com")[0] == 0
+    attempt = next(r for r in api.log if r[1] == "/api/v1/auth/login/second-factor")[3]["attempt"]
+    from hearth_cli.client import ApiError, Session
+    s = Session("example.com", api.url)
+    try:
+        s.finish_sign_in(attempt, "ann@example.com", code="123456")
+    except ApiError as e:
+        assert e.status == 410 and "sign in again" in e.message
+    else:
+        raise AssertionError("a spent attempt was accepted")

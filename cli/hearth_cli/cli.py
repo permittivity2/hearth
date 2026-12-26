@@ -1,10 +1,15 @@
 """hearth-cli: the arguments and the commands.
 
-    hearth-cli [-j] login [--profile <bd>] [--api <url>] [--ca <file>] <email>   sign in (the password is asked for)
+    hearth-cli [-j] login [--profile <bd>] [--api <url>] [--ca <file>] [--mail] [--trust] <email>
+                                                                            sign in (the password is asked for; then the second factor, when the
+                                                                            account has one: a code, or --mail for one mailed; --trust keeps this
+                                                                            device trusted for 30 days)
     hearth-cli logout | whoami | update                                     sign out; who the token is; refresh the ability index
     hearth-cli profile list | use <bd> | remove <bd>                        the suites this box knows
     hearth-cli admin status                                                 how long the admin token has left
-    hearth-cli 2fa status | enrol | confirm [<code>] | disable              the second factor an administrator needs
+    hearth-cli 2fa status | enrol | confirm [<code>] | disable              the second factor: the authenticator app
+    hearth-cli 2fa mail on | off | send | recovery-codes | confirm-address  the code by mail, a mailed code for this session, new recovery codes
+    hearth-cli 2fa browsers | forget <id> | forget --all                    the trusted browsers
     hearth-cli contacts merge-all [--tier sure|likely] [--yes]              Merge & fix: every pair of a tier, after a confirm
     hearth-cli contacts ai-consent [--agree|--withdraw]                      the contacts' AI notice: read it, agree, withdraw
     hearth-cli <group> <command> [<arguments>] [--<field> <value>] [--body <json>] [--body-file <path>] [-o <file>]
@@ -35,9 +40,10 @@ import time
 import argcomplete
 
 from . import __version__, abilities, render, store
-from .client import ApiError, Bytes, Client, MultipartBody, Session, NotSignedIn
+from .client import ApiError, Bytes, Client, MultipartBody, NeedsSecondFactor, Session, NotSignedIn
 
 PROG = "hearth-cli"
+SLEEP = time.sleep   # the wait between polls for a mailed code's approval (a test hands in its own)
 # an upload is sent in requests of at most this many bytes of files (the API takes bodies of 64 MB): a folder of
 # any size goes up in several, one file bigger than this goes alone and the server says if it is too big
 UPLOAD_BATCH_BYTES = 48 * 1024 * 1024
@@ -79,9 +85,25 @@ def confirmed(prompt):
 
 def ask_code():
     try:
-        return read_secret("authenticator code (or a recovery code): ")
+        return read_secret("authenticator code (or a recovery code; `mail` to have one mailed): ")
     except ApiError:
         return None
+
+
+def read_code_or_wait(prompt):
+    """A code at the prompt, or an empty line to wait for the mail's Approve button instead (a terminal only: a script
+    with no terminal gets the line from standard input, empty included)."""
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    return sys.stdin.readline().rstrip("\n")
+
+
+def ask_mail_code(to):
+    return read_code_or_wait(f"the code mailed to {to or 'your recovery address'} (Enter to wait for the mail's Approve button instead): ")
+
+
+def say_err(text):
+    sys.stderr.write(f"{PROG}: {text}\n")
 
 
 def read_text(value):
@@ -114,7 +136,7 @@ class Context:
         if self._session is None:
             if not self.profile or not self.entry:
                 raise ApiError(1, "no profile is in use: hearth-cli login <email>, or hearth-cli profile use <base domain>")
-            self._session = Session(self.profile, self.entry["api"], ca=self.entry.get("ca"), ask_code=ask_code, offers_step_up=self.offers_step_up())
+            self._session = Session(self.profile, self.entry["api"], ca=self.entry.get("ca"), ask_code=ask_code, offers_step_up=self.offers_step_up(), ask_mail_code=ask_mail_code, say=say_err, sleep=SLEEP)
         return self._session
 
     def emit(self, data, columns=None):
@@ -158,9 +180,11 @@ def cmd_login(args, ctx):
     if ca and not os.path.isfile(ca):
         raise ApiError(1, f"--ca {ca}: no such file")
     password = read_secret(f"password for {email}: ")
-    session = Session(profile, api, ca=ca)
+    session = Session(profile, api, ca=ca, say=say_err, sleep=SLEEP)
     try:
-        body = session.sign_in(email, password)
+        body = session.sign_in(email, password, browser=store.load_browser(profile))
+    except NeedsSecondFactor as need:
+        body = second_step(session, email, need, want_mail=args.mail, trust=args.trust)
     except ApiError as e:
         if e.status == 429:
             wait = e.headers.get("Retry-After")
@@ -178,6 +202,31 @@ def cmd_login(args, ctx):
     ctx.say(f"signed in as {email} on {profile} ({api}); roles: {', '.join(roles) or 'user'}; {index_words}. The token lasts a day and is refreshed by itself.",
             {"ok": True, "email": email, "profile": profile, "api": api, "roles": roles, "scope": body.get("scope"), "abilities": fetched if isinstance(fetched, int) else None})
     return 0
+
+
+def second_step(session, email, need, want_mail=False, trust=False):
+    """The sign-in's second step (docs/login.md "The second factor"): a code from the authenticator app or a recovery
+    code at the prompt; with the mail factor, --mail (or the word `mail` at the prompt, or no app enrolled) has a
+    ten-digit code and an approve link mailed to the recovery address -- the code is typed, or an empty line waits for
+    the mail's Approve button. trust asks the server for a device token kept for 30 days."""
+    methods = need.methods
+    code = None
+    if "mail" in methods and (want_mail or "totp" not in methods):
+        pass
+    else:
+        hint = "authenticator code, or a recovery code" + ("; `mail` to have one mailed" if "mail" in methods else "")
+        code = read_secret(f"{hint}: ").strip()
+        if code.lower() != "mail":
+            return session.finish_sign_in(need.attempt, email, code=code, trust=trust)
+        if "mail" not in methods:
+            raise ApiError(1, "the code by mail is not on for this account")
+    sent = session.finish_sign_in(need.attempt, email, send=True)
+    say_err(f"a code was mailed to {sent.get('to') or need.mail_to or 'your recovery address'}; it works for {int(sent.get('expires_in') or need.expires_in) // 60} minutes")
+    code = read_code_or_wait(f"the code from the mail (Enter to wait for the mail's Approve button instead): ").strip()
+    if code:
+        return session.finish_sign_in(need.attempt, email, code=code, trust=trust)
+    say_err("waiting for the mail's Approve button...")
+    return session.wait_for_approval(need.attempt, email, trust=trust)
 
 
 def cmd_logout(args, ctx):
@@ -314,11 +363,71 @@ def cmd_2fa_confirm(args, ctx):
     return 0
 
 
+def code_body(prompt="a current code (the app's six digits, a mailed code's ten, or a recovery code): "):
+    """The body a verb that wants a current code sends: six or ten digits as `code`, anything else as `recovery_code`."""
+    code = read_secret(prompt).strip().replace(" ", "")
+    return {"code": code} if code.isdigit() else {"recovery_code": code}
+
+
 def cmd_2fa_disable(args, ctx):
-    code = read_secret("a current authenticator code (or a recovery code): ").strip().replace(" ", "")
-    body = {"code": code} if code.isdigit() else {"recovery_code": code}
-    _, ans, _ = ctx.session().call("DELETE", "/api/v1/auth/second-factor/totp", json=body)
-    ctx.say("the second factor is off", ans)
+    _, ans, _ = ctx.session().call("DELETE", "/api/v1/auth/second-factor/totp", json=code_body())
+    ctx.say("the authenticator app is off" + ("; the code by mail stays your second factor" if ans.get("mail") else ""), ans)
+    return 0
+
+
+def cmd_2fa_mail(args, ctx):
+    if args.switch == "on":
+        _, ans, _ = ctx.session().call("POST", "/api/v1/auth/second-factor/mail")
+        ctx.say(f"the code by mail is on: a ten-digit code mailed to {ans.get('to') or 'your recovery address'} is your second factor", ans)
+    else:
+        _, ans, _ = ctx.session().call("DELETE", "/api/v1/auth/second-factor/mail", json=code_body())
+        ctx.say("the code by mail is off", ans)
+    return 0
+
+
+def cmd_2fa_send(args, ctx):
+    _, ans, _ = ctx.session().call("POST", "/api/v1/auth/second-factor/mail/send")
+    ctx.say(f"a code was mailed to {ans.get('to') or 'your recovery address'}; it works for {int(ans.get('expires_in') or 600) // 60} minutes as the code of the next 2fa command, or of an admin command's step-up", ans)
+    return 0
+
+
+def cmd_2fa_recovery_codes(args, ctx):
+    _, ans, _ = ctx.session().call("POST", "/api/v1/auth/second-factor/recovery-codes", json=code_body())
+    if ctx.json:
+        ctx.emit(ans)
+        return 0
+    print("New recovery codes, shown once -- the earlier ones are void; each works one time in place of a code:\n")
+    for c in ans.get("recovery_codes") or []:
+        print(f"  {c}")
+    return 0
+
+
+def cmd_2fa_confirm_address(args, ctx):
+    status, ans, _ = ctx.session().call("POST", "/api/v1/auth/recovery-address/confirm")
+    if ans.get("confirmed"):
+        ctx.say(f"the recovery address {ans.get('to') or ''} is confirmed already", ans)
+    else:
+        ctx.say(f"a confirmation mail is on its way to {ans.get('to') or 'your recovery address'}: open its link and press Confirm (it works once, for a day)", ans)
+    return 0
+
+
+def cmd_2fa_browsers(args, ctx):
+    _, ans, _ = ctx.session().call("GET", "/api/v1/auth/browsers", params={"browser": store.load_browser(ctx.profile)} if store.load_browser(ctx.profile) else None)
+    ctx.emit(ans, columns=("id", "name", "client", "created_at", "last_seen_at", "expires_at", "current"))
+    return 0
+
+
+def cmd_2fa_forget(args, ctx):
+    if args.all:
+        _, ans, _ = ctx.session().call("DELETE", "/api/v1/auth/browsers")
+        store.clear_browser(ctx.profile)
+        n = ans.get("forgotten", 0)
+        ctx.say(f"forgot {n} trusted browser{'' if n == 1 else 's'}: every device asks for the second factor at its next sign-in", ans)
+    elif args.id:
+        _, ans, _ = ctx.session().call("DELETE", f"/api/v1/auth/browsers/{args.id}")
+        ctx.say(f"the browser {args.id} is forgotten: it asks for the second factor at its next sign-in", ans)
+    else:
+        raise UsageError("2fa forget: give a browser's id (hearth-cli 2fa browsers), or --all")
     return 0
 
 
@@ -707,6 +816,8 @@ def build_parser(index=None, profile_names=None):
     p.add_argument("-p", "--profile", dest="login_profile", metavar="<bd>", help="the profile's name, the suite's base domain (default: from --api at api.<bd>, else the email's domain)")
     p.add_argument("--api", metavar="<url>", help="the API's address when it is not https://api.<base domain>")
     p.add_argument("--ca", metavar="<file>", help="the suite's CA certificate, for a suite that runs its own CA")
+    p.add_argument("--mail", action="store_true", help="for the second factor, have a code mailed to the recovery address (the code by mail must be on) instead of typing the app's")
+    p.add_argument("--trust", action="store_true", help="trust this device for 30 days: the next sign-ins skip the second factor (the account page lists it under Trusted browsers)")
     p.set_defaults(func=cmd_login)
     sub.add_parser("logout", help="sign out: the session ends and the tokens are dropped").set_defaults(func=cmd_logout)
     sub.add_parser("whoami", help="who the token is: account, kind, scope, until when").set_defaults(func=cmd_whoami)
@@ -722,14 +833,25 @@ def build_parser(index=None, profile_names=None):
     q.add_argument("name", metavar="<bd>").completer = argcomplete.completers.ChoicesCompleter(profile_names)
     q.set_defaults(func=cmd_profile_remove)
 
-    p = sub.add_parser("2fa", help="the second factor: status, enrol, confirm, disable")
+    p = sub.add_parser("2fa", help="the second factor: the authenticator app, the code by mail, recovery codes, trusted browsers")
     ps = p.add_subparsers(dest="twofa_command", metavar="<command>", required=True)
-    ps.add_parser("status", help="whether a factor is enrolled, and how many recovery codes are left").set_defaults(func=cmd_2fa_status)
+    ps.add_parser("status", help="what is enrolled, the recovery address and its confirmation, recovery codes left, trusted browsers").set_defaults(func=cmd_2fa_status)
     ps.add_parser("enrol", help="enrol an authenticator app: the key, the QR code and the recovery codes, shown once").set_defaults(func=cmd_2fa_enrol)
     q = ps.add_parser("confirm", help="confirm the enrolment with a code the app shows")
     q.add_argument("code", nargs="?", help="the six digits (asked for when left out)")
     q.set_defaults(func=cmd_2fa_confirm)
-    ps.add_parser("disable", help="turn the second factor off (a current code is asked for)").set_defaults(func=cmd_2fa_disable)
+    ps.add_parser("disable", help="turn the authenticator app off (a current code is asked for); the code by mail, if on, stays").set_defaults(func=cmd_2fa_disable)
+    q = ps.add_parser("mail", help="the code by mail: on (the confirmed recovery address becomes a second factor) or off (a current code is asked for)")
+    q.add_argument("switch", choices=("on", "off"))
+    q.set_defaults(func=cmd_2fa_mail)
+    ps.add_parser("send", help="mail a ten-digit code to the recovery address for this session: the code of the next 2fa command or admin step-up").set_defaults(func=cmd_2fa_send)
+    ps.add_parser("recovery-codes", help="ten new recovery codes for the authenticator app, shown once (a current code is asked for)").set_defaults(func=cmd_2fa_recovery_codes)
+    ps.add_parser("confirm-address", help="mail the recovery address its confirmation link").set_defaults(func=cmd_2fa_confirm_address)
+    ps.add_parser("browsers", help="the devices trusted for 30 days: they skip the second factor at sign-in").set_defaults(func=cmd_2fa_browsers)
+    q = ps.add_parser("forget", help="forget a trusted browser by its id, or every one with --all")
+    q.add_argument("id", nargs="?", help="the browser's id from `2fa browsers`")
+    q.add_argument("--all", action="store_true", help="every trusted browser")
+    q.set_defaults(func=cmd_2fa_forget)
 
     # the generated tree, from the cached index of this account; an administrator's has the admin group, a plain account's not
     cmds = abilities.commands(index) if index else []

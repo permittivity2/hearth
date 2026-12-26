@@ -121,17 +121,26 @@ def manpage(version, index=None):
                 "~/.config/hearth-cli/tokens/<bd>.json, mode 0600, and is never printed. When a call answers 401 the token is refreshed once, through "
                 "POST /api/v1/auth/refresh, and the call sent again; a refresh token that is dead ends with 'signed out: hearth-cli login'. "
                 "hearth-cli logout ends the session on the server and drops the tokens; hearth-cli whoami shows what the token is.")
+    out += section("THE SECOND FACTOR")
+    out += para("An account with a second factor -- an authenticator app, or a code mailed to its confirmed recovery address -- is asked for it at sign-in, "
+                "before any token is handed out, unless this device was trusted: hearth-cli login asks 'authenticator code' (a recovery code works too; the "
+                "word mail has a ten-digit code and an approve link mailed to the recovery address, as --mail does from the start), and the mailed code is typed, "
+                "or an empty line waits for the mail's Approve button. --trust asks the server to trust this device for 30 days: the token comes back once, is "
+                "kept in ~/.config/hearth-cli/tokens/<bd>.browser.json (mode 0600, left alone by logout) and sent with the next sign-ins, which then skip the factor; "
+                "the account page lists the device under Trusted browsers, and hearth-cli 2fa browsers and 2fa forget do the same.")
     out += section("THE ADMIN STEP-UP")
     out += para("The administrator's abilities (the admin group) run on an admin token that lives one hour: POST /api/v1/auth/admin-token with the sign-in token "
-                "and a code from the authenticator app (or a recovery code). When an admin command finds no admin token, or one past its hour, it asks "
-                "'authenticator code:' and steps up, then runs; the admin token is kept beside the others and used until it runs out. hearth-cli admin status "
-                "says how long it has left. An administrator without a second factor is told to enrol one: hearth-cli 2fa enrol prints the key and the QR code "
-                "(with python3-qrcode) and the ten recovery codes, shown once; hearth-cli 2fa confirm <code> turns it on; 2fa status and 2fa disable as they say. "
+                "and a code from the authenticator app (or a recovery code, or a mailed code). When an admin command finds no admin token, or one past its hour, it asks "
+                "'authenticator code:' and steps up, then runs; the word mail has a code mailed to the recovery address instead (the code is typed, or an empty line "
+                "waits for the mail's Approve button). The admin token is kept beside the others and used until it runs out; a trusted device never skips the step-up. "
+                "hearth-cli admin status says how long it has left. An administrator without a second factor is told to enrol one: hearth-cli 2fa enrol prints the key and the QR code "
+                "(with python3-qrcode) and the ten recovery codes, shown once; hearth-cli 2fa confirm <code> turns it on; hearth-cli 2fa mail on turns the code by mail on "
+                "once the recovery address is confirmed (2fa confirm-address mails the link). "
                 "Against a server whose index has no /auth/admin-token (a hearthd before the second factor), an admin command is sent with the sign-in token "
                 "and the server's answer is relayed as it is.")
     out += section("COMMANDS")
-    out += item(bold("hearth-cli login") + " [" + bold("--profile") + " " + italic("<bd>") + "] [" + bold("--api") + " " + italic("<url>") + "] [" + bold("--ca") + " " + italic("<file>") + "] " + italic("<email>"),
-                "Sign in. --profile names the profile (the suite's base domain; else it is taken from an --api at api.<bd>, else from the email's domain); --api when the API is not at https://api.<base domain>; --ca the suite's CA certificate when it runs its own CA.")
+    out += item(bold("hearth-cli login") + " [" + bold("--profile") + " " + italic("<bd>") + "] [" + bold("--api") + " " + italic("<url>") + "] [" + bold("--ca") + " " + italic("<file>") + "] [" + bold("--mail") + "] [" + bold("--trust") + "] " + italic("<email>"),
+                "Sign in. --profile names the profile (the suite's base domain; else it is taken from an --api at api.<bd>, else from the email's domain); --api when the API is not at https://api.<base domain>; --ca the suite's CA certificate when it runs its own CA; --mail has the second factor's code mailed to the recovery address; --trust keeps this device trusted for 30 days.")
     out += item(bold("hearth-cli logout"), "Sign out: the session ends, this box's tokens go.")
     out += item(bold("hearth-cli whoami"), "Who the token is: account, kind, scope, until when (GET /api/v1/auth/introspect).")
     out += item(bold("hearth-cli update"), "Fetch the suite's ability index again. It is fetched by itself when the cached one is a day old.")
@@ -142,7 +151,13 @@ def manpage(version, index=None):
     out += item(bold("hearth-cli 2fa status"), "Whether a second factor is enrolled and how many recovery codes are left.")
     out += item(bold("hearth-cli 2fa enrol"), "Enrol an authenticator app: the key, the otpauth URI, a QR code when python3-qrcode is installed, the recovery codes (shown once).")
     out += item(bold("hearth-cli 2fa confirm") + " [" + italic("<code>") + "]", "Confirm the enrolment with a code the app shows (asked for when left out).")
-    out += item(bold("hearth-cli 2fa disable"), "Turn the second factor off; a current code is asked for.")
+    out += item(bold("hearth-cli 2fa disable"), "Turn the authenticator app off; a current code is asked for. The code by mail, if on, stays.")
+    out += item(bold("hearth-cli 2fa mail") + " " + italic("on") + "|" + italic("off"), "The code by mail: on makes a code mailed to the confirmed recovery address (outside the suite) a second factor, alone or beside the app; off takes a current code.")
+    out += item(bold("hearth-cli 2fa send"), "Mail a ten-digit code to the recovery address for this session: it is the current code of the next 2fa command or admin step-up for ten minutes. Three an hour.")
+    out += item(bold("hearth-cli 2fa recovery-codes"), "Ten new recovery codes for the authenticator app, shown once; the earlier ones are void. A current code is asked for.")
+    out += item(bold("hearth-cli 2fa confirm-address"), "Mail the recovery address its confirmation link (it works once, for a day).")
+    out += item(bold("hearth-cli 2fa browsers"), "The devices trusted for 30 days, this one marked: they skip the second factor at sign-in, never the admin step-up.")
+    out += item(bold("hearth-cli 2fa forget") + " " + italic("<id>") + " | " + bold("--all"), "Forget one trusted browser (its id from 2fa browsers), or every one.")
     # ---- contacts-merge ----
     out += item(bold("hearth-cli contacts merge-all") + " [" + bold("--tier") + " " + italic("sure|likely") + "] [" + bold("--yes") + "]", "Merge & fix's best effort: every pair of the tier (sure by default) merged in order, the older card kept each time; the pairs are shown and a yes asked for unless --yes. The AI's pairs are never merged in bulk.")
     out += item(bold("hearth-cli contacts ai-consent") + " [" + bold("--agree") + "|" + bold("--withdraw") + "]", "The contacts' AI notice (what Merge & fix's Ask the AI sends, and to whom): printed, then a yes asked for; --agree skips the question, --withdraw takes the agreement back.")
@@ -168,6 +183,7 @@ def manpage(version, index=None):
     out += section("FILES")
     out += item(italic("~/.config/hearth-cli/config.yml"), "The profile in use and one entry per suite: api, email, ca. Mode 0600.")
     out += item(italic("~/.config/hearth-cli/tokens/<bd>.json"), "The profile's tokens: token, refresh_token, expires_at, admin_token, admin_expires_at. Mode 0600.")
+    out += item(italic("~/.config/hearth-cli/tokens/<bd>.browser.json"), "The trusted-device token a sign-in with --trust answered, and until when. Mode 0600; logout leaves it, 2fa forget --all and profile remove drop it.")
     out += item(italic("~/.cache/hearth-cli/<bd>.json"), "The suite's ability index and when it was fetched.")
     out += item(italic("/usr/share/hearth-cli/abilities.json"), "The copy of the server's full index this package was built from: this page is generated from it, and a record an older hearthd lists without its parameters takes them from here. It never builds the tree: that is the account's own index.")
     out += item(italic("/usr/share/bash-completion/completions/hearth-cli"), "Tab completion of profiles, groups, commands and options (argcomplete).")

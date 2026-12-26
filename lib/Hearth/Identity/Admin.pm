@@ -98,8 +98,12 @@ sub event_words ($event, $d) {
         'alias.added' => 'address added', 'alias.removed' => 'address removed', 'alias.enabled' => 'address resumed', 'alias.disabled' => 'address paused',
         'alias.blocked' => 'address blocked', 'alias.unblocked' => 'address unblocked', 'token.reset' => 'reset link made', 'token.invite' => 'invitation made',
         'logout' => 'signed out',
-        'second_factor.enrolled' => 'authenticator app enrolled', 'second_factor.removed' => 'authenticator app turned off', 'second_factor.reset' => 'second factor reset by an operator',
+        'second_factor.enrolled' => 'second factor enrolled', 'second_factor.removed' => 'second factor turned off', 'second_factor.reset' => 'second factor reset by an operator',
         'second_factor.failed' => 'a second-factor code was wrong', 'recovery_code.used' => 'a recovery code was used', 'admin.step_up' => 'stepped up as administrator',
+        'second_factor.mailed' => 'a second-factor code was mailed', 'second_factor.approved' => 'a sign-in was approved from the mail', 'second_factor.refused' => 'a sign-in was refused from the mail ("This wasn\'t me")',
+        'second_factor.required' => 'a second factor is required of this account (an operator)', 'second_factor.optional' => 'a second factor is optional for this account again (an operator)',
+        'recovery.confirmed' => 'recovery address confirmed', 'recovery_codes.renewed' => 'new recovery codes made',
+        'browser.trusted' => 'a browser was trusted for 30 days', 'browser.forgotten' => 'a trusted browser was forgotten', 'browsers.forgotten' => 'every trusted browser was forgotten',
         'app.registered' => 'an app registered itself', 'app.connected' => 'an app was allowed in', 'app.revoked' => 'an app was disconnected', 'app.removed' => 'an app was removed by an administrator',
         'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
     );
@@ -108,6 +112,7 @@ sub event_words ($event, $d) {
     $w .= " $d->{address}" if $event =~ /^alias\./ && defined $d->{address};
     $w .= ' (' . join(', ', @{ $d->{roles} }) . ')' if $event eq 'account.created' && ref $d->{roles} eq 'ARRAY' && @{ $d->{roles} };
     $w .= " via $d->{via}" if $event eq 'alias.blocked' && defined $d->{via} && $d->{via} ne 'cli';
+    $w .= $d->{kind} eq 'mail' ? ': the code by mail' : ': the authenticator app' if $event =~ /^second_factor\.(?:enrolled|removed)$/ && defined $d->{kind};
     $w .= " ($d->{feature}: " . ($d->{limit} eq 'default' ? "the suite's default" : Hearth::Util::size_text($d->{limit})) . ')' if $event eq 'limit.set' && defined $d->{feature} && defined $d->{limit};
     $w .= " ($d->{kind}" . (defined $d->{request_id} ? " #$d->{request_id}" : '') . ')' if $event =~ /^request\./ && defined $d->{kind};
     $w .= " ($d->{name})" if $event =~ /^token\.(created|revoked)$/ && defined $d->{name};

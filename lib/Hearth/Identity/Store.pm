@@ -4,6 +4,7 @@ use Digest::SHA qw(sha256_hex);
 use JSON::PP ();
 use Hearth::Util ();
 use Hearth::Identity::TOTP ();
+use Crypt::PRNG ();
 
 # The SQL behind `hearth account`. One object per database handle; every method
 # is one small statement or transaction. Emails are matched case-insensitively.
@@ -15,6 +16,7 @@ sub dbh ($self) { $self->{dbh} }
 sub find ($self, $email) {
     return $self->{dbh}->selectrow_hashref(
         'SELECT account_id, email, display_name, status, created_at, updated_at, disabled_at, deleted_at' . ($self->archived_col ? ', archived_at' : '') . ($self->api_cols ? ', recovery_email' : '')
+        . ($self->mf_cols ? ', recovery_email_confirmed_at, second_factor_required' : '')
         . ' FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email);
 }
 # ...and by id (the API names an account by its id in admin paths)
@@ -42,6 +44,13 @@ sub sf_cols ($self) {
     return $self->{sf_cols} if defined $self->{sf_cols};
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'sessions' AND column_name = 'second_factor_at'") };
     return $self->{sf_cols} = $ok ? 1 : 0;
+}
+# ...and accounts.recovery_email_confirmed_at and second_factor_required (the mail factor's and the trusted browsers'
+# tables with them) since identity 013. Checked once per handle.
+sub mf_cols ($self) {
+    return $self->{mf_cols} if defined $self->{mf_cols};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'recovery_email_confirmed_at'") };
+    return $self->{mf_cols} = $ok ? 1 : 0;
 }
 
 # the accounts: the active and disabled ones by default -- an archived account is out of the day-to-day lists, a
@@ -169,16 +178,21 @@ sub create_session ($self, %s) {
     my $api = (defined $s{via} || defined $s{user_agent}) ? 1 : 0;
     $self->{dbh}->do('INSERT INTO identity.sessions (session_id, account_id, expires_at, client' . ($api ? ', via, user_agent' : '') . ') VALUES (?, ?, now() + make_interval(days => ?), ?' . ($api ? ', ?, ?' : '') . ')',
         undef, $s{session_id}, $s{account_id}, $s{days} // 30, $s{client}, ($api ? ($s{via}, $s{user_agent}) : ()));
-    $self->_audit($s{account_id}, 'login.ok', { client => $s{client}, (defined $s{via} ? (via => $s{via}) : ()) });
+    # factor: how the sign-in proved the second factor (totp | mail | recovery), or 'trusted' when a trusted browser stood in for it
+    $self->_audit($s{account_id}, 'login.ok', { client => $s{client}, (defined $s{via} ? (via => $s{via}) : ()), (defined $s{factor} ? (factor => $s{factor}) : ()) });
     return 1;
 }
+# the session proved the second factor at its sign-in: its second_factor_at is now (the admin page's gate and the API's
+# step-up read it), no audit row of its own -- the login.ok row says how (factor => ...)
+sub session_proved ($self, $sid) { $self->{dbh}->do('UPDATE identity.sessions SET second_factor_at = now() WHERE session_id = ?', undef, $sid); 1 }
 # the live session with its account, or undef (expired, unknown, or the account is not active); second_factor_epoch
 # (identity 011) says when the session last proved the second factor, as unix seconds, undef when it never did
 sub session ($self, $id) {
     my $recovery = $self->api_cols ? 'a.recovery_email, ' : '';
     my $sf = $self->sf_cols ? 'extract(epoch FROM s.second_factor_at)::bigint AS second_factor_epoch, ' : '';
+    my $mf = $self->mf_cols ? 'a.recovery_email_confirmed_at, a.second_factor_required, ' : '';
     return $self->{dbh}->selectrow_hashref(<<"SQL", undef, $id);
-SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf
+SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf$mf
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.sessions s JOIN identity.accounts a USING (account_id)
  WHERE s.session_id = ? AND s.expires_at > now() AND a.status = 'active'
@@ -363,6 +377,8 @@ sub audit_count ($self, %o) {
 sub purge_sessions ($self) {
     my $n = $self->{dbh}->do('DELETE FROM identity.sessions WHERE expires_at < now()') + 0;
     eval { $self->{dbh}->do('DELETE FROM identity.oauth_codes WHERE expires_at < now()'); $self->{dbh}->do('DELETE FROM identity.oauth_tokens WHERE expires_at < now()') };
+    # the second factor's leftovers (identity 013): a challenge an hour past its end, a trusted browser past its 30 days
+    eval { $self->{dbh}->do("DELETE FROM identity.second_factor_challenges WHERE expires_at < now() - interval '1 hour'"); $self->{dbh}->do('DELETE FROM identity.trusted_browsers WHERE expires_at < now()') };
     return $n;
 }
 
@@ -499,9 +515,21 @@ sub personal_token_id ($raw) { return substr(sha256_hex($raw // ''), 0, 12) }
 # A sign-in token has the scope write, an administrator's too: the admin abilities take the one-hour admin token the
 # step-up mints (admin_step_up), never a token that lives a day on a password alone. A refresh keeps the scope.
 sub api_login ($self, $email, $password, %o) {
+    my $a = $self->check_credentials($email, $password) or return undef;
+    return $self->api_session($a, %o);
+}
+# the address and password of an active account: its row, or undef (the API's sign-in checks them before it decides
+# whether the second factor stands between the password and the session: Hearth::API::Auth)
+sub check_credentials ($self, $email, $password) {
     require Hearth::Identity::Password;
     my $a = (defined $email && $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/) ? $self->find($email) : undef;
     return undef unless $a && $a->{status} eq 'active' && Hearth::Identity::Password::verify($password, $self->password_hash($a->{account_id}));
+    return $a;
+}
+# the session and the first pair for an account whose password (and second factor, when it has one) checked: what
+# api_login answers. factor => how the second factor was proved (the login.ok row says it), proved => 1 sets the
+# session's second_factor_at (a sign-in that proved the factor is fresh for the admin step-up's hour)
+sub api_session ($self, $a, %o) {
     my ($secs, $days) = (int($o{token_seconds} // 86400) || 86400, int($o{session_days} // 30) || 30);
     my ($sid, $access, $refresh) = (_random(48), _random(48), _random(48));
     my @roles = $self->roles_of($a->{account_id});
@@ -509,7 +537,8 @@ sub api_login ($self, $email, $password, %o) {
     my $dbh = $self->{dbh};
     $dbh->begin_work;
     eval {
-        $self->create_session(session_id => $sid, account_id => $a->{account_id}, days => $days, client => $o{ip}, via => 'api', user_agent => $o{ua});
+        $self->create_session(session_id => $sid, account_id => $a->{account_id}, days => $days, client => $o{ip}, via => 'api', user_agent => $o{ua}, factor => $o{factor});
+        $self->session_proved($sid) if $o{proved};
         $self->create_oauth_token(token => $access,  kind => 'access',  client_id => API_CLIENT, session_id => $sid, account_id => $a->{account_id}, seconds => $secs, scope => $scope);
         $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => API_CLIENT, session_id => $sid, account_id => $a->{account_id}, seconds => $days * 86400, scope => $scope);
         $dbh->commit;
@@ -620,6 +649,14 @@ sub set_recovery_email ($self, $id, $email) {
     die "a recovery address looks like name\@domain\n" if defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (defined $email) { my ($own) = $self->{dbh}->selectrow_array('SELECT lower(email) FROM identity.accounts WHERE account_id = ?', undef, $id); die "the recovery address must be another address than the account's own\n" if defined $own && $own eq $email }
     $self->{dbh}->do('UPDATE identity.accounts SET recovery_email = ?, updated_at = now() WHERE account_id = ?', undef, $email, $id);
+    # another address is not confirmed yet (identity 013): its confirmation and the mail factor built on the old one go, and so
+    # does a confirmation link still in the mail
+    if ($self->mf_cols) {
+        $self->{dbh}->do('UPDATE identity.accounts SET recovery_email_confirmed_at = NULL WHERE account_id = ?', undef, $id);
+        $self->{dbh}->do("UPDATE identity.tokens SET used_at = now() WHERE account_id = ? AND kind = 'confirm' AND used_at IS NULL", undef, $id);
+        my $gone = $self->{dbh}->do("DELETE FROM identity.second_factors WHERE account_id = ? AND kind = 'mail'", undef, $id);
+        $self->_audit($id, 'second_factor.removed', { kind => 'mail', reason => 'the recovery address changed' }) if $gone && $gone ne '0E0';
+    }
     $self->_audit($id, defined $email ? 'recovery.set' : 'recovery.cleared', { (defined $email ? (address => $email) : ()) });
     return 1;
 }
@@ -762,6 +799,282 @@ sub second_factor_tries ($self, $id, $minutes = 10) {
 sub second_factor_failed ($self, $id, %o) { $self->_audit($id, 'second_factor.failed', { (defined $o{client} ? (client => $o{client}) : ()), _via(%o) }); 1 }
 # the account's last step-ups, newest first (the Security block shows them)
 sub step_ups ($self, $email, $limit = 5) { return $self->audit_rows(email => $email, event => 'admin.step_up', limit => $limit) }
+
+# ---- the mail factor, the challenge a sign-in or a step-up waits in, trusted browsers (schema 013; docs/login.md "The second factor") ----
+# A second kind of factor: a ten-digit code mailed to the account's recovery address -- confirmed by its own link first,
+# and outside the suite's domains (a mailbox the password opens cannot be the second factor) -- with an approve link in
+# the same mail that lands on a page with a button (never a sign-in on a GET: scanners fetch links). The attempt that
+# waits for it is a challenge row: a sign-in's (kind login: the browser's or the client's attempt token, hashed; no
+# session exists yet) or a step-up's (kind step-up: the session's). Three mails an hour per account, five tries per
+# mailed code, ten minutes; a challenge is spent once (used_at). A browser the person trusted for 30 days skips the
+# sign-in's factor (a hashed token in a cookie, bound to the account); the admin step-up never skips it.
+
+use constant MAIL_CODE_MINUTES   => 10;     # a mailed code's life, and a challenge's
+use constant MAIL_CODE_TRIES     => 5;      # wrong mailed codes per challenge before it is dead
+use constant MAIL_CODES_PER_HOUR => 3;      # mails per account per hour
+use constant TRUSTED_BROWSER_DAYS => 30;
+
+# every factor of the account, confirmed or pending: { kind, enrolled_at, confirmed_at, last_used_at, confirmed, address
+# (the mail factor's) } each; never a key
+sub factors_of ($self, $id) {
+    my $rows = $self->{dbh}->selectall_arrayref('SELECT kind, secret, enrolled_at, confirmed_at, last_used_at FROM identity.second_factors WHERE account_id = ? ORDER BY kind', { Slice => {} }, $id);
+    return map { my %f = (kind => $_->{kind}, enrolled_at => $_->{enrolled_at}, confirmed_at => $_->{confirmed_at}, last_used_at => $_->{last_used_at}, confirmed => defined $_->{confirmed_at} ? 1 : 0);
+                 $f{address} = $_->{secret} if $_->{kind} eq 'mail'; \%f } @$rows;
+}
+sub mail_factor_of ($self, $id) { my ($m) = grep { $_->{kind} eq 'mail' } $self->factors_of($id); return $m }
+# does the account have a confirmed factor of any kind (the sign-in asks before it decides whether to challenge)
+sub has_factor ($self, $id) { return (grep { $_->{confirmed} } $self->factors_of($id)) ? 1 : 0 }
+# the kinds confirmed, as the API lists them: ('totp', 'mail')
+sub factor_kinds ($self, $id) { return map { $_->{kind} } grep { $_->{confirmed} } $self->factors_of($id) }
+# a***@example.net: the address as a mail or a page may name it to someone who may not be its owner
+sub mask_address ($email) { my ($l, $d) = ($email // '') =~ /^(.*)@(.*)$/ or return ''; return substr($l, 0, 1) . '***@' . $d }
+
+# the recovery address with its confirmation: { address, confirmed_at, confirmed }, or undef when none is set
+sub recovery_address ($self, $id) {
+    my $r = $self->{dbh}->selectrow_hashref('SELECT recovery_email' . ($self->mf_cols ? ', recovery_email_confirmed_at' : '') . ' FROM identity.accounts WHERE account_id = ?', undef, $id) or return undef;
+    return undef unless defined $r->{recovery_email} && length $r->{recovery_email};
+    return { address => $r->{recovery_email}, confirmed_at => $r->{recovery_email_confirmed_at}, confirmed => defined $r->{recovery_email_confirmed_at} ? 1 : 0 };
+}
+# the confirmation link for the recovery address: a one-time token (kind confirm, a day), mailed by the caller to that
+# address; an earlier link still out is ended. Dies when no recovery address is set.
+sub recovery_confirm_token ($self, $id) {
+    $self->recovery_address($id) or die "no recovery address is set\n";
+    return $self->create_token($id, 'confirm', 24);
+}
+# the link's Confirm button pressed: the address counts as confirmed from now on (1), or nothing to confirm (0)
+sub confirm_recovery_email ($self, $id, %o) {
+    my $n = $self->{dbh}->do('UPDATE identity.accounts SET recovery_email_confirmed_at = now(), updated_at = now() WHERE account_id = ? AND recovery_email IS NOT NULL', undef, $id);
+    return 0 unless $n && $n ne '0E0';
+    $self->_audit($id, 'recovery.confirmed', { _via(%o) });
+    return 1;
+}
+# is the address inside the suite's own domains: its domain is one of them, or under one (every account's own domain,
+# <local>.<domain>); such a mailbox opens with the password and cannot be the second factor
+sub in_suite ($email, $domains) {
+    my ($d) = lc($email // '') =~ /@(.+)$/ or return 0;
+    for my $m (map { lc } @{ $domains // [] }) { return 1 if $d eq $m || $d =~ /\.\Q$m\E$/ }
+    return 0;
+}
+# the mail factor on: the recovery address, confirmed, outside the suite (domains => [base_domain, the mail domains]);
+# { address }. Dies plainly when it cannot be: no address, not confirmed, or inside the suite.
+sub enrol_mail_factor ($self, $id, %o) {
+    my $r = $self->recovery_address($id) or die "set a recovery address first (Recovery address on the account page)\n";
+    die "confirm the recovery address first: a confirmation mail with a link goes to it\n" unless $r->{confirmed};
+    die "the recovery address $r->{address} is inside this suite's own domains: a mailbox the password opens cannot be the second factor\n" if in_suite($r->{address}, $o{domains});
+    $self->{dbh}->do(<<'SQL', undef, $id, $r->{address});
+INSERT INTO identity.second_factors (account_id, kind, secret, enrolled_at, confirmed_at, last_used_at, last_code_at) VALUES (?, 'mail', ?, now(), now(), NULL, NULL)
+ON CONFLICT (account_id, kind) DO UPDATE SET secret = EXCLUDED.secret, enrolled_at = now(), confirmed_at = now(), last_used_at = NULL, last_code_at = NULL
+SQL
+    $self->_audit($id, 'second_factor.enrolled', { kind => 'mail', address => $r->{address}, _via(%o) });
+    return { address => $r->{address} };
+}
+# the mail factor off (the authenticator app, if any, stays): 1, or 0 when it was not on
+sub remove_mail_factor ($self, $id, %o) {
+    my $n = $self->{dbh}->do("DELETE FROM identity.second_factors WHERE account_id = ? AND kind = 'mail'", undef, $id);
+    return 0 unless $n && $n ne '0E0';
+    $self->_audit($id, 'second_factor.removed', { kind => 'mail', _via(%o) });
+    return 1;
+}
+# the authenticator app off, with its recovery codes (the mail factor, if any, stays): 1, or 0 when none was enrolled.
+# remove_second_factor above takes every factor and is the operator's reset.
+sub remove_totp ($self, $id, %o) {
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    my $n = eval {
+        my $n = $dbh->do("DELETE FROM identity.second_factors WHERE account_id = ? AND kind = 'totp'", undef, $id);
+        $n = 0 if !$n || $n eq '0E0';
+        $dbh->do('DELETE FROM identity.recovery_codes WHERE account_id = ?', undef, $id);
+        $self->_audit($id, 'second_factor.removed', { kind => 'totp', _via(%o) }) if $n;
+        $dbh->commit;
+        $n + 0;
+    };
+    if (!defined $n) { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" }
+    return $n ? 1 : 0;
+}
+# ten fresh recovery codes for the confirmed app (the earlier ones go), shown once: [ten]. Dies without a confirmed app.
+sub new_recovery_codes ($self, $id, %o) {
+    my $f = $self->second_factor_of($id);
+    die "no authenticator app is enrolled: the recovery codes belong to one\n" unless $f && $f->{confirmed};
+    my @codes = map { Hearth::Identity::TOTP::recovery_code() } 1 .. 10;
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    eval {
+        $dbh->do('DELETE FROM identity.recovery_codes WHERE account_id = ?', undef, $id);
+        $dbh->do('INSERT INTO identity.recovery_codes (code_hash, account_id) VALUES (?, ?)', undef, _recovery_hash($id, $_), $id) for @codes;
+        $self->_audit($id, 'recovery_codes.renewed', { _via(%o) });
+        $dbh->commit;
+        1;
+    } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
+    return \@codes;
+}
+# an operator's mark: the account must have a second factor (the page says so and sends it to enrol; the API's `required`)
+sub set_second_factor_required ($self, $id, $on, %o) {
+    $self->{dbh}->do('UPDATE identity.accounts SET second_factor_required = ?, updated_at = now() WHERE account_id = ?', undef, ($on ? 1 : 0), $id);
+    $self->_audit($id, $on ? 'second_factor.required' : 'second_factor.optional', { _via(%o) });
+    return 1;
+}
+
+# -- the challenge
+my $CHALLENGE_COLS = 'challenge_id, account_id, kind, session_id, client, user_agent, next_path, sent_to, tries, approved_via, '
+                   . 'extract(epoch FROM created_at)::bigint AS created_epoch, extract(epoch FROM expires_at)::bigint AS expires_epoch, extract(epoch FROM sent_at)::bigint AS sent_epoch, '
+                   . '(approved_at IS NOT NULL) AS approved, (refused_at IS NOT NULL) AS refused, (used_at IS NOT NULL) AS used, (code_hash IS NOT NULL) AS sent, (expires_at > now()) AS alive, '
+                   . 'greatest(0, extract(epoch FROM expires_at - now()))::int AS expires_in';
+# a challenge: kind login (attempt => the raw token the browser's cookie or the client holds; one is made when none is
+# given) or step-up (session_id => the session's; an open one of the session is replaced). client, user_agent and
+# next (where the sign-in goes afterwards) are kept for the approve page and the mail. { challenge_id, attempt }.
+sub create_challenge ($self, $id, %o) {
+    my $kind = $o{kind} // 'login';
+    my $attempt = $kind eq 'login' ? ($o{attempt} // _random(48)) : undef;
+    $self->{dbh}->do('DELETE FROM identity.second_factor_challenges WHERE session_id = ? AND used_at IS NULL', undef, $o{session_id}) if defined $o{session_id};
+    my ($cid) = $self->{dbh}->selectrow_array(<<'SQL', undef, $id, $kind, (defined $attempt ? sha256_hex($attempt) : undef), $o{session_id}, $o{client}, $o{user_agent}, $o{next}, MAIL_CODE_MINUTES);
+INSERT INTO identity.second_factor_challenges (account_id, kind, attempt_hash, session_id, client, user_agent, next_path, expires_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, now() + make_interval(mins => ?)) RETURNING challenge_id
+SQL
+    return { challenge_id => $cid, attempt => $attempt };
+}
+# the row with its status: open (nothing mailed yet), sent, approved, refused, used, expired
+sub _challenge ($r) {
+    return undef unless $r;
+    $r->{status} = $r->{used} ? 'used' : $r->{refused} ? 'refused' : !$r->{alive} ? 'expired' : $r->{approved} ? 'approved' : $r->{sent} ? 'sent' : 'open';
+    $r->{expires_in} = $r->{alive} ? ($r->{expires_in} // 0) + 0 : 0;
+    return $r;
+}
+sub challenge_by_attempt ($self, $raw) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
+    return _challenge($self->{dbh}->selectrow_hashref("SELECT $CHALLENGE_COLS FROM identity.second_factor_challenges WHERE attempt_hash = ?", undef, sha256_hex($raw)));
+}
+# the session's open challenge (the step-up's, or the one the Security block's "Send me a code" made), newest
+sub challenge_of_session ($self, $sid) {
+    return undef unless defined $sid && length $sid;
+    return _challenge($self->{dbh}->selectrow_hashref("SELECT $CHALLENGE_COLS FROM identity.second_factor_challenges WHERE session_id = ? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1", undef, $sid));
+}
+sub challenge_by_link ($self, $raw) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
+    return _challenge($self->{dbh}->selectrow_hashref("SELECT $CHALLENGE_COLS FROM identity.second_factor_challenges WHERE link_hash = ?", undef, sha256_hex($raw)));
+}
+sub challenge ($self, $cid) {
+    return undef unless defined $cid && $cid =~ /^\d+$/;
+    return _challenge($self->{dbh}->selectrow_hashref("SELECT $CHALLENGE_COLS FROM identity.second_factor_challenges WHERE challenge_id = ?", undef, $cid));
+}
+sub _code_hash ($cid, $code) { return sha256_hex("$cid\n" . (($code // '') =~ s/\D//gr)) }
+sub _digits ($n) { return Crypt::PRNG::random_string_from('0123456789', $n) }
+# a code for the challenge, to mail: ten digits and the approve link's token (both kept hashed), the address; the
+# challenge's clock restarts. Three an hour per account; dies plainly over the limit, without the mail factor, or
+# for a challenge that is not open any more. { code, link, to }
+sub mail_code_for ($self, $cid, %o) {
+    my $ch = $self->challenge($cid) or die "no such sign-in attempt\n";
+    die "this attempt is $ch->{status}: sign in again\n" if $ch->{status} =~ /^(?:approved|refused|used|expired)$/;
+    my $m = $self->mail_factor_of($ch->{account_id}) or die "the mail factor is not enrolled for this account\n";
+    # the limit counts mails, not attempts (the audit row each leaves): "Send another" on one attempt is a mail like any other
+    my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM identity.audit WHERE event = 'second_factor.mailed' AND account_id = ? AND at > now() - make_interval(mins => ?)", undef, $ch->{account_id}, 60);
+    die "three codes an hour: wait before asking for another\n" if $n >= MAIL_CODES_PER_HOUR;
+    my ($code, $link) = (_digits(10), _random(48));
+    $self->{dbh}->do('UPDATE identity.second_factor_challenges SET code_hash = ?, link_hash = ?, sent_to = ?, sent_at = now(), tries = 0, expires_at = now() + make_interval(mins => ?) WHERE challenge_id = ?',
+                     undef, _code_hash($cid, $code), sha256_hex($link), $m->{address}, MAIL_CODE_MINUTES, $cid);
+    $self->_audit($ch->{account_id}, 'second_factor.mailed', { kind => $ch->{kind}, to => mask_address($m->{address}), (defined $o{client} ? (client => $o{client}) : ()), _via(%o) });
+    return { code => $code, link => $link, to => $m->{address} };
+}
+# the mailed code typed back: 1 and the challenge is approved (via code), in the one statement that checks it; 0 and a
+# try counted -- after MAIL_CODE_TRIES wrong ones nothing passes until a new code is mailed. Spaces are dropped.
+sub check_mail_code ($self, $cid, $code) {
+    my $c = ($code // '') =~ s/\D//gr;
+    return 0 unless length $c == 10 && defined $cid && $cid =~ /^\d+$/;
+    my $n = $self->{dbh}->do("UPDATE identity.second_factor_challenges SET approved_at = now(), approved_via = 'code' WHERE challenge_id = ? AND code_hash = ? AND approved_at IS NULL AND refused_at IS NULL AND used_at IS NULL AND expires_at > now() AND tries < ?", undef, $cid, _code_hash($cid, $c), MAIL_CODE_TRIES);
+    return 1 if $n && $n ne '0E0';
+    $self->{dbh}->do('UPDATE identity.second_factor_challenges SET tries = tries + 1 WHERE challenge_id = ?', undef, $cid);
+    return 0;
+}
+# the approve link's Approve button: the challenge is approved (via link) and the link spent; a few minutes are added
+# so the page that waits can finish. The row (account_id, kind, client) or undef when the link opens nothing.
+sub approve_challenge ($self, $raw, %o) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
+    my $r = $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw)) or return undef;
+UPDATE identity.second_factor_challenges SET approved_at = now(), approved_via = 'link', link_hash = NULL, expires_at = greatest(expires_at, now() + interval '3 minutes')
+ WHERE link_hash = ? AND approved_at IS NULL AND refused_at IS NULL AND used_at IS NULL AND expires_at > now() RETURNING challenge_id, account_id, kind, client
+SQL
+    $self->_audit($r->{account_id}, 'second_factor.approved', { kind => $r->{kind}, via => 'link', (defined $o{client} ? (client => $o{client}) : ()) });
+    return $r;
+}
+# ..."This wasn't me": the attempt is ended and the link spent (an expired challenge too: the word still counts)
+sub refuse_challenge ($self, $raw, %o) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
+    my $r = $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw)) or return undef;
+UPDATE identity.second_factor_challenges SET refused_at = now(), link_hash = NULL WHERE link_hash = ? AND refused_at IS NULL AND used_at IS NULL RETURNING challenge_id, account_id, kind, client
+SQL
+    $self->_audit($r->{account_id}, 'second_factor.refused', { kind => $r->{kind}, (defined $r->{client} ? (attempt_from => $r->{client}) : ()), (defined $o{client} ? (client => $o{client}) : ()) });
+    return $r;
+}
+# a login challenge settled by the app's code or a recovery code (the mailed code and the link approve it themselves): approved
+# via totp | recovery, so the one completion below spends it
+sub mark_challenge_approved ($self, $cid, $via) {
+    my $n = $self->{dbh}->do('UPDATE identity.second_factor_challenges SET approved_at = now(), approved_via = ? WHERE challenge_id = ? AND approved_at IS NULL AND refused_at IS NULL AND used_at IS NULL', undef, $via, $cid);
+    return ($n && $n ne '0E0') ? 1 : 0;
+}
+# the approved challenge spent by the sign-in or step-up it bought: 1 once, 0 when it is not approved, is gone, or was spent
+sub complete_challenge ($self, $cid) {
+    my $n = $self->{dbh}->do('UPDATE identity.second_factor_challenges SET used_at = now() WHERE challenge_id = ? AND approved_at IS NOT NULL AND refused_at IS NULL AND used_at IS NULL AND expires_at > now()', undef, $cid);
+    return ($n && $n ne '0E0') ? 1 : 0;
+}
+sub cancel_challenge ($self, $cid) { return $self->{dbh}->do('DELETE FROM identity.second_factor_challenges WHERE challenge_id = ?', undef, $cid) + 0 }
+
+# -- trusted browsers
+# a browser (or a hearth-cli device) the person trusts for TRUSTED_BROWSER_DAYS: the raw token for its cookie, the row
+# hashed and bound to the account, named from the user agent
+sub trust_browser ($self, $id, %o) {
+    my $raw = _random(48);
+    my $name = $o{name} // browser_name($o{user_agent});
+    $self->{dbh}->do('INSERT INTO identity.trusted_browsers (token_hash, account_id, name, client, user_agent, expires_at) VALUES (?, ?, ?, ?, ?, now() + make_interval(days => ?))',
+                     undef, sha256_hex($raw), $id, $name, $o{client}, $o{user_agent}, $o{days} // TRUSTED_BROWSER_DAYS);
+    $self->_audit($id, 'browser.trusted', { name => $name, (defined $o{client} ? (client => $o{client}) : ()), _via(%o) });
+    return $raw;
+}
+my $BROWSER_COLS = 'left(token_hash, 12) AS id, token_hash, account_id, name, client, user_agent, created_at, last_seen_at, expires_at';
+# the row the cookie's token names, for this account, still in its days -- or undef; last_seen_at moves (once in five minutes)
+sub trusted_browser ($self, $raw, $id) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/ && defined $id;
+    my $r = $self->{dbh}->selectrow_hashref("SELECT $BROWSER_COLS FROM identity.trusted_browsers WHERE token_hash = ? AND account_id = ? AND expires_at > now()", undef, sha256_hex($raw), $id) or return undef;
+    $self->{dbh}->do("UPDATE identity.trusted_browsers SET last_seen_at = now() WHERE token_hash = ? AND last_seen_at < now() - interval '5 minutes'", undef, $r->{token_hash});
+    delete $r->{token_hash};
+    return $r;
+}
+# the account's trusted browsers, the most recently seen first: { id, name, client, user_agent, created_at, last_seen_at, expires_at }
+sub trusted_browsers_of ($self, $id) {
+    my $rows = $self->{dbh}->selectall_arrayref("SELECT $BROWSER_COLS FROM identity.trusted_browsers WHERE account_id = ? AND expires_at > now() ORDER BY last_seen_at DESC, token_hash", { Slice => {} }, $id);
+    delete $_->{token_hash} for @$rows;
+    return @$rows;
+}
+# the handle of a browser's cookie token (the first twelve characters of its hash), to mark "this one" in a list
+sub browser_handle ($raw) { return defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/ ? substr(sha256_hex($raw), 0, 12) : undef }
+sub forget_browser ($self, $id, $handle, %o) {
+    return 0 unless defined $handle && $handle =~ /^[0-9a-f]{12}$/;
+    my $n = $self->{dbh}->do('DELETE FROM identity.trusted_browsers WHERE account_id = ? AND left(token_hash, 12) = ?', undef, $id, $handle);
+    return 0 unless $n && $n ne '0E0';
+    $self->_audit($id, 'browser.forgotten', { id => $handle, _via(%o) });
+    return 1;
+}
+sub forget_browsers ($self, $id, %o) {
+    my $n = $self->{dbh}->do('DELETE FROM identity.trusted_browsers WHERE account_id = ?', undef, $id);
+    $n = 0 if !$n || $n eq '0E0';
+    $self->_audit($id, 'browsers.forgotten', { count => $n + 0, _via(%o) }) if $n;
+    return $n + 0;
+}
+# a browser's name from its user agent, as the Security block and the mail say it: "Chrome on Android", "Safari on an
+# iPhone", "hearth-cli on Linux", "curl"; "a browser" when nothing is recognised
+sub browser_name ($ua) {
+    $ua //= '';
+    my $b = $ua =~ m{^hearth-cli/} ? 'hearth-cli' : $ua =~ m{^curl/} ? 'curl' : $ua =~ /\bEdg(?:e|A|iOS)?\//i ? 'Edge' : $ua =~ /\bOPR\//i ? 'Opera' : $ua =~ /\bFirefox\//i ? 'Firefox'
+         : $ua =~ /\bChrom(?:e|ium)\//i ? 'Chrome' : $ua =~ /\bSafari\//i ? 'Safari' : $ua =~ /\bMojolicious\b/ ? 'a Mojolicious client' : '';
+    my $os = $ua =~ /\biPhone\b/ ? 'an iPhone' : $ua =~ /\biPad\b/ ? 'an iPad' : $ua =~ /\bAndroid\b/ ? 'Android' : $ua =~ /\bWindows\b/ ? 'Windows' : $ua =~ /\bMac OS X\b|\bMacintosh\b/ ? 'macOS'
+          : $ua =~ /\bCrOS\b/ ? 'ChromeOS' : $ua =~ /\bLinux\b/ ? 'Linux' : '';
+    return 'a browser' unless length $b || length $os;
+    return length $b && length $os ? "$b on $os" : length $b ? $b : "a browser on $os";
+}
+# an operator's reset takes the trusted browsers and the open challenges too (remove_second_factor leaves them: a person
+# turning one factor off keeps their trusted browsers)
+sub forget_all_proofs ($self, $id) {
+    eval { $self->{dbh}->do('DELETE FROM identity.trusted_browsers WHERE account_id = ?', undef, $id); $self->{dbh}->do('DELETE FROM identity.second_factor_challenges WHERE account_id = ?', undef, $id) };
+    return 1;
+}
 
 # ---- OAuth 2.1 for apps and AI clients (schema 012; docs/login.md "Apps and AI clients") ----
 # A client that registered itself with the login service (RFC 7591: kind app, public -- no secret, PKCE in its place),

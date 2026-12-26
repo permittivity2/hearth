@@ -125,7 +125,17 @@ minute, not a table.
 
 ## The second factor from the terminal
 ```
-sudo hearth account 2fa status <email>     the authenticator app (since when, last used), recovery codes left, the last step-ups
-sudo hearth account 2fa reset <email>      remove the app and its codes: for an administrator locked out of their app; audited
-                                           (second_factor.reset), the person mailed; they enrol again on the account page
+sudo hearth account 2fa status <email>     the authenticator app and the code by mail (since when, last used), recovery codes left,
+                                           the recovery address and its confirmation, the trusted browsers, the last step-ups
+sudo hearth account 2fa reset <email>      remove every factor, the recovery codes, the trusted browsers and the open attempts: for a
+                                           person locked out; audited (second_factor.reset), the person mailed; they enrol again
+sudo hearth account 2fa require <email>    an operator's mark: the account must have a second factor -- the sign-in of one without lands on
+                                           the account page's Security block, the API's `required` says so; --off lifts it
 ```
+
+`013_mail_factor_and_trusted_browsers.sql`: the code by mail and trusted browsers (`docs/login.md`, "The code by mail") --
+`identity.second_factors` takes the kind `mail` (the address the factor was enrolled for in `secret`),
+`identity.accounts.recovery_email_confirmed_at` and `second_factor_required`, `identity.tokens` the kind `confirm`,
+`identity.second_factor_challenges` (a sign-in or a step-up waiting for the factor: the attempt's or the link's hash, the
+mailed code's hash, tries, approved/refused/used) and `identity.trusted_browsers` (a browser's token, hashed, bound to the
+account, named from its user agent, 30 days).

@@ -27,7 +27,7 @@ require Hearth::Identity::TOTP;
     sub password_hash ($self, $id) { return $self->{accounts}{$id}{hash} }
     sub create_session ($self, %s) { $self->{sessions}{ $s{session_id} } = { %s, expires_at => '2027-01-01 00:00:00+00', created_at => 'now', last_seen_at => 'now' }; push @{ $self->{audit} }, "login.ok:$s{account_id}"; $self->_event($s{account_id}, 'login.ok', { client => $s{client} }); 1 }
     sub session ($self, $id) { my $s = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{ $s->{account_id} }; return undef unless $a->{status} eq 'active';
-                               return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles}, recovery_email => $a->{recovery_email} } }
+                               return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles}, recovery_email => $a->{recovery_email}, second_factor_required => $a->{second_factor_required} } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
     # the API's tokens (docs/api.md), as api_token_resolve answers them: the raw token -> the account with kind, scope, name, session_id
     sub api_token_resolve ($self, $raw) { my $t = $self->{api_tokens}{$raw // ''} or return undef; my $a = $self->{accounts}{ $t->{account_id} }; return undef unless $a && $a->{status} eq 'active';
@@ -113,7 +113,9 @@ require Hearth::Identity::TOTP;
     sub set_recovery_email ($self, $id, $email) { $email = defined $email ? lc($email =~ s/^\s+|\s+$//gr) : undef; $email = undef if defined $email && !length $email;
                                                   die "a recovery address looks like name\@domain\n" if defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
                                                   die "the recovery address must be another address than the account's own\n" if defined $email && $email eq lc $self->{accounts}{$id}{email};
-                                                  $self->{accounts}{$id}{recovery_email} = $email; push @{ $self->{audit} }, (defined $email ? "recovery.set:$email" : 'recovery.cleared'); 1 }
+                                                  $self->{accounts}{$id}{recovery_email} = $email; delete $self->{accounts}{$id}{recovery_confirmed_at}; delete $self->{mail}{$id};
+                                                  $_->{used} = 1 for grep { $_->{account_id} == $id && $_->{kind} eq 'confirm' } values %{ $self->{tokens} // {} };
+                                                  push @{ $self->{audit} }, (defined $email ? "recovery.set:$email" : 'recovery.cleared'); 1 }
     sub basic_ok ($self, $id, $client) { push @{ $self->{audit} }, "login.basic:$id"; 1 }
     # the second factor (identity 011) as the page uses it: the app's key kept plain here, the codes checked with the real
     # arithmetic (Hearth::Identity::TOTP), the recovery codes spent once, the session's proof a unix time
@@ -134,6 +136,59 @@ require Hearth::Identity::TOTP;
     sub second_factor_tries ($self, $id, $minutes = 10) { return scalar @{ $self->{sf_fails}{$id} // [] } }
     sub second_factor_failed ($self, $id, %o) { push @{ $self->{sf_fails}{$id} }, $o{client}; $self->_event($id, 'second_factor.failed', { client => $o{client}, via => $o{via} }); push @{ $self->{audit} }, "second_factor.failed:$id"; 1 }
     sub step_ups ($self, $email, $limit = 5) { return $self->audit_rows(email => $email, event => 'admin.step_up', limit => $limit) }
+    # identity 013 as the page uses it: the recovery address's confirmation, the mail factor, the challenge a sign-in or a step-up waits in
+    # (codes and links kept plain here), trusted browsers, the operator's mark
+    sub mf_cols ($self) { 1 }
+    sub find_by_id ($self, $id) { my $a = $self->{accounts}{$id // ''} or return undef; return { %$a } }
+    sub session_proved ($self, $sid) { $self->{sessions}{$sid}{second_factor_epoch} = time; 1 }
+    sub recovery_address ($self, $id) { my $a = $self->{accounts}{$id}; return undef unless defined $a->{recovery_email} && length $a->{recovery_email};
+                                        return { address => $a->{recovery_email}, confirmed_at => $a->{recovery_confirmed_at}, confirmed => defined $a->{recovery_confirmed_at} ? 1 : 0 } }
+    sub recovery_confirm_token ($self, $id) { $self->recovery_address($id) or die "no recovery address is set\n"; return $self->create_token($id, 'confirm', 24) }
+    sub confirm_recovery_email ($self, $id, %o) { my $a = $self->{accounts}{$id}; return 0 unless defined $a->{recovery_email}; $a->{recovery_confirmed_at} = '2026-12-25 10:00:00+00'; $self->_event($id, 'recovery.confirmed', {}); push @{ $self->{audit} }, "recovery.confirmed:$id"; 1 }
+    sub factors_of ($self, $id) { my @f; if (my $t = $self->{factors}{$id}) { push @f, { kind => 'totp', confirmed => defined $t->{confirmed_at} ? 1 : 0, enrolled_at => $t->{enrolled_at}, last_used_at => $t->{last_used_at} } }
+                                  if (my $m = $self->{mail}{$id}) { push @f, { kind => 'mail', confirmed => 1, address => $m->{address}, enrolled_at => $m->{enrolled_at}, last_used_at => $m->{last_used_at} } } return @f }
+    sub mail_factor_of ($self, $id) { my ($m) = grep { $_->{kind} eq 'mail' } $self->factors_of($id); return $m }
+    sub has_factor ($self, $id) { return (grep { $_->{confirmed} } $self->factors_of($id)) ? 1 : 0 }
+    sub factor_kinds ($self, $id) { return map { $_->{kind} } grep { $_->{confirmed} } $self->factors_of($id) }
+    sub enrol_mail_factor ($self, $id, %o) { my $r = $self->recovery_address($id) or die "set a recovery address first (Recovery address on the account page)\n";
+                                             die "confirm the recovery address first: a confirmation mail with a link goes to it\n" unless $r->{confirmed};
+                                             die "the recovery address $r->{address} is inside this suite's own domains: a mailbox the password opens cannot be the second factor\n" if Hearth::Identity::Store::in_suite($r->{address}, $o{domains});
+                                             $self->{mail}{$id} = { address => $r->{address}, enrolled_at => '2026-12-25 10:05:00+00' }; $self->_event($id, 'second_factor.enrolled', { kind => 'mail', address => $r->{address}, via => $o{via} }); push @{ $self->{audit} }, "second_factor.enrolled:mail:$id"; return { address => $r->{address} } }
+    sub remove_mail_factor ($self, $id, %o) { delete $self->{mail}{$id} or return 0; $self->_event($id, 'second_factor.removed', { kind => 'mail', via => $o{via} }); push @{ $self->{audit} }, "second_factor.removed:mail:$id"; 1 }
+    sub remove_totp ($self, $id, %o) { delete $self->{factors}{$id} or return 0; $self->_event($id, 'second_factor.removed', { kind => 'totp', via => $o{via} }); push @{ $self->{audit} }, "second_factor.removed:totp:$id"; 1 }
+    sub new_recovery_codes ($self, $id, %o) { my $f = $self->{factors}{$id}; die "no authenticator app is enrolled: the recovery codes belong to one\n" unless $f && defined $f->{confirmed_at};
+                                              my @codes = map { Hearth::Identity::TOTP::recovery_code() } 1 .. 10; $f->{codes} = { map { Hearth::Identity::TOTP::normalize_recovery($_) => 0 } @codes }; push @{ $self->{audit} }, "recovery_codes.renewed:$id"; return \@codes }
+    sub create_challenge ($self, $id, %o) { my $kind = $o{kind} // 'login'; my $attempt = $kind eq 'login' ? ($o{attempt} // ('att' . ++$self->{natt} . ('a' x 40))) : undef;
+                                            if (defined $o{session_id}) { delete $self->{challenges}{$_} for grep { ($self->{challenges}{$_}{session_id} // '') eq $o{session_id} && $self->{challenges}{$_}{status} ne 'used' } keys %{ $self->{challenges} // {} } }
+                                            my $cid = ++$self->{nch};
+                                            $self->{challenges}{$cid} = { challenge_id => $cid, account_id => $id, kind => $kind, attempt => $attempt, session_id => $o{session_id}, client => $o{client}, user_agent => $o{user_agent}, next_path => $o{next}, status => 'open', tries => 0, created_epoch => time, expires_epoch => time + 600, sent_to => undef };
+                                            return { challenge_id => $cid, attempt => $attempt } }
+    sub _ch ($self, $c) { return undef unless $c; return { %$c, expires_in => ($c->{status} eq 'expired' ? 0 : 600) } }
+    sub challenge ($self, $cid) { return $self->_ch($self->{challenges}{$cid // ''}) }
+    sub challenge_by_attempt ($self, $raw) { my ($c) = grep { defined $_->{attempt} && $_->{attempt} eq ($raw // '') } values %{ $self->{challenges} // {} }; return $self->_ch($c) }
+    sub challenge_of_session ($self, $sid) { my ($c) = sort { $b->{challenge_id} <=> $a->{challenge_id} } grep { ($_->{session_id} // '') eq ($sid // '') && $_->{status} ne 'used' } values %{ $self->{challenges} // {} }; return $self->_ch($c) }
+    sub challenge_by_link ($self, $raw) { my ($c) = grep { defined $_->{link} && $_->{link} eq ($raw // '') } values %{ $self->{challenges} // {} }; return $self->_ch($c) }
+    sub mail_code_for ($self, $cid, %o) { my $c = $self->{challenges}{$cid} or die "no such sign-in attempt\n"; die "this attempt is $c->{status}: sign in again\n" if $c->{status} =~ /^(?:approved|refused|used|expired)$/;
+                                          my $m = $self->mail_factor_of($c->{account_id}) or die "the mail factor is not enrolled for this account\n";
+                                          my $n = grep { $_ > time - 3600 } @{ $self->{mailed}{ $c->{account_id} } // [] }; die "three codes an hour: wait before asking for another\n" if $n >= 3; push @{ $self->{mailed}{ $c->{account_id} } }, time;
+                                          $c->{code} = sprintf('%010d', ++$self->{ncode} * 1234567); $c->{link} = 'lnk' . $self->{ncode} . ('l' x 40); @$c{qw(status sent_to sent_epoch tries)} = ('sent', $m->{address}, time, 0);
+                                          $self->_event($c->{account_id}, 'second_factor.mailed', { kind => $c->{kind}, to => Hearth::Identity::Store::mask_address($m->{address}) }); push @{ $self->{audit} }, "second_factor.mailed:$c->{account_id}"; return { code => $c->{code}, link => $c->{link}, to => $m->{address} } }
+    sub check_mail_code ($self, $cid, $code) { my $c = $self->{challenges}{$cid} or return 0; my $d = ($code // '') =~ s/\D//gr; if ($c->{status} eq 'sent' && $c->{tries} < 5 && defined $c->{code} && $d eq $c->{code}) { @$c{qw(status approved_via)} = ('approved', 'code'); return 1 } $c->{tries}++; return 0 }
+    sub mark_challenge_approved ($self, $cid, $via) { my $c = $self->{challenges}{$cid} or return 0; return 0 if $c->{status} =~ /^(?:approved|refused|used)$/; @$c{qw(status approved_via)} = ('approved', $via); 1 }
+    sub approve_challenge ($self, $raw, %o) { my ($c) = grep { defined $_->{link} && $_->{link} eq ($raw // '') } values %{ $self->{challenges} // {} }; return undef unless $c && $c->{status} eq 'sent'; @$c{qw(status approved_via link)} = ('approved', 'link', undef);
+                                              $self->_event($c->{account_id}, 'second_factor.approved', { kind => $c->{kind}, via => 'link' }); push @{ $self->{audit} }, "second_factor.approved:$c->{account_id}"; return { challenge_id => $c->{challenge_id}, account_id => $c->{account_id}, kind => $c->{kind}, client => $c->{client} } }
+    sub refuse_challenge ($self, $raw, %o) { my ($c) = grep { defined $_->{link} && $_->{link} eq ($raw // '') } values %{ $self->{challenges} // {} }; return undef unless $c && $c->{status} !~ /^(?:used|refused)$/; @$c{qw(status link)} = ('refused', undef);
+                                             $self->_event($c->{account_id}, 'second_factor.refused', { kind => $c->{kind} }); push @{ $self->{audit} }, "second_factor.refused:$c->{account_id}"; return { challenge_id => $c->{challenge_id}, account_id => $c->{account_id}, kind => $c->{kind}, client => $c->{client} } }
+    sub complete_challenge ($self, $cid) { my $c = $self->{challenges}{$cid} or return 0; return 0 unless $c->{status} eq 'approved'; $c->{status} = 'used'; 1 }
+    sub cancel_challenge ($self, $cid) { return delete $self->{challenges}{$cid} ? 1 : 0 }
+    sub trust_browser ($self, $id, %o) { my $raw = 'brw' . ++$self->{nbrw} . ('b' x 40); my $name = Hearth::Identity::Store::browser_name($o{user_agent});
+                                         $self->{browsers}{$raw} = { id => substr(Digest::SHA::sha256_hex($raw), 0, 12), account_id => $id, name => $name, client => $o{client}, user_agent => $o{user_agent}, created_at => '2026-12-25 10:10:00+00', last_seen_at => '2026-12-25 10:10:00+00', expires_at => '2027-01-24 10:10:00+00' };
+                                         $self->_event($id, 'browser.trusted', { name => $name, client => $o{client} }); push @{ $self->{audit} }, "browser.trusted:$id"; return $raw }
+    sub trusted_browser ($self, $raw, $id) { my $b = $self->{browsers}{$raw // ''} or return undef; return undef unless $b->{account_id} == $id; return { %$b } }
+    sub trusted_browsers_of ($self, $id) { return map { { %$_ } } sort { $a->{id} cmp $b->{id} } grep { $_->{account_id} == $id } values %{ $self->{browsers} // {} } }
+    sub forget_browser ($self, $id, $handle, %o) { my ($k) = grep { $self->{browsers}{$_}{account_id} == $id && $self->{browsers}{$_}{id} eq ($handle // '') } keys %{ $self->{browsers} // {} }; return 0 unless defined $k; delete $self->{browsers}{$k}; push @{ $self->{audit} }, "browser.forgotten:$id"; 1 }
+    sub forget_browsers ($self, $id, %o) { my @k = grep { $self->{browsers}{$_}{account_id} == $id } keys %{ $self->{browsers} // {} }; delete $self->{browsers}{$_} for @k; push @{ $self->{audit} }, "browsers.forgotten:$id" if @k; return scalar @k }
+    sub set_second_factor_required ($self, $id, $on, %o) { $self->{accounts}{$id}{second_factor_required} = $on ? 1 : 0; 1 }
 }
 {
     package FakeRequests;
@@ -1155,7 +1210,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
       ->content_like(qr/Tokens <small>\(0\)/, 'no tokens')->content_like(qr/None\. A token is made through the API itself/)->element_exists('nav a[href="#tokens"]')->element_exists('nav a[href="#recovery"]');
     $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => 'nonsense' })->status_is(400)->text_like('.error' => qr/A recovery address looks like name\@domain\./);
     $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => 'Ann@home.test' })->status_is(400)->text_like('.error' => qr/must be another address than the account's own\./);
-    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => ' Ann.Backup@elsewhere.test ' })->status_is(302)->header_is(Location => '/account');
+    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => ' Ann.Backup@elsewhere.test ' })->status_is(302)->header_is(Location => '/account#recovery');
     is $store->{accounts}{1}{recovery_email}, 'ann.backup@elsewhere.test', 'saved, lowercased and trimmed';
     $tk->get_ok('/account')->content_like(qr/Recovery address saved/)->element_exists('input[name=recovery_email][value="ann.backup@elsewhere.test"]', 'shown in the box');
     # the forgot flow mails the recovery address now, and says why
@@ -1200,7 +1255,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $tb->post_ok('/login' => form => { email => 'dan@home.test', password => 'open sesame' })->status_is(302);
     # ann (admin) without a factor: the admin page sends her to enrol, with a sentence why; so does the code form
     $t2->get_ok('/admin')->status_is(302)->header_is(Location => '/account#security', 'no factor: to the Security block');
-    $t2->get_ok('/account')->status_is(200)->text_like('.notice' => qr/^The admin page needs a second factor: set up an authenticator app here first\.$/)
+    $t2->get_ok('/account')->status_is(200)->text_like('.notice' => qr/^The admin page needs a second factor: set up an authenticator app \(or the code by mail\) here first\.$/)
       ->element_exists('nav.sidenav--page a[href="#security"]', 'Security in the bar')->element_exists('#security form[action="/account/second-factor/totp"] button', 'the set-up button')
       ->content_like(qr/As an administrator you need one: the admin page and the API(?:&#39;|')s admin abilities ask for a six-digit code/, 'and why');
     $t2->get_ok('/second-factor')->status_is(302)->header_is(Location => '/account#security', 'the code form without a factor: enrol first');
@@ -1221,7 +1276,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $t2->post_ok('/account/second-factor/confirm' => \%origin => form => { code => "$code" })->status_is(302)->header_is(Location => '/account#security');
     ok defined $store->{factors}{1}{confirmed_at}, 'confirmed'; is $store->{audit}[-1], 'second_factor.enrolled:1';
     $t2->get_ok('/account')->status_is(200)->text_like('.notice' => qr/^Your authenticator app is enrolled\. The admin page asks for a code from it once an hour\.$/)
-      ->content_like(qr/An authenticator app is enrolled since 2026-12-24 09:00/)->content_like(qr/10 recovery codes left/)->element_exists('#security form[action="/account/second-factor/off"] input[name=code]')->element_exists_not('#security code.key');
+      ->content_like(qr/Second factor: an authenticator app\./)->content_like(qr/Enrolled since 2026-12-24 09:00/)->content_like(qr/10 recovery codes left/)->element_exists('#security form[action="/account/second-factor/off"] input[name=code]')->element_exists_not('#security code.key');
     # the gate: her session has not proved it -> the code form, and back to where she was going
     $t2->get_ok('/admin/accounts?q=bob')->status_is(302)->header_is(Location => '/second-factor?next=%2Fadmin%2Faccounts%3Fq%3Dbob', 'a stale session goes to the code form, with where it was going');
     $t2->get_ok('/second-factor?next=/admin/accounts?q=bob')->status_is(200)->text_like('h1' => qr/^Confirm it is you$/)->element_exists('form[action="/second-factor"] input[name=code][autocomplete=one-time-code]')
@@ -1262,7 +1317,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $t2->post_ok('/account/second-factor/off' => \%origin => form => { code => '999999' })->status_is(400)->text_like('.error' => qr/^That code is not right/);
     my ($rc2) = grep { !$store->{factors}{1}{codes}{ Hearth::Identity::TOTP::normalize_recovery($_) } } @codes_shown;
     $t2->post_ok('/account/second-factor/off' => \%origin => form => { code => $rc2 })->status_is(302)->header_is(Location => '/account#security');
-    ok !$store->{factors}{1}, 'gone'; is $store->{audit}[-1], 'second_factor.removed:1';
+    ok !$store->{factors}{1}, 'gone'; is $store->{audit}[-1], 'second_factor.removed:totp:1';
     $t2->get_ok('/account')->text_like('.notice' => qr/^The authenticator app is turned off and its recovery codes are void\. Set one up again before using the admin page\.$/);
     $t2->get_ok('/admin')->status_is(302)->header_is(Location => '/account#security', 'no factor again: enrol');
     $t2->post_ok('/account/second-factor/off' => \%origin => form => { code => 'x' })->status_is(400)->text_like('.error' => qr/^No authenticator app is enrolled\.$/);
@@ -1270,7 +1325,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $t2->app->hearth->{features}{login}{admin_second_factor} = JSON::PP::false; delete $t2->app->{admin_second_factor};
     ok !$t2->app->admin_second_factor, 'the switch reads off';
     $t2->get_ok('/admin')->status_is(200, 'the admin page runs on the password alone');
-    $t2->get_ok('/account')->content_like(qr/Second factor: none\. An authenticator app on your phone adds a six-digit code/, 'and the Security block says a plain thing');
+    $t2->get_ok('/account')->content_like(qr/Second factor: none\. An authenticator app on your phone, or a code mailed to your recovery address, adds a second step/, 'and the Security block says a plain thing');
 }
 # Hearth::Login's check reads the switch
 {
@@ -1327,6 +1382,187 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
         local $t->app->hearth->{features}{api} = { enabled => JSON::PP::true };
         $tk->get_ok('/account/api')->status_is(200)->content_like(qr{# the suite&#39;s apt source is not named yet \(features\.api\.apt_source\): ask your administrator for its line, then\nsudo apt install hearth-cli}, 'no apt source known: the install block says so');
     }
+}
+
+# ---- the second factor at the sign-in, the mail factor, the approve link, trusted browsers (identity 013; docs/login.md "The second factor")
+{
+    require Hearth::Mailer;
+    my @mails;
+    my $t3 = Test::Mojo->new('Hearth::Login::App'); $t3->app->hearth($t->app->hearth); $t3->app->store($store); $t3->ua->max_redirects(0); $watch->($t3->app);
+    $t3->app->mailer(Hearth::Mailer->new(from => 'noreply@home.test', transport => sub ($from, $to, $msg) { push @mails, { to => $to, msg => $msg }; 1 }));
+    local $t3->app->hearth->{features}{login}{admin_second_factor} = JSON::PP::true; delete $t3->app->{admin_second_factor};
+    $store->{accounts}{78} = { account_id => 78, email => 'eve@home.test', display_name => 'Eve', status => 'active', roles => 'user', hash => Hearth::Identity::Password::hash('open sesame'), created_at => '2026-12-01 09:00:00+00' };
+    $store->{sf_fails} = {};
+    my %o = (Origin => 'http://login.home.test');
+    # no factor: the sign-in is as it was
+    $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame', next => '/account' })->status_is(302)->header_is(Location => '/account');
+    # the Security block: the mail factor needs a confirmed recovery address outside the suite
+    $t3->get_ok('/account')->status_is(200)->content_like(qr/Code by mail<\/h3>\s*<p>Off\. Set a recovery address below and confirm it/)->content_like(qr/Trusted browsers <small>\(0\)/);
+    $t3->post_ok('/account/second-factor/mail/on' => \%o)->status_is(400)->text_like('.error' => qr/^Set a recovery address first/);
+    # a recovery address saved: the mailbox here hears of it, the new address gets its confirmation link; one inside the suite cannot be the factor
+    $t3->post_ok('/account/recovery' => \%o => form => { recovery_email => 'eve.backup@home.test' })->status_is(302)->header_is(Location => '/account#recovery');
+    is $mails[-1]{to}, 'eve.backup@home.test', 'the confirmation mail went to the new address'; like $mails[-1]{msg}, qr/^Subject: Confirm your recovery address for home\.test\r$/m;
+    is $mails[-2]{to}, 'eve@home.test', 'and the mailbox here heard of the change'; like $mails[-2]{msg}, qr/The recovery address of eve\@home\.test at home\.test is now eve\.backup\@home\.test/;
+    $t3->get_ok('/account')->content_like(qr/eve\.backup\@home\.test: not confirmed yet/)->element_exists('#recovery form[action="/account/recovery/confirm"] button', 'send the confirmation again')
+      ->content_like(qr/is inside this suite: a mailbox your password opens cannot be the second factor/);
+    # the confirmation page: GET shows, POST confirms, once
+    my ($ctok) = $mails[-1]{msg} =~ m{/confirm/(\S+)}; ok $ctok, 'a confirm link in the mail';
+    $t3->get_ok("/confirm/$ctok")->status_is(200)->text_like('h1' => qr/^Confirm your recovery address$/)->content_like(qr/eve\.backup\@home\.test/)->element_exists("form[action=\"/confirm/$ctok\"] button");
+    ok !$store->{accounts}{78}{recovery_confirmed_at}, 'GET confirmed nothing';
+    $t3->post_ok("/confirm/$ctok" => \%o)->status_is(200)->text_like('h1' => qr/^Confirmed$/);
+    ok $store->{accounts}{78}{recovery_confirmed_at}, 'the button confirmed it'; is $store->{audit}[-1], 'recovery.confirmed:78', 'audited';
+    $t3->post_ok("/confirm/$ctok" => \%o)->status_is(410, 'the link works once');
+    $t3->post_ok('/account/second-factor/mail/on' => \%o)->status_is(400)->text_like('.error' => qr/is inside this suite's own domains: a mailbox the password opens cannot be the second factor/);
+    # an address elsewhere: another address is unconfirmed until its own link; then the factor goes on
+    $t3->post_ok('/account/recovery' => \%o => form => { recovery_email => 'eve.backup@elsewhere.test' })->status_is(302);
+    ok !$store->{accounts}{78}{recovery_confirmed_at}, 'another address: not confirmed';
+    ($ctok) = $mails[-1]{msg} =~ m{/confirm/(\S+)}; $t3->post_ok("/confirm/$ctok" => \%o)->status_is(200);
+    $t3->get_ok('/account')->content_like(qr/eve\.backup\@elsewhere\.test: confirmed 2026-12-25 10:00/)->element_exists('#security form[action="/account/second-factor/mail/on"] button', 'the Turn on button');
+    $t3->post_ok('/account/second-factor/mail/on' => \%o)->status_is(302)->header_is(Location => '/account#security');
+    ok $store->{mail}{78}, 'the mail factor is on'; is $store->{audit}[-1], 'second_factor.enrolled:mail:78';
+    is $mails[-1]{to}, 'eve@home.test', 'the mailbox here was told'; like $mails[-1]{msg}, qr/now takes a one-time code mailed to eve\.backup\@elsewhere\.test as its second factor\./;
+    $t3->get_ok('/account')->status_is(200)->text_like('.notice' => qr/^A code mailed to eve\.backup\@elsewhere\.test is your second factor from now on\./)
+      ->content_like(qr/Second factor: a code by mail to eve\.backup\@elsewhere\.test\. A browser you have not trusted asks for it when you sign in\./)
+      ->element_exists('#security form[action="/account/second-factor/send"] button')->element_exists('#security form[action="/account/second-factor/mail/off"] input[name=code]')
+      ->element_exists('#recovery input[name=code]', 'changing the recovery address needs a code now');
+    $t3->post_ok('/account/recovery' => \%o => form => { recovery_email => 'other@elsewhere.test' })->status_is(400)->text_like('.error' => qr/^Changing the recovery address needs a current code/);
+    is $store->{accounts}{78}{recovery_email}, 'eve.backup@elsewhere.test', 'unchanged';
+    # sign out; the next sign-in from this browser (not trusted) stops at the second step: a challenge, the attempt cookie, no session
+    $t3->get_ok('/logout')->status_is(302);
+    $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame', next => '/account#tokens' })->status_is(302)->header_is(Location => '/login/second-factor');
+    my $att = $t3->tx->res->cookie('hearth_attempt'); ok $att && $att->value, 'the attempt cookie'; ok !$t3->tx->res->cookie('hearth_session'), 'no session yet';
+    my ($ch) = grep { $_->{kind} eq 'login' } values %{ $store->{challenges} }; ok $ch, 'one login challenge'; is $ch->{next_path}, '/account#tokens', 'where to go after'; is $ch->{client}, '127.0.0.1';
+    $t3->get_ok('/account')->status_is(302)->header_like(Location => qr{^/login}, 'nothing is signed in');
+    $t3->get_ok('/login/second-factor')->status_is(200)->text_like('h1' => qr/^Your second factor$/)->content_like(qr/Signing in as eve\@home\.test\. Enter the ten-digit code mailed to e\*\*\*\@elsewhere\.test\./)
+      ->element_exists('form[action="/login/second-factor"] input[name=code][autocomplete=one-time-code]')->element_exists('input[name=trust][value="1"]')->element_exists('button[name=cancel]')
+      ->element_exists('form[action="/login/second-factor/send"] button')->element_exists('#factor[data-waiting="0"][data-status="/login/second-factor/status"]')->element_exists_not('#approved-form');
+    $t3->get_ok('/login/second-factor/status')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/status', 'open');
+    # a wrong code is counted; the mail carries a ten-digit code in groups and the approve link, says who asked from where; the page then polls
+    $t3->post_ok('/login/second-factor' => \%o => form => { code => '000000' })->status_is(401)->text_like('.error' => qr/^That code is not right\./);
+    is $store->{audit}[-1], 'second_factor.failed:78', 'the wrong code is an audit row of the account';
+    $t3->post_ok('/login/second-factor/send' => \%o)->status_is(302)->header_is(Location => '/login/second-factor');
+    is $mails[-1]{to}, 'eve.backup@elsewhere.test', 'the code mail went to the recovery address'; like $mails[-1]{msg}, qr/^Subject: Your sign-in code for home\.test\r$/m;
+    my ($code) = $mails[-1]{msg} =~ /The code: (\d{4} \d{3} \d{3})/; ok $code, 'a ten-digit code, in groups';
+    my ($link) = $mails[-1]{msg} =~ m{(https?://[^/\s]+/approve/\S+)}; ok $link, 'and an approve link to this host';
+    like $mails[-1]{msg}, qr/a sign-in to eve\@home\.test at home\.test, from 127\.0\.0\.1, a Mojolicious client/, 'who asked, from where, with what';
+    like $mails[-1]{msg}, qr/press "This wasn't me": the attempt ends/, 'and what to do if it was not them';
+    unlike $mails[-1]{msg}, qr/\Q${\ $att->value}\E/, 'the attempt token is never in the mail';
+    is $store->{audit}[-1], 'second_factor.mailed:78';
+    $t3->get_ok('/login/second-factor')->status_is(200)->text_like('.notice' => qr/^A code is on its way to e\*\*\*\@elsewhere\.test\. Type it here, or press Approve in the mail/)
+      ->element_exists('#factor[data-waiting="1"]')->element_exists('form#approved-form[hidden] input[name=approved][value="1"]', 'the hidden form the poll submits')->content_like(qr/Send another/);
+    $t3->get_ok('/login/second-factor/status')->json_is('/status', 'sent');
+    $t3->post_ok('/login/second-factor' => \%o => form => { approved => 1 })->status_is(409)->text_like('.error' => qr/^Not approved yet/);
+    # the approve page from the mail: GET changes nothing; "This wasn't me" ends the attempt and spends the link
+    my ($ltok) = $link =~ m{/approve/(\S+)};
+    $t3->get_ok("/approve/$ltok")->status_is(200)->header_is('Cache-Control' => 'no-store')->text_like('h1' => qr/^Approve this sign-in\?$/)
+      ->content_like(qr/A sign-in for <strong>eve\@home\.test<\/strong> is waiting for its second factor: from 127\.0\.0\.1 \(a Mojolicious client\), \d+ s ago\./)
+      ->element_exists('button[name=decision][value=approve]')->element_exists('button[name=decision][value=refuse]');
+    is $ch->{status}, 'sent', 'GET approved nothing';
+    $t3->get_ok('/approve/nonsense')->status_is(404)->text_like('h1' => qr/^This link has expired$/);
+    $t3->post_ok("/approve/$ltok" => \%o => form => { decision => 'refuse' })->status_is(200)->text_like('h1' => qr/^Ended$/)->content_like(qr/Someone who is not you knows the password of eve\@home\.test/);
+    is $ch->{status}, 'refused', 'refused'; is $store->{audit}[-1], 'second_factor.refused:78', 'audited';
+    $t3->get_ok('/login/second-factor/status')->json_is('/status', 'refused');
+    $t3->post_ok("/approve/$ltok" => \%o => form => { decision => 'approve' })->status_is(410, 'the link is spent');
+    $t3->post_ok('/login/second-factor' => \%o => form => { code => $code })->status_is(302)->header_is(Location => '/login', 'a refused attempt takes the code no more: back to the form');
+    $t3->get_ok('/login')->status_is(200)->text_like('.notice' => qr/^That sign-in has run out: sign in again\.$/);
+    # again: the password, the mailed code typed with its spaces, "trust this browser" -- the session, proved, and the trusted-browser cookie
+    $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame', next => '/account' })->status_is(302)->header_is(Location => '/login/second-factor');
+    $t3->post_ok('/login/second-factor/send' => \%o)->status_is(302);
+    ($code) = $mails[-1]{msg} =~ /The code: (\d{4} \d{3} \d{3})/;
+    $t3->post_ok('/login/second-factor' => \%o => form => { code => $code, trust => 1 })->status_is(302)->header_is(Location => '/account');
+    my $sid = $t3->tx->res->cookie('hearth_session'); ok $sid && $sid->value, 'the session cookie now'; my $bc = $t3->tx->res->cookie('hearth_browser'); ok $bc && $bc->value, 'and the trusted-browser cookie';
+    ok $store->{browsers}{ $bc->value }, 'the browser is kept'; is $store->{browsers}{ $bc->value }{account_id}, 78, 'bound to the account'; is $store->{browsers}{ $bc->value }{name}, 'a Mojolicious client', 'named from its user agent';
+    ok $store->{sessions}{ $sid->value }{second_factor_epoch}, 'the session proved the factor at sign-in'; is $store->{audit}[-1], 'login.ok:78';
+    ok !$t3->tx->res->cookie('hearth_attempt') || !$t3->tx->res->cookie('hearth_attempt')->value, 'the attempt cookie is dropped';
+    $t3->get_ok('/account')->status_is(200)->content_like(qr/Trusted browsers <small>\(1\)<\/small>/)->content_like(qr/a Mojolicious client \(this one\)/)
+      ->element_exists('#security form[action="/account/browsers/forget"] input[name=id]')->element_exists('#security form[action="/account/browsers/forget"] input[name=all]');
+    # the mail factor off needs a current code: the Security block's "Send me a code" mails one for this session (the step-up's subject)
+    $t3->post_ok('/account/second-factor/mail/off' => \%o => form => { code => '1111111111' })->status_is(400)->text_like('.error' => qr/^That code is not right/);
+    $t3->post_ok('/account/second-factor/send' => \%o)->status_is(302)->header_is(Location => '/account#security');
+    like $mails[-1]{msg}, qr/^Subject: Your code for the admin page at home\.test\r$/m, 'a code for the session'; ($code) = $mails[-1]{msg} =~ /The code: (\d{4} \d{3} \d{3})/;
+    $t3->get_ok('/account')->text_like('.notice' => qr/^A code is on its way to e\*\*\*\@elsewhere\.test\. It works for ten minutes, here and on the admin page\.$/)->content_like(qr/A code was mailed to e\*\*\*\@elsewhere\.test \d+ s ago/);
+    # the recovery address changes with that code (the factor goes with the old address), then the factor is put back for the rest
+    $t3->post_ok('/account/recovery' => \%o => form => { recovery_email => 'eve.backup@elsewhere.test', code => 'x' })->status_is(302, 'the same address: nothing to do, no code looked at');
+    $t3->post_ok('/account/second-factor/mail/off' => \%o => form => { code => $code })->status_is(302); ok !$store->{mail}{78}, 'off';
+    $t3->get_ok('/account')->text_like('.notice' => qr/^The code by mail is turned off\. Your account has no second factor now\.$/);
+    $t3->post_ok('/account/second-factor/mail/off' => \%o => form => { code => $code })->status_is(400)->text_like('.error' => qr/^The mail factor is not on\.$/);
+    $t3->post_ok('/account/second-factor/mail/on' => \%o)->status_is(302); ok $store->{mail}{78}, 'on again';
+    # sign out, sign in again: the trusted browser skips the factor (and says so in the audit); Forget it and the next sign-in asks
+    $t3->get_ok('/logout')->status_is(302);
+    $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame', next => '/account' })->status_is(302)->header_is(Location => '/account', 'a trusted browser: straight in');
+    ok $t3->tx->res->cookie('hearth_session'), 'with a session';
+    my ($handle) = map { $_->{id} } values %{ $store->{browsers} };
+    $t3->post_ok('/account/browsers/forget' => \%o => form => { id => 'nonsense' })->status_is(302); is scalar(keys %{ $store->{browsers} }), 1, 'an unknown handle forgets nothing';
+    $t3->post_ok('/account/browsers/forget' => \%o => form => { id => $handle })->status_is(302); is scalar(keys %{ $store->{browsers} }), 0, 'forgotten'; is $store->{audit}[-1], 'browser.forgotten:78';
+    $t3->get_ok('/account')->text_like('.notice' => qr/^The browser is forgotten: it asks for the second factor at its next sign-in\.$/);
+    $t3->get_ok('/logout')->status_is(302);
+    $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame' })->status_is(302)->header_is(Location => '/login/second-factor', 'asked again');
+    # the Approve button, from another device: the attempt is approved, the laptop's poll sees it, the hidden form finishes the sign-in -- the phone is not signed in
+    $_ -= 3601 for @{ $store->{mailed}{78} };     # the hour of the three mails above has passed
+    $t3->post_ok('/login/second-factor/send' => \%o)->status_is(302);
+    ($link) = $mails[-1]{msg} =~ m{(https?://[^/\s]+/approve/\S+)}; ($ltok) = $link =~ m{/approve/(\S+)};
+    my $phone = Test::Mojo->new('Hearth::Login::App'); $phone->app->hearth($t->app->hearth); $phone->app->store($store); $phone->ua->max_redirects(0);
+    $phone->post_ok("/approve/$ltok" => \%o => form => { decision => 'approve' })->status_is(200)->text_like('h1' => qr/^Approved$/)->content_like(qr/This device is not signed in by this/);
+    ok !$phone->tx->res->cookie('hearth_session'), 'the phone got no session'; is $store->{audit}[-1], 'second_factor.approved:78';
+    $t3->get_ok('/login/second-factor/status')->json_is('/status', 'approved');
+    $t3->get_ok('/login/second-factor')->status_is(200)->element_exists('form#approved-form input[name=approved]')->content_like(qr/Approved from the mail\./)->element_exists_not('input[name=code]');
+    $t3->post_ok('/login/second-factor' => \%o => form => { approved => 1 })->status_is(302)->header_is(Location => '/', 'no next: home');
+    ok $t3->tx->res->cookie('hearth_session'), 'the laptop is signed in';
+    $t3->post_ok('/login/second-factor' => \%o => form => { approved => 1 })->status_is(302)->header_is(Location => '/login', 'the attempt is spent: once');
+    # cancel drops an attempt; the fourth mail in an hour is refused
+    $t3->get_ok('/logout')->status_is(302);
+    $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame' })->status_is(302);
+    $t3->post_ok('/login/second-factor/send' => \%o)->status_is(302, 'the second mail of this hour');
+    $t3->post_ok('/login/second-factor/send' => \%o)->status_is(302, 'the third');
+    $t3->post_ok('/login/second-factor/send' => \%o)->status_is(429)->text_like('.error' => qr/^Three codes an hour: wait before asking for another\.$/);
+    $t3->post_ok('/login/second-factor' => \%o => form => { cancel => 1 })->status_is(302)->header_is(Location => '/login');
+    is scalar(grep { $_->{status} !~ /^(?:used|refused)$/ } values %{ $store->{challenges} }), 0, 'the attempt is gone';
+    # an administrator with the mail factor alone: the sign-in's proof is fresh for the admin page; an hour on, the step-up by mail with the Approve button
+    @$_{qw(recovery_email recovery_confirmed_at)} = ('ann.backup@elsewhere.test', '2026-12-25 11:00:00+00') for $store->{accounts}{1}; $store->{mail}{1} = { address => 'ann.backup@elsewhere.test', enrolled_at => '2026-12-25 11:00:00+00' };
+    my $ta = Test::Mojo->new('Hearth::Login::App'); $ta->app->hearth($t->app->hearth); $ta->app->store($store); $ta->ua->max_redirects(0); $ta->app->mailer($t3->app->mailer);
+    $ta->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302)->header_is(Location => '/login/second-factor');
+    $ta->post_ok('/login/second-factor/send' => \%o)->status_is(302); ($code) = $mails[-1]{msg} =~ /The code: (\d{4} \d{3} \d{3})/;
+    $ta->post_ok('/login/second-factor' => \%o => form => { code => $code })->status_is(302)->header_is(Location => '/');
+    my $asid = $ta->tx->res->cookie('hearth_session')->value;
+    $ta->get_ok('/admin')->status_is(200, 'the sign-in proved the factor: the admin page opens within the hour');
+    $store->{sessions}{$asid}{second_factor_epoch} = time - 3601;
+    $ta->get_ok('/admin')->status_is(302)->header_is(Location => '/second-factor?next=%2Fadmin', 'an hour on: the step-up');
+    $ta->get_ok('/second-factor?next=/admin')->status_is(200)->text_like('h1' => qr/^Confirm it is you$/)->content_like(qr/Enter the ten-digit code mailed to a\*\*\*\@elsewhere\.test\./)
+      ->element_exists('form[action="/second-factor/send"] button')->element_exists_not('input[name=trust]', 'no trusting a browser for the step-up')->element_exists('#factor[data-status="/second-factor/status"]');
+    $ta->post_ok('/second-factor/send' => \%o => form => { next => '/admin' })->status_is(302)->header_is(Location => '/second-factor?next=%2Fadmin');
+    like $mails[-1]{msg}, qr/^Subject: Your code for the admin page at home\.test\r$/m; like $mails[-1]{msg}, qr/the admin page of home\.test \(or an admin command of hearth-cli\)/, 'the step-up mail says what asked';
+    ($link) = $mails[-1]{msg} =~ m{(https?://[^/\s]+/approve/\S+)}; ($ltok) = $link =~ m{/approve/(\S+)};
+    $ta->get_ok('/second-factor/status')->status_is(200)->json_is('/status', 'sent');
+    $ta->get_ok('/second-factor?next=/admin')->status_is(200)->element_exists('#factor[data-waiting="1"]')->element_exists('form#approved-form[hidden]');
+    $phone->get_ok("/approve/$ltok")->status_is(200)->text_like('h1' => qr/^Approve this step-up\?$/)->content_like(qr/The admin page \(or an admin command\) for <strong>ann\@home\.test<\/strong>/);
+    $phone->post_ok("/approve/$ltok" => \%o => form => { decision => 'approve' })->status_is(200)->text_like('h1' => qr/^Approved$/);
+    $ta->get_ok('/second-factor/status')->json_is('/status', 'approved');
+    $ta->post_ok('/second-factor' => \%o => form => { approved => 1, next => '/admin' })->status_is(302)->header_is(Location => '/admin');
+    is $store->{audit}[-1], 'admin.step_up:1:mail:0', 'stepped up by mail';
+    $ta->get_ok('/admin')->status_is(200, 'and the admin page opens');
+    $ta->post_ok('/second-factor' => \%o => form => { approved => 1, next => '/admin' })->status_is(409, 'the approval is spent');
+    $ta->get_ok('/account')->content_like(qr/<li>2026-12-23 \d\d:\d\d .{1,3} on the admin page with a mailed code .{1,3} from 127\.0\.0\.1<\/li>/, 'the Security block lists the step-up');
+    $ta->get_ok('/admin/accounts/show?email=ann%40home.test')->status_is(200)->content_like(qr/<dt>Second factor<\/dt><dd>a code by mail to ann\.backup\@elsewhere\.test since 2026-12-25 11:00/, 'the admin page says who has what enrolled');
+    # an operator's mark: a required account without a factor lands on the Security block at sign-in
+    $store->{accounts}{78}{second_factor_required} = 1; delete $store->{mail}{78};
+    $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame', next => '/account#tokens' })->status_is(302)->header_is(Location => '/account#security', 'required, none: to Security');
+    $t3->get_ok('/account')->text_like('.notice' => qr/^Your account must have a second factor: set up an authenticator app or the code by mail here\.$/)->content_like(qr/An operator requires one of this account: set one up below\./);
+    delete $store->{accounts}{78}{second_factor_required};
+}
+# the mail texts and the browser names, as pure functions
+{
+    require Hearth::Identity::FactorMail;
+    my %m = Hearth::Identity::FactorMail::code_mail(bd => 'home.test', email => 'eve@home.test', code => '1234567890', link => 'https://login.home.test/approve/x', kind => 'login', client => '203.0.113.9', browser => 'Firefox on Linux', minutes => 10);
+    is $m{subject}, 'Your sign-in code for home.test'; like $m{body}, qr/The code: 1234 567 890\n/, 'the code in groups'; like $m{body}, qr/from 203\.0\.113\.9, Firefox on Linux/;
+    is +(Hearth::Identity::FactorMail::code_mail(bd => 'home.test', email => 'a@home.test', code => '1', link => 'l', kind => 'step-up'))[1], 'Your code for the admin page at home.test', 'the step-up subject';
+    is Hearth::Identity::Store::browser_name('Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0'), 'Firefox on Linux';
+    is Hearth::Identity::Store::browser_name('Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'), 'Chrome on Android', 'Chrome before Safari';
+    is Hearth::Identity::Store::browser_name('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'), 'Safari on an iPhone';
+    is Hearth::Identity::Store::browser_name('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0'), 'Edge on Windows';
+    is Hearth::Identity::Store::browser_name('hearth-cli/0.103.0 (Linux 6.8.0)'), 'hearth-cli on Linux'; is Hearth::Identity::Store::browser_name('curl/8.5.0'), 'curl'; is Hearth::Identity::Store::browser_name(undef), 'a browser';
+    is Hearth::Identity::Store::mask_address('eve.backup@elsewhere.test'), 'e***@elsewhere.test'; is Hearth::Identity::Store::mask_address('nonsense'), '';
+    ok Hearth::Identity::Store::in_suite('a@home.test', ['home.test']); ok Hearth::Identity::Store::in_suite('a@ann.home.test', ['home.test']), 'an account\'s own domain'; ok Hearth::Identity::Store::in_suite('a@Mail.Example', ['home.test', 'mail.example']);
+    ok !Hearth::Identity::Store::in_suite('a@elsewhere.test', ['home.test']); ok !Hearth::Identity::Store::in_suite('a@nothome.test', ['home.test']), 'a longer name is not under it';
 }
 
 done_testing;

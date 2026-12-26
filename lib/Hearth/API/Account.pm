@@ -5,6 +5,7 @@ use JSON::PP ();
 use Hearth::Util ();
 use Hearth::Identity::Account ();
 use Hearth::Identity::Admin ();
+use Hearth::API::Auth ();
 use Hearth::Mail::BlockLink::Store ();
 use Hearth::Quotas ();
 use Hearth::Fleet::Requests ();
@@ -121,6 +122,7 @@ sub account ($c) {
     return $c->render(json => {
         account_id => $me->{account_id} + 0, email => $me->{email}, display_name => $a->{display_name} // $me->{display_name}, roles => [ Hearth::API::App::roles_of($me) ],
         status => $a->{status} // $me->{status}, created_at => iso($a->{created_at}), recovery_email => $a->{recovery_email},
+        recovery_email_confirmed => jbool(defined $a->{recovery_email} && defined $a->{recovery_email_confirmed_at}),
         domain => Hearth::Identity::Account::own_domain($me->{email}, mail_domains($app)),
         limits_and_usage($app, $me->{account_id}),
         drive_block($app),
@@ -143,12 +145,24 @@ sub set_account ($c) {
         my $r = $b->{recovery_email}; $r = '' unless defined $r && !ref $r; $r = lc $r =~ s/^\s+|\s+$//gr;
         return $c->api_error(400, 'the recovery address is not an email address') if length $r && $r !~ $ADDRESS;
         return $c->api_error(400, 'the recovery address cannot be the account\'s own address') if length $r && $r eq lc $me->{email};
+        # with a second factor enrolled the change needs a current code (the recovery address is where the mail factor's codes go):
+        # the admin token, or `code` / `recovery_code` in the body -- Hearth::API::Auth checks them
+        if (($me->{kind} // '') ne 'admin' && Hearth::API::Auth::has_factor($c, $me)) {
+            return if Hearth::API::Auth::code_throttled($c, $me);
+            my ($how, $why) = Hearth::API::Auth::check_code($c, $me, $b);
+            return $c->api_error(400, 'changing the recovery address needs a current code: ' . $why) if defined $why;
+            return Hearth::API::Auth::code_wrong($c, $me) unless $how;
+        }
         eval { $store->set_recovery_email($me->{account_id}, length $r ? $r : undef); 1 } or return $c->api_error(400, ucfirst Hearth::Util::errmsg($@));     # the store audits (recovery.set | recovery.cleared)
         push @changed, 'recovery_email';
+        # the mailbox here hears of it, and the new address gets its confirmation link
+        Hearth::API::Auth::notice_recovery_changed($c, $me, length $r ? $r : undef);
+        push @changed, 'confirmation_mailed' if length $r && Hearth::API::Auth::send_confirmation($c, $me);
     }
-    return $c->api_error(400, 'nothing to change: give display_name or recovery_email') unless @changed;
+    return $c->api_error(400, 'nothing to change: give display_name or recovery_email' . (exists $b->{code} || exists $b->{recovery_code} ? ' beside the code' : '')) unless @changed;
     my $a = eval { $store->find($me->{email}) } // {};
-    return $c->render(json => { account_id => $me->{account_id} + 0, email => $me->{email}, display_name => $a->{display_name}, recovery_email => $a->{recovery_email}, changed => \@changed });
+    return $c->render(json => { account_id => $me->{account_id} + 0, email => $me->{email}, display_name => $a->{display_name}, recovery_email => $a->{recovery_email},
+                                recovery_email_confirmed => jbool(defined $a->{recovery_email} && defined $a->{recovery_email_confirmed_at}), changed => \@changed });
 }
 sub activity ($c) {
     my $me = $c->api_current;

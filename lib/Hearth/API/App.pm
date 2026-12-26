@@ -114,6 +114,8 @@ has docs_dir  => sub { $ENV{HEARTH_API_DOCS} // '/var/lib/hearth/api/docs' };
 # connection settings, so a test hands in a fake
 has mail_client => sub { return sub (%o) { require Hearth::Mail::Client; return Hearth::Mail::Client->new(%o) } };
 has relay     => sub ($self) { Hearth::API::Relay->new(app => $self) };     # the relay to the apps (a test gives one with its own nodes)
+# the suite's mailer, for the second factor's mails (a code for a step-up, the recovery address's confirmation; Hearth::API::Auth); a test gives a fake transport
+has mailer    => sub ($self) { require Hearth::Mailer; Hearth::Mailer->for_suite($self->hearth) };
 
 my %RANK = (read => 1, write => 2, admin => 3);
 sub scope_rank ($s) { return $RANK{ $s // '' } // 0 }

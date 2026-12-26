@@ -111,8 +111,48 @@ def remove_profile(name):
         data["current"] = None
     save_config(data)
     clear_tokens(name)
+    clear_browser(name)
     try:
         (cache_dir() / f"{name}.json").unlink()
+    except OSError:
+        pass
+
+
+# ---- tokens/<bd>.browser.json: this device, trusted for 30 days -----------------------------------------------------
+# The browser_token a sign-in with --trust answered: sent as `browser` on the next sign-in, it skips the second factor.
+# Kept apart from the tokens, so a logout (which drops them) leaves the trust; `hearth-cli 2fa forget` on the server side
+# ends it, and so does its expiry.
+
+def browser_path(name):
+    return config_dir() / "tokens" / f"{name}.browser.json"
+
+
+def load_browser(name):
+    """The trusted-device token of the profile, or None (none, or past its day)."""
+    try:
+        with open(browser_path(name)) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("token"):
+        return None
+    until = data.get("expires_at")
+    if isinstance(until, str):
+        try:
+            if time.mktime(time.strptime(until, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone < time.time():
+                return None
+        except (ValueError, OverflowError):
+            pass
+    return data["token"]
+
+
+def save_browser(name, token, expires_at=None):
+    _write_private(browser_path(name), json.dumps({"token": token, "expires_at": expires_at}, indent=2) + "\n")
+
+
+def clear_browser(name):
+    try:
+        browser_path(name).unlink()
     except OSError:
         pass
 

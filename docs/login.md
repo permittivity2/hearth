@@ -308,9 +308,64 @@ same line under *Who*. IMAP, SMTP, CalDAV and CardDAV clients send a password an
 reach them (app passwords, one per device, are their own item). The QR is drawn by `libimager-qrcode-perl`, which the
 login feature installs; the arithmetic and the sealing are `libcryptx-perl`'s, a dependency of hearthd already.
 
+### The code by mail, the sign-in's second step, the approve link, trusted browsers
+
+**A second method: a code by mail.** A ten-digit one-time code mailed to the account's **recovery address** is a second
+factor too -- for a person without an authenticator app, or as the fallback beside one -- with three conditions
+built in. The recovery address must be **confirmed**: saving one on the account page (or `set-account` over the API)
+mails it a link to `login.<base_domain>/confirm/<token>`, a page with one Confirm button (a day, once; the mailbox here
+is told of the change too, in case someone else did it with the password). It must be **outside the suite's own
+domains** -- `base_domain`, the mail domains and every account's own `<local>.<domain>` are refused as a factor: a
+mailbox the password opens would be the password again (it may still be the recovery address for a forgotten-password
+link). And **changing it needs a current code** once a factor is enrolled, since it is where the codes go. *Turn the
+code by mail on* in the Security block (or `POST /api/v1/auth/second-factor/mail`, `hearth-cli 2fa mail on`) then makes
+it a factor; a notice goes to the account's own mailbox. Another address saved later is unconfirmed until its own link,
+and the mail factor goes with the old one.
+
+**The sign-in asks.** An account with a confirmed factor of either kind, signing in from a browser it has not trusted,
+is stopped **after the password and before any session exists**: the attempt is a row of
+`identity.second_factor_challenges` named by a ten-minute cookie (`hearth_attempt`), and `/login/second-factor` asks for
+the factor -- the app's six digits, a recovery code, or *Send a code to a\*\*\*@...*: the mail carries the ten digits
+(typed into the page, ten minutes, five tries) **and an approve link**. The link never signs anyone in on a GET
+(scanners and previews fetch every URL in a message): it lands on `/approve/<token>`, a page saying what asked -- a
+sign-in or the admin page, for which account, from which address and browser, how long ago -- with **Approve** and
+**This wasn't me** buttons, both POSTs. Approve settles *that attempt*: the page that waits (it polls
+`/login/second-factor/status` every three seconds) continues by itself, and the phone that pressed the button is not
+signed in by it. *This wasn't me* ends the attempt (audited `second_factor.refused`, with the attempt's address) and the
+page tells the person to change the password. Three mails an hour per account; a wrong code counts like the app's
+(five in ten minutes). A sign-in that proved the factor is fresh for the admin page's hour.
+
+**Trusted browsers.** "Trust this browser for 30 days" on the sign-in's second step sets a cookie (`hearth_browser`)
+with a random token, kept hashed in `identity.trusted_browsers` and bound to the account, named from the user agent
+("Firefox on Linux", "Safari on an iPhone", "hearth-cli on Linux"): a sign-in from it skips the factor (the audit says
+`factor: trusted`), **the admin step-up never does**. The Security block lists them -- this one marked, first and last
+seen, where from, until when -- with *Forget* on each and *Forget all*; `GET /api/v1/auth/browsers`, `hearth-cli 2fa
+browsers | forget`. hearth-cli is a device too: `hearth-cli login --trust` keeps the token the API hands out and sends
+it with the next sign-ins.
+
+**The same code, everywhere a code is asked.** On the account page, turning a factor off, making new recovery codes
+and changing the recovery address take one current code of any kind: the app's six digits, a recovery code, or the ten
+of a code mailed for this session by the Security block's *Send me a code* (or `POST /api/v1/auth/second-factor/mail/
+send`, `hearth-cli 2fa send`). The admin page's step-up takes the same three, with its own Send button and the same
+approve link and poll; the API's `admin-token` takes `send: "mail"` and then the code, or an empty body once the mail's
+Approve button was pressed (`GET /api/v1/auth/second-factor` shows `challenge.status`).
+
+An operator may mark an account as needing a factor: `sudo hearth account 2fa require <email>` (`--off` lifts it) --
+the sign-in of such an account without one lands on the Security block with a sentence why, and the API's `required`
+says so. `sudo hearth account 2fa reset <email>` removes every factor, the recovery codes, the trusted browsers and the
+open challenges (audited, the person mailed). Every step leaves an audit row: `second_factor.mailed`, `.approved`,
+`.refused`, `recovery.confirmed`, `recovery_codes.renewed`, `browser.trusted`, `browser.forgotten`,
+`browsers.forgotten`, `second_factor.required` / `.optional`, and `second_factor.enrolled` / `.removed` carry `kind`.
+The mail texts live in `Hearth::Identity::FactorMail`; the login daemon and the API daemon send the same words.
+
 ```
-GET  /second-factor            the code form (?next=/admin/... to go back to); an account without an enrolled app is sent to /account#security
-POST /second-factor            code -> the session's proof is now, 302 to next (a page under /admin, else /admin); a wrong code: 401 and the form
+GET  /second-factor            the code form (?next=/admin/... to go back to); an account without a factor is sent to /account#security
+POST /second-factor            code (six digits, ten from the mail, or a recovery code) or approved=1 -> the session's proof is now, 302 to next (a page
+                               under /admin, else /admin); a wrong code: 401 and the form; POST /second-factor/send mails a code, GET /second-factor/status polls
+GET  /login/second-factor      the sign-in's second step (the hearth_attempt cookie names the challenge; no session yet); POST code | approved=1 | cancel=1
+                               (trust=1 sets the trusted-browser cookie) -> the session; POST /login/second-factor/send; GET /login/second-factor/status
+GET  /approve/<token>          the approve page from the code mail: what asked, from where; POST decision=approve|refuse. GET changes nothing
+GET  /confirm/<token>          the recovery address's confirmation page; POST confirms (once, a day)
 ```
 
 ## Config

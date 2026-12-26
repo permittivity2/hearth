@@ -133,6 +133,10 @@ use Hearth::Identity::Password;
         }
         if ($sql =~ /^DELETE FROM identity\.oauth_tokens WHERE token_hash = \?/) { return delete $self->{tokens}{ $b[0] } ? 1 : '0E0' }
         if ($sql =~ /^UPDATE identity\.accounts SET recovery_email = \?, updated_at = now\(\) WHERE account_id = \?/) { $self->{accounts}{ $b[1] }{recovery_email} = $b[0]; return 1 }
+        # identity 013: another recovery address is unconfirmed, its confirmation links and the mail factor on the old one go
+        if ($sql =~ /^UPDATE identity\.accounts SET recovery_email_confirmed_at = NULL WHERE account_id = \?/) { delete $self->{accounts}{ $b[0] }{recovery_email_confirmed_at}; return 1 }
+        if ($sql =~ /^UPDATE identity\.tokens SET used_at = now\(\) WHERE account_id = \? AND kind = 'confirm' AND used_at IS NULL/) { return '0E0' }
+        if ($sql =~ /^DELETE FROM identity\.second_factors WHERE account_id = \? AND kind = 'mail'/) { return '0E0' }
         die "unexpected do: $sql";
     }
 }
