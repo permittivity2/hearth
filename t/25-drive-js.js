@@ -23,7 +23,7 @@ El.prototype = {
   set textContent(t) { this.children = []; this._text = t; },
   setAttribute: function (k, v) { this.attrs[k] = String(v); if (k === 'class') this.className = v; }, getAttribute: function (k) { return k === 'class' ? this.className : (k in this.attrs ? this.attrs[k] : null); },
   get href() { return this.attrs.href; }, set href(v) { this.attrs.href = v; }, get title() { return this.attrs.title; }, set title(v) { this.attrs.title = v; },
-  get id() { return this.attrs.id; },
+  get id() { return this.attrs.id; }, get name() { return this.attrs.name; }, set name(v) { this.attrs.name = v; },
   addEventListener: function (t, f) { (this.handlers[t] = this.handlers[t] || []).push(f); },
   dispatchEvent: function (e) { var t = this; e.target = e.target || this; while (t) { (t.handlers[e.type] || []).forEach(function (f) { e.currentTarget = t; f(e); }); if (!e.bubbles) break; t = t.parentNode || (t === document.root ? null : null); } if (e.bubbles && !t) (docHandlers[e.type] || []).forEach(function (f) { f(e); }); return true; },
   focus: function () { document.activeElement = this; }, click: function () { this.dispatchEvent(new Evt('click', { bubbles: true, detail: 1, target: this })); },
@@ -46,20 +46,23 @@ if (MODE === 'select' || MODE === 'selectsmall') runSelect();
 var root = mk('body'); document.root = root; root.parentNode = null;
 var table = mk('table', 'files', root); table.dataset.quick = ''; table.attrs['data-quick'] = ''; var tbody = mk('tbody', '', table);
 var files = [['Trip', null, 'folder'], ['a.png', 'image', 'file'], ['b.zip', null, 'file'], ['c.mp4', 'video', 'file'], ['d.pdf', 'pdf', 'file'], ['e.txt', 'text', 'file'], ['f.jpg', 'image', 'file']];
-var rowsEl = files.map(function (f) { var tr = mk('tr', f[2] === 'folder' ? 'is-folder' : 'is-file', tbody); if (f[1]) { tr.dataset.view = f[1]; tr.dataset.name = f[0]; }
-  var c = mk('td', 'c', tr); var box = mk('input', 'sel', c); box.checked = false; box.attrs.name = 'path'; box.value = f[0];
-  var nn = mk('td', 'n', tr); var a = mk('a', 'name', nn); a.attrs.href = f[2] === 'folder' ? '/f/' + f[0] : '/d/' + f[0]; a._text = f[0]; var svg = mk('svg', 'icon', a);
+/* a row is known by its id (data-id, the box's value) and its name (data-name): the page's addresses are /f/<id> and /d/<id>, never a name */
+var ID = {}; files.forEach(function (f, i) { ID[f[0]] = String(101 + i); });
+var rowsEl = files.map(function (f) { var tr = mk('tr', f[2] === 'folder' ? 'is-folder' : 'is-file', tbody); tr.dataset.id = ID[f[0]]; tr.dataset.name = f[0]; if (f[1]) tr.dataset.view = f[1];
+  var c = mk('td', 'c', tr); var box = mk('input', 'sel', c); box.checked = false; box.attrs.name = 'id'; box.value = ID[f[0]];
+  var nn = mk('td', 'n', tr); var a = mk('a', 'name', nn); a.attrs.href = (f[2] === 'folder' ? '/f/' : '/d/') + ID[f[0]]; a._text = f[0]; var svg = mk('svg', 'icon', a);
   var s = mk('td', 's', tr); s._text = f[2] === 'folder' ? '-' : '2 KB'; var d = mk('details', 'pop', mk('td', 'a', tr)); mk('summary', '', d); mk('a', 'menu-item', d);
   return tr; });
 var LISTMODE = /^(list|trunc)/.test(MODE);
-if (LISTMODE) { table.dataset.list = '/api/list?path=Trip&viewable=1'; table.dataset.dl = '/d/'; table.dataset.folder = 'Trip'; }
+if (LISTMODE) { table.dataset.list = '/api/list?id=100&viewable=1'; table.dataset.dl = '/d/'; table.dataset.folder = 'Trip'; }
 var pager = mk('nav', 'pager', root); var pnext = mk('a', 'btn pager__next', pager); pnext.attrs.href = '/f/Trip?from=200'; pnext._text = 'Next';
-function li(nm, kind, size) { return { name: nm, rel: 'Trip/' + nm, kind: kind, size: size }; }
+var LID = { 'x1.png': 201, 'x2.jpg': 202, 'z1.png': 208, 'z2.png': 209 };   /* the list's items carry ids: the page's rows keep theirs, the others their own */
+function li(nm, kind, size) { return { id: ID[nm] ? parseInt(ID[nm], 10) : LID[nm], name: nm, rel: 'Trip/' + nm, kind: kind, size: size }; }
 var LIST = { total: 9, truncated: MODE === 'trunc', items: [ li('x1.png', 'image', 500), li('x2.jpg', 'image', 2048), li('a.png', 'image', 2048), li('c.mp4', 'video', 3 * 1048576), li('d.pdf', 'pdf', 2048), li('e.txt', 'text', 100), li('f.jpg', 'image', 2048), li('z1.png', 'image', 2048), li('z2.png', 'image', 2048) ] };
 var ov = mk('div', 'qv', root); ov.attrs.id = 'qv'; ov.hidden = true;
 var bar = mk('div', 'qv__bar', ov); mk('span', 'qv__name', bar); mk('span', 'qv__size', bar); var factsEl = mk('span', 'qv__facts', bar); var infoBtn = mk('button', 'btn qv__info', bar); infoBtn.hidden = true; mk('span', 'qv__gap', bar); mk('span', 'qv__pos', bar); var dl = mk('a', 'btn qv__dl', bar); var closeB = mk('button', 'btn qv__close', bar);
 var pane = mk('aside', 'info', root, { id: 'info' }); pane.hidden = true; var ptitle = mk('span', 'info__title', mk('div', 'info__head', pane)); var pclose = mk('button', 'btn info__close', pane.children[0]); var pbody = mk('div', 'info__body', pane);
-var rpop = mk('details', 'pop rowmenu', root, { id: 'rowpop' }); var rpinfo = mk('a', 'menu-item rp-info', rpop); var rpin = mk('input', '', rpop); rpin.attrs.name = 'path'; rpin.value = 'Trip/b.zip';
+var rpop = mk('details', 'pop rowmenu', root, { id: 'rowpop' }); var rpinfo = mk('a', 'menu-item rp-info', rpop); var rpin = mk('input', '', rpop); rpin.attrs.name = 'id'; rpin.value = ID['b.zip']; var rpname = mk('input', '', rpop); rpname.attrs.name = 'name'; rpname.value = 'b.zip';
 if (MODE === 'info') table.dataset.info = '/api/item';
 var stage = mk('div', 'qv__stage', ov); var prev = mk('button', 'qv__nav qv__prev', ov), next = mk('button', 'qv__nav qv__next', ov);
 window.matchMedia = function () { return { matches: ARGV[1] === 'coarse' }; }; window.addEventListener = function (t, f) { (winHandlers[t] = winHandlers[t] || []).push(f); };
@@ -68,7 +71,7 @@ globalThis.history = { replaceState: function (a, b, url) { var m = /#.*$/.exec(
 globalThis.Image = function () {}; var fetched = [];
 globalThis.fetch = function (u, o) {
   fetched.push([u, o]);
-  if (u.indexOf('/api/item') === 0) { var rel = decodeURIComponent(u.split('path=')[1]); return new SyncP({ ok: true, status: 200, json: function () { return new SyncP({ path: rel, name: rel.replace(/.*\//, ''), size: 2048, mtime: 1785000000, mime: 'image/jpeg', indexed: rel !== 'e.txt', bar: rel === 'a.png' ? 'taken 2026-08-03 \u00b7 Test Cam X1' : '',
+  if (u.indexOf('/api/item') === 0) { var id = u.split('id=')[1], rel = Object.keys(ID).filter(function (k) { return ID[k] === id; })[0] || ''; return new SyncP({ ok: true, status: 200, json: function () { return new SyncP({ id: parseInt(id, 10), path: rel, name: rel.replace(/.*\//, ''), size: 2048, mtime: 1785000000, mime: 'image/jpeg', indexed: rel !== 'e.txt', bar: rel === 'a.png' ? 'taken 2026-08-03 \u00b7 Test Cam X1' : '',
       rows: [ { label: 'Camera', text: 'Test Cam X1', sensitive: 0 }, { label: 'Place', text: '40.5, -111.25', sensitive: 1 } ], people: ['Ada'], tags: ['Places|Test|Lake'] }); } }); }
   if (u.indexOf('/api/list') === 0) return MODE === 'listfail' ? new SyncP(new Error('500'), true) : new SyncP({ ok: true, status: 200, json: function () { return new SyncP(LIST); } });
   return Promise.resolve({ ok: true, status: 206, headers: { get: function () { return 'bytes 0-5/9999999'; } }, text: function () { return Promise.resolve('hello\n'); } }); };
@@ -90,7 +93,7 @@ if (MODE === 'info') {
   (new Function(js))();
   ok(!infoBtn.hidden, 'the Details button shows where the table has an info address'); ok(pane.hidden, 'the pane starts closed');
   dbl(linkOf(1)); eq(name(), 'a.png', 'a.png is open'); eq(factsEl.textContent, 'taken 2026-08-03 \u00b7 Test Cam X1', 'the bar says when it was taken and with what');
-  eq(fetched.filter(function (f) { return f[0].indexOf('/api/item') === 0; })[0][0], '/api/item?path=a.png', 'the facts are asked of /api/item by path');
+  eq(fetched.filter(function (f) { return f[0].indexOf('/api/item') === 0; })[0][0], '/api/item?id=' + ID['a.png'], 'the facts are asked of /api/item by id');
   click(infoBtn); ok(!pane.hidden, 'the button opens the pane'); eq(ptitle.textContent, 'a.png', 'its title is the file');
   var dts = pbody.querySelectorAll('dt').map(function (x) { return x.textContent; }); ok(dts.indexOf('Camera') >= 0 && dts.indexOf('Place') >= 0 && dts.indexOf('Size') >= 0, 'the rows: ' + dts.join(','));
   ok(pbody.textContent.indexOf('only you see this') >= 0, 'the place says it is the owner\'s alone'); ok(pbody.textContent.indexOf('Ada') >= 0, 'people'); ok(pbody.textContent.indexOf('Places / Test / Lake') >= 0, 'tags, as a path');
@@ -102,15 +105,15 @@ if (MODE === 'info') {
 }
 if (LISTMODE) {
   /* the quick view steps through the whole folder, fetched once when the overlay first opens; the rows on the page follow only for files on it */
-  if (MODE === 'listhash') { location.hash = '#view=z1.png'; (new Function(js))(); ok(!ov.hidden, 'a file on another page: the hash opens it from the list'); eq(name(), 'z1.png', 'its name'); eq(pos(), '8 of 9', 'its place in the folder'); eq(stage.children[0].src, '/d/Trip/z1.png?inline=1', 'the bytes'); eq(sel(), [], 'no row of this page is selected'); eq(listFetches(), 1, 'one list'); key('ArrowRight'); eq(name(), 'z2.png', 'on to the next'); ok(next.disabled, 'the end'); }
+  if (MODE === 'listhash') { location.hash = '#view=z1.png'; (new Function(js))(); ok(!ov.hidden, 'a file on another page: the hash opens it from the list'); eq(name(), 'z1.png', 'its name'); eq(pos(), '8 of 9', 'its place in the folder'); eq(stage.children[0].src, '/d/208?inline=1', 'the bytes, by id'); eq(sel(), [], 'no row of this page is selected'); eq(listFetches(), 1, 'one list'); key('ArrowRight'); eq(name(), 'z2.png', 'on to the next'); ok(next.disabled, 'the end'); }
   else if (MODE === 'listfail') {
     (new Function(js))(); dbl(linkOf(1)); eq(name(), 'a.png', 'a list that fails: the page\'s rows still open'); eq(pos(), '1 of 5', 'and step among themselves'); key('ArrowRight'); eq(name(), 'c.mp4', 'the next row'); eq(listFetches(), 1, 'asked once, not on every step');
     key('ArrowRight'); key('ArrowRight'); key('ArrowRight'); eq(name(), 'f.jpg', 'to the last of the page'); ok(next.disabled, 'and no further');
   } else {
     (new Function(js))(); eq(listFetches(), 0, 'nothing is fetched before the overlay opens');
-    dbl(linkOf(1)); eq(listFetches(), 1, 'the list is asked of /api/list the first time it opens'); eq(fetched[0][0], '/api/list?path=Trip&viewable=1', 'for this folder, the viewable files only');
+    dbl(linkOf(1)); eq(listFetches(), 1, 'the list is asked of /api/list the first time it opens'); eq(fetched[0][0], '/api/list?id=100&viewable=1', 'for this folder (by id), the viewable files only');
     eq(name(), 'a.png', 'the file asked for'); eq(pos(), '3 of 9' + (MODE === 'trunc' ? '+' : ''), 'its place among the whole folder\'s files, not the page\'s'); ok(!prev.disabled && !next.disabled, 'room both ways'); eq(sel(), [1], 'the row follows');
-    key('ArrowLeft'); eq(name(), 'x2.jpg', 'back: a file that is not on this page'); eq(stage.children[0].src, '/d/Trip/x2.jpg?inline=1', 'its bytes'); eq(sel(), [], 'no row to follow'); eq(pos(), '2 of 9' + (MODE === 'trunc' ? '+' : ''), 'its place'); eq(ov.querySelector('.qv__size').textContent, '2 KB', 'its size'); eq(dl.href, '/d/Trip/x2.jpg', 'its download');
+    key('ArrowLeft'); eq(name(), 'x2.jpg', 'back: a file that is not on this page'); eq(stage.children[0].src, '/d/202?inline=1', 'its bytes, by id'); eq(sel(), [], 'no row to follow'); eq(pos(), '2 of 9' + (MODE === 'trunc' ? '+' : ''), 'its place'); eq(ov.querySelector('.qv__size').textContent, '2 KB', 'its size'); eq(dl.href, '/d/202', 'its download, by id');
     key('ArrowLeft'); eq(name(), 'x1.png', 'the first'); ok(prev.disabled, 'no further back'); eq(ov.querySelector('.qv__size').textContent, '500 B', 'a small size');
     for (var k = 0; k < 8; k++) key('ArrowRight'); eq(name(), 'z2.png', 'to the last'); eq(pos(), '9 of 9' + (MODE === 'trunc' ? '+' : ''), 'the end'); ok(next.disabled, 'no further on');
     key('ArrowLeft'); key('ArrowLeft'); eq(name(), 'f.jpg', 'back onto a file of this page'); eq(sel(), [6], 'its row follows again');
@@ -122,7 +125,7 @@ if (LISTMODE) {
 location.hash = '#view=e.txt';
 (new Function(js))();
 ok(!ov.hidden, 'the hash reopens the viewer'); eq(name(), 'e.txt', 'the hash names the file'); eq(sel(), [5], 'the viewed row is the selection'); eq(stage.children[0].tagName, 'PRE', 'text goes in a pre');
-eq(ov.querySelector('.qv__pos').textContent, '4 of 5', 'position among the viewable files'); ok(fetched[0][0] === '/d/e.txt?inline=1', 'text is fetched inline'); ok(fetched[0][1].headers.Range, 'with a range');
+eq(ov.querySelector('.qv__pos').textContent, '4 of 5', 'position among the viewable files'); ok(fetched[0][0] === '/d/' + ID['e.txt'] + '?inline=1', 'text is fetched inline, by id'); ok(fetched[0][1].headers.Range, 'with a range');
 ok(document.documentElement.classList.contains('qv-open'), 'the page is locked');
 key('Escape'); ok(ov.hidden, 'Escape closes'); eq(location.hash, '', 'the hash is gone'); eq(stage.children.length, 0, 'the stage is emptied');
 /* selection */
@@ -139,10 +142,10 @@ var e = click(linkOf(1)); ok(e.defaultPrevented, 'a mouse click on a name does n
 /* the pager is outside the table: the row handler never sees it */
 var sb = sel(); var pe = click(pnext); ok(!pe.defaultPrevented, 'a pager link is followed, not swallowed'); eq(sel(), sb, 'and selects nothing'); ok(ov.hidden, 'nor opens anything'); pe = click(pnext, { detail: 2 }); ok(!pe.defaultPrevented, 'not on a double click either');
 /* open */
-location.href = ''; dbl(linkOf(0)); eq(location.href, '/f/Trip', 'double click on a folder goes there');
-location.href = ''; dbl(linkOf(2)); eq(location.href, '/d/b.zip', 'a zip downloads');
-dbl(linkOf(1)); ok(!ov.hidden, 'double click on an image opens the viewer'); eq(name(), 'a.png', 'the name'); eq(stage.children[0].tagName, 'IMG', 'an image'); eq(stage.children[0].src, '/d/a.png?inline=1', 'inline bytes'); eq(ov.querySelector('.qv__pos').textContent, '1 of 5', 'first of five');
-ok(prev.disabled && !next.disabled, 'no previous on the first'); eq(dl.href, '/d/a.png', 'download is the attachment link'); eq(ov.querySelector('.qv__size').textContent, '2 KB', 'the size'); eq(location.hash, '#view=a.png', 'the url carries the name');
+location.href = ''; dbl(linkOf(0)); eq(location.href, '/f/' + ID['Trip'], 'double click on a folder goes there (by id)');
+location.href = ''; dbl(linkOf(2)); eq(location.href, '/d/' + ID['b.zip'], 'a zip downloads (by id)');
+dbl(linkOf(1)); ok(!ov.hidden, 'double click on an image opens the viewer'); eq(name(), 'a.png', 'the name'); eq(stage.children[0].tagName, 'IMG', 'an image'); eq(stage.children[0].src, '/d/' + ID['a.png'] + '?inline=1', 'inline bytes, by id'); eq(ov.querySelector('.qv__pos').textContent, '1 of 5', 'first of five');
+ok(prev.disabled && !next.disabled, 'no previous on the first'); eq(dl.href, '/d/' + ID['a.png'], 'download is the attachment link, by id'); eq(ov.querySelector('.qv__size').textContent, '2 KB', 'the size'); eq(location.hash, '#view=a.png', 'the url carries the name');
 key('ArrowRight'); eq(name(), 'c.mp4', 'right: the next viewable (the zip skipped)'); eq(stage.children[0].tagName, 'VIDEO', 'a video'); ok(stage.children[0].controls, 'with controls'); eq(sel(), [3], 'the list follows');
 key('ArrowRight'); eq(name(), 'd.pdf', 'pdf'); eq(stage.children[0].tagName, 'IFRAME', 'in an iframe'); key('ArrowRight'); eq(name(), 'e.txt', 'text'); key('ArrowRight'); eq(name(), 'f.jpg', 'last'); ok(next.disabled, 'no next on the last'); key('ArrowRight'); eq(name(), 'f.jpg', 'the end holds');
 key('ArrowLeft'); eq(name(), 'e.txt', 'left goes back'); click(prev); eq(name(), 'd.pdf', 'the chevron'); click(next); eq(name(), 'e.txt', 'the other chevron');
@@ -169,18 +172,18 @@ function runSelect() {
   var head = mk('input', 'sel-all', mk('th', '', mk('tr', '', mk('thead', '', table))));
   var tbody = mk('tbody', '', table), rows = [], boxes = [];
   for (var i = 1; i <= N; i++) {
-    var tr = mk('tr', i === 4 ? 'is-folder' : 'is-file', tbody); if (i === 1) tr.dataset.view = 'image';
-    var b = mk('input', 'sel', mk('td', 'c', tr), { name: 'path' }); b.value = 'Big/r' + i; b.checked = false; boxes.push(b);
-    var sh = mk('a', 'share__sum' + (i === 2 ? ' is-shared' : ''), mk('td', 'sh', tr), { href: '/share?path=Big/r' + i }); sh._text = i === 2 ? '1 link' : 'no';
-    mk('a', 'btn rowact', mk('td', 'a', tr), { href: '/share?path=Big/r' + i + '#item' });
+    var tr = mk('tr', i === 4 ? 'is-folder' : 'is-file', tbody); if (i === 1) tr.dataset.view = 'image'; tr.dataset.id = String(300 + i); tr.dataset.name = 'r' + i;
+    var b = mk('input', 'sel', mk('td', 'c', tr), { name: 'id' }); b.value = String(300 + i); b.checked = false; boxes.push(b);
+    var sh = mk('a', 'share__sum' + (i === 2 ? ' is-shared' : ''), mk('td', 'sh', tr), { href: '/share?id=' + (300 + i) }); sh._text = i === 2 ? '1 link' : 'no';
+    mk('a', 'btn rowact', mk('td', 'a', tr), { href: '/share?id=' + (300 + i) + '#item' });
     rows.push(tr);
   }
   var sp = mk('details', 'pop share', root, { id: 'sharepop' }); sp.hidden = true; var sps = mk('summary', 'share__sum', sp); var spp = mk('div', 'pop__panel', sp);
-  mk('div', 'share__people', spp); var fm = mk('form', 'share__grant', spp); mk('input', '', fm, { name: 'path' }); mk('input', '', fm, { name: 'back' }); mk('div', 'share__links', spp);
+  mk('div', 'share__people', spp); var fm = mk('form', 'share__grant', spp); mk('input', '', fm, { name: 'id' }); mk('input', '', fm, { name: 'back' }); mk('div', 'share__links', spp);
   var ifd = mk('span', 'if-dir', spp), iff = mk('span', 'if-file', spp);
   var rp = mk('details', 'pop rowmenu', root, { id: 'rowpop' }); rp.hidden = true; var rpp = mk('div', 'pop__panel', rp);
   var ro = mk('a', 'menu-item rp-open', rpp), rd = mk('a', 'menu-item rp-dl', rpp), rt = mk('a', 'menu-item rp-tab', rpp);
-  var rf = mk('form', '', rpp); mk('input', '', rf, { name: 'path' }); var rn = mk('input', '', rf, { name: 'name' });
+  var rf = mk('form', '', rpp); mk('input', '', rf, { name: 'id' }); var rn = mk('input', '', rf, { name: 'name' });
   var fetched = [], reply = { ok: true, status: 200, json: function () { return new SyncP({ summary: 'bob@x.test, 1 link', ok: true, people: [ { grant_id: 7, address: 'bob@x.test', since: '2026-01-01 00:00' } ], links: [ { token: 't', url: 'http://x/s/t', expires: 'never expires', downloads: 0 } ] }); } };
   globalThis.fetch = function (u, o) { fetched.push(u); return new SyncP(reply); };
   globalThis.location = { pathname: '/f/Big', search: '', hash: '', href: '' };
@@ -209,14 +212,14 @@ function runSelect() {
   /* the share popup: one, moved into the row that asked */
   var l1 = rows[0].querySelector('td.sh a.share__sum'), l2 = rows[1].querySelector('td.sh a.share__sum'), l4 = rows[3].querySelector('td.sh a.share__sum');
   var e = click(l2); ok(e.defaultPrevented, 'the Shared link opens the popup, not the page'); ok(sp.parentNode === l2.parentNode, 'the popup sits in that row\'s cell'); ok(l2.hidden && !sp.hidden && sp.open, 'the link is hidden under it, the popup is open');
-  eq(fetched[fetched.length - 1], '/share?path=Big%2Fr2', 'it asks for that item\'s panel'); eq(fm.querySelector('input[name="path"]').value, 'Big/r2', 'the forms carry the item'); eq(fm.querySelector('input[name="back"]').value, 'Big', 'and the folder to come back to');
+  eq(fetched[fetched.length - 1], '/share?id=302', 'it asks for that item\'s panel, by id'); eq(fm.querySelector('input[name="id"]').value, '302', 'the forms carry the item\'s id'); eq(fm.querySelector('input[name="back"]').value, 'Big', 'and the folder to come back to');
   eq(sps.textContent, 'bob@x.test, 1 link', 'the summary is the answer\'s'); eq(l2.textContent, 'bob@x.test, 1 link', 'the row\'s own link follows'); eq(spp.querySelector('.share__people').children.length, 1, 'a person'); eq(spp.querySelector('.share__links').children.length, 2, 'a link, with its line');
-  ok(ifd.hidden === true && iff.hidden === false, 'a file says download'); click(l4); ok(sp.parentNode === l4.parentNode && !l2.hidden, 'another row: the popup moves, the first link comes back'); ok(ifd.hidden === false && iff.hidden === true, 'a folder says see and download'); eq(fm.querySelector('input[name="path"]').value, 'Big/r4');
+  ok(ifd.hidden === true && iff.hidden === false, 'a file says download'); click(l4); ok(sp.parentNode === l4.parentNode && !l2.hidden, 'another row: the popup moves, the first link comes back'); ok(ifd.hidden === false && iff.hidden === true, 'a folder says see and download'); eq(fm.querySelector('input[name="id"]').value, '304');
   var mod = new Evt('click', { bubbles: true, ctrlKey: true, target: l1 }); l1.dispatchEvent(mod); ok(!mod.defaultPrevented && !l1.hidden, 'a ctrl-click is the browser\'s: the page opens elsewhere');
   /* the row menu: one, filled for its row */
   var a1 = rows[0].querySelector('td.a a.rowact'), a4 = rows[3].querySelector('td.a a.rowact');
-  e = click(a1); ok(e.defaultPrevented && rp.parentNode === a1.parentNode && a1.hidden && rp.open, 'the actions link opens the one menu in its row'); eq(rpp.querySelector('input[name="path"]').value, 'Big/r1', 'its forms carry the item'); eq(rn.value, 'r1', 'the rename box has the name');
-  ok(ro.hidden && !rd.hidden && !rt.hidden, 'a picture: Download and Open in a new tab'); eq(rd.href, '/d/Big/r1', 'download'); eq(rt.href, '/d/Big/r1?inline=1', 'the tab');
-  click(a4); ok(!ro.hidden && rd.hidden && rt.hidden, 'a folder: Open only'); eq(ro.href, '/f/Big/r4', 'it opens the folder'); ok(!a1.hidden && a4.hidden, 'the first link is back');
+  e = click(a1); ok(e.defaultPrevented && rp.parentNode === a1.parentNode && a1.hidden && rp.open, 'the actions link opens the one menu in its row'); eq(rpp.querySelector('input[name="id"]').value, '301', 'its forms carry the item\'s id'); eq(rn.value, 'r1', 'the rename box has the name (from data-name)');
+  ok(ro.hidden && !rd.hidden && !rt.hidden, 'a picture: Download and Open in a new tab'); eq(rd.href, '/d/301', 'download, by id'); eq(rt.href, '/d/301?inline=1', 'the tab');
+  click(a4); ok(!ro.hidden && rd.hidden && rt.hidden, 'a folder: Open only'); eq(ro.href, '/f/304', 'it opens the folder, by id'); ok(!a1.hidden && a4.hidden, 'the first link is back');
   print(n + ' checks, ' + fails + ' failed'); if (fails) imports.system.exit(1); imports.system.exit(0);
 }

@@ -97,7 +97,7 @@ def test_usage_lines_name_every_generated_command():
     cmds = abilities.commands(abilities.shipped_index())
     assert set(lines) == {c.ability["id"] for c in cmds}
     assert lines["block-address"] == "hearth-cli blocks add <address>"
-    assert lines["drive-move"] == "hearth-cli drive mv <paths>... <to> [--ids <value>]"
+    assert lines["drive-move"] == "hearth-cli drive mv [<paths>...] <to> [--ids <value>]"   # the paths may be left out: --ids names the items instead
     assert lines["drive-download"] == "hearth-cli drive get [<path>] [--id <value>] [-o <file>]"
     assert "sign-in" not in lines and "admin-token" not in lines, "the built-ins are not generated"
     assert all(v.startswith("hearth-cli ") for v in lines.values())

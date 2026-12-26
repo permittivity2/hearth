@@ -25,7 +25,7 @@ The command tree is built from the suite's ability index at run time (`hearth_cl
 newer hearthd adds appears without a change here; `abilities.json` is the copy the package ships for the man page
 and for tab completion before the first sign-in, kept equal to the server's by `t/64-cli-abilities.t`. The few
 commands whose arguments the record's rule would spell badly are listed in `ARGUMENTS` there (`search <words>`,
-`drive mv <paths>... <to>`, `mail send --to ... --text ...`); an answer that is a file (a download, a zip, an
+`drive mv [<paths>...] <to>`, `mail send --to ... --text ...`); an answer that is a file (a download, a zip, an
 attachment, the notes export) is saved, `drive put` streams files and folders up, `--body-file <path>` sends a raw
 JSON body from a file, a field of prose takes `@file` or `-`.
 

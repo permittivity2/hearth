@@ -465,7 +465,8 @@ my @DRIVE = (
         id => 'drive-list', title => 'List a folder', method => 'GET', path => '/drive/list', who => 'signed-in', scope => 'read',
         summary => 'What is in one folder of your drive: its folders first, then its files, in listing order.',
         description => 'Every entry of the folder, folders first (alphabetical regardless of case) then files, each with its name, its path inside your folder (`rel`), its kind (`folder`, or what the quick view knows of a file: image, video, pdf, text, or null), its size (null for a folder), `is_dir` and `modified` (ISO 8601, UTC). ' . $IDS . ' Names starting with a dot (macOS\'s `._*` and `.DS_Store`, what a synced device hid) are left out unless `all=1`. At most 20,000; `truncated` says when there were more. ' . $RELAYED,
-        params => [ { name => 'path', in => 'query', about => 'The folder, relative to your top folder; empty or left out for the top.', example => 'Photos' },
+        params => [ { name => 'path', in => 'query', about => 'The folder, relative to your top folder; empty or left out for the top (this or id).', example => 'Photos' },
+                    { name => 'id', in => 'query', about => 'The folder\'s id instead of its path (from an earlier listing).', example => '12' },
                     { name => 'viewable', in => 'query', about => '1: only the files the quick view can show, no folders (the page\'s own use).', example => '1' },
                     { name => 'all', in => 'query', about => '1: the dot names too (._*, .DS_Store), which the page leaves out.', example => '1' } ],
         response => '{"total": 3, "truncated": false, "items": [{"id": 41, "parent_id": 12, "name": "2026", "rel": "Photos/2026", "kind": "folder", "size": null, "is_dir": true, "modified": "2026-12-01T09:12:44Z", "created": "2026-11-30T20:00:00Z"}, {"id": 57, "parent_id": 12, "name": "a.jpg", "rel": "Photos/a.jpg", "kind": "image", "size": 123456, "is_dir": false, "modified": "2026-12-20T18:03:10Z", "created": "2026-12-20T18:03:10Z"}, {"id": 58, "parent_id": 12, "name": "notes.txt", "rel": "Photos/notes.txt", "kind": "text", "size": 1024, "is_dir": false, "modified": "2026-12-21T07:40:00Z", "created": "2026-12-21T07:40:00Z"}]}',
@@ -475,8 +476,9 @@ my @DRIVE = (
     {
         id => 'drive-tree', title => 'List the sub-folders', method => 'GET', path => '/drive/tree', who => 'signed-in', scope => 'read',
         summary => 'The sub-folders of a folder, and whether each has folders of its own.',
-        description => 'Each folder carries its `id`, `parent_id`, `is_dir`, `kind` ("folder"), `modified` and `created` too.',
-        params => [ { name => 'dir', in => 'query', about => 'The folder; empty or left out for the top.', example => 'Photos' } ],
+        description => 'Each folder carries its `id`, `parent_id`, `is_dir`, `kind` ("folder"), `modified` and `created` too. The folder is named by `dir` (a path) or by `id`.',
+        params => [ { name => 'dir', in => 'query', about => 'The folder; empty or left out for the top (this or id).', example => 'Photos' },
+                    { name => 'id', in => 'query', about => 'The folder\'s id instead of its path.', example => '12' } ],
         response => '{"dir": "Photos", "folders": [{"id": 41, "parent_id": 12, "name": "2026", "rel": "Photos/2026", "children": true, "is_dir": true, "kind": "folder", "modified": "2026-12-01T09:12:44Z", "created": "2026-11-30T20:00:00Z"}, {"id": 42, "parent_id": 12, "name": "Scans", "rel": "Photos/Scans", "children": false, "is_dir": true, "kind": "folder", "modified": "2026-12-01T09:12:44Z", "created": "2026-11-30T20:00:00Z"}]}',
     },
     {
@@ -516,7 +518,8 @@ my @DRIVE = (
         mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'One or more files into a folder, as multipart/form-data.',
         description => 'The body is `multipart/form-data`, as a browser sends a form: `dir` the folder (empty for the top), one `file` part per file, and with `tree=1` a part\'s filename may carry a path inside the folder (`Trip/Day 1/a.jpg`: the folders are made on the way; `folder` parts name empty folders to make). A file bigger than the drive allows (`features.drive.max_file_mb`), over your quota, or with a name that will not do is skipped and named in `skipped`; the rest go in. The API takes bodies up to 64 MB in one request.',
-        params => [ { name => 'dir', in => 'body', about => 'The folder to upload into; empty for the top.', example => 'Photos' },
+        params => [ { name => 'dir', in => 'body', about => 'The folder to upload into; empty for the top (this or id).', example => 'Photos' },
+                    { name => 'id', in => 'body', about => 'The folder\'s id instead of its path.', example => '12' },
                     { name => 'file', in => 'body', required => 1, about => 'The file(s): one or more multipart parts named file.', example => '@a.jpg' },
                     { name => 'tree', in => 'body', about => '1: the filenames carry paths inside the folder.', example => '0' },
                     { name => 'folder', in => 'body', about => 'With tree=1: an empty folder to make (may repeat).', example => 'Trip/Empty' } ],
@@ -529,7 +532,8 @@ my @DRIVE = (
     {
         id => 'drive-mkdir', title => 'Make a folder', method => 'POST', path => '/drive/mkdir', who => 'signed-in', scope => 'write',
         summary => 'A new folder inside one of yours.',
-        params => [ { name => 'dir', in => 'body', about => 'The folder to make it in; empty for the top.', example => 'Photos' }, { name => 'name', in => 'body', required => 1, about => 'The new folder\'s name.', example => '2027' } ],
+        description => 'The folder to make it in is named by `dir` (a path) or by `id`.',
+        params => [ { name => 'dir', in => 'body', about => 'The folder to make it in; empty for the top (this or id).', example => 'Photos' }, { name => 'id', in => 'body', about => 'That folder\'s id instead of its path.', example => '12' }, { name => 'name', in => 'body', required => 1, about => 'The new folder\'s name.', example => '2027' } ],
         response => '{"ok": true, "path": "Photos/2027", "id": 61, "parent_id": 12, "notice": "Folder 2027 created."}',
         notes => [ 'A name already there answers 409 `{"error": "there is already something called 2027 here"}`; a name that will not do 400; a folder that is not there 404.' ],
     },
@@ -593,7 +597,7 @@ my @DRIVE = (
     {
         id => 'drive-share', title => 'Share by link', method => 'POST', path => '/drive/shares', who => 'signed-in', scope => 'write',
         summary => 'A public link to a file or folder: anyone holding it reads, nobody signs in.',
-        description => $BY_ID,
+        description => 'The link is `https://drive.<base_domain>/s/<token>`; what is under a shared folder is addressed by its id (`/s/<token>/<id>`), so a rename or a move changes no address. ' . $BY_ID,
         params => [ { name => 'path', in => 'body', about => 'The file or folder (this or id).', example => 'Photos' }, { name => 'id', in => 'body', about => 'The item\'s id instead of its path.', example => '12' }, { name => 'expires_days', in => 'body', about => '1, 7 (the default), 30, or 0 for a link that never expires.', example => 7 } ],
         response => '{"ok": true, "id": 12, "token": "...", "url": "https://drive.example.com/s/...", "summary": "1 link", "notice": "Link made for Photos, good for 7 days.", "people": [], "links": [{"token": "...", "url": "https://drive.example.com/s/...", "expires": "expires 2026-12-27 10:00", "downloads": 0}]}',
         notes => [ 'An expiry other than 0, 1, 7 or 30 answers 400.' ],
@@ -623,7 +627,7 @@ my @DRIVE = (
         summary => 'What others shared with you: each item, its owner, since when, and whether it is still there.',
         description => '`id` is the owner\'s row for the item (a converted owner; null otherwise), `is_dir` whether it is a folder; `gone` says the owner moved it out of reach or trashed it.',
         response => '{"items": [{"grant_id": 5, "id": 88, "name": "Plans", "path": "Work/Plans", "kind": "folder", "is_dir": true, "owner": "bob@example.com", "since": "2026-12-19 09:00", "gone": false, "url": "/shared/5"}], "total": 1}',
-        notes => [ 'The items are read at drive.<base_domain>/shared/<grant_id> (and a path under it), with the same token.' ],
+        notes => [ 'The items are read at drive.<base_domain>/shared/<grant_id> (and an item under it by its id, `/shared/<grant_id>/<id>`; a path under it as well), with the same token.' ],
     },
     {
         id => 'drive-zip', title => 'Download several items as one zip', method => 'POST', path => '/drive/zip', who => 'signed-in', scope => 'write',

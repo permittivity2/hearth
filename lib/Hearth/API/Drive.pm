@@ -10,13 +10,13 @@ use Hearth::API::Abilities ();
 # to its own page's script (Accept: application/json), and that answer is the API's. The records are
 # Hearth::API::Abilities' (drive()); register($app) binds each to the handler here named after its id.
 #
-#   GET    /api/v1/drive/list?path=              drive-list        -> GET  /api/list        { total, truncated, items: [ { name, rel, kind, size } ] }
-#   GET    /api/v1/drive/tree?dir=               drive-tree        -> GET  /api/tree        { dir, folders: [ { name, rel, children } ] }
-#   GET    /api/v1/drive/item?path=              drive-item        -> GET  /api/item        the file's facts (size, mtime, mime, the index's rows)
+#   GET    /api/v1/drive/list?path=|id=          drive-list        -> GET  /api/list        { total, truncated, items: [ { id, name, rel, kind, size } ] }
+#   GET    /api/v1/drive/tree?dir=|id=           drive-tree        -> GET  /api/tree        { dir, folders: [ { id, name, rel, children } ] }
+#   GET    /api/v1/drive/item?path=|id=          drive-item        -> GET  /api/item        the file's facts (size, mtime, mime, the index's rows)
 #   GET    /api/v1/drive/find?q=                 drive-find        -> GET  /api/find        names and facts under the folder
-#   GET    /api/v1/drive/file?path=              drive-download    -> GET  /d/<path>        the bytes, Content-Type and Content-Disposition the app's
-#   POST   /api/v1/drive/upload                  drive-upload      -> POST /upload          multipart as it came: dir, file (one or more), tree
-#   POST   /api/v1/drive/mkdir {dir, name}       drive-mkdir       -> POST /mkdir           { ok, path, notice }
+#   GET    /api/v1/drive/file?path=|id=          drive-download    -> GET  /d/<path> | /i/<id>   the bytes, Content-Type and Content-Disposition the app's
+#   POST   /api/v1/drive/upload                  drive-upload      -> POST /upload          multipart as it came: dir (or id), file (one or more), tree
+#   POST   /api/v1/drive/mkdir {dir|id, name}    drive-mkdir       -> POST /mkdir           { ok, path, id, notice }
 #   POST   /api/v1/drive/rename {path, name}     drive-rename      -> POST /rename          { ok, path, notice }
 #   POST   /api/v1/drive/move {paths, to}        drive-move        -> POST /move            { ok, done, failed, notice }
 #   DELETE /api/v1/drive/item?path=              drive-delete      -> POST /delete          to the trash: { ok, done, failed, notice, trashed }
@@ -77,7 +77,7 @@ sub drive_upload ($c) {
     return $c->api_error(400, 'the body is multipart/form-data: dir, one or more file parts, tree') unless $c->req->content->is_multipart;
     return relay($c, path => '/upload', method => 'POST', body => 1);
 }
-sub drive_mkdir ($c) { my $b = body($c); return relay($c, path => '/mkdir', method => 'POST', form => { dir => str($b, 'dir'), name => str($b, 'name') }) }
+sub drive_mkdir ($c) { my $b = body($c); return relay($c, path => '/mkdir', method => 'POST', form => { dir => str($b, 'dir'), (str($b, 'id') =~ /^\d+$/ ? (id => str($b, 'id')) : ()), name => str($b, 'name') }) }
 sub drive_rename ($c) {
     my $b = body($c);
     my %w = which($b);

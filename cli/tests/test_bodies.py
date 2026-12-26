@@ -29,9 +29,10 @@ def test_the_new_groups_are_named_as_the_contract_lists_them():
 def test_the_arguments_read_as_a_command_line():
     cmds = {c.ability["id"]: c for c in abilities.commands(phase2_index())}
     assert cmds["search"].usage_words() == "search <q>... [--in <value>] [--from <value>] [--to <value>]"
-    assert cmds["drive-move"].usage_words() == "drive mv <paths>... <to> [--ids <value>]"
-    assert cmds["drive-list"].usage_words() == "drive ls [<path>] [--viewable <value>] [--all <value>]"   # the drive app's own filters ride along
-    assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--tree <value>] [--folder <value>]"
+    assert cmds["drive-move"].usage_words() == "drive mv [<paths>...] <to> [--ids <value>]"
+    assert cmds["drive-zip"].usage_words() == "drive zip [<paths>...] [--ids <value>] [--dir <value>] [-o <file>]", "by paths, by ids, or both"
+    assert cmds["drive-list"].usage_words() == "drive ls [<path>] [--id <value>] [--viewable <value>] [--all <value>]"   # the folder by id too; the drive app's own filters ride along
+    assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--id <value>] [--tree <value>] [--folder <value>]"   # the folder by path or by id
     assert cmds["drive-download"].usage_words() == "drive get [<path>] [--id <value>] [-o <file>]"
     assert cmds["drive-item"].usage_words() == "drive show [<path>] [--id <value>]", "an item by its id (the drive's row model)"
     assert cmds["drive-restore"].usage_words() == "drive restore [<name>] [--id <value>]"
@@ -327,6 +328,6 @@ def test_the_tree_help_and_man_page_show_the_new_groups():
     page = mkman.manpage("1.0", index)
     for section in ("DRIVE", "NOTES", "MAIL"):
         assert f".SH {section}\n" in page
-    assert "\\fBhearth\\-cli search\\fR \\fI<q>...\\fR" in page and "\\fBhearth\\-cli drive mv\\fR \\fI<paths>... <to>\\fR" in page
+    assert "\\fBhearth\\-cli search\\fR \\fI<q>...\\fR" in page and "\\fBhearth\\-cli drive mv\\fR \\fI[<paths>...] <to>\\fR" in page
     assert "\\fB\\-o <file>\\fR" in page and "\\fB\\-\\-body\\-file <path>\\fR" in page
     assert "hearth\\-cli drive put \\-\\-dir Photos ./a.jpg ./b.jpg" in page

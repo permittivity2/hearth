@@ -764,7 +764,7 @@ def add_ability_parser(parent, cmd):
     for rec in cmd.path_param_records:
         p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", help=rec.get("about") or f"the {rec['name']}")
     for rec in cmd.positionals:
-        nargs = {"1": None, "?": "?", "+": "+"}[rec["nargs"]]
+        nargs = {"1": None, "?": "?", "+": "+", "*": "*"}[rec["nargs"]]
         help_text = "the local file (.ics, .ical or .zip), streamed up" if cmd.one_file else "local files and folders (a folder goes up whole, with its path)" if cmd.multipart else _field_help(rec)
         p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", nargs=nargs, help=help_text)
     for rec in cmd.options:

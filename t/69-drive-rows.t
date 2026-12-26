@@ -110,12 +110,14 @@ my $ann = fresh(as => 'a' x 48);
 $ann->get_ok('/')->status_is(200)->text_like('title' => qr/^My Drive/)->header_is('Cache-Control' => 'no-store');
 my $dom = $ann->tx->res->dom;
 is_deeply [ map { $_->text } $dom->find('table.files tbody td.n a.name')->each ], [ 'Photos', 'Work', 'top.txt' ], 'folders first, then files';
-like $dom->at('table.files tbody tr:nth-child(1) td.n a')->attr('href'), qr{^/f/Photos$}, 'a folder opens by its path'; like $dom->at('table.files tbody tr:nth-child(3) td.n a')->attr('href'), qr{^/d/top\.txt$}, 'a file downloads by its path';
+is $dom->at('table.files tbody tr:nth-child(1) td.n a')->attr('href'), "/f/$photos->{item_id}", 'a folder opens by its id'; is $dom->at('table.files tbody tr:nth-child(3) td.n a')->attr('href'), '/d/' . $S->resolve($ANN, 'top.txt')->{item_id}, 'a file downloads by its id';
+$ann->get_ok('/f/Photos')->status_is(200, 'and by its path still'); $ann->get_ok('/d/top.txt')->status_is(200)->content_is('top'); $ann->get_ok('/d/' . $S->resolve($ANN, 'top.txt')->{item_id})->status_is(200)->content_is('top', 'by id');
 is $dom->at('.storage__text')->text, '215 B used', 'the storage bar: the rows\' sum (200 + 6 + 3 + 3 + 3 in the trash, nothing walked)';
 is_deeply [ map { $_->attr('value') } $dom->find('datalist#drive-folders option')->each ], [ '/', 'Photos', 'Work', 'Work/Reports' ], 'the folders to move to, from the rows';
 like $dom->at('.sidenav__foot a[href="/trash"] .badge')->text, qr/^1$/, 'the trash badge counts the rows';
-$ann->get_ok('/f/Work/Reports')->status_is(200)->text_like('h1' => qr/^Reports/)->text_is('h1 .drive-count' => '1 item')->element_exists('nav.breadcrumb a[href="/f/Work"]')->element_exists('nav.breadcrumb a[href="/f/Work/Reports"][aria-current="page"]')->element_exists('.tree__row[data-rel="Work/Reports"].is-active', 'breadcrumbs and the tree opened along the path, from the rows');
-$ann->get_ok('/f/work/reports')->status_is(200)->element_exists('nav.breadcrumb a[href="/f/Work/Reports"]', 'a path in another case resolves to the row (names are unique regardless of case)');
+$ann->get_ok('/f/Work/Reports')->status_is(200)->text_like('h1' => qr/^Reports/)->text_is('h1 .drive-count' => '1 item')->element_exists(qq{nav.breadcrumb a[href="/f/$work->{item_id}"]})->element_exists(qq{nav.breadcrumb a[href="/f/$reports->{item_id}"][aria-current="page"]})->element_exists('.tree__row[data-rel="Work/Reports"].is-active', 'breadcrumbs (by id) and the tree opened along the path, from the rows');
+$ann->get_ok('/f/work/reports')->status_is(200)->element_exists(qq{nav.breadcrumb a[href="/f/$reports->{item_id}"]}, 'a path in another case resolves to the row (names are unique regardless of case)');
+$ann->get_ok("/f/$reports->{item_id}")->status_is(200)->text_like('h1' => qr/^Reports/)->element_exists('.tree__row[data-rel="Work/Reports"].is-active', 'the folder by its id: the same page');
 $ann->get_ok('/f/Nope')->status_is(404); $ann->get_ok('/f/../x')->status_is(400); $ann->get_ok('/f/.Trash')->status_is(400, 'the trash is not a folder here');
 $ann->get_ok('/f/top.txt')->status_is(404, 'a file is no folder');
 {   # paging: a folder of 450 rows is a page of 200
@@ -123,7 +125,7 @@ $ann->get_ok('/f/top.txt')->status_is(404, 'a file is no folder');
     $dbh->begin_work;
     $dbh->do('INSERT INTO drive.items (account_id, parent_id, rel, name, is_dir, blob, size, mtime, haystack) VALUES (?, ?, ?, ?, false, gen_random_uuid(), 1, ?, lower(?))', undef, $ANN, $big->{item_id}, "Big/f$_.txt", "f$_.txt", time, "Big/f$_.txt") for 1 .. 450;
     $dbh->commit;
-    $ann->get_ok('/f/Big')->status_is(200)->text_like('.pager__range' => qr/^1-200 of 450$/)->element_exists('a.pager__next[href="/f/Big?from=200"]');
+    $ann->get_ok('/f/Big')->status_is(200)->text_like('.pager__range' => qr/^1-200 of 450$/)->element_exists(qq{a.pager__next[href="/f/$big->{item_id}?from=200"]});
     is scalar @{ $ann->tx->res->dom->find('table.files tbody tr') }, 200, 'a page of 200 rows';
     $ann->get_ok('/f/Big?from=400')->status_is(200)->text_like('.pager__range' => qr/^401-450 of 450$/);
     $ann->get_ok('/api/list?path=Big')->status_is(200)->json_is('/total' => 450)->json_is('/items/0/name' => 'f1.txt');
@@ -188,8 +190,8 @@ $ann->get_ok("/api/item?id=$pic->{item_id}")->status_is(200)->json_is('/path' =>
 is $dbh->selectrow_array('SELECT extractor_version FROM drive.items WHERE item_id = ?', undef, $pic->{item_id}), Hearth::Drive::Extract::EXTRACTOR_VERSION(), 'the extractor ran on the row';
 
 # ---- search and /api/find from the rows -----------------------------------------------------------------------------------------------------
-$ann->get_ok('/search?q=hello')->status_is(200)->text_like('h1' => qr/Results for "hello"/)->element_exists('table.files tbody tr td.n a.name[href="/d/Work/hello.txt"]')->content_like(qr{in <a href="/f/Work">Work</a>}, 'the search page: the row and where it is');
-$ann->get_ok('/search?q=REPORT')->element_exists('a.name[href="/f/Work/Reports"]', 'folders too, any case'); $ann->get_ok('/search?q=old')->element_exists_not('a.name', 'never the trash');
+$ann->get_ok('/search?q=hello')->status_is(200)->text_like('h1' => qr/Results for "hello"/)->element_exists('table.files tbody tr td.n a.name[href="/d/' . $S->resolve($ANN, 'Work/hello.txt')->{item_id} . '"]')->content_like(qr{in <a href="/f/\Q$work->{item_id}\E">Work</a>}, 'the search page: the row and where it is, by id');
+$ann->get_ok('/search?q=REPORT')->element_exists(qq{a.name[href="/f/$reports->{item_id}"]}, 'folders too, any case'); $ann->get_ok('/search?q=old')->element_exists_not('a.name', 'never the trash');
 $ann->get_ok('/api/find?q=notes')->status_is(200)->json_is('/indexed' => Mojo::JSON->true)->json_is('/total' => 1)->json_is('/hits/0/rel' => 'Work/notes.txt')->json_is('/hits/0/id' => $S->resolve($ANN, 'Work/notes.txt')->{item_id})->json_is('/hits/0/parent_id' => $work->{item_id})->json_has('/hits/0/modified')->json_has('/hits/0/created', 'find: from the index, with ids, no sweep needed');
 $ann->get_ok('/api/find?q=old')->json_is('/total' => 0, 'the trash is never a hit'); $ann->get_ok('/api/find?q=pic&kind=image')->json_is('/total' => 1); $ann->get_ok('/api/find?q=pic&kind=pdf')->json_is('/total' => 0); $ann->get_ok('/api/find?q=photo&kind=image')->json_is('/total' => 4, 'the words match the path too: everything under Photos');
 
@@ -245,16 +247,17 @@ is $dbh->selectrow_array('SELECT item_id FROM drive.shares WHERE token = ?', und
 my $pub = fresh();
 $pub->get_ok("/s/$tok")->status_is(200)->content_is('Q3' x 100)->header_like('Content-Disposition' => qr/filename="q3\.pdf"/)->header_is('X-Robots-Tag' => 'noindex, nofollow', 'the public link: the blob, no account');
 $pub->get_ok("/s/$tok" => { 'X-Hearth-Accel' => 1 })->status_is(200)->content_is('')->header_like('X-Accel-Redirect' => qr{^/_hearth/blob/}, 'through nginx likewise');
-$pub->get_ok("/s/$ftok")->status_is(200)->content_like(qr{<h1>Shared with you: Work</h1>})->element_exists(qq{a.name[href="/s/$ftok/Reports"]})->element_exists(qq{a.name[href="/s/$ftok/notes.txt"]}, 'a shared folder lists from the rows');
-$pub->get_ok("/s/$ftok/Reports")->status_is(200)->element_exists(qq{a.name[href="/s/$ftok/Reports/q3.pdf"]}); $pub->get_ok("/s/$ftok/Reports/q3.pdf")->status_is(200)->content_is('Q3' x 100, 'a file inside the share');
+$pub->get_ok("/s/$ftok")->status_is(200)->content_like(qr{<h1>Shared with you: Work</h1>})->element_exists(qq{a.name[href="/s/$ftok/$reports->{item_id}"]})->element_exists('a.name[href="/s/' . $ftok . '/' . $S->resolve($ANN, 'Work/notes.txt')->{item_id} . '"]', 'a shared folder lists from the rows, by id');
+$pub->get_ok("/s/$ftok/Reports")->status_is(200)->element_exists(qq{a.name[href="/s/$ftok/$q3->{item_id}"]}); $pub->get_ok("/s/$ftok/$reports->{item_id}")->status_is(200)->element_exists(qq{a.name[href="/s/$ftok/$q3->{item_id}"]}, 'by id as well');
+$pub->get_ok("/s/$ftok/Reports/q3.pdf")->status_is(200)->content_is('Q3' x 100, 'a file inside the share, by path'); $pub->get_ok("/s/$ftok/$q3->{item_id}")->status_is(200)->content_is('Q3' x 100, 'and by id');
 $pub->get_ok("/s/$ftok?list=1&viewable=1")->status_is(200)->json_is('/items/0/rel' => 'notes.txt', 'the quick view\'s list inside the share');
 $pub->get_ok("/s/$ftok/../top.txt")->status_is(404); $pub->get_ok("/s/$ftok/nope")->status_is(404); $pub->get_ok("/s/$tok/x")->status_is(404, 'nothing under a shared file');
 $ann->post_ok('/rename' => { %origin, %j } => form => { id => $q3->{item_id}, name => 'quarter.pdf' })->status_is(200);
 $pub->get_ok("/s/$tok")->status_is(200)->header_like('Content-Disposition' => qr/filename="quarter\.pdf"/, 'the link follows the rename: the new name');
 $ann->post_ok('/move' => { %origin, %j } => form => { id => $q3->{item_id}, to => 'Photos' })->status_is(200); $pub->get_ok("/s/$tok")->status_is(200, 'and the move');
 $ann->get_ok('/shares' => \%j)->status_is(200)->json_is('/links/0/token' => $ftok)->json_is('/links/0/path' => 'Work')->json_is('/links/0/id' => $work->{item_id})->json_is('/links/1/path' => 'Photos/quarter.pdf', 'the Sharing list: the items\' current paths and ids');
-$ann->get_ok('/f/Photos')->status_is(200); { my $row = $ann->tx->res->dom->find('table.files tbody tr')->first(sub { ($_->at('input.sel')->attr('value') // '') eq 'Photos/quarter.pdf' }); like $row->at('td.sh a.share__sum')->text, qr/^2 links$/, 'the Shared column by the current path' }
-$ann->get_ok('/share?path=Photos/quarter.pdf' => \%j)->status_is(200)->json_is('/id' => $q3->{item_id})->json_is('/summary' => '2 links'); $ann->get_ok('/share?path=Photos/quarter.pdf')->status_is(200)->text_like('h1' => qr/^quarter\.pdf$/)->element_exists('a.menu-item[href="/d/Photos/quarter.pdf"]', 'the share panel as a page');
+$ann->get_ok('/f/Photos')->status_is(200); { my $row = $ann->tx->res->dom->find('table.files tbody tr')->first(sub { ($_->at('input.sel')->attr('value') // '') eq $q3->{item_id} }); like $row->at('td.sh a.share__sum')->text, qr/^2 links$/, 'the Shared column by the row (the checkbox carries its id)' }
+$ann->get_ok('/share?path=Photos/quarter.pdf' => \%j)->status_is(200)->json_is('/id' => $q3->{item_id})->json_is('/summary' => '2 links'); $ann->get_ok('/share?path=Photos/quarter.pdf')->status_is(200)->text_like('h1' => qr/^quarter\.pdf$/)->element_exists(qq{a.menu-item[href="/d/$q3->{item_id}"]}, 'the share panel as a page, its download by id');
 $ann->post_ok('/delete' => \%origin => form => { id => $q3->{item_id} })->status_is(302); $pub->get_ok("/s/$tok")->status_is(404, 'in the trash: the link is dead'); $ann->post_ok('/trash/restore' => \%origin => form => { id => $q3->{item_id} })->status_is(302); $pub->get_ok("/s/$tok")->status_is(200, 'restored: alive again');
 $ann->post_ok('/shares/revoke' => { %origin, %j } => form => { token => $tok, path => 'Photos/quarter.pdf' })->status_is(200)->json_is('/summary' => '1 link'); $pub->get_ok("/s/$tok")->status_is(404, 'revoked');
 # a grant: ann shares with bob (whose own folder does not exist yet: his first visit makes it, in blobs-v1)
@@ -266,7 +269,7 @@ $ann->post_ok('/grant' => { %origin, %j } => form => { path => [ 'Photos', 'top.
 my $bob = fresh(as => 'b' x 48);
 $bob->get_ok('/shared' => \%j)->status_is(200)->json_is('/total' => 3)->json_is('/items/2/grant_id' => $gid)->json_is('/items/2/path' => 'Work')->json_is('/items/2/id' => $work->{item_id})->json_is('/items/2/is_dir' => Mojo::JSON->true)->json_is('/items/2/gone' => Mojo::JSON->false)->json_is('/items/2/owner' => 'ann@home.test', 'Shared with me: the owner\'s rows');
 $bob->get_ok('/shared')->status_is(200)->element_exists(qq{a.name[href="/shared/$gid"]}, 'the page');
-$bob->get_ok("/shared/$gid")->status_is(200)->content_like(qr{<h1>Work</h1>})->content_like(qr/Shared with you by ann\@home\.test/)->element_exists(qq{a.name[href="/shared/$gid/Reports"]}); $bob->get_ok("/shared/$gid/notes.txt")->status_is(200)->content_is("notes\n", 'served from ann\'s blobs');
+$bob->get_ok("/shared/$gid")->status_is(200)->content_like(qr{<h1>Work</h1>})->content_like(qr/Shared with you by ann\@home\.test/)->element_exists(qq{a.name[href="/shared/$gid/$reports->{item_id}"]}, 'what is under a grant is linked by id'); $bob->get_ok("/shared/$gid/notes.txt")->status_is(200)->content_is("notes\n", 'served from ann\'s blobs, by path'); $bob->get_ok('/shared/' . $gid . '/' . $S->resolve($ANN, 'Work/notes.txt')->{item_id})->status_is(200)->content_is("notes\n", 'and by id'); $bob->get_ok("/shared/$gid/" . $S->resolve($ANN, 'top.txt')->{item_id})->status_is(404, 'an id outside the grant: 404');
 $ann->post_ok('/rename' => \%origin => form => { id => $work->{item_id}, name => 'Office' })->status_is(302); $bob->get_ok("/shared/$gid/notes.txt")->status_is(200, 'the grant follows the rename'); $bob->get_ok('/shared' => \%j)->json_is('/items/2/path' => 'Office');
 $ann->get_ok("/shared/$gid")->status_is(404, 'only the grantee'); fresh(as => 'b' x 48)->get_ok("/shared/$gid/../top.txt")->status_is(404);
 $ann->post_ok('/grants/revoke' => { %origin, %j } => form => { grant_id => $gid, path => 'Office' })->status_is(200)->json_like('/notice' => qr/no longer sees Office/); $bob->get_ok("/shared/$gid")->status_is(404, 'revoked');
@@ -288,7 +291,7 @@ $ann->post_ok('/zip' => { %origin, %j } => form => { path => [ 'top.txt', 'nope'
 my $ds = put($R, '.DS_Store', 'mac'); my $ad = put($reports, '._quarter.pdf', 'apple double');
 $ann->get_ok('/api/list?path=')->json_is('/total' => 4); ok !(grep { $_->{name} eq '.DS_Store' } @{ $ann->tx->res->json->{items} }), '.DS_Store is not listed';
 $ann->get_ok('/api/list?path=&all=1')->json_is('/total' => 5); ok((grep { $_->{name} eq '.DS_Store' } @{ $ann->tx->res->json->{items} }), '?all=1 shows it');
-$ann->get_ok('/')->element_exists_not('a.name[href="/d/.DS_Store"]'); $ann->get_ok('/?all=1')->element_exists('a.name[href="/d/.DS_Store"]', 'the page too');
+$ann->get_ok('/')->element_exists_not(qq{a.name[href="/d/$ds->{item_id}"]}); $ann->get_ok('/?all=1')->element_exists(qq{a.name[href="/d/$ds->{item_id}"]}, 'the page too (the row by its id)');
 $ann->get_ok('/d/.DS_Store')->status_is(200)->content_is('mac', 'served by its exact path'); $ann->get_ok('/d/Work/Reports/._quarter.pdf')->status_is(200)->content_is('apple double');
 $ann->get_ok('/api/find?q=DS_Store')->json_is('/total' => 0, 'find leaves the dot names out, as the listings do (?all=1 is the page\'s alone)');
 $ann->post_ok('/zip' => \%origin => form => { path => 'Work/Reports', back => 'Work' })->status_is(200); is_deeply [ sort keys %{ zip_entries($ann->tx->res->body) } ], [ 'Reports/' ], 'the zip leaves dot names out, as the page does';

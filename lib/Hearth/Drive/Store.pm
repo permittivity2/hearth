@@ -310,13 +310,15 @@ SQL
 sub _subtree_ids ($self, $item) {
     return [ map { $_->[0] } @{ $self->{dbh}->selectall_arrayref('WITH RECURSIVE down AS (SELECT item_id FROM drive.items WHERE item_id = ? UNION ALL SELECT i.item_id FROM drive.items i JOIN down ON i.parent_id = down.item_id) SELECT item_id FROM down', undef, _id($item)) } ];
 }
-# is $b $a or under it?
+# is $b $a or under it? (the parent chain is walked from $b up: a trashed folder on the way is detached from its parent, so
+# nothing under it is within anything live -- what confines an id to a shared folder, `within`)
 sub _is_within ($self, $a, $b) {
     my $aid = _id($a);
     my $r = $self->_row($b) // return 0;
     for (1 .. 1000) { return 1 if $r->{item_id} == $aid; return 0 unless defined $r->{parent_id}; $r = $self->item($r->{parent_id}) // return 0 }
     return 0;
 }
+sub within ($self, $top, $item) { return $self->_is_within($top, $item) }
 # a name free in a folder: $name, else "$base (2)$ext", (3) ...; %taken: names the caller has promised already (lower-cased)
 sub free_name ($self, $parent, $name, %taken) {
     my $busy = sub ($n) { return $taken{ lc $n } || $self->child($parent, $n) ? 1 : 0 };

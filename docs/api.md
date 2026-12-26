@@ -300,8 +300,8 @@ suite's CA (`/etc/hearth/tls/ca.crt`, else `/etc/hearth/ca/ca.crt`) and the publ
 both trusted, as the fleet client trusts them. Every relayed request is one line in `hearth-api.service`'s
 journal: `relay drive -> 198.51.100.7 GET /api/list 200 in 12 ms`.
 
-**Drive** (`Hearth::API::Drive`; the app's routes in `docs/drive.md`): `GET /drive/list?path=` (the files of one
-folder), `GET /drive/tree?dir=` (its sub-folders), `GET /drive/item?path=` (a file's facts, from the index),
+**Drive** (`Hearth::API::Drive`; the app's routes in `docs/drive.md`): `GET /drive/list?path=|id=` (the files of one
+folder), `GET /drive/tree?dir=|id=` (its sub-folders), `GET /drive/item?path=|id=` (a file's facts, from the index),
 `GET /drive/find?q=` (names and facts anywhere in the folder, with the index's filters), `GET /drive/file?path=`
 (the bytes; `curl -OJ` saves it under the drive's name), `POST /drive/upload` (`multipart/form-data`: `dir`, one
 or more `file` parts, `tree=1` for filenames that carry paths -- the API takes 64 MB in one request), `POST
@@ -316,14 +316,19 @@ with a person of the suite), `DELETE /drive/grants/{grant_id}`, `GET /drive/shar
 
 **Ids.** Every item the drive abilities answer carries `id`, `parent_id`, `is_dir`, `kind`, `size`, `modified` and
 `created` (ISO 8601, UTC): the row's own id (`docs/drive.md` "The layout on disk"), which a rename or a move never
-changes. `drive-item`, `drive-download`, `drive-rename`,
-`drive-delete`, `drive-share` and `drive-grant` take `id` beside `path`, `drive-move` and `drive-zip` `ids` beside
+changes. `drive-list`, `drive-tree`, `drive-item`, `drive-download`, `drive-rename`,
+`drive-delete`, `drive-share` and `drive-grant` take `id` beside `path` (for `drive-list` and `drive-tree` the folder's;
+`drive-upload` and `drive-mkdir` take it beside `dir`), `drive-move` and `drive-zip` `ids` beside
 `paths`, `drive-restore` and `drive-destroy` `id` beside the trash name (two items of one name may sit in the
 trash; a name the trash holds twice answers 409 and asks for the id); an id that is not one of
 your live items answers 404, whoever's it is. `drive-trash` rows carry `deleted_at` and `deleted_from` (the folder's
 id); `drive-shares` and `drive-shared` carry the item's id and its current path; the account answer carries
-`drive.webdav_url`, where a device mounts the folder (the `webdav` feature's address). In hearth-cli: `drive show
---id 57`, `drive get --id 57`, `drive rename --id 57 b.jpg`, `drive restore --id 57`, `drive destroy - --id 57`;
+`drive.webdav_url`, where a device mounts the folder (the `webdav` feature's address). The drive's own page
+addresses everything by these ids too (`docs/drive.md` "Addresses": `/d/<id>`, `/f/<id>`, a link's `/s/<token>/<id>`,
+a grant's `/shared/<grant_id>/<id>`), so an id from the API is an address on the page and the other way round. In
+hearth-cli: `drive ls --id 12`, `drive tree --id 12`, `drive show --id 57`, `drive get --id 57`, `drive rename --id 57
+b.jpg`, `drive mv --ids 57 --ids 42 Albums`, `drive zip --ids 57`, `drive share --id 12`, `drive grant --id 12 ann@example.com`,
+`drive rm --id 57`, `drive restore --id 57`, `drive destroy - --id 57`, `drive put --id 12 a.jpg`, `drive mkdir --id 12 2027`;
 `drive ls` prints the id first.
 
 **Notes** (`Hearth::API::Notes`; `docs/notes.md`): `GET /notes[?q=&notebook=&folder=&pinned=1&trash=1]`, `POST
@@ -616,7 +621,7 @@ A placeholder in the path (`{address}`) is an argument, a required body field is
 the other fields and the query parameters are `--name value` options (`admin accounts list --q ann`), a password
 is asked for at the prompt, `--body '{...}'` sends a raw body and `--body-file <path>` reads one from a file. Two
 small tables in `cli/hearth_cli/abilities.py` name the ids that would read badly as commands and the few whose
-arguments the rule would spell badly (`search <words>`, `drive mv <paths>... <to>`, `mail send --to a@b --to c@d`);
+arguments the rule would spell badly (`search <words>`, `drive mv [<paths>...] <to>`, `mail send --to a@b --to c@d`);
 an id they do not know is placed by its path, so an ability a newer hearthd adds is a command without a new
 hearth-cli. The index is cached per profile
 (`~/.cache/hearth-cli/<bd>.json`); `cli/abilities.json` is the copy of the server's full registry the package
@@ -663,7 +668,8 @@ for an empty one, as the drive's page sends a dropped folder), in requests of at
 takes bodies of 64 MB -- and adds the answers up: `uploaded 3 files (2.1 MB) to Photos, 1 folder made`; a skipped
 file is named and the exit status is 1. A field of prose (`mail send --text`, `notes new|edit --body`) takes
 `@file` for a file's contents or `-` for standard input in place of the words; a field that takes several values
-is repeated (`--to a@example.com --to b@example.com`) or listed as arguments (`drive mv <paths>... <to>`). On the
+is repeated (`--to a@example.com --to b@example.com`) or listed as arguments (`drive mv [<paths>...] <to>`; the paths may be
+left out where `--ids` names the items). On the
 notes commands `--body` is the note's body, so the raw JSON body is `--body-file` alone there.
 
 **Output and errors.** A table by default (a list's items as rows, the envelope's `total` underneath -- a list of

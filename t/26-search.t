@@ -48,7 +48,7 @@ $r = Hearth::Search::Sources->new(dbh => $dbh)->notes($ann, 'n');
 is scalar @{ $r->{hits} }, 20, 'cut to the limit'; is $r->{total}, 25; ok $r->{more}, 'and says there are more'; ok !defined $r->{hits}[0]{url}, 'no notes app known: no link';
 
 # ---- files: the drive daemon's rows, asked as the person (a canned /api/find here; the daemon itself is t/25-drive.t's)
-my %drive_hits = (holiday => [ { name => 'holiday.jpg', rel => 'Photos/2026/holiday.jpg', is_dir => 0, size => 2048, mtime => 1_765_000_000 }, { name => 'Holiday plans.txt', rel => 'Docs/Holiday plans.txt', is_dir => 0, size => 1, mtime => 1_765_100_000 } ],
+my %drive_hits = (holiday => [ { id => 57, name => 'holiday.jpg', rel => 'Photos/2026/holiday.jpg', is_dir => 0, size => 2048, mtime => 1_765_000_000 }, { name => 'Holiday plans.txt', rel => 'Docs/Holiday plans.txt', is_dir => 0, size => 1, mtime => 1_765_100_000 } ],
                   'photos 2026' => [ { name => '2026', rel => 'Photos/2026', is_dir => 1, size => undef, mtime => 1_765_000_000 }, { name => 'holiday.jpg', rel => 'Photos/2026/holiday.jpg', is_dir => 0, size => 2048, mtime => 1_765_000_000 } ]);
 my @drive_asked;
 my $drive_http = sub ($method, $url, $headers, $body) {
@@ -66,10 +66,10 @@ $r = $src->files($acct0, 'holiday');
 is $r->{total}, 2, "ann's two holiday files, as the daemon answered them";
 is_deeply [ sort map { $_->{title} } @{ $r->{hits} } ], [ 'Holiday plans.txt', 'holiday.jpg' ];
 my ($h) = grep { $_->{title} eq 'holiday.jpg' } @{ $r->{hits} };
-is $h->{kind}, 'file'; is $h->{snippet}, 'in Photos/2026'; is $h->{size}, 2048; is $h->{url}, 'https://drive.home.test/d/Photos/2026/holiday.jpg', 'a download link'; like $h->{when}, qr/^\d{4}-\d\d-\d\d \d\d:\d\d$/;
+is $h->{kind}, 'file'; is $h->{snippet}, 'in Photos/2026'; is $h->{size}, 2048; is $h->{url}, 'https://drive.home.test/d/57', 'a download link, by the row\'s id (no name in it)'; like $h->{when}, qr/^\d{4}-\d\d-\d\d \d\d:\d\d$/;
 $r = $src->files($acct0, 'photos 2026');
 is $r->{total}, 2; is_deeply [ sort map { $_->{kind} } @{ $r->{hits} } ], [ 'file', 'folder' ], 'folders are hits too';
-my ($f) = grep { $_->{kind} eq 'folder' } @{ $r->{hits} }; is $f->{url}, 'https://drive.home.test/f/Photos/2026', 'a folder link'; ok !defined $f->{size};
+my ($f) = grep { $_->{kind} eq 'folder' } @{ $r->{hits} }; is $f->{url}, 'https://drive.home.test/f/Photos/2026', 'a folder link (a hit without an id: by its path)'; ok !defined $f->{size};
 is $src->files($acct0, 'nothing-like-this')->{total}, 0; is $src->files($acct0, '  ')->{total}, 0, 'no words, no hits (and the daemon not asked)';
 ok !$r->{truncated};
 is_deeply [ Hearth::Search::Sources->new(urls => { drive => 'https://drive.home.test' })->kinds ], [], 'no drive daemon address: no files source (nothing is walked here any more)';

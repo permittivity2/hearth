@@ -80,7 +80,7 @@ my %ARGUMENTS = (
     'search' => [ [ q => '+' ] ],
     'drive-list' => [ [ path => '?' ] ], 'drive-tree' => [ [ dir => '?' ] ], 'drive-find' => [ [ q => '1' ] ], 'drive-item' => [ [ path => '?' ] ],
     'drive-download' => [ [ path => '?' ] ], 'drive-upload' => [ [ file => '+' ] ], 'drive-mkdir' => [ [ name => '1' ] ],
-    'drive-move' => [ [ paths => '+' ], [ to => '1' ] ], 'drive-zip' => [ [ paths => '+' ] ], 'drive-delete' => [ [ path => '?' ] ], 'drive-restore' => [ [ name => '?' ] ],
+    'drive-move' => [ [ paths => '*' ], [ to => '1' ] ], 'drive-zip' => [ [ paths => '*' ] ], 'drive-delete' => [ [ path => '?' ] ], 'drive-restore' => [ [ name => '?' ] ],
     'drive-share' => [ [ path => '?' ] ], 'drive-grant' => [ [ path => '?' ], [ email => '1' ] ], 'drive-rename' => [ [ path => '?' ], [ name => '1' ] ],
     'notes-create' => [ [ title => '1' ] ], 'notes-update' => [],
     'mail-list' => [ [ mailbox => '?' ] ], 'mail-move' => [ [ to => '1' ] ], 'mail-send' => [],
@@ -184,7 +184,7 @@ sub shape ($a) {
     if (my $spec = $ARGUMENTS{$id}) {
         my %named = map { $_->[0] => 1 } @$spec;
         my %known = map { $_->{name} => $_ } @plain;
-        @pos = map { my ($n, $nargs) = @$_; +{ %{ $known{$n} // { name => $n, in => 'body', required => ($nargs ne '?' ? 1 : 0), about => '', list => ($nargs eq '+' ? 1 : 0) } }, nargs => $nargs } } @$spec;
+        @pos = map { my ($n, $nargs) = @$_; +{ %{ $known{$n} // { name => $n, in => 'body', required => ($nargs =~ /^[?*]$/ ? 0 : 1), about => '', list => ($nargs =~ /^[+*]$/ ? 1 : 0) } }, nargs => $nargs } } @$spec;
         my @rest = map { +{ %$_, required => ($_->{required} ? 1 : 0) } } grep { !$named{ $_->{name} } } @plain;
         @opt = ((grep { $_->{required} } @rest), (grep { !$_->{required} } @rest));
     }
@@ -195,7 +195,7 @@ sub shape ($a) {
     return { path => \@path_records, positionals => \@pos, options => \@opt, secret_required => \@secret_required, secret_optional => \@secret_optional,
              bytes => ($BYTES{$id} ? 1 : 0), multipart => ($MULTIPART{$id} ? 1 : 0), extras => [ extras($id) ] };
 }
-sub positional_usage ($p) { my $w = "<$p->{name}>"; return $p->{nargs} eq '+' ? "$w..." : $p->{nargs} eq '?' ? "[$w]" : $w }
+sub positional_usage ($p) { my $w = "<$p->{name}>"; return $p->{nargs} eq '+' ? "$w..." : $p->{nargs} eq '*' ? "[$w...]" : $p->{nargs} eq '?' ? "[$w]" : $w }
 
 # the command as hearth-cli's help and man page show it (Command.usage_words)
 sub usage ($a, $all = undef) {
@@ -262,8 +262,8 @@ sub example ($a, $all = undef) {
     for my $p (@{ $s->{path} }) { my @v = example_values($p); push @parts, @v ? example_word($a, $p, $v[0]) : "<$p->{name}>" }
     for my $p (@{ $s->{positionals} }) {
         my @v = example_values($p);
-        if (!@v) { push @parts, "<$p->{name}>" unless $p->{nargs} eq '?'; next }
-        push @parts, map { example_word($a, $p, $_, $s->{multipart}) } ($p->{nargs} eq '+' ? @v : $v[0]);
+        if (!@v) { push @parts, "<$p->{name}>" unless $p->{nargs} =~ /^[?*]$/; next }
+        push @parts, map { example_word($a, $p, $_, $s->{multipart}) } ($p->{nargs} =~ /^[+*]$/ ? @v : $v[0]);
     }
     for my $p (grep { !$alt->{ $_->{name} } } @{ $s->{options} }) {
         my @v = example_values($p);

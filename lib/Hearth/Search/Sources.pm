@@ -184,14 +184,16 @@ sub _drive_find ($self, $token, $q, $t0, $t1, %ff) {
     die "the drive gave no answer\n" unless ref $j eq 'HASH' && ref $j->{hits} eq 'ARRAY';
     return $j;
 }
-# a drive hit { name, rel, is_dir, size, mtime } -> the page's hit
+# a drive hit { id, name, rel, is_dir, size, mtime } -> the page's hit; the link is the drive's address by the row's id
+# (docs/drive.md "Addresses": /d/<id>, /f/<id> -- no name in a URL), by its path only for a hit without one
 sub _file_hit ($self, $h) {
     my $dir = $h->{rel} =~ m{(.*)/}s ? $1 : '';
     my $is_dir = $h->{is_dir} ? 1 : 0;
     my $at = (!$is_dir && defined $h->{taken} && $h->{taken} =~ /^(\d{4}-\d\d-\d\d)/) ? "taken $1" : undef;
     my $about = join " \x{b7} ", _file_facts($h->{facts});
+    my $where = (defined $h->{id} && $h->{id} =~ /^\d+$/) ? $h->{id} : join('/', map { Mojo::Util::url_escape(Encode::encode('UTF-8', $_)) } split m{/}, $h->{rel});
     return { kind => ($is_dir ? 'folder' : 'file'), title => $h->{name}, snippet => join(" \x{b7} ", (length $dir ? "in $dir" : 'in the top folder'), (length $about ? $about : ())), size => ($is_dir ? undef : $h->{size}),
-             when => $at // _stamp($h->{mtime}), url => ($self->{urls}{drive} ? "$self->{urls}{drive}/" . ($is_dir ? 'f' : 'd') . '/' . join('/', map { Mojo::Util::url_escape(Encode::encode('UTF-8', $_)) } split m{/}, $h->{rel}) : undef) };
+             when => $at // _stamp($h->{mtime}), url => ($self->{urls}{drive} ? "$self->{urls}{drive}/" . ($is_dir ? 'f' : 'd') . "/$where" : undef) };
 }
 # what a file hit's line may say about the file: the camera, the picture's size, the length, a document's title, author and
 # pages. A key the catalogue marks sensitive is dropped here whatever the drive sent (defence in depth: Ask mode builds

@@ -48,8 +48,8 @@ fills the window:
 
 - **Down the left, the folders** as a tree: *My Drive* and its folders, an arrow before every folder
   that has folders of its own. The tree comes open along the path to the folder being looked at; an
-  arrow fetches that folder's sub-folders when it is first clicked (`GET /api/tree?dir=<path>`, a small
-  JSON answer: `{ "dir": "Work", "folders": [ { "name": "Reports", "rel": "Work/Reports", "children": true } ] }`)
+  arrow fetches that folder's sub-folders when it is first clicked (`GET /api/tree?id=<folder id>` -- `?dir=<path>` as well -- a small
+  JSON answer: `{ "dir": "Work", "folders": [ { "id": 41, "name": "Reports", "rel": "Work/Reports", "children": true } ] }`)
   and then shows and hides them. Without scripts the arrows are plain links to the folder and the whole
   tree is drawn instead (the first 500 folders). Under the tree: **Shared with me** (what others shared
   with this account, with how many), **Sharing** (what this account shares, with whom and by link),
@@ -66,7 +66,7 @@ fills the window:
 - **Shared** says *no*, or who the item is shared with, comma-separated: each person's address, then
   the public links as a count -- *bob@example.com, shop@example.com, 2 links*. Click it and the row's
   panel opens (one panel for the whole page, moved into the row you click and filled then, so a row
-  stays small; without scripts the link is a page, `GET /share?path=<item>`, with the same panel and the
+  stays small; without scripts the link is a page, `GET /share?id=<item id>` (`?path=` as well), with the same panel and the
   item's Rename, Move and Trash under it, and with `Accept: application/json` it answers the panel's
   `{ ok, people, links, summary }`) with two parts. **People**: each address with **Remove**, and a box to type the next
   address and **Share** (the account's own address or one of its aliases; "No account with that
@@ -96,10 +96,43 @@ fills the window:
   Uploaded and Type columns go, the row menus and share panels open in place, and everything to tap is
   40 px tall.
 
-Names on disk are UTF-8 bytes; the page decodes them to show them and encodes them again in its links
-(`/f/Caf%C3%A9`), so a *Café* folder reads as such, and the trash's record (`.Trash/.meta.json`) is UTF-8
-JSON. The page's HTML is served to signed-in accounts only; `GET /api/tree` gives a stranger a 401 rather
+Names are characters in the rows and text on the page, never part of its addresses ("Addresses", below): a *Café*
+folder reads as such and opens at `/f/<its id>`; a path someone typed or bookmarked (`/f/Caf%C3%A9`) is decoded and
+resolved to the row. The page's HTML is served to signed-in accounts only; `GET /api/tree` gives a stranger a 401 rather
 than a redirect.
+
+## Addresses
+
+**Every address the page makes names an item by its id, never by its name.** A row of `drive.items` has an id from the
+moment it is made, and nothing changes it: not a rename, not a move, not a trip through the trash and back. So:
+
+- a file downloads at **`/d/<id>`** (the quick view's bytes are `/d/<id>?inline=1`), a folder opens at **`/f/<id>`** --
+  the listing's rows, the breadcrumbs, the folder tree, the pager, the row menu, the *Sharing* page and the search
+  results all link that way, and the search page (`docs/search.md`) does the same for its file hits;
+- the forms post **`id=`** (one or several: the selection bar's checkboxes carry the rows' ids; `/rename`, `/move`,
+  `/delete`, `/zip`, `/share`, `/grant`, the share panel's `/share?id=`, `/api/list?id=`, `/api/item?id=`,
+  `/api/tree?id=`, and `id` in place of `dir` on `/upload` and `/mkdir`);
+- a link's address stays **`/s/<token>`** (the token is the whole credential; nothing changes for links already
+  made), and what is under a shared folder is **`/s/<token>/<id>`** -- a visitor's listing links every file and
+  sub-folder by id; a folder shared with a person is `/shared/<grant_id>` and `/shared/<grant_id>/<id>` likewise.
+  **An id is confined to the share:** it is served only when the row is the owner's, live, and its parent chain leads
+  to the shared folder -- an id outside the shared subtree, a trashed row, another account's or a stranger's number
+  all answer the same 404 ("This link is not here", "This is not shared with you"), exactly as a path outside did.
+
+Why: a name may hold any character (a curly apostrophe, `%`, a fullwidth slash, spaces, anything Unicode), and every
+one of them has to be encoded to survive a URL and decoded again on the way back -- a wide character in a response
+header once answered 502 to a share link. An id is a number. The name goes where it belongs: on the page as text, and
+in `Content-Disposition` (an ASCII `filename=` beside the real name in `filename*=`) when the file is sent. The bonus:
+**a rename or a move changes no address.** A link to a folder keeps working after the folder is renamed, and so does
+the address of every file under it; a bookmark of `/d/<id>` follows the file into another folder.
+
+**The path forms keep answering**, so nothing bookmarked or scripted breaks: `/d/Work/Reports/q3.pdf`, `/f/Work`,
+`/d/<path>?inline=1`, `?path=`, `/s/<token>/Sub/a.jpg`, `/shared/<grant_id>/Sub/a.jpg`, `/i/<id>` (the older spelling of
+a download by id, which the API's drive-download relays to) -- resolved by the row walk as before, with the same 400 for
+a path that will not do and 404 for one that leads nowhere. A bare number in an address is tried as an id first (the
+account's own live item; inside a share, a row under the shared folder) and as a name when it is none, so a file called
+`2026` at the top still downloads at `/d/2026` unless the account also owns the item of that id -- then the page's own
+address, the id, wins. New pages never emit a path form.
 
 ## Large folders
 
@@ -115,15 +148,15 @@ over 800 KB, and grew with the folder) and the scripts are there at once.
   A folder that fits has no pager. It works without scripts. The same goes for a folder shared by link or with
   a person.
 - **The quick view steps through the whole folder**, not the 200 on the page: the first time the overlay opens,
-  the page fetches `GET /api/list?path=<folder>&viewable=1` -- `{ total, truncated, items: [ { name, rel, kind,
+  the page fetches `GET /api/list?id=<folder id>&viewable=1` (`?path=<folder>` as well) -- `{ total, truncated, items: [ { id, name, rel, kind,
   size, is_dir, modified } ] }`, in listing order, `kind` one of `image video pdf text` (or null for a file it
   cannot show, `folder` for a folder; `viewable=1` leaves both out: it is the quick view's own filter -- without it
   the list is the whole folder, folders first, what the API's drive-list and hearth-cli's `drive ls` show), at most
   20,000 items (`truncated: true` beyond, and the position
   reads *3 of 20,000+*) -- and Previous/Next, the arrow keys and swipes go through that list (*3 of 6,934*). The
   row underneath follows only when the file is on the current page; a reload (`#view=<name>`) reopens a file on
-  another page from the list. A list that does not come (an error) leaves the page's own rows to step through. A
-  shared folder answers the same on `?list=1` (`rel` inside the share).
+  another page from the list; every item's bytes are at `/d/<id>`. A list that does not come (an error) leaves the page's own rows to step through. A
+  shared folder answers the same on `?list=1` (`rel` inside the share, the bytes at `/s/<token>/<id>`).
 - **Select all** is the box in the table's head, and it cycles on a click: *nothing* -> the line through it,
   **every row on this page** -> the check mark, **all 30,371 in this folder** -> nothing. Each state says in its
   hover title (and `aria-label`) what it is and what the next click does (*Selected: the 200 on this page --
@@ -209,7 +242,7 @@ at the next sweep -- `hearth drive index --account <email>` does it now.
 **The page.** *Details* in a row's menu (and the *Details* button or `i` in the quick view) opens a panel on the
 right with the file's name, size, type, modified time and its facts (camera, taken, dimensions, ISO, aperture,
 lens, keywords, place for the owner, people, tags, a document's author and pages ...). The quick view's top bar
-says "taken 2026-08-03 · Camera" for a photo. The same, as JSON: `GET /api/item?path=<rel>` (or `id=`) ->
+says "taken 2026-08-03 · Camera" for a photo. The same, as JSON: `GET /api/item?id=<id>` (or `path=<rel>`) ->
 `{ id, parent_id, path, name, is_dir, kind, size, mtime, modified, created, mime, indexed, taken, bar, rows: [ {
 label, text, sensitive } ], people, tags }` (the signed-in account's own files; a stranger gets 401).
 
@@ -253,8 +286,8 @@ What it can show is one table in the code, by extension (`Hearth::Drive::App::vi
 `image` (jpg, jpeg, png, gif, webp, svg, bmp, ico, avif, heic, heif), `video` (mp4, m4v, webm, mov, ogv),
 `pdf` and `text` (txt, text, md, markdown, log, nfo, rst, srt, vtt, csv, tsv, json, yaml, yml, ini, conf).
 Each viewable row carries `data-view="<kind>"` and `data-name`. The bytes come from the download route
-with **`?inline=1`**: `GET /d/<path>?inline=1` (and the same on a link's `/s/<token>/<path>` and a person's
-`/shared/<id>/<path>`) answers with `Content-Disposition: inline` and the kind's `Content-Type` (text is always
+with **`?inline=1`**: `GET /d/<id>?inline=1` (and the same on a link's `/s/<token>/<id>` and a person's
+`/shared/<grant_id>/<id>`; the path forms too) answers with `Content-Disposition: inline` and the kind's `Content-Type` (text is always
 `text/plain; charset=utf-8`, never markup), and `X-Content-Type-Options: nosniff`; an image, video or text also carries
 `Content-Security-Policy: sandbox; default-src 'none'; ...` so an SVG opened on its own address runs nothing. For
 any other name `?inline=1` is ignored: a `.html` or `.zip` is always an attachment. The route answers
@@ -268,16 +301,16 @@ them all. Once something is ticked a bar appears above the table -- *3 selected 
 Trash · Clear* -- and acts on all of it:
 
 - **Trash** moves each ticked file or folder to the trash, as the row's own *Move to trash* does
-  (`POST /delete` with several `path`s). Each item goes on its own: one that is not there any more, or a
+  (`POST /delete` with several `id`s -- `path`s as well). Each item goes on its own: one that is not there any more, or a
   path that will not do, is named in the notice (*2 items moved to the trash. Could not: nope (no such file
   or folder).*) and the rest go all the same.
 - **Move** takes a folder -- typed, or picked from the list of the drive's folders the box offers; `/` is
-  *My Drive* -- and moves every ticked item into it (`POST /move`: the `path`s and `to`), each by one
-  rename, so an item is moved whole or not at all. A name already in that folder, a folder moved into
+  *My Drive* -- and moves every ticked item into it (`POST /move`: the `id`s and `to`), each by one
+  row update, so an item is moved whole or not at all. A name already in that folder, a folder moved into
   itself, an item that is there already: named in the notice, the rest move. The row menu has the same
-  *Move* for one item. As after a rename, a link or a grant on a moved item points at its old path.
+  *Move* for one item. A link or a grant names its row, so it follows the move, and so does every address by id.
 - **Share** takes an address and shares every ticked item with that person (`POST /grant` with several
-  `path`s; each row's Shared column updates). The address is judged once, with the one answer a single
+  `id`s; each row's Shared column updates). The address is judged once, with the one answer a single
   share gives (*No account with that address*), and what was shared with them already counts as done, not
   as a failure. **A link is per item** -- its own address, expiry and count -- so the bar does not make
   links; each item's Shared column does.
@@ -296,8 +329,8 @@ Without scripts the same works as a plain form: the bar is always there, every c
 (`form="sel"`), each button posts to its own endpoint, and the notice comes back in the folder. With the
 page's script the bar shows once something is ticked and announces the count (`aria-live="polite"`);
 Trash, Move and Share then change the page in place (asked with `Accept: application/json`, the endpoints
-answer `{ ok, done, failed: [ { path, why } ], notice }` -- plus `trashed` for the badge, and for Share
-`items`, each row's people and links), Download is left to the browser. Each checkbox is labelled by its
+answer `{ ok, done, failed: [ { path, why } ], notice, ids }` -- `ids` the rows that were done, `trashed` for the badge, and for Share
+`items`, each row's people and links with its `id`), Download is left to the browser. Each checkbox is labelled by its
 item (*Select plan.pdf*), the one in the head *Select everything here*.
 
 ## Sharing by link
@@ -305,14 +338,17 @@ item (*Select plan.pdf*), the one in the head *Select everything here*.
 In the folder, an item's **Shared** column offers **Add a link**, with an expiry (1 day, 7 days, 30 days, or never). That
 makes a link `https://drive.<base_domain>/s/<token>` -- 24 characters of randomness, the whole credential:
 whoever has it needs no account. A file link streams the file (as a download, with its type and size); a
-folder link shows a plain listing of the folder and what is under it, every file a download, and nothing
-outside the shared folder is reachable from it (paths are confined the way the page's are: no `..`, and
-the real path must stay inside the folder, so a symlink cannot lead out). **Sharing** (`/shares`) lists
+folder link shows a plain listing of the folder and what is under it, every file a download at
+`/s/<token>/<id>` and every sub-folder a listing at the same kind of address ("Addresses", above), and nothing
+outside the shared folder is reachable from it: an id is served only when its row hangs under the shared folder,
+a path only when the walk from the shared folder by name finds it. **Sharing** (`/shares`) lists
 the owner's links with the address to copy, when each expires, how often it was fetched, and a
 **Revoke** for each (and, above them, the people the owner shares with -- below); the item's Shared
 column counts the links (and revokes them too). An expired, revoked or unknown link, or one whose owner's
 account is not active, is a plain 404 page ("This link is not here"). A shared file that is moved to the
-trash is not served until it is restored; renaming or moving it leaves the link pointing at the old name.
+trash is not served until it is restored. Renaming or moving it changes nothing: the link names the row, not
+the name, and so does every address under a shared folder -- a folder link keeps working through any renaming
+of what is in it.
 
 The links are `drive.shares` (migration 002, owned by the account: `ON DELETE CASCADE`, so
 `hearth account deprovision --purge` takes them with the account row -- nothing to do). On the site,
@@ -340,13 +376,14 @@ On the other side, **Shared with me** (`/shared`, under the folder tree, with a 
 shared with this account -- name, who shared it, kind, since when -- newest first. A folder opens at
 `/shared/<grant_id>`, read-only (the listing, sub-folders, every file a download; no upload, rename or
 delete into someone else's folder), with the owner named above it; a shared file is the download itself.
-Paths under it (`/shared/<grant_id>/<path>`) are confined to the shared folder exactly as a link's are: no
-`..`, the real path must stay inside it, nothing in the owner's trash, no symlink leads out. **Only the
-account it was shared with gets anything there**: the owner, another account or a guessed id all get a
-404 page ("This is not shared with you"); a stranger is sent to sign in. What the owner has since renamed
-or moved to the trash is not there any more -- the list says so instead of linking it, and opening it is a
-404 -- and is back once restored under its name, like a link. An owner whose account is not active shares
-nothing.
+What is under it is addressed by id (`/shared/<grant_id>/<id>`; a path under it as well) and confined to the
+shared folder exactly as a link's is: an id is served only when its row hangs under the shared folder, nothing
+in the owner's trash, nothing outside. **Only the account it was shared with gets anything there**: the owner,
+another account or a guessed grant id all get a 404 page ("This is not shared with you"); a stranger is sent to
+sign in. A rename or a move by the owner changes nothing for the other side (the grant names the row, the
+addresses the ids). What the owner has moved to the trash is not there any more -- the list says so instead of
+linking it, and opening it is a 404 -- and is back once restored, like a link. An owner whose account is not
+active shares nothing.
 
 The grants are `drive.grants` (migration 004: the owner, the path, the kind, the account it is shared
 with, the address the owner named, since when; **both account columns cascade**, so deprovisioning either
@@ -489,7 +526,7 @@ page, the webdav daemon and the API go through it, and every item they answer ca
 (`docs/api.md`). `rel` (`Work/Reports/q3.pdf`) stays a column the Store maintains on every rename, move, trash and
 restore: the search's haystack, the shares and the facts read it.
 
-**Downloads are nginx's.** The daemon answers `/d/<path>`, `/i/<id>` and a link's `/s/<token>` with the headers --
+**Downloads are nginx's.** The daemon answers `/d/<id>` (and `/d/<path>`, `/i/<id>`) and a link's `/s/<token>` with the headers --
 `Content-Disposition` with the real name, the type from the name, `ETag "<uuid>-<mtime>"`, the quick view's policy for
 an inline picture or text -- and `X-Accel-Redirect` to the one internal location `/_hearth/blob/` over the root,
 which nginx serves itself (sendfile, ranges); the webdav daemon's GET does the same, and both sites render the same

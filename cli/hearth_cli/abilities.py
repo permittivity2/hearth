@@ -11,7 +11,7 @@ is the point of building the tree from the index.
 A path placeholder ({address}) is a positional argument; a required body field is one too (block-address's
 `address`); the other body fields and the query parameters are `--name value` options; a field that holds a
 password is asked for at the prompt, never taken from the command line. ARGUMENTS below overrides that rule for the
-few commands where it would read badly (`search <words>`, `drive mv <paths>... <to>`, `mail send --to a --to b`).
+few commands where it would read badly (`search <words>`, `drive mv [<paths>...] <to>`, `mail send --to a --to b`).
 A field named text, body or content takes `@file` (the file's contents) or `-` (standard input) in place of the
 words. `--body` sends a raw JSON body for a case the options cannot express, `--body-file <path>` reads one.
 
@@ -122,15 +122,16 @@ GROUP_HELP = {
 
 # How a few commands take their arguments, where the record's rule (a required body field is a positional, the
 # rest are options) would read badly on a command line: the parameters named here are the positionals, in this
-# order -- "1" one value, "?" one that may be left out, "+" several (a list field gets them as a list, a plain
-# field as the words joined) -- and every other parameter of the record is an option, required when the record says
+# order -- "1" one value, "?" one that may be left out, "+" several, "*" several or none (a list field gets them as a
+# list, a plain field as the words joined; "*" is for a list the command can also take by id: `drive mv --ids 57 Albums`)
+# -- and every other parameter of the record is an option, required when the record says
 # so. An empty list: options only (mail send --to a@b --to c@d --subject ... --text @file). A name the record does
 # not carry is still a positional (drive put's local files are no parameter of the API).
 ARGUMENTS = {
     "search": [("q", "+")],
     "drive-list": [("path", "?")], "drive-tree": [("dir", "?")], "drive-find": [("q", "1")], "drive-item": [("path", "?")],
     "drive-download": [("path", "?")], "drive-upload": [("file", "+")], "drive-mkdir": [("name", "1")],
-    "drive-move": [("paths", "+"), ("to", "1")], "drive-zip": [("paths", "+")], "drive-delete": [("path", "?")], "drive-restore": [("name", "?")],
+    "drive-move": [("paths", "*"), ("to", "1")], "drive-zip": [("paths", "*")], "drive-delete": [("path", "?")], "drive-restore": [("name", "?")],
     "drive-share": [("path", "?")], "drive-grant": [("path", "?"), ("email", "1")], "drive-rename": [("path", "?"), ("name", "1")],
     "notes-create": [("title", "1")], "notes-update": [],
     "mail-list": [("mailbox", "?")], "mail-move": [("to", "1")], "mail-send": [],
@@ -264,7 +265,7 @@ def fallback_words(ability):
 class Command:
     """One generated subcommand: its words in the tree and what the call is made of.
 
-    positionals and options are parameter records with two more keys: `nargs` ("1", "?" or "+") and `list` (the
+    positionals and options are parameter records with two more keys: `nargs` ("1", "?", "+" or "*") and `list` (the
     value is a list). A positional may be a query parameter (search's q) -- build_call routes it by `in`."""
 
     def __init__(self, words, ability):
@@ -286,7 +287,7 @@ class Command:
         else:
             names = {name for name, _ in spec}
             known = {p["name"]: p for p in plain}
-            self.positionals = [dict(known.get(name, {"name": name, "in": "body", "required": nargs != "?", "about": "", "list": nargs == "+"}), nargs=nargs)
+            self.positionals = [dict(known.get(name, {"name": name, "in": "body", "required": nargs not in ("?", "*"), "about": "", "list": nargs in ("+", "*")}), nargs=nargs)
                                 for name, nargs in spec]
             rest = [dict(p, required=bool(p.get("required"))) for p in plain if p["name"] not in names]
             self.options = [p for p in rest if p["required"]] + [p for p in rest if not p["required"]]
@@ -331,6 +332,8 @@ def positional_usage(p):
     word = f"<{p['name']}>"
     if p["nargs"] == "+":
         return f"{word}..."
+    if p["nargs"] == "*":
+        return f"[{word}...]"
     if p["nargs"] == "?":
         return f"[{word}]"
     return word
@@ -423,8 +426,11 @@ def build_call(cmd, args, read_secret, read_text=lambda s: s):
     # a field given as null is sent as null (account set --recovery-email null clears it); one not given is left out
     for p in cmd.positionals:
         raw = getattr(args, dest(p, "a"), None)
-        if raw is not None or p["nargs"] != "?":
-            (query if p.get("in") == "query" else body)[p["name"]] = value_of(p, raw, read_text)
+        if p["nargs"] == "?" and raw is None:
+            continue
+        if p["nargs"] == "*" and not raw:      # none given (the items came by --ids): the field is left out
+            continue
+        (query if p.get("in") == "query" else body)[p["name"]] = value_of(p, raw, read_text)
     for p in cmd.options:
         raw = getattr(args, dest(p, "o"), None)
         if p.get("flag"):

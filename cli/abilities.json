@@ -882,9 +882,15 @@
       "method" : "GET",
       "params" : [
         {
-          "about" : "The folder, relative to your top folder; empty or left out for the top.",
+          "about" : "The folder, relative to your top folder; empty or left out for the top (this or id).",
           "in" : "query",
           "name" : "path",
+          "required" : false
+        },
+        {
+          "about" : "The folder's id instead of its path (from an earlier listing).",
+          "in" : "query",
+          "name" : "id",
           "required" : false
         },
         {
@@ -911,9 +917,15 @@
       "method" : "GET",
       "params" : [
         {
-          "about" : "The folder; empty or left out for the top.",
+          "about" : "The folder; empty or left out for the top (this or id).",
           "in" : "query",
           "name" : "dir",
+          "required" : false
+        },
+        {
+          "about" : "The folder's id instead of its path.",
+          "in" : "query",
+          "name" : "id",
           "required" : false
         }
       ],
@@ -1033,9 +1045,15 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The folder to upload into; empty for the top.",
+          "about" : "The folder to upload into; empty for the top (this or id).",
           "in" : "body",
           "name" : "dir",
+          "required" : false
+        },
+        {
+          "about" : "The folder's id instead of its path.",
+          "in" : "body",
+          "name" : "id",
           "required" : false
         },
         {
@@ -1068,9 +1086,15 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The folder to make it in; empty for the top.",
+          "about" : "The folder to make it in; empty for the top (this or id).",
           "in" : "body",
           "name" : "dir",
+          "required" : false
+        },
+        {
+          "about" : "That folder's id instead of its path.",
+          "in" : "body",
+          "name" : "id",
           "required" : false
         },
         {

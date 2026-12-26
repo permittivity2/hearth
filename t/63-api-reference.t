@@ -117,7 +117,7 @@ if (@shipped) { check_records(@shipped) } else { pass 'no shipped ability yet: t
     like $f->{'drive-download.md'}, qr/^curl -s -OJ 'https:\/\/api\.example\.com\/api\/v1\/drive\/file\?path=Photos%2Fa\.jpg'/m, 'the download page: -OJ, saved under the drive\'s name';
     like $f->{'drive-download.md'}, qr/\$res->save_to\('a\.jpg'\)/, 'and Perl saves to a file';
     like $f->{'drive-zip.md'}, qr/^curl -s -X POST -OJ /m, 'the zip page too';
-    like $f->{'drive-list.md'}, qr/^curl -s 'https:\/\/api\.example\.com\/api\/v1\/drive\/list\?path=Photos&viewable=1&all=1' \\\n  -H "Authorization: Bearer \$TOKEN"$/m, 'a plain record keeps the generated example';
+    like $f->{'drive-list.md'}, qr/^curl -s 'https:\/\/api\.example\.com\/api\/v1\/drive\/list\?path=Photos&id=12&viewable=1&all=1' \\\n  -H "Authorization: Bearer \$TOKEN"$/m, 'a plain record keeps the generated example';
 }
 
 # ---- a sample set, to exercise the writer and the rules on records of every shape
@@ -267,7 +267,7 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
     my $u = Hearth::API::CLI::usage_of(\@shipped);
     ok scalar(keys %$u) >= 100, 'a usage line for every generated command (' . scalar(keys %$u) . ')';
     is $u->{'block-address'}, 'hearth-cli blocks add <address>', 'a required body field is a positional';
-    is $u->{'drive-move'}, 'hearth-cli drive mv <paths>... <to> [--ids <value>]', 'ARGUMENTS: the positionals of a command the rule would spell badly';
+    is $u->{'drive-move'}, 'hearth-cli drive mv [<paths>...] <to> [--ids <value>]', 'ARGUMENTS: the positionals of a command the rule would spell badly';
     is $u->{'search'}, 'hearth-cli search <q>... [--in <value>] [--from <value>] [--to <value>]', 'a command at the top of the tree';
     is $u->{'drive-download'}, 'hearth-cli drive get [<path>] [--id <value>] [-o <file>]', 'a bytes ability takes -o';
     ok !exists $u->{'sign-in'} && !exists $u->{'admin-token'} && !exists $u->{'second-factor'} && !exists $u->{'refresh-token'}, 'the built-ins and the hidden paths are not generated commands';
@@ -330,7 +330,7 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
         is((defined $r->{examples}{mcp} ? 1 : 0), (defined $r->{mcp_tool} ? 1 : 0), "$a->{id}: an MCP example exactly when it is a tool");
         is((defined $r->{examples}{cli} ? 1 : 0), (defined $r->{cli} ? 1 : 0), "$a->{id}: a hearth-cli example exactly when hearth-cli has it");
     }
-    is $by{'drive-list'}{cli}{usage}, 'hearth-cli drive ls [<path>] [--viewable <value>] [--all <value>]', 'the hearth-cli usage as data';
+    is $by{'drive-list'}{cli}{usage}, 'hearth-cli drive ls [<path>] [--id <value>] [--viewable <value>] [--all <value>]', 'the hearth-cli usage as data';
     is $by{'drive-list'}{params}[0]{type}, 'string'; is $by{'create-token'}{params}[2]{type}, 'integer', 'the types come from the examples';
     is $by{'sign-in'}{cli}{builtin}, 'hearth-cli login you@example.com', 'a built-in as data'; is $by{'drive-download'}{mcp_tool}, undef; like $by{'drive-download'}{mcp_tool_why}, qr/bytes/, 'and why a download is no tool';
     is $by{'fleet'}{group}, 'admin', 'the family';

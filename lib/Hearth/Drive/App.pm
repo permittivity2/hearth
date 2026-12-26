@@ -15,9 +15,14 @@ use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 #
 # Everything the page shows is rows (docs/drive.md, "The layout on disk"): an account's folders and files are rows of
 # drive.items, its bytes blobs under <root>/<account id>/blobs/<ab>/<uuid>, and Hearth::Drive::Store is the one way
-# to them. Names are characters throughout -- nothing of a name touches the filesystem. Paths in the URLs stay paths
-# (/f/Work/Reports) and resolve to rows; ids come in as `id=` and are turned into paths before the handler runs
-# (ids_to_paths), so every door takes both. A name starting with a dot (macOS's ._* and .DS_Store, anything a WebDAV
+# to them. Names are characters throughout -- nothing of a name touches the filesystem. **The page addresses an item by
+# its id, never by its name** (docs/drive.md "Addresses"): a file downloads at /d/<id>, a folder opens at /f/<id>, a row's
+# panel is /share?id=, a share's contents are /s/<token>/<id> and a grant's /shared/<gid>/<id>, the forms post id= -- so no
+# character of a name has to survive a URL, and a link outlives a rename or a move. The path forms (/d/Work/q3.pdf,
+# /f/Work, ?path=, /s/<token>/Sub/a.jpg) keep answering for what was bookmarked or scripted: a bare number is tried as an
+# id first (the account's own live item; inside a share, one under the shared folder) and as a name when it is none.
+# `id=` on any door is turned into `path` before the handler runs (ids_to_paths), so every door takes both. A name
+# starting with a dot (macOS's ._* and .DS_Store, anything a WebDAV
 # client wrote hidden) is stored and served (/d/, an exact path) but left out of the listings unless ?all=1 asks; the
 # trash is rows (Restore and Delete-for-good take the item's id, or its name when the trash holds one of it); a share or
 # a grant names its row, so it follows a rename or a move; a download is handed to nginx (X-Accel-Redirect to the
@@ -37,37 +42,40 @@ use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 # at most SHOW_ALL_MAX entries), because a page of every row is tens of megabytes and its scripts (the selection bar,
 # the quick view) would run seconds late or never. The rows are light too: the Shared column and the row menu are one
 # link each, and ONE popup of each kind per page is moved into the row that asked and filled then (without scripts the
-# links go to GET /share?path=, which renders the same panel). The quick view steps through the whole folder, not the
+# links go to GET /share?id=, which renders the same panel). The quick view steps through the whole folder, not the
 # page: GET /api/list (a light JSON of the folder's files) is fetched the first time the overlay opens. The select-all
 # box in the head is three-state: the page's rows, then every entry of the folder (the bar's form carries
 # all=1&folder=<rel>), then none; Trash, Move, Download and Share act on all of them server-side.
 #
 #   GET  /healthz             {"ok":true,"hearthd":"0.99.0","db":"ok","root":"ok"}
-#   GET  /                    the top folder;  GET /f/<path>  a folder
-#   GET  /d/<path>            download a file (?inline=1 shows a viewable kind: the quick view; see viewable())   (the placeholder is *rel: 'path' is Mojolicious' own)
-#   GET  /i/<id>              download a file by its id
+#   GET  /                    the top folder;  GET /f/<id>  a folder (GET /f/<path> as well)
+#   GET  /d/<id>              download a file (?inline=1 shows a viewable kind: the quick view; see viewable()); GET /d/<path> as well
+#                             (the placeholder is *rel: 'path' is Mojolicious' own; a bare number is an id first, a name second)
+#   GET  /i/<id>              download a file by its id (the older spelling, kept: the API's drive-download relays to it)
 #   GET  /search?q=           files and folders whose name contains q, anywhere in the folder (capped)
-#   GET  /api/tree?dir=<path> JSON: the sub-folders of a folder { dir, folders: [ { id, parent_id, name, rel, children, ... } ] } (the tree's arrows)
-#   GET  /api/list?path=<path> JSON: a folder's entries, listing order (folders first): { total, truncated, items: [ { id, parent_id,
+#   GET  /api/tree?dir=<path> JSON: the sub-folders of a folder { dir, folders: [ { id, parent_id, name, rel, children, ... } ] } (the tree's arrows); id= names the folder too
+#   GET  /api/list?id=<id>    JSON: a folder's entries, listing order (folders first): { total, truncated, items: [ { id, parent_id,
 #                             name, rel, kind, size, is_dir, modified, created } ] } (kind: folder|image|video|pdf|text|null; size null
 #                             for a folder; ISO 8601 UTC; ?viewable=1 keeps only the files the quick view shows; at most LIST_CAP
-#                             items); a shared folder answers the same on ?list=1 (rel inside the share)
-#   GET  /api/item?path=<path> JSON: what the file says about itself (the details pane)
+#                             items; ?path=<path> as well); a shared folder answers the same on ?list=1 (rel inside the share)
+#   GET  /api/item?id=<id>    JSON: what the file says about itself (the details pane); ?path= as well
 #   GET  /api/find?q=         the search page's files source (a session, or the search daemon's own token)
-#   GET  /share?path=<path>   the sharing panel (and the item's rename/move/trash) as a page; as JSON the row's share_payload
-#   POST /upload              dir + file(s) [tree=1: names carry paths, folder=path]   POST /mkdir    dir + name
-#   POST /rename              path + name              POST /delete   path... (to the trash)  [all=1 folder=<rel> instead of path...: every entry of that folder]
-#   POST /move                path... + to (a folder; '' or '/' is the top): each on its own, whole or not at all
-#   POST /zip                 path... + back: the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip);
+#   GET  /share?id=<id>       the sharing panel (and the item's rename/move/trash) as a page; as JSON the row's share_payload; ?path= as well
+#   POST /upload              dir (or id) + file(s) [tree=1: names carry paths, folder=path]   POST /mkdir    dir (or id) + name
+#   POST /rename              id (or path) + name      POST /delete   id... (to the trash)  [all=1 folder=<rel> instead of id...: every entry of that folder]
+#   POST /move                id... + to (a folder; '' or '/' is the top): each on its own, whole or not at all
+#   POST /zip                 id... + back: the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip);
 #                             a file alone is sent as itself; a selection over max_zip_mb (2048) is refused with a word
 #   GET  /trash               what is in the trash;    POST /trash/restore | /trash/destroy  id (or name);  POST /trash/empty
-#   POST /share               path + expires (1|7|30|0 days) [+ back]: a public link;  POST /shares/revoke  token [+ path, back]
-#   POST /grant               path + email [+ back]: share with the account that address belongs to (its own or an alias);
-#                             POST /grants/revoke  grant_id [+ path, back];  GET /shares  everything shared: people and links
+#   POST /share               id (or path) + expires (1|7|30|0 days) [+ back]: a public link;  POST /shares/revoke  token [+ id, back]
+#   POST /grant               id (or path) + email [+ back]: share with the account that address belongs to (its own or an alias);
+#                             POST /grants/revoke  grant_id [+ id, back];  GET /shares  everything shared: people and links
 #   GET  /shared              what others shared with me;  GET /shared/<grant_id>  a shared folder's listing (a shared
-#                             file: the download);  GET /shared/<grant_id>/<path>  inside the folder (a file downloads).
+#                             file: the download);  GET /shared/<grant_id>/<id>  inside the folder, by the row's id -- confined to it
+#                             (an id outside the shared folder, trashed or another account's is a 404); /shared/<grant_id>/<path> as well.
 #                             Only the account it was shared with gets anything here; everyone else a 404. Read-only.
-#   GET  /s/<token>           PUBLIC, no account: the shared file, or a folder's listing;  GET /s/<token>/<path>  inside it
+#   GET  /s/<token>           PUBLIC, no account: the shared file, or a folder's listing;  GET /s/<token>/<id>  inside it, the
+#                             same confinement (and /s/<token>/<path>)
 #   GET  /sync                how to mount the folder as WebDAV (the webdav feature's address)
 # POSTs must come from a page of ours (Origin or Referer under base_domain), or carry a bearer token (a session id, or
 # an API token: docs/api.md). A request sent with "Accept: application/json" (the page's own script, the API's relay)
@@ -77,8 +85,8 @@ use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 # restored_to, path }, /trash/destroy { ok, id, name, files, bytes }, /trash/empty { ok, items, files, bytes };
 # GET /trash { items, total }, GET /shares { links, people }, GET /shared { items, total }; and what will not do is
 # { error } with its status (400 a bad path or name, 404 nothing there, 409 a name taken) in place of the plain-text line.
-# /delete, /move, /zip and /grant take one path (a row's menu) or several (the selection bar: a checkbox per row belongs
-# to the bar's form, so the ticked paths post together, script or no script), or all=1 with folder=<rel> for every entry
+# /delete, /move, /zip and /grant take one item (a row's menu) or several (the selection bar: a checkbox per row belongs
+# to the bar's form, so the ticked ids post together, script or no script), or all=1 with folder=<rel> for every entry
 # of that folder (the head box's third state); with several, each item is done or reported on its own and the answer is
 # { ok, done, failed: [ { path, why } ], notice, ids, ... } in JSON, or the notice in the flash and back to the folder.
 # Sharing with a person (drive.grants) keeps the two ends' account ids and the address the owner typed; the shared
@@ -231,10 +239,10 @@ sub tree_html ($nodes, $current, %o) {
     return '' unless @$nodes;
     my $h = '<ul class="tree__list">';
     for my $n (@$nodes) {
-        my $url = xml_escape(folder_url($n->{rel}));
+        my $url = "/f/$n->{id}";     # the folder by its id (docs/drive.md "Addresses"); data-rel is for the page's script (drops, the tree's own requests)
         my $open = $n->{kids} && @{ $n->{kids} } ? 1 : 0;
         my $active = defined $current && $n->{rel} eq $current;
-        $h .= '<li><div class="tree__row' . ($active ? ' is-active' : '') . '" data-rel="' . xml_escape($n->{rel}) . '">';
+        $h .= '<li><div class="tree__row' . ($active ? ' is-active' : '') . '" data-rel="' . xml_escape($n->{rel}) . '" data-id="' . $n->{id} . '">';
         if ($n->{children} && !$o{full}) {
             $h .= qq{<a class="tree__toggle" href="$url" data-children="1" aria-expanded="} . ($open ? 'true' : 'false') . '" aria-label="' . ($open ? 'Collapse ' : 'Expand ') . xml_escape($n->{name}) . qq{">$CHEVRON</a>};
         }
@@ -392,22 +400,26 @@ sub ids_to_paths ($c) {
     return 1;
 }
 # the live paths of the account's items by id: { id => rel } for those that are its; an id that is nobody's, another
-# account's, or in the trash is simply absent
+# account's, or in the trash is simply absent (the root row is the account's too: its rel is '')
 sub rels_of_ids ($c, $ids) {
-    my $id = me($c);
     my %rel;
-    for my $i (@$ids) {
-        my $r = $i =~ /^\d{1,18}$/ ? store($c)->item($i) : undef;
-        $rel{$i} = $r->{rel} if $r && $r->{account_id} == $id && Hearth::Drive::Store::is_live($r) && defined $r->{parent_id};
-    }
+    for my $i (@$ids) { my $r = own_item($c, $i); $rel{$i} = $r->{rel} if $r }
     return \%rel;
 }
+# one of the account's own live items by its id, or undef (another account's, trashed, unknown, not a number: all the same)
+sub own_item ($c, $id) {
+    my $r = (defined $id && $id =~ /^\d{1,18}$/) ? store($c)->item($id) : undef;
+    return $r && $r->{account_id} == me($c) && Hearth::Drive::Store::is_live($r) ? $r : undef;
+}
+# the id a URL segment carries, or undef: a bare number ('/d/57', '/s/<token>/57') is tried as an id before it is a name
+sub as_id ($seg) { return (($seg // '') =~ m{^/*(\d{1,18})/*$}) ? $1 : undef }
+# the folder a form names: `dir` (a path), or `id` (turned into `path` by ids_to_paths), the id winning when both are given
+sub dir_param ($c) { return @{ $c->every_param('id') } ? $c->param('path') : $c->param('dir') }
 # GET /i/<id>: the file by its id (the route's own capture, so it is looked up here)
 sub download_id ($c) {
-    my $i = $c->stash('id');
-    my $rel = $c->rels_of_ids([$i])->{$i} // return $c->missing('file');
-    $c->stash(rel => $rel);
-    return $c->download;
+    my $r = own_item($c, $c->stash('id'));
+    return $c->missing('file') unless $r && !$r->{is_dir};
+    return send_row($c, $r, $c->param('inline'));
 }
 
 # a row as the listing's item: what _rows.html.ep and list_json read (name, rel, is_dir, size, mtime, type, view), plus the row's
@@ -431,10 +443,14 @@ sub resolve ($c, $path, %o) {
     return (join('/', @$parts), ($row && Hearth::Drive::Store::is_live($row) ? $row : undef));
 }
 sub parent_rel ($rel) { return $rel =~ s{/?[^/]+$}{}r }
-sub crumbs ($rel) {
-    my (@c, $acc);
-    for my $p (grep { length } split m{/}, $rel // '') { $acc = defined $acc ? "$acc/$p" : $p; push @c, { name => $p, rel => $acc } }
-    return \@c;
+# the breadcrumbs down to a folder (not the root, not the folder's name alone): [ { name, rel, id, href => '/f/<id>' } ], from the
+# rows up the parent chain -- so every crumb is a link by id
+sub crumb_rows ($c, $row) {
+    my $store = store($c);
+    my @up;
+    my $r = $row;
+    for (1 .. 1000) { last if !$r || !defined $r->{parent_id}; unshift @up, { name => $r->{name}, rel => $r->{rel}, id => $r->{item_id}, href => "/f/$r->{item_id}" }; $r = $store->item($r->{parent_id}) }
+    return \@up;
 }
 
 # ---- the frame: what every signed-in page carries -- the folder tree opened along $rel (undef: no folder is current), the
@@ -466,8 +482,10 @@ sub frame ($c, $rel = undef) {
     my $store = store($c);
     my $root = $store->root_of($id);
     my ($full, $cut) = tree_full($c, $root);
+    # the folder being looked at, as a row: its id goes on the page (data-dir-id) so the script addresses it by id
+    my $cur = defined $rel ? (length $rel ? $store->resolve($id, $rel) : $root) : undef;
     $c->stash(tree => Hearth::Drive::App::tree_html(tree_path($c, $root, $rel), $rel),
-              tree_full => Hearth::Drive::App::tree_html($full, $rel, full => 1), tree_cut => $cut, folders => [ Hearth::Drive::App::tree_rels($full) ], rel => $rel,
+              tree_full => Hearth::Drive::App::tree_html($full, $rel, full => 1), tree_cut => $cut, folders => [ Hearth::Drive::App::tree_rels($full) ], rel => $rel, dir_id => ($cur ? $cur->{item_id} : undef), root_id => $root->{item_id},
               used => $c->app->usage($id), limit => $c->app->limit_bytes($id), trashed => $store->count_trash($id), shared_count => scalar @{ $c->grants_for_me },
               notice => $c->flash('notice'), error => $c->flash('error'));
     return $c;
@@ -490,8 +508,14 @@ sub people_by_rel ($c) {
 sub grants_for_me ($c) { return eval { $c->app->schema_ok ? store($c)->grants_for(me($c)) : [] } // [] }
 
 # ---- browse, the lists, the tree, search, facts ---------------------------------------------------------------------------
+# GET /f/<id> (the page's own links) or /f/<path>: a bare number is the account's folder of that id first, a folder of that
+# name second (own_row); the page is the same either way, its pager on the address it was asked by
+sub own_row ($c, $seg) {
+    if (defined(my $id = as_id($seg))) { my $r = own_item($c, $id); return ($r->{rel}, $r) if $r }
+    return resolve($c, $seg);
+}
 sub browse ($c) {
-    my ($rel, $row) = resolve($c, $c->stash('rel'));
+    my ($rel, $row) = own_row($c, $c->stash('rel'));
     return $c->bad unless defined $rel;
     return $c->missing('folder') unless $row && $row->{is_dir};
     $rel = $row->{rel};
@@ -499,8 +523,8 @@ sub browse ($c) {
     my $pg = Hearth::Drive::App::page_window(scalar @$all, scalar $c->param('from'), $c->app->page_rows, ($c->param('show') // '') eq 'all');
     my @page = @$all[ $pg->{from} .. $pg->{end} - 1 ];
     frame($c, $rel);
-    $c->stash(crumbs => crumbs($rel), items => \@page, pg => $pg, pager_base => Hearth::Drive::App::folder_url($rel), total => scalar @$all,
-              list_url => '/api/list?path=' . Hearth::Drive::App::qs($rel) . '&viewable=1', dl_base => '/d/', links => $c->links_by_rel, people => $c->people_by_rel,
+    $c->stash(crumbs => crumb_rows($c, $row), items => \@page, pg => $pg, pager_base => (length $rel ? "/f/$row->{item_id}" : '/'), total => scalar @$all,
+              list_url => "/api/list?id=$row->{item_id}&viewable=1", dl_base => '/d/', links => $c->links_by_rel, people => $c->people_by_rel,
               name => (length $rel ? $row->{name} : 'My Drive'), back => $rel, q => '');
     return $c->render('browse');
 }
@@ -526,7 +550,7 @@ sub api_list ($c) {
 # the tree's arrows: a folder's sub-folders as JSON
 sub api_tree ($c) {
     $c->res->headers->cache_control('no-store');
-    my ($rel, $row) = resolve($c, $c->param('dir'));
+    my ($rel, $row) = resolve($c, dir_param($c));
     return $c->render(json => { error => 'that path will not do' }, status => 400) unless defined $rel;
     return $c->render(json => { error => 'no such folder' }, status => 404) unless $row && $row->{is_dir};
     return $c->render(json => { dir => $row->{rel}, folders => [ map { { id => $_->{item_id} + 0, parent_id => $_->{parent_id} + 0, name => $_->{name}, rel => $_->{rel}, children => ($_->{children} ? \1 : \0), is_dir => \1, kind => 'folder', modified => iso_time($_->{mtime}), created => iso_time($_->{created_at}) } }
@@ -648,8 +672,11 @@ sub send_row ($c, $row, $inline = 0) {
     else { $res->content->asset($asset) }
     return $c->rendered;
 }
+# GET /d/<id> (what the page links) or /d/<path>: a bare number is the account's file of that id first, a file of that name second
 sub download ($c) {
-    my ($rel, $row) = resolve($c, $c->stash('rel'));
+    my $seg = $c->stash('rel');
+    if (defined(my $id = as_id($seg))) { my $r = own_item($c, $id); return send_row($c, $r, $c->param('inline')) if $r && !$r->{is_dir} }
+    my ($rel, $row) = resolve($c, $seg);
     return $c->bad unless defined $rel && length $rel;
     return $c->missing('file') unless $row && !$row->{is_dir};
     return send_row($c, $row, $c->param('inline'));
@@ -673,7 +700,7 @@ sub _store_upload ($c, $folder, $name, $upload) {
     return $done;
 }
 sub upload ($c) {
-    my ($rel, $dir) = resolve($c, $c->param('dir'));
+    my ($rel, $dir) = resolve($c, dir_param($c));
     return $c->bad unless defined $rel;
     return $c->missing('folder') unless $dir && $dir->{is_dir};
     $rel = $dir->{rel};
@@ -740,7 +767,7 @@ sub upload ($c) {
     return $c->_done($rel, uploaded => $n, folders => $made, skipped => \@skipped, notice => $notice, items => [ map { { id => $_->{item_id} + 0, path => $_->{rel}, name => $_->{name}, size => $_->{size} + 0 } } @rows ]);
 }
 sub mkdir ($c) {
-    my ($rel, $dir) = resolve($c, $c->param('dir'));
+    my ($rel, $dir) = resolve($c, dir_param($c));
     return $c->bad unless defined $rel;
     return $c->missing('folder') unless $dir && $dir->{is_dir};
     $rel = $dir->{rel};
@@ -1014,10 +1041,11 @@ sub share_panel ($c) {
     return $c->render(json => { %{ $c->share_payload($rel) }, id => $row->{item_id} + 0 }) if $c->wants_json;
     my ($links, $people) = ($c->links_by_rel, $c->people_by_rel);
     my ($brel, $bdir) = defined $c->param('back') ? resolve($c, $c->param('back')) : ();
-    $brel = $bdir && $bdir->{is_dir} ? $bdir->{rel} : parent_rel($rel);
+    $bdir = store($c)->item($row->{parent_id}) unless $bdir && $bdir->{is_dir};      # the item's own folder otherwise
+    $brel = $bdir->{rel};
     frame($c, $brel);
-    $c->stash(rel => $brel, crumbs => crumbs($brel), item => $rel, name => $row->{name}, is_dir => $row->{is_dir}, view => ($row->{is_dir} ? undef : Hearth::Drive::App::viewable($row->{name})),
-              back => $brel, links => $links->{$rel} // [], people => $people->{$rel} // [], q => '');
+    $c->stash(rel => $brel, crumbs => crumb_rows($c, $bdir), item => $rel, item_id => $row->{item_id}, name => $row->{name}, is_dir => $row->{is_dir}, view => ($row->{is_dir} ? undef : Hearth::Drive::App::viewable($row->{name})),
+              back => $brel, back_href => (length $brel ? "/f/$bdir->{item_id}" : '/'), links => $links->{$rel} // [], people => $people->{$rel} // [], q => '');
     return $c->render('share_panel');
 }
 sub share ($c) {
@@ -1097,7 +1125,7 @@ sub grant_many ($c, $paths) {
              : _count(scalar @$done) . (@$done == 1 ? ' is' : ' are') . " now shared with $who->{address}" . ($already ? " ($already of them already)" : '') . '.';
     my ($links, $people) = ($c->links_by_rel, $c->people_by_rel);
     return $c->_many_done(_back_folder($c, $paths), $done, $failed, $said,
-                          items => { map { $_->{rel} => $c->share_payload($_->{rel}, undef, 1, $links->{ $_->{rel} } // [], $people->{ $_->{rel} } // []) } ($c->all_mode ? () : @$done) });
+                          items => { map { $_->{rel} => { %{ $c->share_payload($_->{rel}, undef, 1, $links->{ $_->{rel} } // [], $people->{ $_->{rel} } // []) }, id => $_->{id} + 0 } } ($c->all_mode ? () : @$done) });
 }
 sub grant_revoke ($c) {
     my $gid = $c->param('grant_id') // '';
@@ -1169,20 +1197,31 @@ sub _serve_shared ($c, $s, $base, %o) {
         $o{count}->() if $o{count};
         return send_row($c, $top, $c->param('inline'));
     }
-    my $row = $top;
-    my $parts = Hearth::Drive::Store::path_parts($sub) // return $gone->();
-    for my $n (@$parts) { $row = $store->child($row, $n) or return $gone->() }
+    # what is under the shared folder is addressed by id (<base>/<id>: the listing's links): the row must be the owner's, live,
+    # and under the shared folder -- the parent chain is walked to prove it, a bare id proves nothing. A bare number that is no
+    # such row, and any other path, is walked by name from the shared folder (the older form, still answered). Nothing outside
+    # the share is reachable either way: a 404 is all it gets.
+    my $row;
+    if (defined(my $id = as_id($sub))) {
+        my $r = $store->item($id);
+        $row = $r if $r && $r->{account_id} == $s->{account_id} && Hearth::Drive::Store::is_live($r) && $store->within($top, $r);
+    }
+    unless ($row) {
+        $row = $top;
+        my $parts = Hearth::Drive::Store::path_parts($sub) // return $gone->();
+        for my $n (@$parts) { $row = $store->child($row, $n) or return $gone->() }
+    }
     if (!$row->{is_dir}) { $o{count}->() if $o{count}; return send_row($c, $row, $c->param('inline')) }
-    my $inside = join '/', map { $_->{name} } @{ _chain($store, $top, $row) };
+    my $chain = _chain($store, $top, $row);
+    my $inside = join '/', map { $_->{name} } @$chain;
     my $all = list_rows($c, $row, all => show_all($c));
     $_->{rel} = length $inside ? "$inside/$_->{name}" : $_->{name} for @$all;     # rel inside the share
     return $c->render(json => list_json($all, viewable => $c->param('viewable'))) if $c->param('list');     # the quick view's list
     my $pg = Hearth::Drive::App::page_window(scalar @$all, scalar $c->param('from'), $c->app->page_rows, ($c->param('show') // '') eq 'all');
     my $items = [ @$all[ $pg->{from} .. $pg->{end} - 1 ] ];
-    $_->{href} = "$base/" . Hearth::Drive::App::rel_url($_->{rel}) for @$items;
-    my $here = length $inside ? "$base/" . Hearth::Drive::App::rel_url($inside) : $base;
-    my $crumbs = crumbs($inside);
-    $_->{href} = "$base/" . Hearth::Drive::App::rel_url($_->{rel}) for @$crumbs;
+    $_->{href} = "$base/$_->{id}" for @$items;                                     # every file and sub-folder by its id: no name in a URL
+    my $here = $row->{item_id} == $top->{item_id} ? $base : "$base/$row->{item_id}";
+    my $crumbs = [ map { { name => $_->{name}, href => "$base/$_->{item_id}" } } @$chain ];
     frame($c, undef) if $o{grant};     # the grantee's own page around it (the public page has none)
     $c->stash(share => $s, grant => $o{grant}, base => $base, name => $top->{name}, inside => $inside, crumbs => $crumbs, items => $items, pg => $pg, pager_base => $here, total => scalar @$all,
               list_url => "$here?list=1&viewable=1", dl_base => "$base/", token => ($o{token} // ''));
@@ -1323,17 +1362,19 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
   if (!main) return;
   var CHEV = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>';
   var FOLDER = document.querySelector('.tree__root .icon') ? document.querySelector('.tree__root .icon').outerHTML : '';
-  function relUrl(rel) { return rel ? '/f/' + rel.split('/').map(encodeURIComponent).join('/') : '/'; }
+  /* a folder is addressed by its id (/f/<id>; the top is /): t = { rel, id } -- rel for the requests that name a folder (dir=), id for the address */
+  function folderUrl(t) { return t && t.rel ? '/f/' + t.id : '/'; }
+  function here() { return { rel: main.dataset.dir || '', id: main.dataset.dirId || '' }; }   /* the folder being looked at */
   function node(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function toast(msg, kind) { if (window.HearthShell) HearthShell.toast(msg, kind); }
 
   /* --- the tree: an arrow fetches the folder's sub-folders once, then shows and hides them --- */
   function item(f) {
-    var li = node('li'), row = node('div', 'tree__row'); row.dataset.rel = f.rel;
+    var li = node('li'), row = node('div', 'tree__row'); row.dataset.rel = f.rel; row.dataset.id = f.id;
     var t;
-    if (f.children) { t = node('a', 'tree__toggle'); t.href = relUrl(f.rel); t.dataset.children = '1'; t.setAttribute('aria-expanded', 'false'); t.setAttribute('aria-label', 'Expand ' + f.name); t.innerHTML = CHEV; }
+    if (f.children) { t = node('a', 'tree__toggle'); t.href = folderUrl(f); t.dataset.children = '1'; t.setAttribute('aria-expanded', 'false'); t.setAttribute('aria-label', 'Expand ' + f.name); t.innerHTML = CHEV; }
     else t = node('span', 'tree__toggle is-leaf');
-    var a = node('a', 'tree__name'); a.href = relUrl(f.rel); a.innerHTML = FOLDER; a.appendChild(node('span', null, f.name));
+    var a = node('a', 'tree__name'); a.href = folderUrl(f); a.innerHTML = FOLDER; a.appendChild(node('span', null, f.name));
     row.appendChild(t); row.appendChild(a); li.appendChild(row);
     return li;
   }
@@ -1347,7 +1388,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
     function setOpen(open) { t.setAttribute('aria-expanded', open ? 'true' : 'false'); t.setAttribute('aria-label', (open ? 'Collapse ' : 'Expand ') + name); }
     if (ul) { ul.hidden = !ul.hidden; setOpen(!ul.hidden); return; }
     t.setAttribute('aria-busy', 'true');
-    fetch('/api/tree?dir=' + encodeURIComponent(li.querySelector('.tree__row').dataset.rel), { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+    fetch('/api/tree?id=' + encodeURIComponent(li.querySelector('.tree__row').dataset.id), { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (d) { li.appendChild(list(d.folders)); setOpen(true); t.removeAttribute('aria-busy'); })
       .catch(function () { location.href = t.href; });
@@ -1374,17 +1415,17 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       xhr.send(fd);
     });
   }
-  function upload(files, dir) {   /* plain files: one request, the server's notice waits for the folder */
+  function upload(files, dir) {   /* plain files: one request, the server's notice waits for the folder; dir = { rel, id } */
     if (!files || !files.length) return;
-    var fd = new FormData(); fd.append('dir', dir);
+    var fd = new FormData(); fd.append('dir', dir.rel);
     var total = 0;
     for (var i = 0; i < files.length; i++) { fd.append('file', files[i], files[i].name); total += files[i].size; }
     if (bar) { bar.hidden = false; fill.style.width = '0%'; }
     toast(files.length === 1 ? 'Uploading ' + files[0].name : 'Uploading ' + files.length + ' files');
-    post(fd, 0, total).then(function () { location.href = relUrl(dir); }, function (msg) { if (bar) bar.hidden = true; if (msg) toast(msg, 'error'); else location.href = relUrl(dir); });
+    post(fd, 0, total).then(function () { location.href = folderUrl(dir); }, function (msg) { if (bar) bar.hidden = true; if (msg) toast(msg, 'error'); else location.href = folderUrl(dir); });
   }
   function plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
-  function uploadTree(tree, dir) {   /* tree = { files: [{ file, path }], folders: [path], hidden: n } */
+  function uploadTree(tree, dir) {   /* tree = { files: [{ file, path }], folders: [path], hidden: n }; dir = { rel, id } */
     var files = tree.files.filter(function (f) { return f.file.size <= MAX_MB * 1048576; });
     var tooBig = tree.files.length - files.length, total = 0;
     files.forEach(function (f) { total += f.file.size; });
@@ -1401,7 +1442,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
     var chain = Promise.resolve();
     batches.forEach(function (b, i) {
       chain = chain.then(function () {
-        var fd = new FormData(); fd.append('dir', dir); fd.append('tree', '1');
+        var fd = new FormData(); fd.append('dir', dir.rel); fd.append('tree', '1');
         if (i === 0) tree.folders.forEach(function (p) { fd.append('folder', p); });
         var bytes = 0;
         b.forEach(function (f) { fd.append('file', f.file, f.path); bytes += f.file.size; });
@@ -1418,7 +1459,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       if (tree.hidden) sum.skipped.push(plural(tree.hidden, 'hidden item'));
       if (sum.skipped.length) parts.push('Skipped: ' + sum.skipped.slice(0, 12).join(', ') + (sum.skipped.length > 12 ? ' and ' + (sum.skipped.length - 12) + ' more' : ''));
       try { sessionStorage.setItem('hearth-drive-notice', parts.join(' ')); } catch (e) { /* the folder will show what arrived */ }
-      location.href = relUrl(dir);
+      location.href = folderUrl(dir);
     }, function (msg) {
       if (bar) bar.hidden = true;
       var so_far = sum.uploaded ? ' ' + plural(sum.uploaded, 'file') + ' arrived before that; the folder shows them.' : '';
@@ -1456,7 +1497,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
   if (form) {
     var input = form.querySelector('.upload__input'), pick = form.querySelector('.upload__pick');
     if (pick) pick.addEventListener('click', function () { input.click(); });
-    input.addEventListener('change', function () { if (input.files.length) upload(input.files, form.elements.dir.value); });
+    input.addEventListener('change', function () { if (input.files.length) upload(input.files, here()); });
     var dirInput = document.querySelector('.upload__dirinput'), pickDir = document.querySelector('.upload__pickdir');
     if (dirInput && pickDir && 'webkitdirectory' in dirInput) {
       pickDir.hidden = false;
@@ -1470,7 +1511,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
           tree.files.push({ file: f, path: path });
         }
         dirInput.value = '';
-        uploadTree(tree, form.elements.dir.value);
+        uploadTree(tree, here());
       });
     }
   }
@@ -1497,7 +1538,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
     if (!hasFiles(e)) return;
     e.preventDefault();
     if (!t) return;
-    var dir = t === main ? main.dataset.dir : t.dataset.rel;
+    var dir = t === main ? here() : { rel: t.dataset.rel || '', id: t.dataset.id || '' };
     var entries = entriesOf(e.dataTransfer);
     if (entries === null) { if (e.dataTransfer.files.length) upload(e.dataTransfer.files, dir); return; }   /* no entry API: files only, as before */
     if (!entries.length) return;
@@ -1526,7 +1567,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       var row = node('div', 'share__person');
       row.appendChild(node('span', 'who', p.address)); row.appendChild(node('span', 'since', 'since ' + p.since));
       var f = node('form'); f.method = 'post'; f.action = '/grants/revoke';
-      f.appendChild(hidden('grant_id', p.grant_id)); f.appendChild(hidden('path', panel.dataset.rel)); f.appendChild(hidden('back', panel.dataset.back));
+      f.appendChild(hidden('grant_id', p.grant_id)); f.appendChild(hidden('id', panel.dataset.id)); f.appendChild(hidden('back', panel.dataset.back));
       var rm = node('button', 'btn btn-sm btn-danger', 'Remove'); rm.type = 'submit'; f.appendChild(rm);
       row.appendChild(f);
       ppl.appendChild(row);
@@ -1537,7 +1578,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       var inp = node('input', 'form-input'); inp.type = 'url'; inp.readOnly = true; inp.value = l.url; inp.setAttribute('aria-label', 'Link address'); inp.addEventListener('focus', function () { inp.select(); });
       var copy = node('button', 'btn btn-sm copy', 'Copy'); copy.type = 'button'; copy.dataset.copy = l.url;
       var f = node('form'); f.method = 'post'; f.action = '/shares/revoke';
-      f.appendChild(hidden('token', l.token)); f.appendChild(hidden('path', panel.dataset.rel)); f.appendChild(hidden('back', panel.dataset.back));
+      f.appendChild(hidden('token', l.token)); f.appendChild(hidden('id', panel.dataset.id)); f.appendChild(hidden('back', panel.dataset.back));
       var rv = node('button', 'btn btn-sm btn-danger', 'Revoke'); rv.type = 'submit'; f.appendChild(rv);
       row.appendChild(inp); row.appendChild(copy); row.appendChild(f);
       box.appendChild(row);
@@ -1545,9 +1586,10 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
     });
   }
   /* --- the page's ONE share popup and ONE row menu (hidden, below the table): moved into the row that asked, filled then.
-     Without scripts the row's Shared and actions links are pages (/share?path=) with the same panel. --- */
+     Without scripts the row's Shared and actions links are pages (/share?id=) with the same panel. A row is known by its id
+     (data-id, the checkbox's value); its name is data-name. --- */
   var sharePop = document.getElementById('sharepop'), rowPop = document.getElementById('rowpop');
-  function relOfRow(tr) { var b = tr && tr.querySelector('input.sel'); return b ? b.value : ''; }
+  function idOfRow(tr) { if (!tr) return ''; if (tr.dataset.id) return tr.dataset.id; var b = tr.querySelector('input.sel'); return b ? b.value : ''; }
   function dock(pop, a) {   /* the popup sits in the cell of the link that asked; the link it left shows again */
     if (pop._link && pop._link !== a) pop._link.hidden = false;
     pop._link = a; pop.open = false; pop.hidden = false; a.hidden = true;
@@ -1559,16 +1601,16 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
     var a = e.target.closest('td.sh a.share__sum');
     if (!a || !sharePop || !plain(e)) return;
     e.preventDefault();
-    var tr = a.closest('tr'), rel = relOfRow(tr), dir = tr.classList.contains('is-folder');
+    var tr = a.closest('tr'), id = idOfRow(tr), dir = tr.classList.contains('is-folder');
     dock(sharePop, a);
-    sharePop.dataset.rel = rel; sharePop.dataset.back = main.dataset.dir || '';
+    sharePop.dataset.id = id; sharePop.dataset.back = main.dataset.dir || '';
     var sum = sharePop.querySelector('summary'); sum.textContent = a.textContent; sum.classList.toggle('is-shared', a.classList.contains('is-shared'));
-    setAll(sharePop, 'path', rel); setAll(sharePop, 'back', main.dataset.dir || '');
+    setAll(sharePop, 'id', id); setAll(sharePop, 'back', main.dataset.dir || '');
     sharePop.querySelectorAll('.if-dir').forEach(function (x) { x.hidden = !dir; });
     sharePop.querySelectorAll('.if-file').forEach(function (x) { x.hidden = dir; });
     sharePop.querySelector('.share__people').textContent = ''; sharePop.querySelector('.share__links').textContent = '';
     sharePop.open = true;
-    fetch('/share?path=' + encodeURIComponent(rel), { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+    fetch('/share?id=' + encodeURIComponent(id), { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (d) { if (sharePop._link === a) renderShare(sharePop, d); })
       .catch(function () { location.href = a.href; });
@@ -1577,13 +1619,13 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
     var a = e.target.closest('td.a a.rowact');
     if (!a || !rowPop || !plain(e)) return;
     e.preventDefault();
-    var tr = a.closest('tr'), rel = relOfRow(tr), name = rel.replace(/.*\//, ''), dir = tr.classList.contains('is-folder'), view = tr.dataset.view;
+    var tr = a.closest('tr'), id = idOfRow(tr), name = tr.dataset.name || '', dir = tr.classList.contains('is-folder'), view = tr.dataset.view;
     dock(rowPop, a);
-    setAll(rowPop, 'path', rel); setAll(rowPop, 'name', name);
-    var file = '/d/' + rel.split('/').map(encodeURIComponent).join('/');
+    setAll(rowPop, 'id', id); setAll(rowPop, 'name', name);
+    var file = '/d/' + id;
     var o = rowPop.querySelector('.rp-open'), dl = rowPop.querySelector('.rp-dl'), tab = rowPop.querySelector('.rp-tab');
     o.hidden = !dir; dl.hidden = dir; tab.hidden = dir || !view;
-    o.href = relUrl(rel); dl.href = file; tab.href = file + '?inline=1';
+    o.href = '/f/' + id; dl.href = file; tab.href = file + '?inline=1';
     rowPop.open = true;
   });
   document.addEventListener('submit', function (e) {
@@ -1647,7 +1689,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       var b = e.target.name === 'email' ? sel.querySelector('.selbar__share') : e.target.name === 'to' ? sel.querySelector('.selbar__move') : null;
       if (b) { e.preventDefault(); b.click(); }
     });
-    function rowOf(path) { var b = boxes().filter(function (x) { return x.value === path; })[0]; return b ? b.closest('tr') : null; }
+    function rowOf(id) { id = String(id); var b = boxes().filter(function (x) { return x.value === id; })[0]; return b ? b.closest('tr') : null; }
     function trashBadge(n) {
       var a = document.querySelector('.sidenav__foot a[href="/trash"]'); if (!a) return;
       var badge = a.querySelector('.badge');
@@ -1662,8 +1704,8 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       var action = btn.getAttribute('formaction') || sel.action;
       if (/\/zip$/.test(action)) return;
       e.preventDefault();
-      var fd = new FormData(sel), paths = fd.getAll('path');
-      if (!paths.length) return;
+      var fd = new FormData(sel), ids = fd.getAll('id');
+      if (!ids.length) return;
       btn.classList.add('is-loading');
       fetch(action, { method: 'POST', body: fd, credentials: 'same-origin', headers: { Accept: 'application/json' } })
         .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
@@ -1673,18 +1715,18 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
             try { sessionStorage.setItem('hearth-drive-notice', d.notice || ''); } catch (x) { /* the page shows the result anyway */ }
             location.reload(); return;
           }
-          var done = d.done || (d.ok ? paths : []);
+          var done = d.ids ? d.ids.map(String) : (d.ok ? ids : []);   /* the rows that were done, by id */
           if (/\/grant$/.test(action)) {
-            var items = d.items || {}; if (d.people && paths.length === 1) items[paths[0]] = d;   /* one item: the single answer */
+            var items = d.items || {}; if (d.people && ids.length === 1) items[ids[0]] = d;   /* one item: the single answer (it carries its id) */
             Object.keys(items).forEach(function (p) {
-              var tr = rowOf(p), a = tr && tr.querySelector('td.sh a.share__sum');
+              var it = items[p], tr = rowOf(it.id != null ? it.id : p), a = tr && tr.querySelector('td.sh a.share__sum');
               if (!a) return;
-              if (sharePop && sharePop._link === a) renderShare(sharePop, items[p]);     /* the popup is open on that row: it redraws the link too */
-              else { a.textContent = items[p].summary; a.classList.toggle('is-shared', items[p].links.length > 0 || items[p].people.length > 0); }
+              if (sharePop && sharePop._link === a) renderShare(sharePop, it);     /* the popup is open on that row: it redraws the link too */
+              else { a.textContent = it.summary; a.classList.toggle('is-shared', it.links.length > 0 || it.people.length > 0); }
             });
             var who = sel.querySelector('input[name=email]'); if (who && d.ok) who.value = '';
           }
-          else { done.forEach(function (p) { var tr = rowOf(p); if (tr) tr.remove(); }); if (d.trashed != null) trashBadge(d.trashed); }
+          else { done.forEach(function (id) { var tr = rowOf(id); if (tr) tr.remove(); }); if (d.trashed != null) trashBadge(d.trashed); }
           if (d.notice) toast(d.notice, d.ok ? 'ok' : 'error');
           sel.querySelectorAll('details.pop[open]').forEach(function (o) { o.open = false; });
           if (done.length && !/\/grant$/.test(action)) { sel.reset(); if (!boxes().length) location.reload(); }
@@ -1707,7 +1749,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 <input type="checkbox" id="nav" class="sidenav-toggle sr-only" aria-label="Show the folders">
 <div class="app__body">
 <nav class="sidenav sidenav--tree" aria-label="Folders">
-  <a class="sidenav__item tree__root<%= defined(stash('rel')) && stash('rel') eq '' ? ' is-active' : '' %>" href="/" data-rel=""><%= theme_icon('folder', size => 18) %>My Drive</a>
+  <a class="sidenav__item tree__root<%= defined(stash('rel')) && stash('rel') eq '' ? ' is-active' : '' %>" href="/" data-rel="" data-id="<%= stash('root_id') // '' %>"><%= theme_icon('folder', size => 18) %>My Drive</a>
   <div class="tree tree--lazy"><%== $tree %></div>
   <div class="tree tree--full"><%== $tree_full %><% if ($tree_cut) { %><p class="tree__cut">Only the first folders are shown here; open one to see what is under it.</p><% } %></div>
   <div class="sidenav__foot">
@@ -1722,7 +1764,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
     </div>
   </div>
 </nav>
-<main class="app__main drive-main" data-max-mb="<%= app->max_file_mb %>"<%== defined(stash('rel')) ? ' data-dir="' . Mojo::Util::xml_escape(stash('rel')) . '"' : '' %>>
+<main class="app__main drive-main" data-max-mb="<%= app->max_file_mb %>"<%== defined(stash('rel')) ? ' data-dir="' . Mojo::Util::xml_escape(stash('rel')) . '" data-dir-id="' . (stash('dir_id') // '') . '"' : '' %>>
 <div class="drive-top">
   <label for="nav" class="btn btn-ghost sidenav-btn">Folders</label>
   <form class="drive-search" method="get" action="/search" role="search"><input class="form-input" type="search" name="q" placeholder="Search in Drive" aria-label="Search in Drive" value="<%= stash('q') // '' %>" maxlength="200"><button type="submit" class="btn btn-ghost" aria-label="Search"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg></button></form>
@@ -1755,12 +1797,14 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 @@ _rows.html.ep
 %# the listing: items [ { name, rel, is_dir, size, mtime, type, parent? } ] (one page of the folder), links { rel => [...] }, people { rel => [...] }, back (the folder to return to), path => 1 to show where each item is
 %# total: how many entries the folder has (more than the items when the listing is paged); list_url + dl_base: where the quick view asks for the whole folder's files and where a file is served
-%# A checkbox per row belongs (form="sel") to the selection bar's form above the table, so the ticked paths post together: as a
+%# A checkbox per row belongs (form="sel") to the selection bar's form above the table, so the ticked ids post together: as a
 %# plain form without scripts (the bar is always there then), in place with them (it shows once something is ticked, with the
 %# count). Each button names its endpoint (formaction); Move needs its folder (/ is My Drive), the rest skip that check. A link
 %# is per item, so the bar has no "Add a link". The folder list for Move is one datalist, shared by the bar and the row menus.
-%# The rows are light: the Shared column and the row menu are one link each (to /share?path=, a page without scripts); the page's ONE
+%# The rows are light: the Shared column and the row menu are one link each (to /share?id=, a page without scripts); the page's ONE
 %# share popup and ONE row menu (below the table, hidden) are moved into the row that asked and filled then, by the page's script.
+%# Every address on a row is the item's id (docs/drive.md "Addresses"): /d/<id>, /f/<id>, /share?id=; the row carries data-id and
+%# data-name for the script, and its name is text, never part of a URL.
 % my $full = !stash('path') && ($total // 0) > @$items;
 <form id="sel" class="selbar" method="post" action="/delete" aria-label="What to do with the ticked items">
   <input type="hidden" name="back" value="<%= $back %>">
@@ -1783,54 +1827,54 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 <tbody>
 % for my $it (@$items) {
 % my $ls = $links->{ $it->{rel} } // []; my $ps = $people->{ $it->{rel} } // []; my $sh = @$ls || @$ps;
-<tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>"<%== $it->{view} ? ' data-view="' . $it->{view} . '" data-name="' . Mojo::Util::xml_escape($it->{name}) . '"' : '' %>>
-  <td class="c"><input type="checkbox" class="sel" name="path" value="<%= $it->{rel} %>" form="sel" aria-label="Select <%= $it->{name} %>"></td>
-  <td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{is_dir} ? folder_url($it->{rel}) : '/d/' . rel_url($it->{rel}) %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a><% if (stash('path')) { %><div class="path">in <a href="<%= folder_url($it->{parent}) %>"><%= length $it->{parent} ? $it->{parent} : 'My Drive' %></a></div><% } %></td>
+<tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>" data-id="<%= $it->{id} %>" data-name="<%= $it->{name} %>"<%== $it->{view} ? ' data-view="' . $it->{view} . '"' : '' %>>
+  <td class="c"><input type="checkbox" class="sel" name="id" value="<%= $it->{id} %>" form="sel" aria-label="Select <%= $it->{name} %>"></td>
+  <td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= ($it->{is_dir} ? '/f/' : '/d/') . $it->{id} %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a><% if (stash('path')) { %><div class="path">in <a href="<%= length $it->{parent} ? "/f/$it->{parent_id}" : '/' %>"><%= length $it->{parent} ? $it->{parent} : 'My Drive' %></a></div><% } %></td>
   <td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td>
-  <td class="sh"><a class="share__sum<%= $sh ? ' is-shared' : '' %>" href="/share?path=<%= qs($it->{rel}) %>"<%== $sh ? ' title="' . Mojo::Util::xml_escape(share_summary($ls, $ps)) . '"' : '' %>><%= share_summary($ls, $ps) %></a></td>
+  <td class="sh"><a class="share__sum<%= $sh ? ' is-shared' : '' %>" href="/share?id=<%= $it->{id} %>"<%== $sh ? ' title="' . Mojo::Util::xml_escape(share_summary($ls, $ps)) . '"' : '' %>><%= share_summary($ls, $ps) %></a></td>
   <td class="m hide-md"><%= stamp($it->{mtime}) %></td>
   <td class="t hide-md"><%= $it->{type} %></td>
-  <td class="a"><a class="btn btn-ghost btn-sm rowact" href="/share?path=<%= qs($it->{rel}) %>#item" aria-label="Actions for <%= $it->{name} %>" title="Actions"></a></td>
+  <td class="a"><a class="btn btn-ghost btn-sm rowact" href="/share?id=<%= $it->{id} %>#item" aria-label="Actions for <%= $it->{name} %>" title="Actions"></a></td>
 </tr>
 % }
 </tbody>
 </table>
 <details class="pop share" id="sharepop" hidden><summary class="share__sum"></summary><div class="pop__panel">
-%= include '_sharepanel', rel => '', back => $back, is_dir => undef, people => [], links => []
+%= include '_sharepanel', id => '', back => $back, is_dir => undef, people => [], links => []
   <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
 </div></details>
 <details class="pop pop--right rowmenu" id="rowpop" hidden><summary class="btn btn-ghost btn-sm rowact" aria-label="Actions" title="Actions"></summary><div class="pop__panel">
   <a class="menu-item rp-open" href="#">Open</a><a class="menu-item rp-dl" href="#">Download</a><a class="menu-item rp-tab" href="#" target="_blank" rel="noopener">Open in a new tab</a><a class="menu-item rp-info" href="#">Details</a>
-%= include '_itemmenu', rel => '', name => ''
+%= include '_itemmenu', id => '', name => ''
   <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
 </div></details>
 
 @@ _sharepanel.html.ep
-%# the sharing panel of one item: people, a person to add, links, a link to add. rel/back go in the forms' hidden fields (the page's popup
-%# sets them when it opens); is_dir (undef: not known yet, both sentences are there and the script shows one).
+%# the sharing panel of one item: people, a person to add, links, a link to add. id (the item's)/back go in the forms' hidden fields (the
+%# page's popup sets them when it opens); is_dir (undef: not known yet, both sentences are there and the script shows one).
 <div class="share__label">People</div>
 <div class="share__people">
 % for my $p (@$people) {
-  <div class="share__person"><span class="who"><%= $p->{address} %></span><span class="since">since <%= stamp($p->{created_at}) %></span><form method="post" action="/grants/revoke"><input type="hidden" name="grant_id" value="<%= $p->{grant_id} %>"><input type="hidden" name="path" value="<%= $rel %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm btn-danger">Remove</button></form></div>
+  <div class="share__person"><span class="who"><%= $p->{address} %></span><span class="since">since <%= stamp($p->{created_at}) %></span><form method="post" action="/grants/revoke"><input type="hidden" name="grant_id" value="<%= $p->{grant_id} %>"><input type="hidden" name="id" value="<%= $id %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm btn-danger">Remove</button></form></div>
 % }
 </div>
-<form method="post" action="/grant" class="share__grant"><input type="hidden" name="path" value="<%= $rel %>"><input type="hidden" name="back" value="<%= $back %>"><input class="form-input" type="email" name="email" placeholder="Someone's address" aria-label="Share with the account at this address" required maxlength="254"><button type="submit" class="btn btn-sm">Share</button></form>
+<form method="post" action="/grant" class="share__grant"><input type="hidden" name="id" value="<%= $id %>"><input type="hidden" name="back" value="<%= $back %>"><input class="form-input" type="email" name="email" placeholder="Someone's address" aria-label="Share with the account at this address" required maxlength="254"><button type="submit" class="btn btn-sm">Share</button></form>
 <div class="share__meta">They see it under <em>Shared with me</em> on their drive, read-only.</div>
 <div class="share__label">Links</div>
 <div class="share__links">
 % for my $l (@$links) {
-  <div class="share__link"><input class="form-input" type="url" readonly value="<%= $l->{url} %>" aria-label="Link address" onfocus="this.select()"><button type="button" class="btn btn-sm copy" data-copy="<%= $l->{url} %>">Copy</button><form method="post" action="/shares/revoke"><input type="hidden" name="token" value="<%= $l->{token} %>"><input type="hidden" name="path" value="<%= $rel %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div>
+  <div class="share__link"><input class="form-input" type="url" readonly value="<%= $l->{url} %>" aria-label="Link address" onfocus="this.select()"><button type="button" class="btn btn-sm copy" data-copy="<%= $l->{url} %>">Copy</button><form method="post" action="/shares/revoke"><input type="hidden" name="token" value="<%= $l->{token} %>"><input type="hidden" name="id" value="<%= $id %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div>
   <div class="share__meta"><%= link_expiry($l) %> · <%= $l->{downloads} == 1 ? '1 download' : "$l->{downloads} downloads" %></div>
 % }
 </div>
-<form method="post" action="/share" class="share__add"><input type="hidden" name="path" value="<%= $rel %>"><input type="hidden" name="back" value="<%= $back %>"><select class="form-select" name="expires" aria-label="How long the link works"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option><option value="0">no expiry</option></select><button type="submit" class="btn btn-sm">Add a link</button></form>
+<form method="post" action="/share" class="share__add"><input type="hidden" name="id" value="<%= $id %>"><input type="hidden" name="back" value="<%= $back %>"><select class="form-select" name="expires" aria-label="How long the link works"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option><option value="0">no expiry</option></select><button type="submit" class="btn btn-sm">Add a link</button></form>
 <div class="share__meta">Anyone with the link can <% if (!defined $is_dir || $is_dir) { %><span class="if-dir">see and download what is in the folder</span><% } %><% if (!defined $is_dir) { %><span class="if-file" hidden>download the file</span><% } elsif (!$is_dir) { %><span class="if-file">download the file</span><% } %>, no account needed.</div>
 
 @@ _itemmenu.html.ep
-%# an item's own rename, move and trash (the row menu's forms; the page's one row menu has them empty and fills them when it opens)
-<form method="post" action="/rename"><input type="hidden" name="path" value="<%= $rel %>"><input class="form-input" type="text" name="name" value="<%= $name %>" required maxlength="255" aria-label="New name"><button type="submit" class="btn btn-sm">Rename</button></form>
-<form method="post" action="/move"><input type="hidden" name="path" value="<%= $rel %>"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" required maxlength="4096" aria-label="The folder to move it to"><button type="submit" class="btn btn-sm">Move</button></form>
-<form method="post" action="/delete"><input type="hidden" name="path" value="<%= $rel %>"><button type="submit" class="menu-item danger" title="To the trash">Move to trash</button></form>
+%# an item's own rename, move and trash, by its id (the row menu's forms; the page's one row menu has them empty and fills them when it opens)
+<form method="post" action="/rename"><input type="hidden" name="id" value="<%= $id %>"><input class="form-input" type="text" name="name" value="<%= $name %>" required maxlength="255" aria-label="New name"><button type="submit" class="btn btn-sm">Rename</button></form>
+<form method="post" action="/move"><input type="hidden" name="id" value="<%= $id %>"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" required maxlength="4096" aria-label="The folder to move it to"><button type="submit" class="btn btn-sm">Move</button></form>
+<form method="post" action="/delete"><input type="hidden" name="id" value="<%= $id %>"><button type="submit" class="menu-item danger" title="To the trash">Move to trash</button></form>
 
 @@ _pager.html.ep
 %# the pager of a paged listing: "1-200 of 30,371", Previous and Next as plain links (?from=), Show all when the folder is small enough (?show=all)
@@ -1858,25 +1902,25 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 
 @@ share_panel.html.ep
 % layout 'drive', title => "Sharing: $name";
-<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><% for my $cr (@{ $crumbs }) { %><span class="breadcrumb__sep">/</span><a href="<%= folder_url($cr->{rel}) %>"><%= $cr->{name} %></a><% } %><span class="breadcrumb__sep">/</span><span aria-current="page"><%= $name %></span></nav>
+<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><% for my $cr (@{ $crumbs }) { %><span class="breadcrumb__sep">/</span><a href="<%= $cr->{href} %>"><%= $cr->{name} %></a><% } %><span class="breadcrumb__sep">/</span><span aria-current="page"><%= $name %></span></nav>
 <div class="drive-head"><h1><%= $name %></h1></div>
 <datalist id="drive-folders"><option value="/">My Drive</option><% for my $f (@{ stash('folders') // [] }) { %><option value="<%= $f %>"></option><% } %></datalist>
 <section class="share-page" aria-label="Sharing">
-%= include '_sharepanel', rel => $item, back => $back, is_dir => $is_dir, people => $people, links => $links
+%= include '_sharepanel', id => $item_id, back => $back, is_dir => $is_dir, people => $people, links => $links
 </section>
 <section class="share-page" id="item" aria-label="This <%= $is_dir ? 'folder' : 'file' %>">
   <h2>This <%= $is_dir ? 'folder' : 'file' %></h2>
 % if ($is_dir) {
-  <a class="menu-item" href="<%= folder_url($item) %>">Open</a>
+  <a class="menu-item" href="/f/<%= $item_id %>">Open</a>
 % } else {
-  <a class="menu-item" href="/d/<%= rel_url($item) %>">Download</a>
+  <a class="menu-item" href="/d/<%= $item_id %>">Download</a>
 % if ($view) {
-  <a class="menu-item" href="/d/<%= rel_url($item) %>?inline=1" target="_blank" rel="noopener">Open in a new tab</a>
+  <a class="menu-item" href="/d/<%= $item_id %>?inline=1" target="_blank" rel="noopener">Open in a new tab</a>
 % }
 % }
-%= include '_itemmenu', rel => $item, name => $name
+%= include '_itemmenu', id => $item_id, name => $name
 </section>
-<p class="drive-foot"><a href="<%= folder_url($back) %>">Back to <%= length $back ? $back =~ s{.*/}{}r : 'My Drive' %></a></p>
+<p class="drive-foot"><a href="<%= $back_href %>">Back to <%= length $back ? $back =~ s{.*/}{}r : 'My Drive' %></a></p>
 
 @@ _view.html.ep
 %# The quick view and the row selection of a listing (a table.files[data-quick]: the drive's own, search results, a shared folder).
@@ -1957,23 +2001,27 @@ html.qv-open { overflow: hidden; }
 
   /* --- the details pane: what the file says about itself (GET /api/item as the owner; only where the table says so) --- */
   var infoUrl = table.dataset.info || '', pane = document.getElementById('info'), infoBtn = ov.querySelector('.qv__info'), factsEl = ov.querySelector('.qv__facts');
-  var infoCache = {}, infoRel = null, infoSeq = 0;
-  function relOfEntry(en) {
-    if (en.rel) return en.rel;
-    var tr = en.tr; var b = tr && boxOf(tr); if (b) return b.value;
-    var dlb = table.dataset.dl || '/d/', h = en.href || ''; if (h.indexOf(dlb) !== 0) return '';
-    try { return h.slice(dlb.length).split('/').map(decodeURIComponent).join('/'); } catch (e) { return ''; }
+  var infoCache = {}, infoRef = null, infoSeq = 0;
+  /* what names an entry to /api/item: its id (every row carries data-id, every list item an id), else its path (an older row) -- { id | rel, name } */
+  function refOf(en) {
+    var tr = en.tr;
+    if (en.id != null && en.id !== '') return { id: String(en.id), name: en.name };
+    if (tr && tr.dataset.id) return { id: tr.dataset.id, name: en.name };
+    if (en.rel) return { rel: en.rel, name: en.name };
+    return { name: en.name };
   }
-  function getItem(rel) {
-    if (!infoUrl || !rel) return Promise.resolve(null);
-    if (infoCache[rel]) return infoCache[rel];
-    return infoCache[rel] = fetch(infoUrl + '?path=' + encodeURIComponent(rel), { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+  function itemQuery(ref) { return !ref ? '' : ref.id ? '?id=' + encodeURIComponent(ref.id) : ref.rel ? '?path=' + encodeURIComponent(ref.rel) : ''; }
+  function getItem(ref) {
+    var q = itemQuery(ref);
+    if (!infoUrl || !q) return Promise.resolve(null);
+    if (infoCache[q]) return infoCache[q];
+    return infoCache[q] = fetch(infoUrl + q, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .catch(function () { delete infoCache[rel]; return null; });
+      .catch(function () { delete infoCache[q]; return null; });
   }
-  function fillPane(d, rel) {
+  function fillPane(d, ref) {
     var body = pane.querySelector('.info__body'); body.textContent = '';
-    pane.querySelector('.info__title').textContent = d ? d.name : rel.replace(/.*\//, '');
+    pane.querySelector('.info__title').textContent = d ? d.name : (ref.name || '');
     if (!d) { body.appendChild(node('div', 'info__none', 'No details are available for this item.')); return; }
     var dl = node('dl', 'info__list');
     function row(k, v, only) { var dd = node('dd', null, v); if (only) dd.appendChild(node('span', 'info__only', 'only you see this')); dl.appendChild(node('dt', null, k)); dl.appendChild(dd); }
@@ -1987,30 +2035,34 @@ html.qv-open { overflow: hidden; }
     if (d.tags && d.tags.length) { body.appendChild(node('div', 'info__h', 'Tags')); var tl = node('ul', 'info__chips'); d.tags.forEach(function (t) { tl.appendChild(node('li', null, t.replace(/\|/g, ' / '))); }); body.appendChild(tl); }
     if (!d.indexed) body.appendChild(node('div', 'info__none', 'This file has not been read yet; its details appear after the next sweep.'));
   }
-  function openInfo(rel) {
-    if (!pane || !rel) return;
-    infoRel = rel; var token = ++infoSeq;
-    pane.hidden = false; pane.querySelector('.info__title').textContent = rel.replace(/.*\//, ''); pane.querySelector('.info__body').textContent = '';
-    getItem(rel).then(function (d) { if (token === infoSeq && !pane.hidden) fillPane(d, rel); });
+  function openInfo(ref) {
+    if (!pane || !itemQuery(ref)) return;
+    infoRef = ref; var token = ++infoSeq;
+    pane.hidden = false; pane.querySelector('.info__title').textContent = ref.name || ''; pane.querySelector('.info__body').textContent = '';
+    getItem(ref).then(function (d) { if (token === infoSeq && !pane.hidden) fillPane(d, ref); });
   }
-  function closeInfo() { if (pane) { pane.hidden = true; infoRel = null; ++infoSeq; } }
+  function closeInfo() { if (pane) { pane.hidden = true; infoRef = null; ++infoSeq; } }
   function barFacts(en) {                              /* "taken 2026-08-03 - Camera" in the quick view's bar, once the facts are there */
     if (!infoUrl || !factsEl) return;
     factsEl.textContent = '';
-    var rel = relOfEntry(en);
-    getItem(rel).then(function (d) { if (cur === en && d && d.bar) factsEl.textContent = d.bar; });
-    if (pane && !pane.hidden) openInfo(rel);          /* an open pane follows the file */
+    var ref = refOf(en);
+    getItem(ref).then(function (d) { if (cur === en && d && d.bar) factsEl.textContent = d.bar; });
+    if (pane && !pane.hidden) openInfo(ref);          /* an open pane follows the file */
   }
   if (pane) {
     pane.querySelector('.info__close').addEventListener('click', closeInfo);
     if (infoUrl && infoBtn) {
       infoBtn.hidden = false;
-      infoBtn.addEventListener('click', function () { if (!pane.hidden) closeInfo(); else if (cur) openInfo(relOfEntry(cur)); });
+      infoBtn.addEventListener('click', function () { if (!pane.hidden) closeInfo(); else if (cur) openInfo(refOf(cur)); });
       document.addEventListener('click', function (e) {
         var a = e.target.closest('.rp-info'); if (!a) return;
         e.preventDefault();
-        var inp = a.closest('.pop') && a.closest('.pop').querySelector('input[name="path"]');
-        if (inp && inp.value) { var pop = a.closest('details'); if (pop) pop.open = false; openInfo(inp.value); }
+        var pop = a.closest('.pop'), inp = pop && (pop.querySelector('input[name="id"]') || pop.querySelector('input[name="path"]'));   /* the row menu's item: its id (its path on an older page) */
+        if (inp && inp.value) {
+          var det = a.closest('details'); if (det) det.open = false;
+          var nm = pop.querySelector('input[name="name"]');
+          openInfo(inp.name === 'id' ? { id: inp.value, name: nm ? nm.value : '' } : { rel: inp.value, name: inp.value.replace(/.*\//, '') });
+        }
       });
       document.addEventListener('keydown', function (e) {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -2069,9 +2121,10 @@ html.qv-open { overflow: hidden; }
   /* --- the quick view --- */
   function viewRows() { return rows().filter(function (r) { return r.dataset.view; }); }
   function sizeOf(tr) { var s = tr.querySelector('td.s'); return s ? s.textContent.trim() : ''; }
-  /* An entry is what the overlay shows: { name, kind, href, size, tr? }. Without a list it is the page's rows; with one (the table has
+  /* An entry is what the overlay shows: { name, kind, href, size, id, tr? }. Without a list it is the page's rows; with one (the table has
      data-list: a folder) the whole folder's viewable files are fetched the first time the overlay opens, once per page, and
-     Previous/Next step through those -- a folder of thousands is browsable end to end, not only the rows on this page. */
+     Previous/Next step through those -- a folder of thousands is browsable end to end, not only the rows on this page. The bytes
+     of an entry are at <data-dl><id> (/d/<id>, or a share's /s/<token>/<id>): the id, never the name, is what goes in the address. */
   var listUrl = table.dataset.list || '', dlBase = table.dataset.dl || '/d/', full = null, asked = null, truncated = false;
   function fmtN(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
   function humanSize(b) {
@@ -2080,7 +2133,7 @@ html.qv-open { overflow: hidden; }
     do { b /= 1024; i++; } while (b >= 1024 && i < u.length - 1);
     return (b >= 10 ? Math.round(b) : Math.round(b * 10) / 10) + ' ' + u[i];
   }
-  function entryOfRow(tr) { var l = linkOf(tr); return { name: tr.dataset.name || l.textContent.trim(), kind: tr.dataset.view, href: l.getAttribute('href'), size: sizeOf(tr), tr: tr }; }
+  function entryOfRow(tr) { var l = linkOf(tr); return { name: tr.dataset.name || l.textContent.trim(), kind: tr.dataset.view, href: l.getAttribute('href'), size: sizeOf(tr), id: tr.dataset.id || null, tr: tr }; }
   function entries() { return full || viewRows().map(entryOfRow); }
   function indexOfName(list, name) { for (var i = 0; i < list.length; i++) if (list[i].name === name) return i; return -1; }
   function rowOfName(name) { return viewRows().filter(function (r) { return r.dataset.name === name; })[0] || null; }
@@ -2090,7 +2143,7 @@ html.qv-open { overflow: hidden; }
     asked = fetch(listUrl, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (d) {
-        full = (d.items || []).filter(function (i) { return i.kind; }).map(function (i) { return { name: i.name, kind: i.kind, rel: i.rel, href: dlBase + i.rel.split('/').map(encodeURIComponent).join('/'), size: humanSize(i.size) }; });
+        full = (d.items || []).filter(function (i) { return i.kind; }).map(function (i) { return { name: i.name, kind: i.kind, rel: i.rel, id: i.id != null ? i.id : null, href: dlBase + (i.id != null ? i.id : i.rel.split('/').map(encodeURIComponent).join('/')), size: humanSize(i.size) }; });
         truncated = !!d.truncated;
         return full;
       })
@@ -2192,7 +2245,7 @@ html.qv-open { overflow: hidden; }
 
 @@ browse.html.ep
 % layout 'drive', title => $name;
-<nav class="breadcrumb" aria-label="Where you are"><a href="/"<%== @$crumbs ? '' : ' aria-current="page"' %>>Home</a><% for my $i (0 .. $#$crumbs) { my $cr = $crumbs->[$i]; %><span class="breadcrumb__sep">/</span><a href="<%= folder_url($cr->{rel}) %>"<%== $i == $#$crumbs ? ' aria-current="page"' : '' %>><%= $cr->{name} %></a><% } %></nav>
+<nav class="breadcrumb" aria-label="Where you are"><a href="/"<%== @$crumbs ? '' : ' aria-current="page"' %>>Home</a><% for my $i (0 .. $#$crumbs) { my $cr = $crumbs->[$i]; %><span class="breadcrumb__sep">/</span><a href="<%= $cr->{href} %>"<%== $i == $#$crumbs ? ' aria-current="page"' : '' %>><%= $cr->{name} %></a><% } %></nav>
 <div class="drive-head">
   <h1><%= $name %><span class="drive-count"><%= $total == 1 ? '1 item' : commas($total) . ' items' %></span></h1>
   <div class="drive-actions">
@@ -2266,7 +2319,7 @@ html.qv-open { overflow: hidden; }
 <thead><tr><th>What</th><th>With</th><th class="hide-md">Kind</th><th class="hide-md">Since</th><th><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $p (@$people) {
-  <tr><td class="n"><a class="name <%= $p->{kind} eq 'folder' ? 'dir' : 'file' %>" href="<%= $p->{kind} eq 'folder' ? folder_url($p->{rel}) : '/d/' . rel_url($p->{rel}) %>"><%= theme_icon($p->{kind} eq 'folder' ? 'Folder' : type_word($p->{rel}), size => 18) %><%= $p->{rel} %></a></td>
+  <tr><td class="n"><a class="name <%= $p->{kind} eq 'folder' ? 'dir' : 'file' %>" href="<%= defined $p->{item_id} ? ($p->{kind} eq 'folder' ? '/f/' : '/d/') . $p->{item_id} : $p->{kind} eq 'folder' ? folder_url($p->{rel}) : '/d/' . rel_url($p->{rel}) %>"><%= theme_icon($p->{kind} eq 'folder' ? 'Folder' : type_word($p->{rel}), size => 18) %><%= $p->{rel} %></a></td>
   <td class="w"><%= $p->{address} %></td>
   <td class="t hide-md"><%= $p->{kind} eq 'folder' ? 'Folder' : type_word($p->{rel}) %></td>
   <td class="m hide-md"><%= stamp($p->{created_at}) %></td>
@@ -2284,7 +2337,7 @@ html.qv-open { overflow: hidden; }
 <thead><tr><th>What</th><th>Link</th><th class="hide-md">Made</th><th>Expires</th><th class="num">Fetched</th><th><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $l (@$links) {
-  <tr<%== ($new // '') eq $l->{token} ? ' class="new"' : '' %>><td class="n"><a class="name <%= $l->{kind} eq 'folder' ? 'dir' : 'file' %>" href="<%= $l->{kind} eq 'folder' ? folder_url($l->{rel}) : '/d/' . rel_url($l->{rel}) %>"><%= theme_icon($l->{kind} eq 'folder' ? 'Folder' : type_word($l->{rel}), size => 18) %><%= $l->{rel} %></a></td>
+  <tr<%== ($new // '') eq $l->{token} ? ' class="new"' : '' %>><td class="n"><a class="name <%= $l->{kind} eq 'folder' ? 'dir' : 'file' %>" href="<%= defined $l->{item_id} ? ($l->{kind} eq 'folder' ? '/f/' : '/d/') . $l->{item_id} : $l->{kind} eq 'folder' ? folder_url($l->{rel}) : '/d/' . rel_url($l->{rel}) %>"><%= theme_icon($l->{kind} eq 'folder' ? 'Folder' : type_word($l->{rel}), size => 18) %><%= $l->{rel} %></a></td>
   <td class="u"><div class="share__link"><input class="form-input url" type="url" readonly value="<%= $l->{url} %>" aria-label="Link address" onfocus="this.select()"><button type="button" class="btn btn-sm copy" data-copy="<%= $l->{url} %>">Copy</button></div></td>
   <td class="m hide-md"><%= stamp($l->{created_at}) %></td>
   <td class="e"><%= $l->{expired} ? 'expired ' . stamp($l->{expires_at}) : $l->{expires_at} ? 'expires ' . stamp($l->{expires_at}) : 'never expires' %></td>
@@ -2314,7 +2367,7 @@ html.qv-open { overflow: hidden; }
 <thead><tr><th>Name</th><th class="num">Size</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th></tr></thead>
 <tbody>
 % for my $it (@$items) {
-  <tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>"<%== $it->{view} ? ' data-view="' . $it->{view} . '" data-name="' . Mojo::Util::xml_escape($it->{name}) . '"' : '' %>><td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{href} %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a></td><td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td><td class="m hide-md"><%= stamp($it->{mtime}) %></td><td class="t hide-md"><%= $it->{type} %></td></tr>
+  <tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>" data-id="<%= $it->{id} %>" data-name="<%= $it->{name} %>"<%== $it->{view} ? ' data-view="' . $it->{view} . '"' : '' %>><td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{href} %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a></td><td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td><td class="m hide-md"><%= stamp($it->{mtime}) %></td><td class="t hide-md"><%= $it->{type} %></td></tr>
 % }
 </tbody>
 </table>
