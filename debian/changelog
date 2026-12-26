@@ -1,3 +1,14 @@
+hearthd (0.102.2) unstable; urgency=medium
+
+  [ login ]
+  * hearth login apps and hearth login app remove died on a live node
+    ("Can't locate object method dbh"): the login module had no database
+    handle of its own, and 0.102.1's test reached the verbs through a
+    fake store. It opens the suite database as the other feature modules
+    do; the test now covers that path as well.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 18:36:31 -0600
+
 hearthd (0.102.1) unstable; urgency=medium
 
   [ login ]

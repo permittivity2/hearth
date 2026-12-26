@@ -609,6 +609,11 @@ like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note withou
         sub remove_oauth_app ($s, $id, %o) { push @{ $s->{removed} }, [ $id, $o{via} ]; $s->{apps} = [ grep { $_->{client_id} ne $id } @{ $s->{apps} } ]; return 1 }
     }
     require Hearth::CLI;   # the test's $cli is a bare blessed hash; the verbs print through Hearth::CLI::say
+    # the real path first: the login opens the database as the other modules do (0.102.1 shipped the verbs without a dbh of
+    # its own and `hearth login apps` died "Can't locate object method dbh" on a live node), and builds the store on it
+    { local $mod->{connect} = sub ($cfg) { return 'dbh-of-the-test' }; local $mod->{dbh}; local $mod->{identity};
+      is $mod->dbh, 'dbh-of-the-test', 'dbh: the module opens the suite database (a test hands its connect)';
+      isa_ok $mod->identity, 'Hearth::Identity::Store', 'identity: the store on it'; }
     my $fake = FakeAppStore->new; $mod->{identity} = $fake;
     my $run = sub (@argv) { my ($m, @a) = @argv; my $o = ''; open my $fh, '>', \$o; my $saved = $mod->{cli}{out}; $mod->{cli}{out} = $fh; my $rc = eval { $mod->$m(@a) }; my $x = $@; close $fh; $mod->{cli}{out} = $saved; return ($rc, $o, $x) };
     my ($rc, $out, $x) = $run->('cmd_apps');

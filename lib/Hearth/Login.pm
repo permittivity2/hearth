@@ -82,7 +82,9 @@ sub verbs ($self) {
 }
 
 # the identity store (the OAuth clients live in identity's schema): the terminal's door to what the admin page and
-# the API's admin/oauth-clients abilities show and remove
+# the API's admin/oauth-clients abilities show and remove. The database handle as the other feature modules open
+# theirs (a test hands a `connect` of its own)
+sub dbh ($self) { require Hearth::DB::Client; return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
 sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
 
 # hearth login apps [--json]: the registered apps (kind app), newest first -- never the suite's own clients
