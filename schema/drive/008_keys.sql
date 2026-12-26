@@ -5,7 +5,8 @@
 -- Rotating the suite key re-wraps these rows and touches no blob. The key goes with the account (ON DELETE CASCADE).
 CREATE TABLE drive.keys (
     key_id     serial      PRIMARY KEY,
-    account_id bigint      NOT NULL UNIQUE REFERENCES identity.accounts (account_id) ON DELETE CASCADE,
+    account_id bigint      NOT NULL REFERENCES identity.accounts (account_id) ON DELETE CASCADE,
     wrapped    bytea       NOT NULL,
-    created    timestamptz NOT NULL DEFAULT now()
+    created    timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (account_id)
 );
