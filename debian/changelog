@@ -1,3 +1,70 @@
+hearthd (0.103.0) unstable; urgency=medium
+
+  [ calendar ]
+  * Importing a calendar, by the person: an .ics or .ical file, or a .zip
+    of them (a Google Calendar or Takeout export), from the calendar page
+    ("Import a calendar" in the sidebar: the file, into new calendars
+    named as in the file or into one of yours, Replace events already
+    here), the API (calendar-import: a multipart or raw-body POST, no MCP
+    tool since it carries bytes; calendar-imports; calendar-import-status)
+    and hearth-cli (cal import <file> [--calendar <slug>] [--replace]
+    [--wait], cal imports, cal import-status <id>). Written over CalDAV as
+    the account on any calendar node: one resource per UID with a series'
+    overrides beside their master and the timezones it uses, alarms and
+    X- properties kept; an event already there by UID is skipped unless
+    Replace is asked, so the same file twice adds nothing; a file's
+    calendar goes into the account's calendar of that name when there is
+    one. Up to 200 components inside the request; more is queued as a
+    fleet request of the new kind calendar.import, served by the calendar
+    nodes' minute runner, with progress and the counts written back and a
+    status card on the page that repaints. Schema calendar/003 (the
+    import rows, the upload held in the database until done, kept 30 days
+    and purged by hearth calendar purge); features.calendar.import_max_mb
+    (50) caps the upload and a zip member, the calendar site's body size
+    follows it; three imports in flight per account.
+  * hearth calendar import (the root verb) takes a .zip too, one
+    collection per member, and writes a series with its overrides as one
+    file (it had overwritten the master with its override).
+
+  [ contacts ]
+  * Merge & fix in tiers. Sure: cards sharing an email, a phone (the last
+    ten digits, so a country code or punctuation does not hide a match)
+    or a name, as before. Likely, by rules: the same name once accents and
+    punctuation are set aside, the same words in another order, an
+    initial against a full given name with the same last name, a short
+    form of a name (Bill for William, Peggy for Margaret: a table of about
+    ninety groups), a seven-digit number against the last seven of a
+    longer one, the same email name at different domains, the same last
+    name and birthday, the same first name at the same company. Every
+    pair carries a sentence saying why and how sure; the older card is
+    the one kept; Not duplicates on either card excludes the pair from
+    every tier. "Merge all N sure pairs" on the page (a confirm); merge
+    over the likely tier by name through the API and hearth-cli only.
+  * The AI tier, behind the account's consent: a notice on the Merge & fix
+    page says what is sent (names, nicknames, emails, phones, company,
+    birthday; never notes, addresses, photos, labels or websites) and
+    that nothing is merged by the AI. After Agree, "Ask the AI" sends the
+    cards in batches to the suite's ai feature (client contacts, consent
+    tags contacts:merge and contacts:suggest, an opaque account key) and
+    shows the pairs it thinks are one person with a confidence and a
+    reason, and its verdict on the rule pairs; "Suggest the merged card"
+    shows which values it would keep. Withdraw on the page or over the
+    API. The answers are checked (known ids, no not-duplicates pair,
+    confidence 0-1); errors are sentences (no AI here, consent needed,
+    the budget for today is used up, the AI did not answer). Schema
+    contacts/001 (the consent); features.contacts.ai.enabled turns the
+    tier off where the ai feature is configured.
+  * The API: contacts-duplicates (?tier=sure|likely|ai|all), contacts-merge,
+    contacts-merge-all, contacts-not-duplicates, contacts-merge-suggestion,
+    contacts-ai-consent / contacts-ai-agree / contacts-ai-withdraw -- 128
+    abilities, every one an MCP tool. hearth-cli: contacts dups [--tier],
+    merge <keep> <drop>, merge-all [--tier] [--yes], not-dups <a> <b>,
+    merge-suggest <a> <b>, ai-consent [--agree|--withdraw]. The contacts
+    app's JSON routes carry the same. docs/contacts.md "Merge & fix",
+    docs/api.md, docs/ai.md.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 19:14:11 -0600
+
 hearthd (0.102.2) unstable; urgency=medium
 
   [ login ]
