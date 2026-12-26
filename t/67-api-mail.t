@@ -204,7 +204,7 @@ my $mixed = join "\r\n",
     sub summaries ($s, @uids) {
         my $m = $s->{folders}{ $s->{cur} }{messages};
         return map { my $e = $m->{$_}; my ($hdr) = split /\r\n\r\n/, $e->{raw}; my %h = Hearth::Mail::Client::parse_headers($hdr);
-                     { uid => $_, internal => '24-Dec-2026 09:40:12 +0000', size => length $e->{raw}, flags => [ @{ $e->{flags} } ], subject => $h{subject}, from => $h{from}, to => $h{to}, cc => $h{cc}, date => $h{date}, message_id => $h{'message-id'}, content_type => $h{'content-type'} } } grep { $m->{$_} } @uids;
+                     { uid => $_, internal => '24-Dec-2026 09:40:12 +0000', size => length $e->{raw}, flags => [ @{ $e->{flags} } ], subject => $h{subject}, from => $h{from}, to => $h{to}, cc => $h{cc}, bcc => $h{bcc}, date => $h{date}, message_id => $h{'message-id'}, content_type => $h{'content-type'} } } grep { $m->{$_} } @uids;
     }
     sub message ($s, $uid) { my $e = $s->{folders}{ $s->{cur} }{messages}{$uid} or die "no such message\n"; return $e->{raw} }
     sub flags ($s, $uid) { my $e = $s->{folders}{ $s->{cur} }{messages}{$uid} or return undef; return [ @{ $e->{flags} } ] }
@@ -213,7 +213,9 @@ my $mixed = join "\r\n",
     sub special ($s, $use) { my ($f) = grep { grep { $_ eq lc $use } @{ $_->{attrs} } } $s->folders; return $f ? $f->{name} : undef }
     sub move ($s, $uid, $to) { my $e = delete $s->{folders}{ $s->{cur} }{messages}{$uid}; $s->ensure_folder($to); my $new = 1 + (sort { $b <=> $a } keys %{ $s->{folders}{$to}{messages} }, 100)[0]; $s->{folders}{$to}{messages}{$new} = $e; push @{ $s->{log} }, "move $uid $to"; return $new }
     sub destroy ($s, $uid) { delete $s->{folders}{ $s->{cur} }{messages}{$uid}; push @{ $s->{log} }, "destroy $uid"; 1 }
-    sub append ($s, $folder, $raw, @flags) { $s->ensure_folder($folder); $s->{folders}{$folder}{messages}{ 500 + keys %{ $s->{folders}{$folder}{messages} } } = { raw => $raw, flags => [@flags] }; push @{ $s->{log} }, "append $folder"; return 501 }
+    # the new message takes the next uid (501 in an empty folder); no_appenduid: the server does not say it (no UIDPLUS), as find() must then
+    sub append ($s, $folder, $raw, @flags) { $s->ensure_folder($folder); my $m = $s->{folders}{$folder}{messages}; my $uid = 1 + (sort { $b <=> $a } keys %$m, 500)[0]; $m->{$uid} = { raw => $raw, flags => [@flags] }; push @{ $s->{log} }, "append $folder " . join(' ', @flags); return $s->{no_appenduid} ? undef : $uid }
+    sub find ($s, $criteria, %o) { push @{ $s->{log} }, "find $criteria"; my ($mid) = $criteria =~ /^HEADER Message-ID "(.+)"$/ or return []; my $m = $s->{folders}{ $s->{cur} }{messages}; return [ reverse sort { $a <=> $b } grep { $m->{$_}{raw} =~ /^Message-ID: \Q$mid\E\r?$/mi } keys %$m ] }
     sub quota ($s) { return $s->{quota} }
     sub send ($s, %m) { push @{ $s->{log} }, 'send'; die "the mail server refused a recipient: 550 5.1.1 <nobody\@example.com>: Recipient address rejected\n" if grep { $_ eq 'nobody@example.com' } @{ $m{to} }; die "the mail server did not answer on the submission port\n" if $s->{smtp_down}; die "the mail server did not take the message: 552 5.3.4 Message size exceeds fixed limit\n" if $s->{too_big}; push @{ $s->{sent} }, { %m }; return { queued => '2.0.0 Ok: queued as 4F2B1C0D3E' } }
 }
@@ -239,7 +241,7 @@ my $W = { Authorization => 'Bearer ' . ('w' x 48) };
 
 # ---- the records are registered
 ok((grep { $_->{id} eq 'mail-send' && $_->{path} eq '/mail/send' && $_->{scope} eq 'write' && $_->{status} == 202 } @{ $app->abilities }), 'the mail abilities are registered from the contract');
-is scalar(grep { $_->{path} =~ m{^/mail/} } @{ $app->abilities }), 10, 'ten of them (what came since among them)';
+is scalar(grep { $_->{path} =~ m{^/mail/} } @{ $app->abilities }), 13, 'thirteen of them (what came since and the three of the drafts among them)';
 
 # ---- the mailboxes, and the token's life
 $t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(200)->json_is('/total', 4)->json_is('/items/0/name', 'INBOX')->json_is('/items/0/role', 'inbox')->json_is('/items/0/messages', 3)->json_is('/items/0/unseen', 1)
@@ -444,6 +446,91 @@ $t->post_ok('/api/v1/mail/send' => $W => form => { to => 'bob@example.com', text
 $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'plain again' })->status_is(202)->json_is('/attachments', [], 'no attachments: an empty list, the message plain');
 unlike $mail->{sent}[-1]{message}, qr/multipart/, 'text/plain as before';
 $app->relay(FakeRelay->new({}));     # the send's own relay stand-in is done with; the connection tests below set theirs
+
+# ---- drafts: the Drafts folder made when missing, a save, a save over an earlier draft, the list, a delete; a draft sent by its uid
+{
+    $mail->{folders} = mailbox();
+    my $n_audit = @{ $store->{audit} };
+    $t->get_ok('/api/v1/mail/drafts' => $R)->status_is(200)->json_is('/mailbox', 'Drafts')->json_is('/items', [])->json_is('/total', 0)->json_is('/next', undef);
+    ok $mail->{folders}{Drafts}, 'no Drafts folder on the server: one is made'; ok((grep { $_ eq 'ensure Drafts' } @{ $mail->{log} }), 'through ensure_folder (made and subscribed)');
+    $t->post_ok('/api/v1/mail/drafts' => $R => json => { subject => 'x' })->status_is(403, 'a read token saves no draft');
+    # a draft with nothing but a subject: no recipient yet is fine
+    $t->post_ok('/api/v1/mail/drafts' => $W => json => { subject => 'Half a thought' })->status_is(200)->json_is('/uid', 501)->json_is('/mailbox', 'Drafts')->json_is('/replaced', undef)->json_like('/message_id', qr/^<.+\@example\.com>$/);
+    my $d1 = $mail->{folders}{Drafts}{messages}{501};
+    is_deeply [ sort @{ $d1->{flags} } ], [ '\Draft', '\Seen' ], 'stored with \Draft and \Seen'; unlike $d1->{raw}, qr/^To:/m, 'no To line while there is no recipient';
+    like $d1->{raw} =~ s/\r\n/\n/gr, qr/^From: Ann <ann\@example\.com>$/m, 'the From line as a send writes it';
+    # a draft over it: the new one appended, the old one deleted, the new uid answered
+    $t->post_ok('/api/v1/mail/drafts' => $W => json => { uid => 501, to => ['bob@example.com'], cc => 'carol@example.com', bcc => ['dave@example.com'], subject => "Lunch\x{e9}", text => "Noon?\n", in_reply_to => 'l1@example.com' })
+      ->status_is(200)->json_is('/uid', 502)->json_is('/replaced', 501);
+    ok !$mail->{folders}{Drafts}{messages}{501}, 'the old draft is gone'; my $d2 = $mail->{folders}{Drafts}{messages}{502}; ok $d2, 'the new one is there';
+    my $dl = $d2->{raw} =~ s/\r\n/\n/gr;
+    like $dl, qr/^To: bob\@example\.com$/m; like $dl, qr/^Cc: carol\@example\.com$/m; like $dl, qr/^Bcc: dave\@example\.com$/m, 'the draft keeps its Bcc line'; like $dl, qr/^In-Reply-To: <l1\@example\.com>$/m;
+    like join(' ', @{ $mail->{log} }), qr/append Drafts \\Draft \\Seen .*select Drafts destroy 501/, 'appended first, the old one deleted after';
+    # the list: newest first, the row's fields, never the text
+    $t->post_ok('/api/v1/mail/drafts' => $W => json => { to => 'erin@example.com', subject => 'Second' })->status_is(200)->json_is('/uid', 503);
+    $t->get_ok('/api/v1/mail/drafts' => $R)->status_is(200)->json_is('/total', 2)->json_is('/items/0/uid', 503)->json_is('/items/0/subject', 'Second')->json_is('/items/0/to', 'erin@example.com')->json_is('/items/0/bcc', undef)
+      ->json_is('/items/1/uid', 502)->json_is('/items/1/subject', "Lunch\x{e9}")->json_is('/items/1/bcc', 'dave@example.com')->json_is('/items/1/cc', 'carol@example.com')->json_is('/items/1/has_attachments', JSON::PP::false)->json_like('/items/1/size', qr/^\d+$/)->json_like('/items/1/date', qr/^\d{4}-\d\d-\d\dT/);
+    ok !exists $t->tx->res->json->{items}[0]{text}, 'a row carries no text';
+    $t->get_ok('/api/v1/mail/drafts?limit=1' => $R)->status_is(200)->json_is('/next', 503)->json_hasnt('/items/1');
+    $t->get_ok('/api/v1/mail/drafts?limit=1&before=503' => $R)->status_is(200)->json_is('/items/0/uid', 502)->json_is('/next', undef);
+    # a server flagging another folder \Drafts: that one is used
+    { local $mail->{folders}{'Entw&APw-rfe'} = { attrs => ['\drafts'], messages => {} }; $t->post_ok('/api/v1/mail/drafts' => $W => json => { subject => 'z' })->status_is(200)->json_is('/mailbox', "Entw\x{fc}rfe", 'the special-use \Drafts folder, whatever it is called') }
+    # no APPENDUID from the server: the uid found by the Message-ID
+    { local $mail->{no_appenduid} = 1; $t->post_ok('/api/v1/mail/drafts' => $W => json => { subject => 'no uidplus' })->status_is(200)->json_is('/uid', 504, 'the uid found by its Message-ID'); like $mail->{log}[-2] // '', qr/^find HEADER Message-ID "</ }
+    # the refusals
+    $t->post_ok('/api/v1/mail/drafts' => $W => json => { uid => 999, subject => 'x' })->status_is(404)->json_is('/error', 'no draft with the uid 999');
+    ok !grep({ $_->{raw} =~ /Subject: x\r/ } values %{ $mail->{folders}{Drafts}{messages} }), 'nothing saved when the uid is no draft';
+    $t->post_ok('/api/v1/mail/drafts' => $W => json => { uid => 'abc' })->status_is(400)->json_like('/error', qr/^uid is the whole number of a draft/);
+    $t->post_ok('/api/v1/mail/drafts' => $W => json => { to => 'nope' })->status_is(400)->json_is('/error', "to: 'nope' is not an address");
+    $t->post_ok('/api/v1/mail/drafts' => $W => json => { from => 'bob@example.com', subject => 'x' })->status_is(400)->json_like('/error', qr/^you may send only from your own addresses/);
+    $t->post_ok('/api/v1/mail/drafts' => $W => form => { subject => 'x', file => { content => 'abc', filename => 'a.txt' } })->status_is(400)->json_like('/error', qr/^a draft holds text only in this version/, 'a file part is refused with a sentence');
+    $t->post_ok('/api/v1/mail/drafts' => $W => json => { subject => 'x', drive_id => 57 })->status_is(400)->json_like('/error', qr/^a draft holds text only/, 'so is a drive file');
+    $t->post_ok('/api/v1/mail/drafts' => $W => form => { subject => 'From a form', to => 'bob@example.com' })->status_is(200, 'a form body is taken as well');
+    is scalar(grep { $_->{event} eq 'mail.sent' } @{ $store->{audit} }[ $n_audit .. $#{ $store->{audit} } ]), 0, 'saving sends nothing and audits nothing';
+    is scalar(@{ $mail->{sent} }), $mail->{n_sent} // scalar(@{ $mail->{sent} }), 'nothing went out';
+    # delete
+    $t->delete_ok('/api/v1/mail/drafts/503' => $R)->status_is(403);
+    $t->delete_ok('/api/v1/mail/drafts/503' => $W)->status_is(200)->json_is('/uid', 503)->json_is('/deleted', JSON::PP::true)->json_is('/mailbox', 'Drafts');
+    ok !$mail->{folders}{Drafts}{messages}{503}, 'gone for good'; ok !grep({ $_->{raw} =~ /Subject: Second/ } values %{ $mail->{folders}{Trash}{messages} }), 'not to the Trash';
+    $t->delete_ok('/api/v1/mail/drafts/503' => $W)->status_is(404)->json_is('/error', 'no draft with the uid 503');
+    # send a draft: as it is, the Bcc into the envelope and out of the headers, a new Date and Message-ID, then deleted
+    my $n_sent = @{ $mail->{sent} };
+    my $old_mid = ($d2->{raw} =~ /^Message-ID: (\S+)\r?$/mi)[0];
+    $t->post_ok('/api/v1/mail/send' => $W => json => { draft_uid => 502 })->status_is(202)->json_is('/draft_uid', 502)->json_is('/draft_deleted', JSON::PP::true)->json_is('/from', 'ann@example.com')
+      ->json_is('/to', ['bob@example.com'])->json_is('/cc', ['carol@example.com'])->json_is('/bcc', ['dave@example.com'])->json_is('/saved_to', 'Sent')->json_like('/message_id', qr/^<.+\@example\.com>$/);
+    is scalar @{ $mail->{sent} }, $n_sent + 1, 'one message out';
+    my $s = $mail->{sent}[-1];
+    is_deeply $s->{to}, [qw(bob@example.com carol@example.com dave@example.com)], 'every recipient of the draft in the envelope, the Bcc one too'; is $s->{from}, 'ann@example.com';
+    my $sl = $s->{message} =~ s/\r\n/\n/gr;
+    unlike $sl, qr/^Bcc:/mi, 'no Bcc line in the message sent'; like $sl, qr/^Subject: =\?UTF-8\?/m, 'the subject as saved'; like $sl, qr/^In-Reply-To: <l1\@example\.com>$/m, 'the reply headers kept';
+    my $new_mid = ($sl =~ /^Message-ID: (\S+)$/mi)[0]; isnt $new_mid, $old_mid, 'a new Message-ID'; is $new_mid, $t->tx->res->json->{message_id}, 'the one answered';
+    like $sl, qr/^From: Ann <ann\@example\.com>$/m, 'From as a send sets it';
+    is Hearth::Mail::Client::parse_message($s->{message})->{text}, "Noon?\n", 'the text as saved';
+    is $s->{token}, $store->{minted}[-1]{token}, 'submission with the token of the call'; is $store->{dropped}[-1], $s->{token}, 'dropped after';
+    ok !$mail->{folders}{Drafts}{messages}{502}, 'the draft is deleted'; ok((grep { $_->{raw} eq $s->{message} } values %{ $mail->{folders}{Sent}{messages} }), 'the copy in Sent is the message as sent');
+    is $store->{audit}[-1]{event}, 'mail.sent', 'audited as a send'; is $store->{audit}[-1]{details}{draft}, 1, 'from a draft'; is $store->{audit}[-1]{details}{recipients}, 3;
+    # the refusals around draft_uid
+    $t->post_ok('/api/v1/mail/send' => $W => json => { draft_uid => 502 })->status_is(404)->json_is('/error', 'no draft with the uid 502', 'sent once: gone');
+    $t->post_ok('/api/v1/mail/send' => $W => json => { draft_uid => 504, to => 'bob@example.com' })->status_is(400)->json_is('/error', 'draft_uid sends the draft as it is saved: give it alone (no to), or send the fields of a message without it');
+    $t->post_ok('/api/v1/mail/send' => $W => form => { draft_uid => 504, file => { content => 'x', filename => 'a.txt' } })->status_is(400)->json_like('/error', qr/\(no file\)/, 'a file part with it too');
+    $t->post_ok('/api/v1/mail/send' => $W => json => { draft_uid => 'x' })->status_is(400)->json_is('/error', 'draft_uid is the whole number of a draft (from mail-drafts)');
+    $t->post_ok('/api/v1/mail/send' => $W => json => { draft_uid => 504 })->status_is(400)->json_is('/error', 'the draft has no recipients: save it with to first');
+    ok $mail->{folders}{Drafts}{messages}{504}, 'a draft that could not go stays';
+    $t->post_ok('/api/v1/mail/send' => $R => json => { draft_uid => 504 })->status_is(403, 'a read token sends no draft');
+    # a recipient the server refuses: 400 with its words, the draft kept
+    $t->post_ok('/api/v1/mail/drafts' => $W => json => { to => 'nobody@example.com', subject => 'x' })->status_is(200);
+    my $bad = $t->tx->res->json->{uid};
+    $t->post_ok('/api/v1/mail/send' => $W => json => { draft_uid => $bad })->status_is(400)->json_like('/error', qr/^the mail server refused a recipient/);
+    ok $mail->{folders}{Drafts}{messages}{$bad}, 'the draft stays when the send fails';
+    # a draft another client saved, with a file attached: it goes with its parts
+    $mail->{folders}{Drafts}{messages}{600} = { raw => $mixed =~ s/you\@example\.com/bob\@example.com/r =~ s/^From: Ann <ann\@example\.com>/From: shop\@ann.example.com/mr, flags => ['\Draft'] };
+    $t->post_ok('/api/v1/mail/send' => $W => json => { draft_uid => 600 })->status_is(202)->json_is('/from', 'shop@ann.example.com', 'the sender the draft names, checked as hers');
+    my $pm = Hearth::Mail::Client::parse_message($mail->{sent}[-1]{message});
+    is_deeply [ map { $_->{name} } @{ $pm->{attachments} } ], [ 'menu.pdf', 'logo.png' ], 'a draft webmail saved with files goes with them';
+    $mail->{folders}{Drafts}{messages}{601} = { raw => "From: bob\@example.com\r\nTo: carol\@example.com\r\nSubject: s\r\n\r\nx\r\n", flags => ['\Draft'] };
+    $t->post_ok('/api/v1/mail/send' => $W => json => { draft_uid => 601 })->status_is(400)->json_like('/error', qr/^the draft's sender will not do: you may send only from your own addresses/);
+    $mail->{folders} = mailbox();
+}
 
 # ---- move, flags, delete
 $mail->{folders} = mailbox();

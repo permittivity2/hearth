@@ -176,8 +176,10 @@ over 800 KB, and grew with the folder) and the scripts are there at once.
 
 The page and WebDAV take a file of any size up to `features.drive.max_file_mb` in one request (the drive site allows
 bodies of that size); the API's site takes 64 MB in one request, so a phone or a script sends a bigger file **in parts**
-(`docs/api.md`, "Drive": `drive-upload-start`, `drive-upload-part`, `drive-upload-finish`, `drive-upload-cancel`;
-hearth-cli's `drive put` does it by itself for a file over 60 MB). The daemon's routes behind them: `POST /uploads` with
+(`docs/api.md`, "Drive": `drive-upload-start`, `drive-upload-part`, `drive-upload-finish`, `drive-upload-cancel`,
+`drive-upload-status`; hearth-cli's `drive put` does it by itself for a file over 60 MB, and `drive put --resume <upload_id>
+<file>` goes on with one that stopped). The daemon's routes behind them: `GET /uploads/<upload_id>` says where an upload
+stands (the manifest's name, size, part size, parts and sha256, with `received` and `missing`); `POST /uploads` with
 the folder (`dir` or `id`), the file's `name`, its `size` and, when the client knows it, its `sha256` answers 201 with an
 `upload_id`, the `part_size` (`features.drive.upload_part_mb`, 32 by default) and how many `parts`; `PUT
 /uploads/<upload_id>/<n>` takes the raw bytes of part n -- `part_size` bytes for every part but the last, in any order, a

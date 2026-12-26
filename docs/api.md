@@ -329,8 +329,10 @@ files"): `POST /drive/uploads {parent_id | path, name, size, sha256?}` (drive-up
 `part_size` bytes each but the last; any order, a part twice is the same part; the answer lists `received` and `missing`,
 so a client that lost its connection sends the missing ones and nothing else), `POST /drive/uploads/{upload_id}/finish`
 (drive-upload-finish: the parts put together into the file, the size and the sha256 checked, the file's row answered as
-`drive-list` shows one plus its `sha256`; 409 naming the missing parts, or when the bytes do not match the hash), `DELETE
-/drive/uploads/{upload_id}` (drive-upload-cancel). The parts live under the account's `tmp/uploads/<upload_id>/` on the
+`drive-list` shows one plus its `sha256`; 409 naming the missing parts, or when the bytes do not match the hash), `GET
+/drive/uploads/{upload_id}` (drive-upload-status: the upload as start made it -- `name`, `size`, `part_size`, `parts`,
+`sha256`, `expires` -- with `received` and `missing`, for a client that stopped midway and goes on; 404 once it is gone),
+`DELETE /drive/uploads/{upload_id}` (drive-upload-cancel). The parts live under the account's `tmp/uploads/<upload_id>/` on the
 drive node and go with the finish, the cancel, or after a day (the daemon's hourly sweep, `hearth drive purge`); the
 relay streams a part's body through as it does an upload's. The drive app answers JSON on its form routes when asked for it
 (`Accept: application/json`): `mkdir` and `rename` `{ok, path, notice}`, the trash actions, `GET /trash`,
@@ -356,7 +358,10 @@ hearth-cli: `drive ls --id 12`, `drive tree --id 12`, `drive show --id 57`, `dri
 b.jpg`, `drive mv --ids 57 --ids 42 Albums`, `drive zip --ids 57`, `drive share --id 12`, `drive grant --id 12 ann@example.com`,
 `drive rm --id 57`, `drive restore --id 57`, `drive destroy - --id 57`, `drive put --id 12 a.jpg`, `drive mkdir --id 12 2027`;
 `drive ls` prints the id first. `drive put` sends a file over 60 MB in parts by itself (`--chunked` makes every file go
-that way), the progress on standard error; the four upload-in-parts abilities are no commands of their own.
+that way), the progress on standard error; the upload-in-parts abilities are no commands of their own. An upload that
+stopped midway (a part refused, the connection gone, Ctrl-C) goes on with `drive put --resume <upload_id> <file>`: the
+id is on standard error when the upload starts and in the error when it stops, and the resume asks drive-upload-status,
+checks the local file against the size and SHA-256 the upload was started with, sends only the missing parts and finishes.
 
 **Notes** (`Hearth::API::Notes`; `docs/notes.md`): `GET /notes[?q=&notebook=&folder=&pinned=1&trash=1]`, `POST
 /notes {title, body, format, notebook, folder, pinned}` (201), `GET /notes/export` (every note as one JSON
@@ -504,7 +509,24 @@ What a client sees:
   is possible; the MCP tool carries no `file` (a tool sends no bytes) but takes `drive_id`. hearth-cli:
   `mail send --to ann@example.com --subject Menu --text @body.txt --attach menu.pdf --drive-id 57` (`--attach`
   repeats; with it the call goes up as multipart). Audited as `mail.sent` (from, how many recipients, how many
-  attachments, the Message-ID -- never the text).
+  attachments, the Message-ID -- never the text). **A saved draft** goes with `{"draft_uid": <uid>}` alone (any other
+  field beside it is `400`: one or the other): the stored message is read from the Drafts folder and sent as it is -- its
+  To, Cc and text, its own MIME parts (a draft webmail saved with files goes with them), the Bcc line moved into the
+  envelope and out of the headers -- with a new Date and Message-ID and the From line set as above (the draft's sender,
+  checked as the account's); then the draft is deleted, and the answer carries `draft_uid` and `draft_deleted`. A draft
+  with no recipient is `400`, a uid that is no draft `404`; a send that fails leaves the draft where it was.
+  hearth-cli: `mail send --draft <uid>`.
+- **Drafts**, as webmail keeps them, in the Drafts folder (the one flagged `\Drafts`, else one named Drafts, made and
+  subscribed when there is none): `GET /mail/drafts?limit=&before=` (mail-drafts: `uid`, `subject`, `to`, `cc`,
+  `bcc`, `date`, `size`, `has_attachments`, newest first, never the text -- mail-read with `mailbox=Drafts` reads
+  one), `POST /mail/drafts` `{uid?, to?, cc?, bcc?, subject?, text?, from?, in_reply_to?}` (mail-draft-save: the
+  fields of a send, every one optional; the draft is stored as the message it would be, with a Bcc line, flagged
+  `\Draft` and `\Seen`; `{uid, mailbox, replaced, message_id, size}`), `DELETE /mail/drafts/{uid}` (mail-draft-delete:
+  gone for good, not to the Trash). IMAP changes no message in place, so a save with `uid` APPENDs the new draft and
+  then deletes the old one -- the answer's `uid` is the new one's (from APPENDUID, else found by its Message-ID), the one
+  to save over or send next. Attachments are not in this version: a draft holds text only (a `file` part, `drive_id` or
+  `attachments` is `400` with a sentence; attach when sending). hearth-cli: `mail drafts`, `mail draft-save [--uid <n>]
+  --to ... --subject ... --text @body.txt`, `mail draft-rm <uid>`.
 - `POST /mail/messages/{uid}/move` `{mailbox, to}`, `POST /mail/messages/{uid}/flags` `{seen, flagged,
   answered}`, `DELETE /mail/messages/{uid}?mailbox=` (to the Trash, made when missing; from the Trash itself the
   message is gone for good, audited as `mail.deleted`). Moving and flagging are mailbox housekeeping, as a mail
@@ -731,8 +753,10 @@ file is named and the exit status is 1. A file over 60 MB (every file with `--ch
 batches: `drive-upload-start` with the folder, the name, the size and the file's SHA-256, one raw `PUT` per part of
 `part_size` bytes (a part the connection dropped is sent once more), `drive-upload-finish`; the progress goes to
 standard error (`big.bin: part 2/4 sent (64.0 MB of 100.0 MB)`), the summary says `; 1 in parts`, and `-j` lists the
-finished rows under `chunked`. A part the server refuses names itself and the upload id in the error; the server keeps
-the parts a day. Against a suite whose API has no upload in parts the file goes whole in one request (`--chunked` is
+finished rows under `chunked`. The first progress line names the upload id and the line that resumes it; a part the
+server refuses (or a Ctrl-C) names the part and prints `hearth-cli drive put --resume <upload_id> <file>`, and the
+server keeps the parts a day: the resume asks `drive-upload-status`, refuses a local file of another size or SHA-256, sends
+only the missing parts and finishes (`resumed: 2 parts sent now`). Against a suite whose API has no upload in parts the file goes whole in one request (`--chunked` is
 refused in words). A field of prose (`mail send --text`, `notes new|edit --body`) takes
 `@file` for a file's contents or `-` for standard input in place of the words; a field that takes several values
 is repeated (`--to a@example.com --to b@example.com`) or listed as arguments (`drive mv [<paths>...] <to>`; the paths may be

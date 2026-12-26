@@ -55,6 +55,8 @@ NAMES = {
     "drive-download": ("drive", "get"), "drive-upload": ("drive", "put"), "drive-mkdir": ("drive", "mkdir"), "drive-move": ("drive", "mv"),
     # an upload in parts: `drive put` does it by itself for a big file (--chunked for any), so the four are no commands of their own
     "drive-upload-start": None, "drive-upload-part": None, "drive-upload-finish": None, "drive-upload-cancel": None,
+    # ... and `drive put --resume <upload_id> <file>` asks where one stands by itself
+    "drive-upload-status": None,
     "drive-rename": ("drive", "rename"), "drive-delete": ("drive", "rm"), "drive-trash": ("drive", "trash"), "drive-restore": ("drive", "restore"),
     "drive-destroy": ("drive", "destroy"), "drive-empty-trash": ("drive", "empty-trash"), "drive-shares": ("drive", "shares"),
     "drive-share": ("drive", "share"), "drive-unshare": ("drive", "unshare"), "drive-grant": ("drive", "grant"),
@@ -86,6 +88,8 @@ NAMES = {
     # mail, as the person: IMAP and SMTP behind the API
     "mailboxes": ("mail", "boxes"), "mail-list": ("mail", "ls"), "mail-changes": ("mail", "changes"), "mail-read": ("mail", "read"), "mail-attachment": ("mail", "attachment"),
     "mail-send": ("mail", "send"), "mail-move": ("mail", "mv"), "mail-flag": ("mail", "flag"), "mail-delete": ("mail", "rm"), "mail-usage": ("mail", "usage"),
+    # the drafts: the Drafts folder over IMAP; `mail send --draft <uid>` sends one
+    "mail-drafts": ("mail", "drafts"), "mail-draft-save": ("mail", "draft-save"), "mail-draft-delete": ("mail", "draft-rm"),
     # the administrator's
     "list-accounts": ("admin", "accounts", "list"), "show-account": ("admin", "accounts", "show"), "invite": ("admin", "accounts", "invite"),
     "set-status": ("admin", "accounts", "status"), "set-password": ("admin", "accounts", "password"),
@@ -114,7 +118,7 @@ GROUP_HELP = {
     ("invitation",): "an invitation or reset link",
     ("drive",): "your drive: list, get and put files, folders, the trash, shares by link or with a person, a zip of several",
     ("notes",): "your notes: list, new, show, edit, trash and restore, versions, notebooks, an export",
-    ("mail",): "your mail, as you: mailboxes, messages, what came since (a poll), one message and its attachments, send, move, flag, trash, usage",
+    ("mail",): "your mail, as you: mailboxes, messages, what came since (a poll), one message and its attachments, send, move, flag, trash, usage, drafts",
     ("cal",): "your calendar: the calendars, the events of a range of days, one event, new, edit, rm (a series or one occurrence), the settings, the AI's suggestions, an import of an .ics or a zip of them",
     ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import; Merge & fix (dups, merge, merge-all, not-dups, merge-suggest, ai-consent)",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
@@ -147,6 +151,7 @@ ARGUMENTS = {
 }
 # fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
 LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "ids"), ("drive-zip", "ids"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc"),
+               ("mail-draft-save", "to"), ("mail-draft-save", "cc"), ("mail-draft-save", "bcc"),
                ("contacts-create", "emails"), ("contacts-create", "tels"), ("contacts-create", "urls"), ("contacts-create", "labels"),
                ("contacts-update", "emails"), ("contacts-update", "tels"), ("contacts-update", "urls"), ("contacts-update", "labels"), ("contacts-label", "labels")}
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
@@ -158,15 +163,21 @@ MULTIPART = {"drive-upload", "calendar-import"}
 # BEGIN calendar import
 # a body field that is a switch on the command line: `--replace` with no value sends true; left out, nothing is sent
 FLAGS = {("calendar-import", "replace")}
-# options of hearth-cli's own on a command, no field of the record's: (name, help); `--wait` polls calendar-import-status until done
+# options of hearth-cli's own on a command, no field of the record's: (name, help) for a switch, (name, help, metavar) for one that
+# takes a value; `--wait` polls calendar-import-status until done, `--resume <upload_id>` goes on with an upload in parts that stopped
 EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],
-                 "drive-upload": [("chunked", "send every file in parts of part_size through drive-upload-start, -part and -finish (a file over 60 MB goes that way by itself)")]}
+                 "drive-upload": [("chunked", "send every file in parts of part_size through drive-upload-start, -part and -finish (a file over 60 MB goes that way by itself)"),
+                                  ("resume", "go on with an upload in parts that stopped midway (its id was printed when it started): the one local file named, only the parts the server does not have yet, then the finish", "upload_id")]}
+# a field the record leaves optional because another stands in for it, which the command line still insists on: (field, instead)
+REQUIRED_UNLESS = {"mail-send": [("to", "draft_uid")]}
+# an option whose name on the command line is not the field's: (ability, field) -> the option's word (mail send --draft <uid>)
+OPTION_NAMES = {("mail-send", "draft_uid"): "draft"}
 # a multipart command that takes ONE local file as the part `file` (drive-upload takes many, and folders): the abilities named here
 ONE_FILE = {"calendar-import"}
 # END calendar import
 # the columns of a list's table, where the whole record would be too wide for a terminal (-j has every field)
 TABLE_COLUMNS = {
-    "mail-list": ("uid", "date", "from", "subject"),
+    "mail-list": ("uid", "date", "from", "subject"), "mail-drafts": ("uid", "date", "to", "subject"),
     "drive-list": ("id", "name", "kind", "size", "modified"), "drive-find": ("id", "name", "size", "kind"), "drive-trash": ("id", "name", "size", "kind", "deleted_at"),
     "notes-list": ("note_id", "title", "notebook", "folder", "pinned", "updated_at"),
     "calendars": ("slug", "name", "color"), "calendar-events": ("start", "end", "title", "calendar", "location", "recurrence_id"),
@@ -289,7 +300,8 @@ class Command:
         fields = [p for p in params if p.get("in") in ("body", "query") and p["name"] not in self.path_params and not is_file(p)]
         self.secret_required = [p for p in fields if is_secret(p) and p.get("required")]
         self.secret_optional = [p for p in fields if is_secret(p) and not p.get("required")]
-        plain = [dict(p, list=is_list(ability_id, p), flag=is_flag(ability_id, p)) for p in fields if not is_secret(p)]
+        plain = [dict(p, list=is_list(ability_id, p), flag=is_flag(ability_id, p), **({"option": OPTION_NAMES[(ability_id, p["name"])]} if (ability_id, p["name"]) in OPTION_NAMES else {}))
+                 for p in fields if not is_secret(p)]
         spec = ARGUMENTS.get(ability_id)
         if spec is None:
             self.positionals = [dict(p, nargs="+" if p["list"] else "1") for p in plain if p.get("in") == "body" and p.get("required")]
@@ -335,7 +347,7 @@ class Command:
         parts += [f"[{option_name(p)}]" if p.get("flag") else f"{option_name(p)} <value>" if p.get("required") else f"[{option_name(p)} <value>]" for p in self.options]
         parts += ["[--attach <path>]" for _ in self.file_fields]
         parts += [f"[{option_name(p)}]" for p in self.secret_optional]
-        parts += [f"[--{name}]" for name, _ in self.extras]
+        parts += [f"[--{x[0]} <{x[2]}>]" if len(x) > 2 else f"[--{x[0]}]" for x in self.extras]
         if self.bytes:
             parts.append("[-o <file>]")
         return " ".join(parts)
@@ -353,7 +365,7 @@ def positional_usage(p):
 
 
 def option_name(param):
-    return "--" + param["name"].replace("_", "-")
+    return "--" + (param.get("option") or param["name"].replace("_", "-"))
 
 
 def dest(param, kind):
@@ -468,8 +480,14 @@ def _query_text(v):
 
 
 def missing_required(cmd, query, body):
-    """The required options a command line left out (the raw body may have carried them): their option names."""
-    return [option_name(p) for p in cmd.options if p.get("required") and not p.get("flag") and p["name"] not in (query if p.get("in") == "query" else body)]
+    """The required options a command line left out (the raw body may have carried them): their option names -- and a field
+    REQUIRED_UNLESS names, when neither it nor the field that stands in for it was given (mail send: --to, or --draft)."""
+    out = [option_name(p) for p in cmd.options if p.get("required") and not p.get("flag") and p["name"] not in (query if p.get("in") == "query" else body)]
+    by_name = {p["name"]: p for p in cmd.options}
+    for field, instead in REQUIRED_UNLESS.get(cmd.ability["id"], []):
+        if field in by_name and instead in by_name and field not in body and instead not in body:
+            out.append(f"{option_name(by_name[field])} (or {option_name(by_name[instead])})")
+    return out
 
 
 def usage_lines(index=None):

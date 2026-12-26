@@ -64,7 +64,8 @@ use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 #   GET  /share?id=<id>       the sharing panel (and the item's rename/move/trash) as a page; as JSON the row's share_payload; ?path= as well
 #   POST /upload              dir (or id) + file(s) [tree=1: names carry paths, folder=path]   POST /mkdir    dir (or id) + name
 #   POST /uploads             dir (or id) + name + size [+ sha256] -> 201 { upload_id, part_size, parts, expires }: an upload in parts (the API's
-#                             drive-upload-start); PUT /uploads/<id>/<n> the bytes of part n -> { received, missing }; POST /uploads/<id>/finish -> the
+#                             drive-upload-start); GET /uploads/<id> -> where it stands (received, missing: a client resuming); PUT /uploads/<id>/<n>
+#                             the bytes of part n -> { received, missing }; POST /uploads/<id>/finish -> the
 #                             file's row; DELETE /uploads/<id>. Parts live a day under the account's tmp/uploads/ (Hearth::Drive::Store)
 #   POST /rename              id (or path) + name      POST /delete   id... (to the trash)  [all=1 folder=<rel> instead of id...: every entry of that folder]
 #   POST /move                id... + to (a folder; '' or '/' is the top): each on its own, whole or not at all
@@ -318,6 +319,7 @@ sub startup ($self) {
     $me->get('/api/tree')->to('main#api_tree');
     $me->get('/api/list')->to('main#api_list');
     $me->get('/api/item')->to('main#api_item');
+    $me->get('/uploads/:uid' => [ uid => qr/[A-Za-z0-9]{24}/ ])->to('main#upload_status');     # where an upload in parts stands (the API's drive-upload-status)
     $me->get('/share')->to('main#share_panel');
     $me->get('/sync')->to('main#sync');
     $me->get('/trash')->to('main#trash_list');
@@ -823,6 +825,13 @@ sub upload_start ($c) {
     $c->res->headers->cache_control('no-store');
     return $c->render(json => { upload_id => $m->{upload_id}, part_size => $m->{part_size} + 0, parts => $m->{parts} + 0, expires => iso_time($m->{expires}), name => $m->{name}, size => $m->{size} + 0, parent_id => $m->{parent_id} + 0,
                                 path => (length $dir->{rel} ? "$dir->{rel}/$m->{name}" : $m->{name}), (defined $sha ? (sha256 => lc $sha) : ()) }, status => 201);
+}
+# GET /uploads/<id>: where the upload stands -- the parts there and the ones missing, with the size and sha256 start was told, so a
+# client that lost its connection (or its process) sends the missing parts alone and finishes
+sub upload_status ($c) {
+    my $m = $c->_upload or return;
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => { %{ _upload_json($c, $m) }, sha256 => $m->{sha256} });
 }
 # PUT /uploads/<id>/<n>: the raw bytes of part n (every part part_size bytes, the last what is left); a part sent twice is the same part
 sub upload_part ($c) {

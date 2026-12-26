@@ -22,7 +22,7 @@ def test_the_new_groups_are_named_as_the_contract_lists_them():
                                                                        "empty-trash", "shares", "share", "unshare", "grant", "revoke-grant", "shared", "zip"}
     assert {w[1] for i, w in by_id.items() if i.startswith("notes-") or i == "notebooks"} == {"ls", "new", "show", "edit", "rm", "restore", "versions", "notebooks", "export"}
     assert by_id["search"] == ("search",), "one command at the top of the tree"
-    assert {w[1] for i, w in by_id.items() if i.startswith("mail")} == {"boxes", "ls", "changes", "read", "attachment", "send", "mv", "flag", "rm", "usage"}
+    assert {w[1] for i, w in by_id.items() if i.startswith("mail")} == {"boxes", "ls", "changes", "read", "attachment", "send", "mv", "flag", "rm", "usage", "drafts", "draft-save", "draft-rm"}
     assert all(a["id"] in abilities.NAMES for a in PHASE2_ABILITIES), "every record of the contract is placed by hand"
 
 
@@ -32,12 +32,14 @@ def test_the_arguments_read_as_a_command_line():
     assert cmds["drive-move"].usage_words() == "drive mv [<paths>...] <to> [--ids <value>]"
     assert cmds["drive-zip"].usage_words() == "drive zip [<paths>...] [--ids <value>] [--dir <value>] [-o <file>]", "by paths, by ids, or both"
     assert cmds["drive-list"].usage_words() == "drive ls [<path>] [--id <value>] [--viewable <value>] [--all <value>]"   # the folder by id too; the drive app's own filters ride along
-    assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--id <value>] [--tree <value>] [--folder <value>] [--chunked]"   # the folder by path or by id; --chunked: in parts
+    assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--id <value>] [--tree <value>] [--folder <value>] [--chunked] [--resume <upload_id>]"   # the folder by path or by id; --chunked: in parts
     assert "drive-upload-start" not in cmds and "drive-upload-part" not in cmds, "the upload in parts is drive put's own business, no command"
     assert cmds["drive-download"].usage_words() == "drive get [<path>] [--id <value>] [-o <file>]"
     assert cmds["drive-item"].usage_words() == "drive show [<path>] [--id <value>]", "an item by its id (the drive's row model)"
     assert cmds["drive-restore"].usage_words() == "drive restore [<name>] [--id <value>]"
-    assert cmds["mail-send"].usage_words() == "mail send --to <value> [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>] [--drive-id <value>] [--attach <path>]", "a file parameter is --attach, repeatable; drive_id an option"
+    assert cmds["mail-send"].usage_words() == "mail send [--to <value>] [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>] [--drive-id <value>] [--draft <value>] [--attach <path>]", "a file parameter is --attach, repeatable; drive_id an option; draft_uid is --draft"
+    assert cmds["mail-draft-save"].usage_words() == "mail draft-save [--uid <value>] [--to <value>] [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>]"
+    assert cmds["mail-draft-delete"].usage_words() == "mail draft-rm <uid>" and "drive-upload-status" not in cmds
     assert cmds["mail-send"].file_fields and cmds["mail-send"].file_fields[0]["name"] == "file" and not cmds["drive-upload"].file_fields, "an upload's file parts stay its positionals"
     assert cmds["notes-create"].usage_words() == "notes new <title> [--body <value>] [--format <value>] [--notebook <value>] [--folder <value>] [--pinned <value>]"
     assert cmds["mail-list"].usage_words() == "mail ls [<mailbox>] [--limit <value>] [--before <value>] [--q <value>]"
@@ -150,7 +152,7 @@ def test_a_big_file_goes_up_in_parts(signed_in, run, tmp_path, monkeypatch):
     assert all(r[2]["Content-Type"] == "application/octet-stream" and r[2]["Content-Length"] == str(len(r[3])) and "Transfer-Encoding" not in r[2] for r in puts), "raw bytes with their length"
     assert api.files["ann@example.com"]["Photos/big.bin"] == big.read_bytes()
     assert out.strip() == "uploaded 1 file (25 B) to Photos; 1 in parts"
-    assert f"big.bin: 25 B in 3 parts of 10 B (upload {up})" in err and "big.bin: part 3/3 sent (25 B of 25 B)" in err and "finished as id 61 (25 B, sha256" in err, err
+    assert f"big.bin: 25 B in 3 parts of 10 B (upload {up}; if it stops: hearth-cli drive put --resume {up} {big})" in err and "big.bin: part 3/3 sent (25 B of 25 B)" in err and "finished as id 61 (25 B, sha256" in err, err
     # by itself over the threshold, beside a small file in one request; -j prints the sum and no progress
     small = tmp_path / "small.txt"
     small.write_text("hi")
@@ -371,7 +373,7 @@ def test_mail_send_takes_to_repeated_and_text_from_a_file_or_stdin(signed_in, ru
     code, out, err = run("mail", "send", "--to", "a@example.com", "--subject", "Hi", "--text", "x", "--from", "someone@else.example.com")
     assert code == 1 and err.strip() == "hearth-cli: someone@else.example.com is not one of your addresses"
     code, out, err = run("mail", "send", "--subject", "Hi", "--text", "x")
-    assert code == 2 and err.strip() == "hearth-cli: mail send: the following arguments are required: --to", "a required option left out is a usage error"
+    assert code == 2 and err.strip() == "hearth-cli: mail send: the following arguments are required: --to (or --draft)", "a required option left out is a usage error"
     code, out, err = run("mail", "send", "--subject", "Hi", "--text", "x", "--body", '{"to": ["z@example.com"]}')
     assert code == 0 and signed_in.log[-1][3]["to"] == ["z@example.com"], "unless the raw body carries it"
     code, out, err = run("mail", "send", "--to", "a@example.com", "--subject", "Hi", "--text", f"@{tmp_path / 'missing.txt'}")
@@ -402,7 +404,7 @@ def test_mail_send_with_attachments(signed_in, run, tmp_path, monkeypatch):
     code, out, err = run("mail", "send", "--to", "ann@example.com", "--subject", "x", "--text", "y", "--attach", str(tmp_path / "nope.pdf"))
     assert code == 1 and err.strip().endswith("nope.pdf: no such file")
     code, out, err = run("mail", "send", "--subject", "x", "--attach", str(menu))
-    assert code == 2 and "the following arguments are required: --to" in err, "the required option is still checked before anything goes up"
+    assert code == 2 and "the following arguments are required: --to (or --draft)" in err, "the required option is still checked before anything goes up"
 
 
 def test_mail_mv_flag_rm_usage(signed_in, run):
@@ -438,3 +440,74 @@ def test_the_tree_help_and_man_page_show_the_new_groups():
     assert "\\fBhearth\\-cli search\\fR \\fI<q>...\\fR" in page and "\\fBhearth\\-cli drive mv\\fR \\fI[<paths>...] <to>\\fR" in page
     assert "\\fB\\-o <file>\\fR" in page and "\\fB\\-\\-body\\-file <path>\\fR" in page
     assert "hearth\\-cli drive put \\-\\-dir Photos ./a.jpg ./b.jpg" in page
+
+
+def test_drafts_save_list_send_and_remove(signed_in, run, tmp_path):
+    """mail draft-save (every field an option, to/cc/bcc repeatable, --text @file), mail draft-save --uid over an earlier one,
+    mail drafts as a table, mail send --draft <uid> sends draft_uid alone, mail draft-rm <uid>."""
+    api = signed_in
+    text = tmp_path / "body.txt"
+    text.write_text("Noon at the usual place?\n")
+    code, out, err = run("-j", "mail", "draft-save", "--to", "bob@example.com", "--to", "carol@example.com", "--subject", "Lunch", "--text", f"@{text}")
+    assert code == 0, err
+    assert json.loads(out)["uid"] == 501
+    assert api.log[-1][0] == "POST" and api.log[-1][1] == "/api/v1/mail/drafts" and api.log[-1][3] == {"to": ["bob@example.com", "carol@example.com"], "subject": "Lunch", "text": "Noon at the usual place?\n"}
+    code, out, err = run("-j", "mail", "draft-save", "--uid", "501", "--to", "bob@example.com", "--subject", "Lunch on Friday")
+    assert code == 0, err
+    assert api.log[-1][3] == {"uid": 501, "to": ["bob@example.com"], "subject": "Lunch on Friday"}, "--uid goes as a number"
+    assert json.loads(out) == {"uid": 502, "mailbox": "Drafts", "replaced": 501, "message_id": "<d502@example.com>", "size": 300}
+    code, out, err = run("mail", "drafts")
+    assert code == 0, err
+    assert "502" in out and "Lunch on Friday" in out and "bob@example.com" in out and "501" not in out.split("\n", 2)[-1]
+    code, out, err = run("-j", "mail", "send", "--draft", "502")
+    assert code == 0, err
+    assert api.log[-1][1] == "/api/v1/mail/send" and api.log[-1][3] == {"draft_uid": 502}, "draft_uid alone"
+    assert json.loads(out)["draft_deleted"] is True and api.sent[-1]["subject"] == "Lunch on Friday"
+    code, out, err = run("-j", "mail", "draft-save", "--subject", "later")
+    later = json.loads(out)["uid"]
+    code, out, err = run("-j", "mail", "draft-rm", str(later))
+    assert code == 0, err
+    assert api.log[-1][0] == "DELETE" and api.log[-1][1] == f"/api/v1/mail/drafts/{later}" and api.drafts == {}
+    code, out, err = run("mail", "draft-rm", str(later))
+    assert code == 1 and f"no draft with the uid {later}" in err
+    code, out, err = run("mail", "send", "--subject", "x")
+    assert code == 2 and "--to (or --draft)" in err, "neither --to nor --draft: a usage error"
+
+
+def test_a_stopped_upload_in_parts_is_resumed(signed_in, run, tmp_path):
+    """A part refused midway: the error names the upload and the --resume line; drive put --resume <id> <file> asks
+    drive-upload-status, sends only the missing parts and finishes; a different file is refused before anything is sent."""
+    import hashlib
+    api = signed_in
+    api.part_size = 10
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"0123456789abcdefghijklmnopqrstu")      # 31 bytes: four parts
+    api.accounts["ann@example.com"]["break_part"] = 3
+    code, out, err = run("drive", "put", "--chunked", "--dir", "Photos", str(big))
+    up = "up01" + "u" * 20
+    assert code == 1
+    assert f"big.bin: 31 B in 4 parts of 10 B (upload {up}; if it stops: hearth-cli drive put --resume {up} {big})" in err, err
+    assert f"part 3 of 4 was refused: the drive is busy (the upload {up} keeps its parts for a day: send the rest with  hearth-cli drive put --resume {up} {big})" in err, err
+    assert sorted(api.chunked[up]["data"]) == [1, 2]
+    del api.accounts["ann@example.com"]["break_part"]
+    other = tmp_path / "other.bin"
+    other.write_bytes(b"x" * 31)
+    code, out, err = run("drive", "put", "--resume", up, str(other))
+    assert code == 1 and "is not the file the upload" in err and "SHA-256" in err
+    short = tmp_path / "short.bin"
+    short.write_bytes(b"x")
+    code, out, err = run("drive", "put", "--resume", up, str(short))
+    assert code == 1 and "not the same file" in err
+    n = len(api.log)
+    code, out, err = run("drive", "put", "--resume", up, str(big))
+    assert code == 0, err
+    calls = [(r[0], r[1]) for r in api.log[n:]]
+    assert calls == [("GET", f"/api/v1/drive/uploads/{up}"), ("PUT", f"/api/v1/drive/uploads/{up}/3"), ("PUT", f"/api/v1/drive/uploads/{up}/4"), ("POST", f"/api/v1/drive/uploads/{up}/finish")], calls
+    assert api.files["ann@example.com"]["Photos/big.bin"] == big.read_bytes()
+    assert f"big.bin: upload {up} has 2 of 4 parts; sending 2" in err and "part 4/4 sent (31 B of 31 B)" in err
+    assert out.strip() == "uploaded Photos/big.bin (31 B), resumed: 2 parts sent now"
+    assert hashlib.sha256(api.files["ann@example.com"]["Photos/big.bin"]).hexdigest() == hashlib.sha256(big.read_bytes()).hexdigest()
+    code, out, err = run("drive", "put", "--resume", up, str(big))
+    assert code == 1 and "no such upload" in err, "finished: gone"
+    code, out, err = run("drive", "put", "--resume", up, str(big), str(other))
+    assert code == 2 and "takes the one local file" in err

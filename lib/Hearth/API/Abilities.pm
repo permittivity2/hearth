@@ -425,7 +425,7 @@ my @MAIL = (
                      . 'The body has two shapes. A JSON object with the fields below, plus `attachments` -- a list of `{"drive_id": <id>}` naming files already in your drive (drive-list says the ids), attached as they are -- or `drive_id` repeated; '
                      . 'or `multipart/form-data` (as drive-upload takes it) with the same text fields, one or more parts named `file` (each part\'s filename and content type are the attachment\'s) and `drive_id` fields beside them. '
                      . '`from` is one of the addresses that are yours -- your address, anything at your own domain, an alias or a catch-all of yours (what my-addresses lists) -- or left out for your address; any other answers 400. A blocked address of yours may still be written from. The display name on the From line is your account\'s.',
-        params => [ { name => 'to', in => 'body', required => 1, about => 'The recipients: a list of addresses, or one.', example => '["ann@example.com"]' },
+        params => [ { name => 'to', in => 'body', about => 'The recipients: a list of addresses, or one. Required, unless draft_uid sends a saved draft.', example => '["ann@example.com"]' },
                     { name => 'cc', in => 'body', about => 'Copy recipients, a list.', example => '[]' },
                     { name => 'bcc', in => 'body', about => 'Blind copies, a list (delivered, not written in the headers).', example => '[]' },
                     { name => 'subject', in => 'body', about => 'The subject line.', example => 'Lunch on Friday?' },
@@ -433,7 +433,8 @@ my @MAIL = (
                     { name => 'from', in => 'body', about => 'One of your own addresses; yours when left out.', example => 'shop@you.example.com' },
                     { name => 'in_reply_to', in => 'body', about => 'The Message-ID this answers, for a reply.', example => '<a1b2c3@example.com>' },
                     { name => 'file', in => 'body', type => 'file', about => 'A file to attach, as a multipart part named file (the body is then multipart/form-data); one or more.', example => '@menu.pdf' },
-                    { name => 'drive_id', in => 'body', about => 'The id of a file in your drive to attach as it is (from drive-list), repeatable; `attachments`, a JSON list of {"drive_id": <id>}, says the same.', example => 57 } ],
+                    { name => 'drive_id', in => 'body', about => 'The id of a file in your drive to attach as it is (from drive-list), repeatable; `attachments`, a JSON list of {"drive_id": <id>}, says the same.', example => 57 },
+                    { name => 'draft_uid', in => 'body', about => 'The uid of a saved draft (from mail-drafts) to send as it is, then delete; given alone, without the other fields.', example => 12 } ],
         body => '{"to": ["ann@example.com"], "subject": "Lunch on Friday?", "text": "The menu is attached.", "attachments": [{"drive_id": 57}]}',
         curl => "curl -s -X POST '\$b/api/v1/mail/send' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"to\": [\"ann\@example.com\"], \"subject\": \"Lunch on Friday?\", \"text\": \"The menu is attached.\", \"attachments\": [{\"drive_id\": 57}]}'\n# a file from this machine goes as a form: the same fields, the file as a part named file (-F file=\@... may repeat)\ncurl -s -X POST '\$b/api/v1/mail/send' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -F to=ann\@example.com -F 'subject=Lunch on Friday?' -F 'text=The menu is attached.' -F file=\@menu.pdf",
         perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->post('\$b/api/v1/mail/send' => {Authorization => \"Bearer \$ENV{TOKEN}\"} => form => {to => 'ann\@example.com', subject => 'Lunch on Friday?', text => 'The menu is attached.', file => {file => 'menu.pdf'}})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
@@ -441,7 +442,43 @@ my @MAIL = (
         notes => [ 'Up to 100 recipients in all; an address that is not an address answers 400; one the server refuses answers 400 with the server\'s words.',
                    'The attachments may add up to 36 MB in one message (the mail server takes 50 MB once they are encoded) and 50 files; beyond that 413 with a sentence. The request itself is capped at 64 MB by the site. A `drive_id` that is not a file of yours answers 404; the answer lists what was attached (`attachments`: name, type, size, the drive id) and the message\'s size on the wire.',
                    'A reply to mail that came to one of your masked addresses leaves from that address by itself when `in_reply_to` names it and the reply identity is on in the suite (docs/mail.md, "Reply from the alias").',
+                   '`{"draft_uid": 12}` sends a draft saved with mail-draft-save (or by webmail) as it is -- its recipients, the Bcc line into the envelope only, its text and its own attachments -- with a new Date and Message-ID and the From line set as above, then deletes it; the answer carries `draft_uid` and `draft_deleted`. draft_uid with any other field answers 400 (one or the other); a draft that is not there 404; a draft with no recipient 400.',
                    'The send is audited (`mail.sent`: from, how many recipients, how many attachments, the Message-ID -- never the text).' ],
+    },
+# ---- drafts: the Drafts folder, as webmail keeps them ----
+    {
+        id => 'mail-drafts', title => 'List my drafts', method => 'GET', path => '/mail/drafts', who => 'signed-in', scope => 'read',
+        summary => 'The drafts in the Drafts folder, newest first: who they are for, the subject, the size -- never the text.',
+        description => 'The Drafts folder is the one the mail server flags \\Drafts, else the one named Drafts; it is made when there is none. Drafts saved by webmail are here too. Read one whole with mail-read (`mailbox` = the answer\'s `mailbox`); change one with mail-draft-save and its `uid`; send one with mail-send and `draft_uid`.',
+        params => [ { name => 'limit', in => 'query', about => 'How many, 50 by default, 200 at most.', example => '50' },
+                    { name => 'before', in => 'query', about => 'Only drafts with a uid below this one (the `next` of the last answer).', example => '40' } ],
+        response => '{"mailbox": "Drafts", "items": [{"uid": 12, "subject": "Lunch on Friday?", "to": "ann@example.com", "cc": null, "bcc": null, "date": "2026-12-26T10:00:00Z", "size": 612, "has_attachments": false}], "total": 1, "next": null}',
+    },
+    {
+        id => 'mail-draft-save', title => 'Save a draft', method => 'POST', path => '/mail/drafts', who => 'signed-in', scope => 'write',
+        summary => 'Keep a message being written in the Drafts folder -- a new draft, or one that replaces an earlier draft by its uid.',
+        description => 'The fields are mail-send\'s, and every one may be left out (a draft may have no recipient yet). The draft is stored as the message it would be -- the From line, To, Cc and a Bcc line, the subject, the text -- with the \\Draft and \\Seen flags. '
+                     . 'IMAP changes no message in place, so a save with `uid` stores the new draft and then deletes the old one: the answer\'s `uid` is the new draft\'s, the one to send or save over next time. '
+                     . 'Attachments are not in this version: a draft holds text only (a `file` part, `drive_id` or `attachments` answers 400 with a sentence) -- attach the files when you send with mail-send\'s fields.',
+        params => [ { name => 'uid', in => 'body', about => 'The uid of an earlier draft this one replaces (from mail-drafts or an earlier save).', example => 12 },
+                    { name => 'to', in => 'body', about => 'The recipients: a list of addresses, or one.', example => '["ann@example.com"]' },
+                    { name => 'cc', in => 'body', about => 'Copy recipients, a list.', example => '[]' },
+                    { name => 'bcc', in => 'body', about => 'Blind copies, a list (kept in the draft, never in the message sent).', example => '[]' },
+                    { name => 'subject', in => 'body', about => 'The subject line.', example => 'Lunch on Friday?' },
+                    { name => 'text', in => 'body', about => 'The message so far, plain text.', example => 'Noon at the usual place?' },
+                    { name => 'from', in => 'body', about => 'One of your own addresses; yours when left out.', example => 'shop@you.example.com' },
+                    { name => 'in_reply_to', in => 'body', about => 'The Message-ID this answers, for a reply.', example => '<a1b2c3@example.com>' } ],
+        body => '{"to": ["ann@example.com"], "subject": "Lunch on Friday?", "text": "Noon at the usual place?"}',
+        response => '{"uid": 13, "mailbox": "Drafts", "replaced": 12, "message_id": "<1766742000.9c1d@you.example.com>", "size": 612}',
+        notes => [ '`replaced` is the uid of the draft deleted (null for a new one). A `uid` that is no draft answers 404 and nothing is saved.',
+                   'An address that is not an address answers 400, a `from` that is not yours 400 (the rule mail-send keeps).' ],
+    },
+    {
+        id => 'mail-draft-delete', title => 'Delete a draft', method => 'DELETE', path => '/mail/drafts/:uid', who => 'signed-in', scope => 'write',
+        summary => 'Throw a draft away: it is gone for good, not moved to the Trash.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The draft\'s uid (from mail-drafts).', example => '12' } ],
+        response => '{"uid": 12, "mailbox": "Drafts", "deleted": true}',
+        notes => [ 'A uid that is no draft answers 404.' ],
     },
     {
         id => 'mail-move', title => 'Move a message', method => 'POST', path => '/mail/messages/:uid/move', who => 'signed-in', scope => 'write',
@@ -583,6 +620,15 @@ my @DRIVE = (
         perl => "use Mojo::UserAgent;\nuse Mojo::Asset::File;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$tx  = \$ua->build_tx(PUT => '\$b/api/v1/drive/uploads/m3Kq8vZ2pL0xR7tWb4Yn6Qa1/1' => {Authorization => \"Bearer \$ENV{TOKEN}\", 'Content-Type' => 'application/octet-stream'});\n\$tx->req->content->asset(Mojo::Asset::File->new(path => 'part-1'));   # streamed from disk\nmy \$res = \$ua->start(\$tx)->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
         response => '{"upload_id": "m3Kq8vZ2pL0xR7tWb4Yn6Qa1", "part_size": 33554432, "parts": 4, "size": 104857600, "name": "holiday.mp4", "parent_id": 12, "expires": "2026-12-27T10:00:00Z", "received": [1, 2], "missing": [3, 4]}',
         notes => [ 'A part of the wrong length answers 400 (`part 2 is 33554432 bytes, got 100`); a part number the upload does not have 400; an upload that is not yours, or gone, 404; one older than a day 410.' ],
+    },
+    {
+        id => 'drive-upload-status', title => 'Show where an upload in parts stands', method => 'GET', path => '/drive/uploads/:upload_id', who => 'signed-in', scope => 'read',
+        summary => 'The parts of an upload that are there and the ones still missing -- what a client needs to go on after a lost connection.',
+        description => 'The upload as start made it (`name`, `size`, `part_size`, `parts`, `sha256` when one was given, `expires`) with `received` and `missing`, the part numbers there and not there. A client that stopped midway sends the missing parts with drive-upload-part and finishes; the parts already sent stay. ' . $RELAYED,
+        params => [ { name => 'upload_id', in => 'path', required => 1, about => 'The upload\'s id from drive-upload-start.', example => 'm3Kq8vZ2pL0xR7tWb4Yn6Qa1' } ],
+        response => '{"upload_id": "m3Kq8vZ2pL0xR7tWb4Yn6Qa1", "name": "holiday.mp4", "size": 104857600, "part_size": 33554432, "parts": 4, "parent_id": 12, "received": [1, 2], "missing": [3, 4], "expires": "2026-12-27T10:00:00Z", "sha256": null}',
+        notes => [ 'An upload that is not yours, or gone (finished, cancelled, dropped), answers 404; one older than a day 410.',
+                   'hearth-cli: `drive put --resume <upload_id> <file>` asks this, sends the missing parts and finishes.' ],
     },
     {
         id => 'drive-upload-finish', title => 'Finish an upload in parts', method => 'POST', path => '/drive/uploads/:upload_id/finish', who => 'signed-in', scope => 'write',

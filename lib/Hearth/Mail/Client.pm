@@ -24,7 +24,7 @@ use Time::Local qw(timegm);
 #   $m->select($folder);                # read-write (SELECT); the same answer
 #   $m->find($criteria, sort => 1);     # UIDs, newest first; $criteria is the IMAP search string (Hearth::Search::Sources::mail_criteria)
 #   $m->uids(before => $uid, q => $words);   # the open folder's UIDs newest first: all, those below `before`, or the TEXT matches of the words
-#   $m->summaries(@uids);               # ({ uid, internal, size, flags => [..], subject, from, to, cc, date, message_id, content_type }, ...) raw header values
+#   $m->summaries(@uids);               # ({ uid, internal, size, flags => [..], subject, from, to, cc, bcc (a draft's), date, message_id, content_type }, ...) raw header values
 #   $m->message($uid);                  # the whole message, bytes (BODY.PEEK[]: the \Seen flag is not touched)
 #   $m->flags($uid);                    # [ '\Seen', ... ] or undef for no such message
 #   $m->set_flags($uid, add => ['\Seen'], remove => ['\Flagged']);
@@ -179,14 +179,14 @@ sub uids ($self, %o) {
 sub summaries ($self, @uids) {
     return () unless @uids;
     my $c = $self->_client;
-    my $h = $c->fetch_hash(\@uids, 'UID', 'FLAGS', 'INTERNALDATE', 'RFC822.SIZE', 'BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO CC DATE MESSAGE-ID CONTENT-TYPE)]') or $self->_fail('the mail server did not answer');
+    my $h = $c->fetch_hash(\@uids, 'UID', 'FLAGS', 'INTERNALDATE', 'RFC822.SIZE', 'BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO CC BCC DATE MESSAGE-ID CONTENT-TYPE)]') or $self->_fail('the mail server did not answer');
     my @r;
     for my $uid (@uids) {
         my $e = $h->{$uid} or next;
         my ($hk) = grep { /^BODY\[HEADER/ } keys %$e;
         my %hd = parse_headers($hk ? $e->{$hk} : '');
         push @r, { uid => $uid, internal => $e->{INTERNALDATE}, size => $e->{'RFC822.SIZE'}, flags => [ split ' ', $e->{FLAGS} // '' ],
-                   subject => $hd{subject}, from => $hd{from}, to => $hd{to}, cc => $hd{cc}, date => $hd{date}, message_id => $hd{'message-id'}, content_type => $hd{'content-type'} };
+                   subject => $hd{subject}, from => $hd{from}, to => $hd{to}, cc => $hd{cc}, bcc => $hd{bcc}, date => $hd{date}, message_id => $hd{'message-id'}, content_type => $hd{'content-type'} };
     }
     return @r;
 }
@@ -409,7 +409,7 @@ sub parse_message ($raw) {
 }
 
 # a message to send: text/plain in UTF-8, the headers encoded, Date and Message-ID set; returns ($raw, $message_id).
-#   compose(from => { address, name }, to => [..], cc => [..], subject => ..., text => ..., in_reply_to => ..., references => ..., now => epoch, host => for the Message-ID,
+#   compose(from => { address, name }, to => [..], cc => [..], bcc => [..] (a draft's: written as a Bcc line), subject => ..., text => ..., in_reply_to => ..., references => ..., now => epoch, host => for the Message-ID,
 #           attachments => [ { name, type, body (bytes) }, ... ])
 # With attachments the message is multipart/mixed: the text first, then each file as its own part, base64, with the
 # name on the Content-Type and the Content-Disposition (RFC 2231 `filename*=` beside an ASCII `filename=` when the
@@ -419,8 +419,10 @@ sub compose (%m) {
     my $from = ref $m{from} eq 'HASH' ? $m{from} : { address => $m{from} };
     my ($host) = $m{host} // ($from->{address} =~ /@(.+)$/)[0] // 'localhost';
     my $mid = $m{message_id} // Email::MessageID->new(host => $host)->in_brackets;
-    my @hdr = ('From' => address_line([$from]), 'To' => address_line($m{to}));
+    my @hdr = ('From' => address_line([$from]));
+    push @hdr, 'To' => address_line($m{to}) if ref $m{to} ne 'ARRAY' || @{ $m{to} };     # a draft may have no recipient yet
     push @hdr, 'Cc' => address_line($m{cc}) if ref $m{cc} eq 'ARRAY' && @{ $m{cc} };
+    push @hdr, 'Bcc' => address_line($m{bcc}) if ref $m{bcc} eq 'ARRAY' && @{ $m{bcc} };      # a draft's alone: a message sent never carries one
     push @hdr, 'Subject' => ($m{subject} // ''), 'Date' => Email::Date::Format::email_date($m{now} // time), 'Message-ID' => $mid;
     push @hdr, 'In-Reply-To' => $m{in_reply_to} if defined $m{in_reply_to} && length $m{in_reply_to};
     push @hdr, 'References' => $m{references} if defined $m{references} && length $m{references};

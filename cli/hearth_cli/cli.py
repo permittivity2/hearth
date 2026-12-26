@@ -35,6 +35,8 @@ import functools
 import getpass
 import json
 import os
+import re
+import shlex
 import sys
 import time
 
@@ -623,6 +625,8 @@ def run_upload(cmd, args, ctx):
     for p in cmd.positionals:
         value = getattr(args, abilities.dest(p, "a"), None)
         given += value if isinstance(value, list) else [value] if value else []
+    if getattr(args, "x_resume", None):
+        return run_resume(cmd, args, ctx, given)
     files, folders, tree = [], [], False
     for local in given:
         if os.path.isdir(local):
@@ -701,56 +705,131 @@ def run_upload(cmd, args, ctx):
 
 
 def upload_doors(ctx):
-    """The upload-in-parts abilities as this account's index has them -- {start, part, finish, cancel: path} -- or None on a
-    suite whose API lacks them (a hearthd before it)."""
+    """The upload-in-parts abilities as this account's index has them -- {start, part, finish, cancel, status: path} -- or None on a
+    suite whose API lacks them (a hearthd before it). `status` (drive-upload-status, which --resume needs) may be None on a hearthd
+    that has the parts but not it."""
     paths = {a["id"]: a["path"] for a in (ctx.index or {}).get("abilities") or [] if a.get("id", "").startswith("drive-upload-")}
     doors = {k: paths.get(f"drive-upload-{k}") for k in ("start", "part", "finish", "cancel")}
-    return doors if all(doors.values()) else None
+    if not all(doors.values()):
+        return None
+    doors["status"] = paths.get("drive-upload-status")
+    return doors
 
 
-def chunked_put(ctx, doors, local, name, where, say=None):
-    """One file up in parts: drive-upload-start with the folder (`where`: {"parent_id": n} or {"path": "..."}), the name, the
-    size and the file's SHA-256; then every part as a raw PUT of part_size bytes (a part the connection dropped is sent once
-    more; the answer's `missing` list is what still has to go), then drive-upload-finish, which checks the size and the hash
-    and answers the file's row. say(line) tells the progress (standard error). A part that will not go up leaves the upload
-    on the server for a day, its id in the error, and raises."""
+def _resume_hint(uid, local):
+    return f"the upload {uid} keeps its parts for a day: send the rest with  hearth-cli drive put --resume {uid} {shlex.quote(local)}"
+
+
+def _file_sha256(local):
     import hashlib
-    size = os.stat(local).st_size
     sha = hashlib.sha256()
     with open(local, "rb") as f:
         for block in iter(lambda: f.read(1048576), b""):
             sha.update(block)
+    return sha.hexdigest()
+
+
+def send_parts(session, doors, local, name, uid, part_size, parts, missing, say=None):
+    """The parts numbered in `missing` of the local file, each a raw PUT of part_size bytes (the last what is left); a part the
+    connection dropped goes once more, and a part the server says is still missing is sent again. A part that will not go up, or an
+    interruption (Ctrl-C), raises with the words to resume it. Answers how many parts were sent."""
+    size = os.stat(local).st_size
+    missing = sorted(set(missing))
+    # the bytes on the server already (none on a fresh upload; on a resume, every part not in missing), for the progress line
+    sent, sent_bytes = 0, size - sum(min(part_size, size - (n - 1) * part_size) for n in missing)
+    try:
+        while missing:
+            n = missing.pop(0)
+            offset = (n - 1) * part_size
+            body = RawBody(local, offset, min(part_size, size - offset))
+            path = doors["part"].replace("{upload_id}", uid).replace("{n}", str(n))
+            try:
+                _, ans, _ = session.call("PUT", path, data=body)
+            except ApiError as e:
+                if e.status != 0:
+                    raise ApiError(e.status, f"{name}: part {n} of {parts} was refused: {e.message} ({_resume_hint(uid, local)})", e.body, e.headers) from e
+                try:
+                    _, ans, _ = session.call("PUT", path, data=body)    # the connection broke: once more
+                except ApiError as e2:
+                    raise ApiError(e2.status, f"{name}: part {n} of {parts} did not go up: {e2.message} ({_resume_hint(uid, local)})", e2.body, e2.headers) from e2
+            sent += 1
+            sent_bytes += len(body)
+            if say:
+                say(f"  {name}: part {n}/{parts} sent ({render.human_size(sent_bytes)} of {render.human_size(size)})")
+            still = [int(m) for m in (ans.get("missing") or []) if int(m) not in missing and int(m) != n]
+            missing = sorted(set(missing) | set(still))
+    except KeyboardInterrupt:
+        sys.stderr.write(f"\n{name}: stopped; {_resume_hint(uid, local)}\n")
+        raise
+    return sent
+
+
+def chunked_put(ctx, doors, local, name, where, say=None):
+    """One file up in parts: drive-upload-start with the folder (`where`: {"parent_id": n} or {"path": "..."}), the name, the
+    size and the file's SHA-256; then every part (send_parts), then drive-upload-finish, which checks the size and the hash
+    and answers the file's row. say(line) tells the progress (standard error), the upload's id first. A part that will not go
+    up leaves the upload on the server for a day and raises with the --resume line that goes on with it."""
+    size = os.stat(local).st_size
     session = ctx.session()
-    _, start, _ = session.call("POST", doors["start"], json={**where, "name": name, "size": size, "sha256": sha.hexdigest()})
+    _, start, _ = session.call("POST", doors["start"], json={**where, "name": name, "size": size, "sha256": _file_sha256(local)})
     uid, part_size, parts = start["upload_id"], int(start["part_size"]), int(start["parts"])
     if say:
-        say(f"{name}: {render.human_size(size)} in {parts} part{'s' if parts != 1 else ''} of {render.human_size(part_size)} (upload {uid})")
-    missing = list(range(1, parts + 1))
-    sent_bytes = 0
-    while missing:
-        n = missing.pop(0)
-        offset = (n - 1) * part_size
-        body = RawBody(local, offset, min(part_size, size - offset))
-        path = doors["part"].replace("{upload_id}", uid).replace("{n}", str(n))
-        try:
-            _, ans, _ = session.call("PUT", path, data=body)
-        except ApiError as e:
-            if e.status != 0:
-                raise ApiError(e.status, f"{name}: part {n} of {parts} was refused: {e.message} (the upload {uid} keeps its parts for a day)", e.body, e.headers) from e
-            try:
-                _, ans, _ = session.call("PUT", path, data=body)    # the connection broke: once more
-            except ApiError as e2:
-                raise ApiError(e2.status, f"{name}: part {n} of {parts} did not go up: {e2.message} (the upload {uid} keeps its parts for a day)", e2.body, e2.headers) from e2
-        sent_bytes += len(body)
-        if say:
-            say(f"  {name}: part {n}/{parts} sent ({render.human_size(sent_bytes)} of {render.human_size(size)})")
-        still = [int(m) for m in (ans.get("missing") or []) if int(m) not in missing and int(m) != n]
-        missing = sorted(set(missing) | set(still))
-    _, row, _ = session.call("POST", doors["finish"].replace("{upload_id}", uid))
-    if say:
-        say(f"  {name}: finished as id {row.get('id')} ({render.human_size(int(row.get('size') or 0))}, sha256 {str(row.get('sha256') or '')[:12]}...)")
+        say(f"{name}: {render.human_size(size)} in {parts} part{'s' if parts != 1 else ''} of {render.human_size(part_size)} (upload {uid}; if it stops: hearth-cli drive put --resume {uid} {shlex.quote(local)})")
+    send_parts(session, doors, local, name, uid, part_size, parts, range(1, parts + 1), say=say)
+    row = _finish(session, doors, local, name, uid, say)
     row["_parts"] = parts
     return row
+
+
+def _finish(session, doors, local, name, uid, say):
+    try:
+        _, row, _ = session.call("POST", doors["finish"].replace("{upload_id}", uid))
+    except ApiError as e:
+        if e.status in (0, 409):      # parts still missing, a sha that does not match, the server away: the upload stays for another go
+            raise ApiError(e.status, f"{name}: the finish was refused: {e.message} ({_resume_hint(uid, local)})", e.body, e.headers) from e
+        raise
+    if say:
+        say(f"  {name}: finished as id {row.get('id')} ({render.human_size(int(row.get('size') or 0))}, sha256 {str(row.get('sha256') or '')[:12]}...)")
+    return row
+
+
+def resume_put(ctx, doors, local, uid, say=None):
+    """drive put --resume <upload_id> <file>: where the upload stands (drive-upload-status), the local file checked against it (the
+    size, and the SHA-256 when start was given one), the missing parts sent, the finish. Answers the file's row."""
+    if not doors.get("status"):
+        raise ApiError(1, "this suite's API cannot say where an upload stands (drive-upload-status is not in its index): hearthd before it; start the upload again without --resume")
+    if not re.fullmatch(r"[A-Za-z0-9]{24}", uid):
+        raise ApiError(1, f"--resume {uid}: an upload id is the 24 letters and digits drive put printed when the upload started")
+    session = ctx.session()
+    _, st, _ = session.call("GET", doors["status"].replace("{upload_id}", uid))
+    size = os.stat(local).st_size
+    name = st.get("name") or os.path.basename(local)
+    if int(st.get("size") or -1) != size:
+        raise ApiError(1, f"{local} is {size} bytes; the upload {uid} ({name}) is for {st.get('size')}: not the same file")
+    if st.get("sha256") and st["sha256"].lower() != _file_sha256(local):
+        raise ApiError(1, f"{local} is not the file the upload {uid} ({name}) was started with: its SHA-256 differs")
+    part_size, parts = int(st["part_size"]), int(st["parts"])
+    missing = [int(m) for m in st.get("missing") or []]
+    if say:
+        say(f"{name}: upload {uid} has {len(st.get('received') or [])} of {parts} parts; sending {len(missing)}")
+    sent = send_parts(session, doors, local, name, uid, part_size, parts, missing, say=say)
+    row = _finish(session, doors, local, name, uid, say)
+    row["_parts"] = sent
+    return row
+
+
+def run_resume(cmd, args, ctx, given):
+    """drive put --resume: one local file, the upload named; the answer as drive put's."""
+    doors = upload_doors(ctx)
+    if not doors:
+        raise ApiError(1, "this suite's API has no upload in parts (drive-upload-start is not in its index): hearthd before it")
+    if len(given) != 1 or not os.path.isfile(given[0]):
+        raise UsageError("drive put --resume <upload_id> takes the one local file the upload was started with")
+    row = resume_put(ctx, doors, given[0], args.x_resume, say=None if ctx.json else (lambda line: print(line, file=sys.stderr)))
+    total = {"ok": True, "uploaded": 1, "folders": 0, "skipped": [], "bytes": os.stat(given[0]).st_size, "requests": 3 + int(row.get("_parts") or 0),
+             "resumed": args.x_resume, "chunked": [{k: v for k, v in row.items() if not k.startswith("_")}]}
+    ctx.say(f"uploaded {row.get('path') or row.get('name')} ({render.human_size(total['bytes'])}), resumed: {row.get('_parts')} part{'s' if row.get('_parts') != 1 else ''} sent now", total)
+    return 0
 
 
 # BEGIN calendar import
@@ -890,8 +969,12 @@ def add_ability_parser(parent, cmd):
             p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "o"), action="store_true", help=_field_help(rec))
             continue
         p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "o"), metavar="<value>", help=_field_help(rec), action="append" if rec.get("list") else "store")
-    for name, help_text in cmd.extras:
-        p.add_argument(f"--{name}", dest=f"x_{name}", action="store_true", help=help_text)
+    for extra in cmd.extras:
+        name, help_text = extra[0], extra[1]
+        if len(extra) > 2:      # an option of hearth-cli's own that takes a value (drive put --resume <upload_id>)
+            p.add_argument(f"--{name}", dest=f"x_{name}", metavar=f"<{extra[2]}>", help=help_text)
+        else:
+            p.add_argument(f"--{name}", dest=f"x_{name}", action="store_true", help=help_text)
     if cmd.file_fields:
         p.add_argument("--attach", dest="x_attach", action="append", metavar="<path>",
                        help=f"a local file to send as the part `{cmd.file_fields[0]['name']}` (the call then goes up as multipart/form-data); repeat for several. " + (cmd.file_fields[0].get("about") or ""))

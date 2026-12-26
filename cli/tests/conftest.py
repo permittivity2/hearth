@@ -183,6 +183,7 @@ class FakeApi:
         self.nu = 0
         self.notes = collections.defaultdict(list)
         self.sent = []
+        self.drafts = {}      # uid -> {to, cc, bcc, subject, text, ...}: the Drafts folder
         # contacts-merge: who agreed to the contacts' AI notice, what was merged and marked
         self.consent = set()
         self.merged = []
@@ -631,8 +632,12 @@ class Handler(BaseHTTPRequestHandler):
                 have = sorted(u["data"])
                 return {"upload_id": uid, "part_size": u["part_size"], "parts": u["parts"], "size": u["size"], "name": u["name"], "parent_id": 12, "expires": "2026-12-27T10:00:00Z",
                         "received": have, "missing": [n for n in range(1, u["parts"] + 1) if n not in have]}
+            if method == "GET" and not m.group(2) and not m.group(3):
+                return self.answer(200, {**status(), "sha256": u["sha256"]})
             if method == "PUT" and m.group(2):
                 n = int(m.group(2))
+                if api.accounts[email].get("break_part") == n:
+                    return self.answer(503, {"error": "the drive is busy"})
                 if not 1 <= n <= u["parts"]:
                     return self.answer(400, {"error": f"no part {n}: the upload has {u['parts']}"})
                 want = u["part_size"] if n < u["parts"] else u["size"] - (u["parts"] - 1) * u["part_size"]
@@ -790,6 +795,32 @@ class Handler(BaseHTTPRequestHandler):
     # ---- the mail: two messages in the INBOX, a send that records
     def mail(self, method, path, query, body, email):
         api = self.api
+        # the drafts: a list, a save (over an earlier uid), a delete; mail-send with draft_uid sends one and drops it
+        if path == "/api/v1/mail/drafts" and method == "GET":
+            rows = [{"uid": u, "subject": d.get("subject"), "to": ", ".join(d.get("to") or []) or None, "cc": None, "bcc": None, "date": "2026-12-26T10:00:00Z", "size": 300, "has_attachments": False}
+                    for u, d in sorted(api.drafts.items(), reverse=True)]
+            return self.answer(200, {"mailbox": "Drafts", "items": rows, "total": len(rows), "next": None})
+        if path == "/api/v1/mail/drafts" and method == "POST":
+            old = body.get("uid")
+            if old is not None and old not in api.drafts:
+                return self.answer(404, {"error": f"no draft with the uid {old}"})
+            uid = max(list(api.drafts) + [500]) + 1
+            api.drafts[uid] = {k: v for k, v in body.items() if k != "uid"}
+            api.drafts.pop(old, None)
+            return self.answer(200, {"uid": uid, "mailbox": "Drafts", "replaced": old, "message_id": f"<d{uid}@example.com>", "size": 300})
+        dm = re.fullmatch(r"/api/v1/mail/drafts/(\d+)", path)
+        if dm and method == "DELETE":
+            if api.drafts.pop(int(dm.group(1)), None) is None:
+                return self.answer(404, {"error": f"no draft with the uid {dm.group(1)}"})
+            return self.answer(200, {"uid": int(dm.group(1)), "mailbox": "Drafts", "deleted": True})
+        if method == "POST" and path == "/api/v1/mail/send" and isinstance(body, dict) and "draft_uid" in body:
+            if len(body) > 1:
+                return self.answer(400, {"error": "draft_uid sends the draft as it is saved: give it alone"})
+            d = api.drafts.pop(body["draft_uid"], None)
+            if d is None:
+                return self.answer(404, {"error": f"no draft with the uid {body['draft_uid']}"})
+            api.sent.append({**d, "draft_uid": body["draft_uid"]})
+            return self.answer(202, {"message_id": "<sent@example.com>", "from": email, "to": d.get("to") or [], "queued": True, "attachments": [], "draft_uid": body["draft_uid"], "draft_deleted": True})
         if method == "GET" and path == "/api/v1/mail/mailboxes":
             return self.answer(200, {"items": [{"name": "INBOX", "messages": len(api.mail), "unseen": 1}, {"name": "Sent", "messages": 0, "unseen": 0}, {"name": "Trash", "messages": 0, "unseen": 0}], "total": 3})
         if method == "GET" and path == "/api/v1/mail/messages":

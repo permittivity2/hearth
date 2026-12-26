@@ -17,6 +17,7 @@ use Hearth::API::Abilities ();
 #   GET    /api/v1/drive/file?path=|id=          drive-download    -> GET  /d/<path> | /i/<id>   the bytes, Content-Type and Content-Disposition the app's
 #   POST   /api/v1/drive/upload                  drive-upload      -> POST /upload          multipart as it came: dir (or id), file (one or more), tree
 #   POST   /api/v1/drive/uploads {parent_id|path, name, size, sha256}   drive-upload-start  -> POST /uploads   201 { upload_id, part_size, parts, expires, ... }
+#   GET    /api/v1/drive/uploads/<upload_id>                     drive-upload-status -> GET  /uploads/<id>   { upload_id, name, size, part_size, parts, received, missing, expires, sha256 }
 #   PUT    /api/v1/drive/uploads/<upload_id>/<n>  the bytes      drive-upload-part   -> PUT  /uploads/<id>/<n>   { upload_id, received, missing }
 #   POST   /api/v1/drive/uploads/<upload_id>/finish              drive-upload-finish -> POST /uploads/<id>/finish   the file's row (id, name, size, modified ...)
 #   DELETE /api/v1/drive/uploads/<upload_id>                     drive-upload-cancel -> DELETE /uploads/<id>
@@ -100,6 +101,7 @@ sub drive_upload_part ($c) {
     return $c->api_error(400, 'the body is the raw bytes of the part (Content-Type application/octet-stream), not a form') if $c->req->content->is_multipart;
     return relay($c, path => "/uploads/$u/$n", method => 'PUT', body => 1);
 }
+sub drive_upload_status ($c) { my $u = upload_id($c) // return; return relay($c, path => "/uploads/$u") }
 sub drive_upload_finish ($c) { my $u = upload_id($c) // return; return relay($c, path => "/uploads/$u/finish", method => 'POST', form => {}) }
 sub drive_upload_cancel ($c) { my $u = upload_id($c) // return; return relay($c, path => "/uploads/$u", method => 'DELETE') }
 sub drive_mkdir ($c) { my $b = body($c); return relay($c, path => '/mkdir', method => 'POST', form => { dir => str($b, 'dir'), (str($b, 'id') =~ /^\d+$/ ? (id => str($b, 'id')) : ()), name => str($b, 'name') }) }
