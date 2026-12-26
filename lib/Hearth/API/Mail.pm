@@ -28,7 +28,11 @@ use Mojo::Util ();
 #   POST   /api/v1/mail/send                           mail-send        {to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments: [{drive_id}]} -> 202; from must
 #                                                                       be the account's (Hearth::Identity::Store::address_kind: the rule Postfix enforces); or
 #                                                                       multipart/form-data with the same fields, `file` parts and `drive_id` fields -- the files
-#                                                                       attached, a drive file fetched through the relay as the person (send_body, drive_attachment)
+#                                                                       attached, a drive file fetched through the relay as the person (send_body, drive_attachment);
+#                                                                       or {draft_uid} alone: the stored draft sent as it is, then deleted (send_draft)
+#   GET    /api/v1/mail/drafts?limit=&before=          mail-drafts      the Drafts folder's rows (uid, subject, to, cc, bcc, date, size, has_attachments)
+#   POST   /api/v1/mail/drafts                         mail-draft-save  the text fields of mail-send, all optional, uid? -> { uid }: APPEND with \Draft, the old uid deleted
+#   DELETE /api/v1/mail/drafts/:uid                    mail-draft-delete  gone for good (a draft is no mail to keep in the Trash)
 #   POST   /api/v1/mail/messages/:uid/move             mail-move        {mailbox, to}
 #   POST   /api/v1/mail/messages/:uid/flags            mail-flag        {seen, flagged, answered}
 #   DELETE /api/v1/mail/messages/:uid?mailbox=         mail-delete      to the Trash; from the Trash, gone (audited)
@@ -113,7 +117,7 @@ sub mint ($store, $me) {
     $store->create_oauth_token(token => $raw, kind => 'access', client_id => OAUTH_CLIENT, session_id => undef, account_id => $me->{account_id}, seconds => TOKEN_SECONDS);
     return ($raw, sub { eval { $store->delete_oauth_token($raw) } });
 }
-# a signed-in IMAP connection, or nothing with the error rendered: ($imap, $done) -- $done logs out and drops the token
+# a signed-in IMAP connection, or nothing with the error rendered: ($imap, $done, $token) -- $done logs out and drops the token
 sub session ($c) {
     my $me = $c->api_current;
     my $app = $c->app;
@@ -125,7 +129,7 @@ sub session ($c) {
         my $e = errmsg($@); $drop->(); eval { $imap->logout };
         return $c->api_error(502, "could not open your mailbox: $e");
     }
-    return ($imap, sub { eval { $imap->logout }; $drop->() });
+    return ($imap, sub { eval { $imap->logout }; $drop->() }, $raw);     # the token too: the send of a draft signs in to submission with it
 }
 # a failure inside a handler: die fail($status, $words) for one the client caused; a plain die is the server's (502)
 sub fail ($status, $words) { die { status => $status, error => $words } }
@@ -334,7 +338,7 @@ sub send_body ($c) {
     if ($req->content->is_multipart || $ct =~ m{^application/x-www-form-urlencoded}) {
         my %f;
         for my $k (qw(to cc bcc drive_id)) { my @v = map { split /\s*,\s*/ } grep { defined && length } @{ $req->every_param($k) }; $f{$k} = \@v if @v }
-        for my $k (qw(subject text from in_reply_to attachments)) { my $v = $req->param($k); $f{$k} = $v if defined $v }
+        for my $k (qw(subject text from in_reply_to attachments draft_uid uid)) { my $v = $req->param($k); $f{$k} = $v if defined $v }
         return { fields => \%f, uploads => [ grep { defined $_->filename && length $_->filename } @{ $req->every_upload('file') } ] };
     }
     my $b = Hearth::API::Account::body($c) // return undef;
@@ -369,30 +373,66 @@ sub drive_attachment ($c, $id, $room) {
 sub encoded_size ($bytes) { return int(($bytes + 56) / 57) * 78 + 400 }
 sub room_for ($so_far) { my $room = int((MAX_MESSAGE_BYTES - 4096 - $so_far) * 57 / 78); return $room > 0 ? $room : 0 }
 
+# the text fields of a message (mail-send's, and a draft's): { to => [..], cc, bcc, from, subject, text, irt }; dies fail() on a field
+# that will not do. need_to => 1: at least one recipient (a draft may have none yet)
+sub text_fields ($me, $b, %o) {
+    my %m;
+    $m{to} = [ address_list($b, 'to') ]; $m{cc} = [ address_list($b, 'cc') ]; $m{bcc} = [ address_list($b, 'bcc') ];
+    fail(400, 'to: at least one recipient') if $o{need_to} && !@{ $m{to} };
+    fail(400, 'at most ' . MAX_RECIPIENTS . ' recipients in all') if @{ $m{to} } + @{ $m{cc} } + @{ $m{bcc} } > MAX_RECIPIENTS;
+    for my $k (qw(subject text from in_reply_to)) { fail(400, "$k is a string") if defined $b->{$k} && ref $b->{$k} }
+    my $subject = $b->{subject} // ''; $subject =~ s/[\r\n]+/ /g; $subject =~ s/^\s+|\s+$//g;
+    fail(400, 'the subject is at most 500 characters') if length $subject > 500;
+    $m{subject} = $subject;
+    $m{text} = $b->{text} // '';
+    fail(400, 'the text is at most 5 MB') if length $m{text} > 5 * 1024 * 1024;
+    my $from = lc(($b->{from} // '') =~ s/^\s+|\s+$//gr);
+    $from = lc $me->{email} unless length $from;
+    fail(400, "from: '$from' is not an address") unless $from =~ $ADDRESS;
+    $m{from} = $from;
+    my $irt = $b->{in_reply_to}; $irt = undef unless defined $irt && $irt =~ /\S/;
+    if (defined $irt) { $irt =~ s/^\s+|\s+$//g; $irt = "<$irt>" unless $irt =~ /^<.*>$/; fail(400, 'in_reply_to is one Message-ID like <id@host>') if $irt =~ /[\s<>]/ && $irt !~ /^<[^\s<>]+>$/ }
+    $m{irt} = $irt;
+    return \%m;
+}
+# the sender: one of the account's own addresses, by the rule Postfix enforces at the submission port (a blocked one is still the
+# account's) -- undef when it is, else the sentence of the refusal
+sub not_own_sender ($c, $me, $from) {
+    my $app = $c->app;
+    return undef if eval { $app->identity->address_kind($me->{account_id}, $from, Hearth::API::Account::mail_domains($app)) };
+    my $own = Hearth::Identity::Account::own_domain($me->{email}, Hearth::API::Account::mail_domains($app));
+    return "you may send only from your own addresses: $me->{email}" . (defined $own ? ", anything\@$own" : '') . ', an alias or a catch-all of yours (see my-addresses)';
+}
+# the From of a message: the address, with the account's display name
+sub from_of ($c, $me, $from) { my $acct = eval { $c->app->identity->find($me->{email}) } // {}; return { address => $from, name => ($acct->{display_name} // $me->{display_name}) } }
+# a message out over submission as the person and its copy in Sent: { queued, saved_to }, or dies fail() with the status a refusal
+# earns. $client is signed in to IMAP already when signed_in => 1 (a draft was read through it), else signed in here for the copy.
+sub deliver ($client, $me, $tok, $from, $rcpts, $raw, %o) {
+    my $sent = eval { $client->send(email => $me->{email}, token => $tok, from => $from, to => $rcpts, message => $raw) };
+    unless ($sent) {
+        my $err = errmsg($@);
+        fail(400, $err) if $err =~ /refused (?:a recipient|the sender)/;
+        fail(413, "the message is too big for the mail server: $err") if $err =~ /size exceeds|5\.3\.4/;
+        fail(502, "the message was not sent: $err");
+    }
+    # a copy in Sent, as a mail client keeps one -- best effort: the message is on its way whatever happens here
+    my $saved = eval { $client->login($me->{email}, $tok) unless $o{signed_in}; my $f = $client->special('\\sent') // $client->ensure_folder('Sent'); $client->append($f, $raw, '\\Seen'); Hearth::Mail::Client::utf7_decode($f) };
+    return { queued => $sent->{queued}, saved_to => $saved };
+}
+
 sub mail_send ($c) {
     my $me = $c->api_current;
     my $app = $c->app;
     my $in = send_body($c) // return;
     my $b = $in->{fields};
-    my (@to, @cc, @bcc, $from, $subject, $text, $irt, @att);
+    return send_draft($c, $in) if exists $b->{draft_uid};
+    my ($m, @att);
     eval {
-        @to = address_list($b, 'to'); @cc = address_list($b, 'cc'); @bcc = address_list($b, 'bcc');
-        fail(400, 'to: at least one recipient') unless @to;
-        fail(400, 'at most ' . MAX_RECIPIENTS . ' recipients in all') if @to + @cc + @bcc > MAX_RECIPIENTS;
-        for my $k (qw(subject text from in_reply_to)) { fail(400, "$k is a string") if defined $b->{$k} && ref $b->{$k} }
-        $subject = $b->{subject} // ''; $subject =~ s/[\r\n]+/ /g; $subject =~ s/^\s+|\s+$//g;
-        fail(400, 'the subject is at most 500 characters') if length $subject > 500;
-        $text = $b->{text} // '';
-        fail(400, 'the text is at most 5 MB') if length $text > 5 * 1024 * 1024;
-        $from = lc(($b->{from} // '') =~ s/^\s+|\s+$//gr);
-        $from = lc $me->{email} unless length $from;
-        fail(400, "from: '$from' is not an address") unless $from =~ $ADDRESS;
-        $irt = $b->{in_reply_to}; $irt = undef unless defined $irt && $irt =~ /\S/;
-        if (defined $irt) { $irt =~ s/^\s+|\s+$//g; $irt = "<$irt>" unless $irt =~ /^<.*>$/; fail(400, 'in_reply_to is one Message-ID like <id@host>') if $irt =~ /[\s<>]/ && $irt !~ /^<[^\s<>]+>$/ }
+        $m = text_fields($me, $b, need_to => 1);
         # the attachments: the file parts as they came, then the drive's files by id, each counted against the message the mail server takes
         my @ids = drive_ids($b);
         fail(400, 'at most ' . MAX_ATTACHMENTS . ' attachments') if @{ $in->{uploads} } + @ids > MAX_ATTACHMENTS;
-        my $used = length Encode::encode('UTF-8', $text);
+        my $used = length Encode::encode('UTF-8', $m->{text});
         my $count = sub ($bytes, $what) {
             fail(413, "$what is too big: the attachments may add up to " . int(room_for(0) / 1048576) . ' MB in one message (the mail server takes ' . int(MAX_MESSAGE_BYTES / 1048576) . ' MB once they are encoded)') if $bytes > room_for($used);
             $used += encoded_size($bytes);
@@ -409,34 +449,144 @@ sub mail_send ($c) {
         }
         1;
     } or return mail_error($c, $@);
-    # the sender: one of the account's own addresses, by the rule Postfix enforces at the submission port (a blocked one is still the account's)
-    my $kind = eval { $app->identity->address_kind($me->{account_id}, $from, Hearth::API::Account::mail_domains($app)) };
-    unless ($kind) {
-        my $own = Hearth::Identity::Account::own_domain($me->{email}, Hearth::API::Account::mail_domains($app));
-        return $c->api_error(400, "you may send only from your own addresses: $me->{email}" . (defined $own ? ", anything\@$own" : '') . ', an alias or a catch-all of yours (see my-addresses)');
-    }
-    my $acct = eval { $app->identity->find($me->{email}) } // {};
-    my ($raw_msg, $mid) = Hearth::Mail::Client::compose(from => { address => $from, name => ($acct->{display_name} // $me->{display_name}) }, to => \@to, cc => \@cc, subject => $subject, text => $text, in_reply_to => $irt, references => $irt,
+    my ($from, @to, @cc, @bcc) = ($m->{from});
+    @to = @{ $m->{to} }; @cc = @{ $m->{cc} }; @bcc = @{ $m->{bcc} };
+    if (defined(my $no = not_own_sender($c, $me, $from))) { return $c->api_error(400, $no) }
+    my ($raw_msg, $mid) = Hearth::Mail::Client::compose(from => from_of($c, $me, $from), to => \@to, cc => \@cc, subject => $m->{subject}, text => $m->{text}, in_reply_to => $m->{irt}, references => $m->{irt},
                                                         (@att ? (attachments => \@att) : ()));
     my $s = settings_of($app) or return $c->api_error(503, NO_MAIL_SERVER);
     my ($tok, $drop) = eval { mint($app->identity, $me) };
     return $c->api_error(500, 'could not make a token for the mail server: ' . errmsg($@)) unless defined $tok;
     my $client = $app->mail_client->(%$s, timeout => TIMEOUT);
-    my $sent = eval { $client->send(email => $me->{email}, token => $tok, from => $from, to => [ @to, @cc, @bcc ], message => $raw_msg) };
-    my $err = errmsg($@);
-    unless ($sent) {
-        $drop->();
-        return $c->api_error(400, $err) if $err =~ /refused (?:a recipient|the sender)/;
-        return $c->api_error(413, "the message is too big for the mail server: $err") if $err =~ /size exceeds|5\.3\.4/;
-        return $c->api_error(502, "the message was not sent: $err");
-    }
-    # a copy in Sent, as a mail client keeps one -- best effort: the message is on its way whatever happens here
-    my $saved = eval { $client->login($me->{email}, $tok); my $f = $client->special('\\sent') // $client->ensure_folder('Sent'); $client->append($f, $raw_msg, '\\Seen'); Hearth::Mail::Client::utf7_decode($f) };
+    my $r = eval { deliver($client, $me, $tok, $from, [ @to, @cc, @bcc ], $raw_msg) };
+    my $err = $@;
     eval { $client->logout };
     $drop->();
+    return mail_error($c, $err) unless $r;
     $c->audit('mail.sent', from => $from, recipients => scalar(@to) + scalar(@cc) + scalar(@bcc), message_id => $mid, (@att ? (attachments => scalar @att) : ()));
-    return $c->render(json => { message_id => $mid, from => $from, to => \@to, cc => \@cc, bcc => \@bcc, queued => $sent->{queued}, saved_to => $saved,
+    return $c->render(json => { message_id => $mid, from => $from, to => \@to, cc => \@cc, bcc => \@bcc, queued => $r->{queued}, saved_to => $r->{saved_to},
                                 attachments => [ map { { name => $_->{name}, type => $_->{type}, size => length($_->{body}), (defined $_->{drive_id} ? (drive_id => $_->{drive_id}) : ()) } } @att ], size => length $raw_msg }, status => 202);
+}
+
+# ---- drafts: the Drafts folder over IMAP, as webmail keeps them (docs/api.md "Mail") ---------------------------------------
+# The folder is the one with the special-use flag \Drafts, else one named Drafts, made (and subscribed) when there is none. A draft
+# is a whole message with the \Draft flag; IMAP edits nothing in place, so a save with the uid of an earlier draft APPENDs the new
+# one and then deletes the old -- the answer carries the new uid. A draft holds the Bcc line (a sent message never does); the send
+# of a draft (mail-send with draft_uid) reads the stored message, sets a new Date and Message-ID and the From line as a send does,
+# takes the Bcc line out into the envelope, sends it as it is otherwise (its own MIME parts too: a draft webmail saved with files
+# goes with them), and deletes the draft.
+sub drafts_of ($imap) { return $imap->special('\drafts') // $imap->ensure_folder('Drafts') }
+sub draft_uid_of ($v) { return (defined $v && !ref $v && $v =~ /^\s*([1-9]\d{0,9})\s*$/ && $1 < 2**32) ? $1 + 0 : undef }
+# the uid a draft got: APPENDUID when the server says it, else found by its Message-ID
+sub appended_uid ($imap, $folder, $uid, $mid) {
+    return $uid if defined $uid;
+    $imap->open($folder);
+    my $found = $imap->find('HEADER Message-ID ' . Hearth::Mail::Client::imap_word($mid));
+    return @$found ? $found->[0] + 0 : undef;
+}
+sub draft_item ($s) {
+    my $i = list_item($s);
+    return { uid => $i->{uid}, subject => $i->{subject}, to => $i->{to}, cc => $i->{cc}, bcc => Hearth::Mail::Client::decode_header($s->{bcc}), date => $i->{date}, size => $i->{size}, has_attachments => $i->{has_attachments} };
+}
+
+sub mail_drafts ($c) {
+    my $limit = Hearth::API::Account::limit_param($c, 50, 200);
+    my $before = ($c->param('before') // '') =~ /^\d+$/ ? $c->param('before') + 0 : undef;
+    return with_mailbox($c, sub ($imap) {
+        my $folder = drafts_of($imap);
+        my $count = $imap->open($folder);
+        my $uids = $count ? $imap->uids(defined $before ? (before => $before) : ()) : [];
+        my @page = @$uids > $limit ? @{$uids}[0 .. $limit - 1] : @$uids;
+        my @items = map { draft_item($_) } $imap->summaries(@page);
+        return { json => { mailbox => Hearth::Mail::Client::utf7_decode($folder), items => \@items, total => $count + 0, next => (@$uids > $limit ? $page[-1] + 0 : undef) } };
+    });
+}
+
+sub mail_draft_save ($c) {
+    my $me = $c->api_current;
+    my $in = send_body($c) // return;
+    return $c->api_error(400, 'a draft holds text only in this version: save it without files, and attach them when you send (mail-send with file parts or drive_id)') if @{ $in->{uploads} } || drive_ids_given($in->{fields});
+    my $b = $in->{fields};
+    my $m = eval { text_fields($me, $b) } or return mail_error($c, $@);
+    my $old;
+    if (exists $b->{uid}) { $old = draft_uid_of($b->{uid}) // return $c->api_error(400, 'uid is the whole number of a draft to replace (from mail-drafts)') }
+    if (defined(my $no = not_own_sender($c, $me, $m->{from}))) { return $c->api_error(400, $no) }
+    my ($raw, $mid) = Hearth::Mail::Client::compose(from => from_of($c, $me, $m->{from}), to => $m->{to}, cc => $m->{cc}, bcc => $m->{bcc}, subject => $m->{subject}, text => $m->{text},
+                                                    in_reply_to => $m->{irt}, references => $m->{irt});
+    return with_mailbox($c, sub ($imap) {
+        my $folder = drafts_of($imap);
+        if (defined $old) { $imap->select($folder); fail(404, "no draft with the uid $old") unless $imap->flags($old) }
+        my $uid = appended_uid($imap, $folder, $imap->append($folder, $raw, '\\Draft', '\\Seen'), $mid);
+        if (defined $old) { $imap->select($folder); $imap->destroy($old) }
+        return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), replaced => (defined $old ? $old : undef), message_id => $mid, size => length $raw } };
+    });
+}
+
+sub mail_draft_delete ($c) {
+    return with_mailbox($c, sub ($imap) {
+        my $uid = uid_param($c);
+        my $folder = drafts_of($imap);
+        $imap->select($folder);
+        fail(404, "no draft with the uid $uid") unless $imap->flags($uid);
+        $imap->destroy($uid);
+        return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), deleted => JSON::PP::true } };
+    });
+}
+# a body that names drive files (drive_id, attachments)
+sub drive_ids_given ($f) { return (defined $f->{drive_id} || defined $f->{attachments}) ? 1 : 0 }
+
+# mail-send with draft_uid: the stored draft goes out as it is and is deleted
+sub send_draft ($c, $in) {
+    my $me = $c->api_current;
+    my $app = $c->app;
+    my $b = $in->{fields};
+    my $uid = draft_uid_of($b->{draft_uid}) // return $c->api_error(400, 'draft_uid is the whole number of a draft (from mail-drafts)');
+    my @other = grep { exists $b->{$_} } qw(to cc bcc subject text from in_reply_to attachments drive_id);
+    push @other, 'file' if @{ $in->{uploads} };
+    return $c->api_error(400, 'draft_uid sends the draft as it is saved: give it alone (no ' . join(', ', @other) . '), or send the fields of a message without it') if @other;
+    my ($imap, $done, $tok) = session($c);
+    return unless $imap;
+    my $r = eval {
+        my $folder = drafts_of($imap);
+        $imap->select($folder);
+        fail(404, "no draft with the uid $uid") unless $imap->flags($uid);
+        my $msg = draft_message($imap->message($uid));
+        my $from = $msg->{from} // lc $me->{email};
+        if (defined(my $no = not_own_sender($c, $me, $from))) { fail(400, "the draft's sender will not do: $no") }
+        fail(400, 'the draft has no recipients: save it with to first') unless @{ $msg->{rcpts} };
+        fail(400, 'at most ' . MAX_RECIPIENTS . ' recipients in all') if @{ $msg->{rcpts} } > MAX_RECIPIENTS;
+        my $host = ($from =~ /@(.+)$/)[0];
+        my ($raw, $mid) = restamp($msg->{mime}, from => from_of($c, $me, $from), host => $host);
+        my $d = deliver($imap, $me, $tok, $from, $msg->{rcpts}, $raw, signed_in => 1);
+        # the draft goes once the message is on its way; a draft that cannot be deleted stays, and the answer says so
+        my $gone = eval { $imap->select($folder); $imap->destroy($uid); 1 } ? 1 : 0;
+        +{ %$d, from => $from, mid => $mid, raw => $raw, to => $msg->{to}, cc => $msg->{cc}, bcc => $msg->{bcc}, gone => $gone };
+    };
+    my $err = $@;
+    $done->();
+    return mail_error($c, $err) unless $r;
+    $c->audit('mail.sent', from => $r->{from}, recipients => scalar(@{ $r->{to} }) + scalar(@{ $r->{cc} }) + scalar(@{ $r->{bcc} }), message_id => $r->{mid}, draft => 1);
+    return $c->render(json => { message_id => $r->{mid}, from => $r->{from}, to => $r->{to}, cc => $r->{cc}, bcc => $r->{bcc}, queued => $r->{queued}, saved_to => $r->{saved_to}, attachments => [],
+                                size => length $r->{raw}, draft_uid => $uid, draft_deleted => jbool($r->{gone}) }, status => 202);
+}
+# a stored draft read for sending: { mime (Email::MIME), from (the address), to, cc, bcc (address lists), rcpts (every one, once) }
+sub draft_message ($raw) {
+    require Email::MIME;
+    my $mime = Email::MIME->new($raw);
+    my %l = map { $_ => [ Hearth::Mail::Client::addresses_of(scalar $mime->header_raw(ucfirst $_)) ] } qw(to cc bcc);
+    my ($from) = Hearth::Mail::Client::addresses_of(scalar $mime->header_raw('From'));
+    my %seen;
+    return { mime => $mime, from => $from, %l, rcpts => [ grep { !$seen{$_}++ } map { @{ $l{$_} } } qw(to cc bcc) ] };
+}
+# the draft as it goes out: a new Date and Message-ID, the From line the send sets, no Bcc line; ($raw, $message_id)
+sub restamp ($mime, %o) {
+    require Email::MessageID; require Email::Date::Format;
+    my $mid = Email::MessageID->new(host => $o{host} // 'localhost')->in_brackets;
+    $mime->header_raw_set('Bcc');
+    $mime->header_raw_set('Date' => Email::Date::Format::email_date($o{now} // time));
+    $mime->header_raw_set('Message-ID' => $mid);
+    $mime->header_str_set('From' => Hearth::Mail::Client::address_line([ $o{from} ]));
+    return ($mime->as_string, $mid);
 }
 
 sub mail_move ($c) {

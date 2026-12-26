@@ -378,6 +378,10 @@ SKIP: {
         my $uid = $t->tx->res->json->{upload_id};
         $t->put_ok("/api/v1/drive/uploads/$uid/1" => \%o => $part->(1))->status_is(200)->json_is('/received' => [1])->json_is('/missing' => [2, 3], 'part 1 by a raw PUT through the relay');
         $t->put_ok("/api/v1/drive/uploads/$uid/3" => \%o => $part->(3))->status_is(200)->json_is('/received' => [1, 3])->json_is('/missing' => [2]);
+        # where it stands, for a client resuming: the parts there and missing, the size and sha256 start was told; a read token may ask
+        $t->get_ok("/api/v1/drive/uploads/$uid" => \%r)->status_is(200)->json_is('/upload_id' => $uid)->json_is('/name' => 'big.bin')->json_is('/size' => length $bytes)->json_is('/part_size' => 1048576)->json_is('/parts' => 3)
+          ->json_is('/received' => [1, 3])->json_is('/missing' => [2])->json_is('/sha256' => $sha)->json_like('/expires' => qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'drive-upload-status');
+        $t->get_ok('/api/v1/drive/uploads/' . ('z' x 24) => \%r)->status_is(404)->json_is('/error' => 'no such upload', 'an unknown upload: 404');
         $t->post_ok("/api/v1/drive/uploads/$uid/finish" => \%w)->status_is(409)->json_is('/error' => 'missing parts: 2 (of 3)', 'finish before every part: 409 naming the missing');
         $t->put_ok("/api/v1/drive/uploads/$uid/2" => \%o => 'short')->status_is(400)->json_is('/error' => 'part 2 is 1048576 bytes, got 5', 'a part of the wrong length');
         $t->put_ok("/api/v1/drive/uploads/$uid/2" => \%o => $part->(2))->status_is(200)->json_is('/missing' => []);
@@ -388,6 +392,7 @@ SKIP: {
         $t->get_ok("/api/v1/drive/file?id=$bid" => \%r)->status_is(200); ok $t->tx->res->body eq $bytes, 'and served back through the API';
         $t->get_ok('/api/v1/drive/list?path=Work' => \%r)->status_is(200); ok((grep { $_->{id} == $bid && $_->{size} == length $bytes } @{ $t->tx->res->json->{items} }), 'listed in the folder');
         $t->post_ok("/api/v1/drive/uploads/$uid/finish" => \%w)->status_is(404)->json_is('/error' => 'no such upload', 'finished: the upload is gone');
+        $t->get_ok("/api/v1/drive/uploads/$uid" => \%r)->status_is(404, 'and its status is gone with it');
         $t->put_ok('/api/v1/drive/uploads/' . ('z' x 24) . '/1' => \%o => 'x')->status_is(404)->json_is('/error' => 'no such upload', 'an unknown upload');
         # by path, with a sha that will not match: finish refuses, the upload stays, cancel drops it
         $t->post_ok('/api/v1/drive/uploads' => \%w => json => { path => 'Work', name => 'small.bin', size => 3, sha256 => 'ab' x 32 })->status_is(201); my $u2 = $t->tx->res->json->{upload_id};

@@ -54,7 +54,7 @@ def command_entry(cmd):
     opts = [(abilities.option_name(p) + ("" if p.get("flag") else " <value>"), (p.get("about") or "") + (" Required." if p.get("required") and not p.get("flag") else "") + (" Several: repeat the option." if p.get("list") else "")
              + (" @file reads a file, - standard input." if abilities.is_text(p) else "")) for p in cmd.options]
     opts += [(abilities.option_name(p), (p.get("about") or "") + " Asked for at the prompt.") for p in cmd.secret_optional]
-    opts += [("--" + name, help_text) for name, help_text in cmd.extras]
+    opts += [("--" + x[0] + (f" <{x[2]}>" if len(x) > 2 else ""), x[1]) for x in cmd.extras]
     who = WHO.get(a.get("who"), f"a signed-in account, scope {a.get('scope') or 'read'}")
     text = f".TP\n{term}\n{esc(a['title'])}: {esc(a['summary'])} ({esc(a['method'])} {esc(a['path'])}; {esc(who)}.)\n"
     for p in cmd.path_param_records + cmd.positionals:

@@ -755,10 +755,10 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The recipients: a list of addresses, or one.",
+          "about" : "The recipients: a list of addresses, or one. Required, unless draft_uid sends a saved draft.",
           "in" : "body",
           "name" : "to",
-          "required" : true
+          "required" : false
         },
         {
           "about" : "Copy recipients, a list.",
@@ -808,12 +808,117 @@
           "in" : "body",
           "name" : "drive_id",
           "required" : false
+        },
+        {
+          "about" : "The uid of a saved draft (from mail-drafts) to send as it is, then delete; given alone, without the other fields.",
+          "in" : "body",
+          "name" : "draft_uid",
+          "required" : false
         }
       ],
       "path" : "/api/v1/mail/send",
       "scope" : "write",
       "summary" : "Send plain text from one of your own addresses, with files attached or not; a copy lands in Sent.",
       "title" : "Send a message",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-drafts",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "How many, 50 by default, 200 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "Only drafts with a uid below this one (the `next` of the last answer).",
+          "in" : "query",
+          "name" : "before",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/drafts",
+      "scope" : "read",
+      "summary" : "The drafts in the Drafts folder, newest first: who they are for, the subject, the size -- never the text.",
+      "title" : "List my drafts",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-draft-save",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The uid of an earlier draft this one replaces (from mail-drafts or an earlier save).",
+          "in" : "body",
+          "name" : "uid",
+          "required" : false
+        },
+        {
+          "about" : "The recipients: a list of addresses, or one.",
+          "in" : "body",
+          "name" : "to",
+          "required" : false
+        },
+        {
+          "about" : "Copy recipients, a list.",
+          "in" : "body",
+          "name" : "cc",
+          "required" : false
+        },
+        {
+          "about" : "Blind copies, a list (kept in the draft, never in the message sent).",
+          "in" : "body",
+          "name" : "bcc",
+          "required" : false
+        },
+        {
+          "about" : "The subject line.",
+          "in" : "body",
+          "name" : "subject",
+          "required" : false
+        },
+        {
+          "about" : "The message so far, plain text.",
+          "in" : "body",
+          "name" : "text",
+          "required" : false
+        },
+        {
+          "about" : "One of your own addresses; yours when left out.",
+          "in" : "body",
+          "name" : "from",
+          "required" : false
+        },
+        {
+          "about" : "The Message-ID this answers, for a reply.",
+          "in" : "body",
+          "name" : "in_reply_to",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/drafts",
+      "scope" : "write",
+      "summary" : "Keep a message being written in the Drafts folder -- a new draft, or one that replaces an earlier draft by its uid.",
+      "title" : "Save a draft",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-draft-delete",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The draft's uid (from mail-drafts).",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/mail/drafts/{uid}",
+      "scope" : "write",
+      "summary" : "Throw a draft away: it is gone for good, not moved to the Trash.",
+      "title" : "Delete a draft",
       "who" : "signed-in"
     },
     {
@@ -1186,6 +1291,23 @@
       "scope" : "write",
       "summary" : "The raw bytes of part n of an upload started with drive-upload-start; the answer says which parts are there and which are missing.",
       "title" : "Send one part of an upload",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-upload-status",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The upload's id from drive-upload-start.",
+          "in" : "path",
+          "name" : "upload_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/uploads/{upload_id}",
+      "scope" : "read",
+      "summary" : "The parts of an upload that are there and the ones still missing -- what a client needs to go on after a lost connection.",
+      "title" : "Show where an upload in parts stands",
       "who" : "signed-in"
     },
     {
