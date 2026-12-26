@@ -513,6 +513,24 @@ sub encrypt_account ($store, $id, %o) {
     my $log = $o{log} // sub ($l) { };
     my %n = (ok => 1, blobs => 0, changed => 0, already => 0, bytes => 0, missing => 0, failed => 0, failed_blobs => []);
     return { %n, layout => 'none' } unless $store->has_root_row($id);
+    # one run per account at a time, held by this connection (the work's own): a run whose parent was killed goes on to the end of the
+    # account, and a second run waits for it rather than turning the same blobs over beside it
+    unless ($o{dry_run}) {
+        my $dbh = $store->dbh;
+        $dbh->do("SET lock_timeout = '" . int($o{lock_wait} // 60) . "s'");
+        eval { $dbh->do("SELECT pg_advisory_lock(hashtext('hearth.drive.encrypt.account'), ?::int)", undef, $id); 1 }
+            or die "another hearth drive encrypt is turning this account's files over (waited " . int($o{lock_wait} // 60) . " s): let it finish\n";
+        $dbh->do('SET lock_timeout = 0');
+    }
+    my $unlock = sub { eval { $store->dbh->do("SELECT pg_advisory_unlock(hashtext('hearth.drive.encrypt.account'), ?::int)", undef, $id) } unless $o{dry_run} };
+    my $r = eval { _encrypt_account($store, $id, $back, $t0, $log, \%n, %o) };
+    my $e = $@;
+    $unlock->();
+    die $e unless $r;
+    return $r;
+}
+sub _encrypt_account ($store, $id, $back, $t0, $log, $n_ref, %o) {
+    my %n = %$n_ref;
     $store->account_key($id) unless $back || $o{dry_run};             # the account's key, made now (once) rather than inside the first blob
     my $rows = $store->dbh->selectall_arrayref('SELECT item_id, account_id, blob::text AS blob, size FROM drive.items WHERE account_id = ? AND blob IS NOT NULL ORDER BY item_id', { Slice => {} }, $id);
     my ($moved, $last) = (0, time);
@@ -524,6 +542,7 @@ sub encrypt_account ($store, $id, %o) {
         if ($back ? !$enc : $enc) { $n{already}++; next }
         if ($o{dry_run}) { $n{changed}++; $n{bytes} += $r->{size} // 0; next }
         die "stopped after $ABORT_AFTER files (a test)\n" if defined $ABORT_AFTER && $moved >= $ABORT_AFTER;
+        die "stopped: the command that ran it is gone (killed); run it again to go on\n" if $o{stop} && $o{stop}->();     # checked between blobs
         my $ok = eval { $store->recrypt_blob($r, back => $back); 1 };
         unless ($ok) { $n{failed}++; push @{ $n{failed_blobs} }, $r->{blob}; next }
         $moved++; $n{changed}++; $n{bytes} += $r->{size} // 0;

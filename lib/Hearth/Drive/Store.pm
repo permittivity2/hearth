@@ -873,7 +873,7 @@ sub recrypt_blob ($self, $row, %o) {
     my $enc = Hearth::Drive::Crypt::is_encrypted($p, $row->{size});
     return 0 if $o{back} ? !$enc : $enc;
     my @st = stat $p;
-    my $tmp = $self->tmp_path($row->{account_id}, "$row->{blob}.crypt");
+    my $tmp = $self->tmp_path($row->{account_id}, "$row->{blob}.crypt-$$");     # this process's own: two runs never write one file
     my $w = $o{back} ? Hearth::Drive::Crypt::PlainWriter->new(path => $tmp, sync => 1) : $self->_writer_for($row->{account_id}, $row->{blob}, $tmp, sync => 1);
     my $ok = eval {
         my $in = $self->open_blob($row);

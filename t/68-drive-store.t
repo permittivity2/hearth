@@ -567,6 +567,11 @@ is $S->layout_of($erin), 'tree', 'and did nothing';
     ($rc2, $o2, $x2) = $erun->('encrypt', '--back', '--account', 'hank@home.test'); is $rc2, 0 or diag $o2; ok !$E->encrypted_flag($hank), '--back unflags the account';
     is slurp($P->blob_path($hb{$_})), "file $_ " x ($_ * 3000), "f$_ plain again on the disk" for 1, 3, 4, 5;
     ($rc2, $o2, $x2) = $erun->('encrypt', '--account', 'hank@home.test'); is $rc2, 0; ok $P->blob_encrypted($hb{4}), 'and forth again';
+    { my $other = $connect->(); $other->do("SELECT pg_advisory_lock(hashtext('hearth.drive.encrypt.account'), ?::int)", undef, $hank);
+      spew_atomic("$d/hearth-enc.conf", "base_domain: home.test\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true, encrypt: true }, db: { lock_wait_seconds: 1 } }\n"); $me->{config} = Hearth::Config->new(conf_path => "$d/hearth-enc.conf");
+      ($rc2, $o2, $x2) = $erun->('encrypt', '--account', 'hank@home.test'); is $rc2, 1, 'another run holds the account: this one waits, then stops';
+      like $o2, qr/hank\@home\.test: stopped: another hearth drive encrypt is turning this account's files over \(waited 5 s\): let it finish/, 'and says why' or diag $o2;
+      $other->disconnect; ($rc2, $o2, $x2) = $erun->('encrypt', '--account', 'hank@home.test'); is $rc2, 0, 'free again: it runs' or diag $o2 }
     ($rc2, $o2, $x2) = $erun->('status'); like $o2, qr/^  encryption: on \(new files are written encrypted\); \d+ accounts? encrypted, \d+ with a key/m, 'hearth drive status counts them' or diag $o2;
     $S->set_maintenance(0);
     { my $off = Hearth::Drive->new(cli => $ecli, name => 'drive', config => $ecli->{config}, fcfg => { enabled => 1 }, runner => sub { (0, '', '') }, connect => sub { $connect->() }, migrate => sub { () });

@@ -804,9 +804,11 @@ sub cmd_encrypt ($self, @args) {
     my ($bad, @rows) = (0);
     my %sum = (accounts => 0, changed => 0, already => 0, bytes => 0, failed => 0);
     my $verb = $back ? 'decrypted' : 'encrypted';
+    my $me = $$;
+    my $stop = sub { return getppid() != $me && $$ != $me };    # the work's child, its parent killed: it stops after the blob under way
     for my $a (@accounts) {
         my $id = $a->{account_id};
-        my $r = eval { $self->_as_owner(sub ($dbh) { Hearth::Drive::Convert::encrypt_account($self->new_store($dbh), $id, back => $back, dry_run => $dry, log => sub ($l) { $self->say("$a->{email}: $l") }) }, fresh => 1) } // { ok => 0, error => errmsg($@) };
+        my $r = eval { $self->_as_owner(sub ($dbh) { Hearth::Drive::Convert::encrypt_account($self->new_store($dbh), $id, back => $back, dry_run => $dry, lock_wait => Hearth::DB::Schema::lock_wait_seconds($self->config->load), stop => $stop, log => sub ($l) { $self->say("$a->{email}: $l") }) }, fresh => 1) } // { ok => 0, error => errmsg($@) };
         push @rows, { email => $a->{email}, account_id => $id + 0, %$r };
         if (defined $r->{error}) { $bad++; $self->say_err("$a->{email}: stopped: $r->{error} -- run it again: it goes on where it stopped"); next }
         next if ($r->{layout} // '') eq 'none';
@@ -817,7 +819,7 @@ sub cmd_encrypt ($self, @args) {
     }
     $self->_convert_unlock;
     $self->say(sprintf('%d account%s: %s file%s %s (%.1f MB), %s already %s', $sum{accounts}, $sum{accounts} == 1 ? '' : 's', _n($sum{changed}), $sum{changed} == 1 ? '' : 's', $dry ? "to be $verb" : $verb, $sum{bytes} / 1048576, _n($sum{already}), $back ? 'plain' : 'encrypted')) if @rows > 1;
-    $self->say('next: sudo hearth drive fsck --verify, then sudo hearth drive maintenance off') if !$dry && $sum{accounts};
+    $self->say('next: sudo hearth drive fsck --verify, then sudo hearth drive maintenance off') if !$dry && $sum{changed};
     $self->json(\@rows) if $self->opt('json');
     return $bad ? 1 : 0;
 }
