@@ -21,6 +21,9 @@ use Hearth::API::Reference ();
 use Hearth::Markdown ();
 use Hearth::App ();
 use Hearth::Login::OAuth ();
+# ---- app connect ----
+use Hearth::Login::Connect ();
+# ---- end app connect ----
 
 # The login service: sign in with a suite account, get a session cookie that
 # every site under base_domain can see. Runs as hearth-login behind nginx
@@ -92,6 +95,15 @@ use Hearth::Login::OAuth ();
 #                                   Hearth::API::Abilities -- the user ones, and for an administrator the admin group marked as
 #                                   needing the one-hour admin token -- each with its page (Hearth::API::Reference), how to install
 #                                   hearth-cli from the suite's apt source, a token from a shell, the Claude Code skill
+#   ---- app connect ----
+#   GET  /app/connect?u=<email>     the phone app's connect link lands here (docs/login.md "The phone app: the connect link and the
+#                                   QR"): for anyone, no session -- what the app is, "Open in the Hearth app" (hearth://connect?bd=<bd>
+#                                   &u=<email>, and Chrome's intent link), the QR of this very link for a desktop, the store and source
+#                                   links from features.login.app. The same page for any address: it never says whether an account
+#                                   exists. 404 when features.login.app.enabled is false
+#   GET  /app/qr?u=<email>          the QR of the connect link as a PNG (Imager::QRCode, about 320 px), cached a day; nginx limits it
+#   GET  /.well-known/assetlinks.json   Android App Links: the app's package and signing fingerprints from features.login.app, [] until set
+#   ---- end app connect ----
 # Nobody makes aliases here: every account owns <local>.<domain> and any address at it is the account's
 # already (docs/mail.md, "Every account's own domain"); the page shows that domain and the masked
 # addresses mail has come to (the block links' records) with a Block/Unblock each.
@@ -170,6 +182,9 @@ has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref
 # does the admin page ask administrators for the second factor (on unless features.login.admin_second_factor says false)
 has admin_second_factor => sub ($self) { my $f = $self->hearth->{features}{login}; my $v = ref $f eq 'HASH' ? $f->{admin_second_factor} : undef; defined $v ? Hearth::Util::bool($v) : 1 };
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
+# ---- app connect ----
+sub app_settings ($self) { return Hearth::Login::Connect::settings($self->hearth) }    # features.login.app with its defaults (docs/login.md "The phone app")
+# ---- end app connect ----
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
 has fleet_overview_file => sub ($self) { Hearth::Fleet::Overview::file() };     # what the fleet feature's timer writes on a master (the fallback here)
 # the fleet overview in the suite's database, read through the login's own handle (Hearth::Fleet::Store on the store's
@@ -312,6 +327,11 @@ sub startup ($self) {
     $r->any([qw(GET POST)] => '/oauth/introspect')->to('main#oauth_introspect');
     $r->get('/.well-known/oauth-authorization-server')->to('main#oauth_metadata');
     $r->get('/.well-known/openid-configuration')->to('main#oauth_metadata');
+    # ---- app connect ----
+    $r->get('/app/connect')->to('main#app_connect');
+    $r->get('/app/qr')->to('main#app_qr');
+    $r->get('/.well-known/assetlinks.json')->to('main#assetlinks');
+    # ---- end app connect ----
     my $blk = $r->under('/block/:token')->to('main#same_origin');
     $blk->post('/')->to('main#block');
     $blk->post('/unblock')->to('main#block_unblock');
@@ -429,6 +449,7 @@ sub account ($c, %o) {
               mf => $mf, rec => $rec, rec_in_suite => $in_suite, rec_masked => ($rec ? Hearth::Identity::Store::mask_address($rec->{address}) : ''), browsers => \@browsers,
               code_out => (($ch && $ch->{status} eq 'sent') ? $ch : undef), any_factor => $any, required => ($s->{second_factor_required} ? 1 : 0),
               step_ups => \@step_ups, admin_factor => ((is_admin($s) && $c->app->admin_second_factor) ? 1 : 0), revoked_admin => \@revoked_admin,
+              connect => $c->connect_data($s->{email}),     # ---- app connect ---- the "Get the app" block (undef: off)
               nav => $c->account_nav(\%d), nav_label => 'Your account', nav_anchors => 1);
     return $c->render('account', status => ($o{error} ? 400 : 200));
 }
@@ -466,6 +487,9 @@ sub account_nav ($c, $d, $active = 'addresses') {
                { key => 'sessions',   href => $to->('sessions'),    label => 'Sessions', badge => scalar @{ $d->{sessions} } },
                { key => 'tokens',     href => $to->('tokens'),      label => 'Tokens', badge => scalar @{ $d->{tokens} } },
                { key => 'apps',       href => $to->('apps'),        label => 'Connected apps', badge => scalar @{ $d->{apps} // [] } },
+               # ---- app connect ----
+               ($c->app->app_settings->{enabled} ? { key => 'app', href => $to->('app'), label => 'Get the app' } : ()),
+               # ---- end app connect ----
                ($c->api_in_suite ? { key => 'api', href => '/account/api', label => 'API' } : ()));
     $_->{active} = $_->{key} eq $active ? 1 : 0 for @nav;
     return \@nav;
@@ -1031,6 +1055,45 @@ sub account_api ($c) {
               own_ca => $own_ca, api_on => $c->api_in_suite, own_domain => $c->own_domain, nav => $c->account_nav(\%d, 'api'), nav_label => 'Your account');
     return $c->render('account_api');
 }
+# ---- app connect ----
+# what the account page's "Get the app" block and the connect page show (Hearth::Login::Connect): the links for the address (or
+# for the suite alone), where the QR is, whether this node can draw one; undef when features.login.app.enabled is false
+sub connect_data ($c, $email) {
+    my $s = $c->app->app_settings;
+    return undef unless $s->{enabled};
+    my $bd = $c->app->base_domain;
+    return { %$s, email => (defined $email ? lc $email : undef), connect_url => Hearth::Login::Connect::connect_url($bd, $email),
+             qr_src => (defined $email ? '/app/qr?u=' . Mojo::Util::url_escape(lc $email) : undef), qr_ok => Hearth::Login::Connect::qr_available(),
+             scheme_url => Hearth::Login::Connect::scheme_url($bd, $email), intent_url => Hearth::Login::Connect::intent_url($bd, $email, $s) };
+}
+# GET /app/connect?u=<email>: the page the connect link lands on (anyone, no session). The address is checked for its shape alone
+# and never looked up: the page is the same for every address, so it tells nobody whether an account exists; one that is not an
+# address at all gets the page for the suite alone, with a 400 and a line saying so
+sub app_connect ($c) {
+    return $c->render(text => "This suite does not offer the phone app.\n", status => 404) unless $c->app->app_settings->{enabled};
+    my $u = $c->param('u'); $u = undef if defined $u && !length $u;
+    my $bad = (defined $u && !Hearth::Login::Connect::email_ok($u)) ? 1 : 0;
+    $c->stash(connect => $c->connect_data($bad ? undef : $u), bad => $bad);
+    return $c->render('connect', status => ($bad ? 400 : 200));
+}
+# GET /app/qr?u=<email>: the QR of the connect link, a PNG about 320 px wide with a quiet zone of four modules, the same for a day
+# (public: nothing in it but the address the link already shows); nginx limits the path (Hearth::Login::ACCOUNT_LIMIT)
+sub app_qr ($c) {
+    return $c->render(text => "This suite does not offer the phone app.\n", status => 404) unless $c->app->app_settings->{enabled};
+    my $u = $c->param('u');
+    return $c->render(text => "u must be an email address\n", status => 400) unless Hearth::Login::Connect::email_ok($u);
+    my $png = Hearth::Login::Connect::qr_png(Hearth::Login::Connect::connect_url($c->app->base_domain, $u))
+        or return $c->render(text => "The QR cannot be drawn on this node: libimager-qrcode-perl is not installed.\n", status => 503);
+    $c->res->headers->cache_control('public, max-age=86400');
+    return $c->render(data => $png, format => 'png');
+}
+# GET /.well-known/assetlinks.json: Android App Links -- the package and the signing fingerprints of features.login.app, [] until both are set
+sub assetlinks ($c) {
+    $c->res->headers->cache_control('public, max-age=3600');
+    return $c->render(data => Hearth::Login::Connect::assetlinks_json($c->app->app_settings), format => 'json');
+}
+# ---- end app connect ----
+
 # the suite signs its certificates with its own authority unless the certificates feature says letsencrypt: hearth-cli
 # and curl then need the CA certificate
 sub api_own_ca ($cfg) { my $f = ref $cfg->{features}{certificates} eq 'HASH' ? $cfg->{features}{certificates} : {}; return ($f->{manager} // 'internal') eq 'letsencrypt' ? 0 : 1 }
@@ -1592,8 +1655,13 @@ sub reset_mail ($c, $a, $link, $recovery = 0) {
 }
 sub invite_mail ($c, $a, $link) {
     my $bd = $c->app->base_domain;
-    return (subject => "Your account at $bd",
-            body => 'Hello' . (defined $a->{display_name} && length $a->{display_name} ? " $a->{display_name}" : '') . ",\n\nAn account was made for you at $bd: $a->{email}.\nSet your password here; the link works once, for " . $c->app->invite_days . " days:\n\n  $link\n\nThen sign in at " . $c->link_base . "/login\n");
+    my %m = (subject => "Your account at $bd",
+             body => 'Hello' . (defined $a->{display_name} && length $a->{display_name} ? " $a->{display_name}" : '') . ",\n\nAn account was made for you at $bd: $a->{email}.\nSet your password here; the link works once, for " . $c->app->invite_days . " days:\n\n  $link\n\nThen sign in at " . $c->link_base . "/login\n");
+    # ---- app connect ---- the phone app's connect link, and its QR attached (Hearth::Login::Connect; nothing when features.login.app is off)
+    my %w = Hearth::Login::Connect::welcome_parts($c->app->hearth, $a->{email});
+    if (%w) { $m{body} .= "\n$w{text}"; $m{attachments} = $w{attachments} if $w{attachments} }
+    # ---- end app connect ----
+    return %m;
 }
 
 sub forgot_form ($c) {
@@ -1953,6 +2021,11 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .sessions{list-style:none;color:var(--text-secondary);font-size:var(--app-sm)}.sessions li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.sessions li:first-child{border-top:none;padding-top:0}
 /* the second factor: the QR on a white card (an app's camera wants contrast), the key in groups, the recovery codes as a block to copy */
 img.qr{display:block;background:#fff;padding:var(--space-2);border-radius:var(--radius-sm);width:200px;height:200px;image-rendering:pixelated}
+/* ---- app connect ---- the connect link: the field with its Copy, the QR at a size a camera reads from a screen */
+.copyrow{display:flex;gap:var(--space-2);align-items:center;max-width:40rem;margin-bottom:var(--space-4)}.copyrow .form-input{flex:1 1 auto;min-width:0}html:not(.js) button.copy{display:none}
+img.qr--connect{width:240px;height:240px}img.qr--page{width:min(320px,100%);height:auto;margin:0 auto var(--space-4)}
+.connect__actions{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin-bottom:var(--space-4)}.connect .form-hint{margin-top:var(--space-4)}
+/* ---- end app connect ---- */
 code.key{font-size:var(--app-md);letter-spacing:.06em;overflow-wrap:anywhere}pre.codes{font-size:var(--app-md);line-height:1.6;padding:var(--space-3) var(--space-4);background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);max-width:20rem;user-select:all}
 .app__main .btn{min-height:40px}code{font-size:var(--app-sm)}
 /* a row the filter box hid (.item is a flex box, so [hidden] alone would not do) */
@@ -2074,6 +2147,12 @@ window.addEventListener('hashchange',show);show()})();
 function poll(){if(done)return;fetch(url,{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.ok?r.json():{}}).then(function(a){
   if(a.status==='approved'){done=true;var fm=document.getElementById('approved-form');if(fm)fm.submit()}else if(a.status==='refused'||a.status==='expired'||a.status==='none'){done=true;location.reload()}}).catch(function(){})}
 setInterval(poll,3000)})();
+/* ---- app connect ---- a Copy button beside a read-only field (the connect link): button.copy[data-copy] puts the text on the clipboard
+   and says Copied for a moment; without a clipboard the field is selected for a copy by hand. Hidden without a script (html:not(.js)). */
+(function(){document.documentElement.className+=' js';document.addEventListener('click',function(e){var b=e.target.closest('button.copy');if(!b)return;e.preventDefault();
+var s=b.getAttribute('data-copy')||'',i=b.previousElementSibling,done=function(){b.textContent='Copied';setTimeout(function(){b.textContent='Copy'},1500)},sel=function(){if(i&&i.select)i.select()};
+if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel();try{document.execCommand('copy');done()}catch(x){}}})})();
+/* ---- end app connect ---- */
 </script>
 </body></html>
 
@@ -2335,6 +2414,38 @@ setInterval(poll,3000)})();
 <p class="lead">It is too old, or never existed. An address can still be blocked on <a href="/account">your account page</a>.</p>
 </div>
 
+@@ connect.html.ep
+%# ---- app connect ---- The page the connect link lands on (docs/login.md "The phone app: the connect link and the QR"): for anyone,
+%# no session, the same for every address. Stash from app_connect(): connect (Hearth::Login::Connect's links for the address, or for
+%# the suite alone), bad (what was given had not the shape of an address).
+% layout 'hearth', title => 'Hearth for Android';
+% my $bd = app->base_domain;
+<div class="narrow connect">
+<h1>Hearth for Android</h1>
+% if ($bad) {
+<p class="banner banner--error error">That is not an email address. Open the link from your welcome mail or from your account page.</p>
+% }
+% if (defined $connect->{email}) {
+<p class="lead">This is the sign-in link for <strong><%= $connect->{email} %></strong> on <strong><%= $bd %></strong>.</p>
+% } else {
+<p class="lead">This is the sign-in link for the Hearth suite at <strong><%= $bd %></strong>.</p>
+% }
+<section class="panel"><div class="panel__body">
+<p>With the app installed on this phone, open it from here: it learns the suite and the address, then sends you to this suite's own sign-in page.</p>
+<div class="connect__actions"><a class="btn btn-primary" href="<%= $connect->{scheme_url} %>">Open in the Hearth app</a><a class="btn btn-ghost" href="<%= $connect->{intent_url} %>">From Chrome on Android</a></div>
+% if (length $connect->{android_url} || length $connect->{github_url}) {
+<p>No app yet? <% if (length $connect->{android_url}) { %><a href="<%= $connect->{android_url} %>">Get it on Google Play</a><%= length $connect->{github_url} ? ' · ' : '' %><% } %><% if (length $connect->{github_url}) { %><a href="<%= $connect->{github_url} %>">Source on GitHub</a><% } %></p>
+% }
+% if (defined $connect->{qr_src}) {
+<h3>From a desktop</h3>
+<p>Scan this with the app (its scanner on the first screen) or with the phone's camera: it is this very link.</p>
+<img class="qr qr--page" src="<%= $connect->{qr_src} %>" alt="QR code of this link" width="320" height="320">
+% }
+<p class="form-hint">A Hearth suite's app signs in through this suite's own login; nothing of yours is in this link but the address. Your password is typed on the sign-in page, never in the app.</p>
+</div></section>
+</div>
+%# ---- end app connect ----
+
 @@ account.html.ep
 %# The account page in blocks (<details>): Your addresses, Blocked addresses, Your domains, Block an address, The footer
 %# link in your mail -- each open when it has a few rows, closed with "Show all N" past that; the two lists carry a
@@ -2595,6 +2706,24 @@ setInterval(poll,3000)})();
 <p class="text-muted">None. An app appears here once you allow it on its consent page.</p>
 % }
 </div></section>
+
+%# ---- app connect ---- "Get the app" (docs/login.md "The phone app: the connect link and the QR"); connect from account(), undef when off
+% if ($connect) {
+<section class="panel" id="app"><div class="panel__head"><h2 class="panel__title">Get the app</h2></div><div class="panel__body">
+<p>Hearth for Android does your mail, your files and your notes on a phone. It signs in through this suite's own sign-in page -- your password is typed there, never in the app -- so all it needs first is where you are and who. This link tells it:</p>
+<div class="copyrow"><input class="form-input" type="url" readonly value="<%= $connect->{connect_url} %>" aria-label="Your connect link" onfocus="this.select()"><button type="button" class="btn btn-sm copy" data-copy="<%= $connect->{connect_url} %>">Copy</button></div>
+<p>Open it on the phone once the app is installed, or scan it with the app:</p>
+%   if ($connect->{qr_ok}) {
+<p><img class="qr qr--connect" src="<%= $connect->{qr_src} %>" alt="QR code of your connect link" width="240" height="240"></p>
+%   } else {
+<p class="text-muted">(The QR cannot be drawn on this node: libimager-qrcode-perl is not installed.)</p>
+%   }
+%   if (length $connect->{android_url} || length $connect->{github_url}) {
+<p><% if (length $connect->{android_url}) { %><a href="<%= $connect->{android_url} %>">Get it on Google Play</a><%= length $connect->{github_url} ? ' · ' : '' %><% } %><% if (length $connect->{github_url}) { %><a href="<%= $connect->{github_url} %>">Source on GitHub</a><% } %></p>
+%   }
+</div></section>
+% }
+%# ---- end app connect ----
 </div>
 
 @@ account_api.html.ep

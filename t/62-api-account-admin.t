@@ -336,7 +336,16 @@ SKIP: {
       ->json_is('/status' => 'active')->json_is('/created_at' => '2026-12-01T09:00:00Z')->json_is('/domain' => 'ann.example.com')->json_is('/recovery_email' => undef)
       ->json_is('/limits/mail' => { limit_mb => 1048576, own_limit => Mojo::JSON->false, over => Mojo::JSON->false })->json_hasnt('/limits/drive', 'no drive tables: no drive limit')
       ->json_is('/usage/mail' => { bytes => 3145728, messages => 12, counted_ago => 60 })->json_is('/token' => { kind => 'personal', scope => 'read', name => 'phone', expires_at => '2027-06-01T00:00:00Z' })->header_is('Cache-Control' => 'no-store');
-    $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(200)->json_is('/domain' => 'bob.example.com')->json_is('/usage' => {}, 'never counted: no usage')->json_is('/token/kind' => 'session');
+    $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(200)->json_is('/domain' => 'bob.example.com')->json_is('/usage' => {}, 'never counted: no usage')->json_is('/token/kind' => 'session')
+      ->json_is('/app' => { connect_url => 'https://account.example.com/app/connect?u=bob%40example.com', android_url => undef, github_url => 'https://github.com/permittivity2/hearth-android' }, 'the phone app\'s block: the connect link for this address, no store yet, the stock source');
+    {
+        # with the app named and a store, and with the block switched off
+        my $keep = $app->hearth; $app->hearth({ %$keep, features => { %{ $keep->{features} }, login => { %{ $keep->{features}{login} }, app => { package => 'com.example.app', android_url => 'https://play.example/app', github_url => '' } } } });
+        $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(200)->json_is('/app/android_url' => 'https://play.example/app')->json_is('/app/github_url' => undef, 'the links as the suite set them');
+        $app->hearth({ %$keep, features => { %{ $keep->{features} }, login => { %{ $keep->{features}{login} }, app => { enabled => 0 } } } });
+        $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(200)->json_hasnt('/app', 'features.login.app.enabled false: no block');
+        $app->hearth($keep);
+    }
     $t->patch_ok('/api/v1/account' => $H->('read') => json => { display_name => 'Annie' })->status_is(403)->json_is('/error' => 'this token may only read');
     is $S->{accounts}{1}{display_name}, 'Ann', 'nothing changed';
     $t->patch_ok('/api/v1/account' => $H->('write') => json => { display_name => ' Annie ' })->status_is(200)->json_is('/display_name' => 'Annie')->json_is('/changed' => ['display_name']);

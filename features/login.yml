@@ -2,8 +2,9 @@ name: login
 summary: The login service -- sign in with a suite account at login.<base_domain>; one session cookie for every site
 module: Hearth::Login
 requires: [identity, web]
-# libimager-qrcode-perl draws the QR an authenticator app scans (the account page's Security block); the codes
-# themselves and the sealing of the app's key are libcryptx-perl's, which hearthd depends on
+# libimager-qrcode-perl draws the QR an authenticator app scans (the account page's Security block) and the phone
+# app's connect QR (the account page, the welcome mail, /app/qr); the codes themselves and the sealing of the app's
+# key are libcryptx-perl's, which hearthd depends on
 packages: [libmojolicious-perl, libcrypt-argon2-perl, libimager-qrcode-perl]
 units: [hearth-login.service]
 ports: [8081]

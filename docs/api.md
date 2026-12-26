@@ -168,7 +168,7 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | Area | What |
 |---|---|
 | auth | sign-in, refresh, sign-out, check-token (introspection), change-password, sessions list/end/end-others, personal tokens list/create/revoke, the connected apps list/revoke (the apps allowed in through OAuth 2.1, "Apps and AI clients" below), accept-invitation, the admin step-up (admin-token) and the second factor (second-factor, enrol-totp, confirm-totp, remove-totp) |
-| account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive), set display name and recovery address, activity |
+| account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive, `drive.webdav_url`, and `app` -- the phone app's connect link for this address with the store and source links, `docs/login.md` "The phone app"; absent when the suite turned the app off), set display name and recovery address, activity |
 | addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the suite's setting, `features.mail.reply_identity`, with no switch per account) |
 | drive | the account's files, relayed to the drive app (below): list, tree, item, find, download, upload, mkdir, rename, move, trash (list, restore, destroy, empty), shares and grants, shared with me, zip |
 | notes | the account's notes, relayed to the notes app: list, create, get, update, delete, restore, versions, notebooks, export |

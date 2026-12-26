@@ -79,6 +79,12 @@ that block and marks the item, and the address bar's `#blocked` does the same on
 - **Tokens** -- the personal tokens the API minted for your account (`docs/api.md`): name, what each may do (read;
   read and write; administer), when it was made, last used and until; *Revoke* ends one at once. Tokens are made
   through the API itself, signed in with your password, never here.
+- **Connected apps** -- the apps and AI clients allowed in through OAuth 2.1 ("Apps and AI clients", below), each
+  with *Disconnect*.
+- **Get the app** -- the phone app's **connect link** for this account as text with a *Copy* button, the same link as
+  a **QR** to scan with the app, one sentence on what the app does (mail, files, notes) and that the password is
+  typed on this suite's sign-in page, never in the app, and the store and source links ("The phone app: the connect
+  link and the QR", below). Shown while `features.login.app.enabled` is true (the default).
 - **API** (`/account/api`, its own page; the item shows when the suite runs the api feature -- here, or on a node
   of the fleet overview) -- the API as this account may use it, from the same records the API daemon registers
   (`Hearth::API::Abilities`; nothing is asked of the daemon): two sentences on what it is, then *Getting started*
@@ -111,6 +117,9 @@ POST /account/second-factor/totp      start enrolling an authenticator app: the 
 POST /account/second-factor/confirm   code (the app's first code): the factor counts from then on
 POST /account/second-factor/off       code (the app's, or a recovery code): the app and its codes go
 GET  /account/api              the API section: the abilities this account may use, hearth-cli, a token, the skill (signed in)
+GET  /app/connect              ?u=<email>: the phone app's connect page, for anyone (below, "The phone app")
+GET  /app/qr                   ?u=<email>: the QR of the connect link, a PNG
+GET  /.well-known/assetlinks.json   Android App Links: the app's package and signing fingerprints, or []
 ```
 The POSTs are accepted only from a page under `base_domain` (`Origin`, or `Referer`, header), on top of
 the SameSite=Lax cookie; anything else gets 403. Every block and unblock is an `identity.audit` event
@@ -159,7 +168,10 @@ a token is stored (`identity.tokens`); expired and spent ones go with `hearth ac
 Invitations are the same link with a longer life (`invite_days`, 7): an account made without a password
 -- `hearth account invite <email>`, or the admin page's "Invite someone" -- gets a link to set one. Both
 the admin page and the CLI can also **mail** a reset link to an existing account, or **show** it for the
-admin to hand over by any other channel (`hearth account reset-link <email> [--mail]`).
+admin to hand over by any other channel (`hearth account reset-link <email> [--mail]`). The invitation is
+the suite's **welcome mail**: besides the link to set the password it carries the phone app's connect link
+and, as an inline attachment (`hearth-connect.png`, with a `Content-ID`), its QR ("The phone app: the connect
+link and the QR", below) -- unless `features.login.app.enabled` is false. A reset link carries neither.
 
 Mails go out over SMTP to the suite's own Postfix: `127.0.0.1:25` on a node that runs the mail feature,
 else `mail.<base_domain>:25` (the mail feature's `hostname`); `features.login.smtp` overrides, `mail_from`
@@ -208,8 +220,13 @@ reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps
   suite's own). The API serves the same document, and its own `/.well-known/oauth-protected-resource` says the
   login is its authorization server. Public, cached five minutes, `Access-Control-Allow-Origin: *`.
 - **Self-registration** (RFC 7591). `POST /oauth/register` with a JSON document -- `redirect_uris` (https
-  anywhere, or plain http on `localhost` / `127.0.0.1` / `[::1]` for a client that listens on the person's own
-  machine, as Claude Code does), `client_name`, `client_uri`, `logo_uri`, `token_endpoint_auth_method: none`
+  anywhere; plain http on `localhost` / `127.0.0.1` / `[::1]` for a client that listens on the person's own
+  machine, as Claude Code does; or a **private-use scheme** of the reverse-domain kind, RFC 8252 7.1 --
+  `com.example.app:/oauth2redirect`, what a phone app registers with its system: a scheme of two or more
+  dot-separated words, compared case-insensitively and kept in lower case, with or without an authority; plain
+  http anywhere else, `javascript:`, `file:`, `data:` and every dotless scheme are refused -- the stock Android
+  app registers `com.<its applicationId>:/oauth2redirect`, a fork its own), `client_name`, `client_uri`,
+  `logo_uri`, `token_endpoint_auth_method: none`
   (**only public clients register themselves**: a confidential client is an operator's doing), `scope` -- answers
   `201` with a `client_id` (`app_` and 24 random characters). The row is `identity.oauth_clients` of kind `app`,
   with the document kept (`metadata`) and the client address that registered it (`registered_by`). **Ten
@@ -219,8 +236,9 @@ reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps
   page as it was given.
 - **The authorization request.** `GET /oauth/authorize?response_type=code&client_id=...&redirect_uri=...&scope=...
   &state=...&code_challenge=...&code_challenge_method=S256[&resource=https://api.<bd>/mcp][&prompt=consent]`. The
-  redirect URI must be **exactly one of the registered ones** (checked before anything else; a request that
-  fails this is answered with a plain 400 and never redirected). **PKCE is required** (S256; `plain` is
+  redirect URI must be **exactly one of the registered ones** (the scheme case-insensitively, the rest to the
+  letter; checked before anything else; a request that fails this is answered with a plain 400 and never
+  redirected). A private-use scheme is redirected to like any other: the phone's system hands the code to the app. **PKCE is required** (S256; `plain` is
   refused). The scope is any of the three; none asked for means all three, so a client that asks for nothing --
   many do -- gets a refresh token and may write, and the consent page says so. `resource` (RFC 8707), when
   given, must be the API's address or a path under it. A stranger is sent to `/login?next=` and comes back; an
@@ -266,6 +284,8 @@ reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps
 - **Limits.** The login site limits two paths and nothing else: `/oauth/token` at the API's sign-in rate (5 a
   second with a burst of 10 per client address, the zone `hearth_api_login` the api site uses too) and
   `/oauth/register` at one a second with a burst of 5 (`docs/web.md`, "Rate limits"); nginx answers 429 as JSON.
+  The account site limits the phone app's `/app/connect` and `/app/qr` (a PNG drawn per request, for anyone) in
+  the same `hearth_api_login` zone.
   Only hashes of codes and tokens are stored; a secret-less client is a public one by design, which is why PKCE
   is never optional here.
 
@@ -274,6 +294,55 @@ The schema is `identity/012_oauth_apps.sql`: the app columns on `oauth_clients` 
 nullable), `oauth_consents`, PKCE and the scope on `oauth_codes`, the kind `app` on `oauth_tokens`. A login
 node reading a database not yet migrated answers the registration with 503 and says so; the suite clients'
 flow reads nothing new.
+
+## The phone app: the connect link and the QR
+
+A Hearth suite's phone app (the stock one is Hearth for Android, `features.login.app.github_url`; a fork is its
+own build) is a client of the suite's API that signs in through the login service like any app ("Apps and AI
+clients", above): the password is typed on this suite's own sign-in page in the phone's browser, never in the
+app, and the second factor, the trusted browsers and the consent page are the login's. So all the app needs to
+know first is **which suite and which address** -- and that is what the **connect link** carries:
+
+```
+https://account.<base_domain>/app/connect?u=<email>
+```
+
+- **Where it is shown.** The account page's *Get the app* block (the link as text with *Copy*, and as a QR to
+  scan with the app), and the **welcome mail** (the invitation: the link in the text, the QR attached inline as
+  `hearth-connect.png`; `hearth account invite --mail` and the admin page's invite alike). Nothing of the person
+  is in it but the address they were sent.
+- **What the link does.** With the app installed and the suite's `assetlinks.json` naming it (below), Android
+  opens the link **in the app** (an App Link), which pre-fills the suite and the address and sends the person to
+  the sign-in page. Without the app -- or scanned from a desktop screen -- it lands on the login daemon's page
+  on `account.<base_domain>`: *Hearth for Android* / *This is the sign-in link for you@example.com on
+  example.com* / a button **Open in the Hearth app** whose address is the scheme link
+  `hearth://connect?bd=<base_domain>&u=<email>` (what the app registers for, and what its own scanner reads
+  from a QR), a second link for Chrome on Android (`intent://connect?...#Intent;scheme=hearth[;package=...]
+  [;S.browser_fallback_url=<the store>];end`), *Get it on Google Play* and *Source on GitHub* when the suite
+  names them, the QR of this very link for a desktop, and one line for the curious: a Hearth suite's app signs in
+  through this suite's own login; nothing of yours is in this link but the address. The page is **for anyone,
+  with no session**, and **the same for every address**: the address is checked for the shape of one (anything
+  else is 400 and the page for the suite alone) and HTML-escaped, never looked up, so the page tells nobody whether
+  an account exists. `features.login.app.enabled: false` turns the page, the QR, the block, the mail's paragraph
+  and the API's block off (404 on the two routes).
+- **The QR.** `GET /app/qr?u=<email>` answers a PNG (`Imager::QRCode`, `libimager-qrcode-perl`, a dependency
+  of hearthd) of the https connect link, about 320 px square with a quiet zone of four modules, cached a day
+  (`Cache-Control: public, max-age=86400`). The account page and the connect page load it from there; the welcome
+  mail attaches the same bytes. nginx limits `/app/connect` and `/app/qr` per client address in the
+  `hearth_api_login` zone (5 a second, a burst of 10).
+- **App Links.** `GET /.well-known/assetlinks.json` on the account site (the login site answers it too) lists the
+  app's package with the signing certificate's SHA-256 fingerprints from `features.login.app` -- `[{"relation":
+  ["delegate_permission/common.handle_all_urls"], "target": {"namespace": "android_app", "package_name": "...",
+  "sha256_cert_fingerprints": ["AA:BB:..."]}}]` -- and `[]` until both are set (then the https link opens a
+  browser and the `hearth://` link the app; `hearth doctor` notes a package without a fingerprint).
+- **The API.** `GET /api/v1/account` carries `app: { connect_url, android_url, github_url }` (`docs/api.md`),
+  the same link, so a client that has the account knows where its phone app comes from.
+- **Config** (`features.login.app`, every key optional): `enabled` (true), `package` -- the app's Android
+  application id, named in `assetlinks.json` and the intent link ('' = none), `android_url` -- the store listing
+  ('' = no store link), `github_url` -- the source (the stock app's repository by default; '' = no link),
+  `sha256_fingerprints` -- the signing certificate's fingerprints (`AA:BB:...`, 32 pairs). `hearth doctor` names a
+  value that is not what it should be. The API daemon reads the same keys from its own node's config: set them
+  where the login and the api features run.
 
 ## The second factor
 
@@ -387,6 +456,12 @@ features:
       registrations_per_hour: 10    #   how many one client address may register in an hour (429 above)
       access_seconds: 3600          #   an app's access token
       refresh_days: 90              #   an app's refresh token; every refresh mints a new one with a fresh 90 days
+    app:                            # the phone app's connect link and QR ("The phone app", above)
+      enabled: true                 #   the "Get the app" block, the connect page and QR, the welcome mail's paragraph, the API's `app` block
+      package: com.example.app      #   the app's Android application id ('' = unknown: no intent package, assetlinks.json answers [])
+      android_url: ''               #   the store listing ('' = no store link)
+      github_url: https://github.com/permittivity2/hearth-android   # the source ('' = no link)
+      sha256_fingerprints: []       #   the signing certificate's SHA-256 fingerprints, for /.well-known/assetlinks.json
 ```
 
 ## How it runs

@@ -8,6 +8,9 @@ use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Identity::Password;
 use Hearth::Mailer;
+# ---- app connect ----
+use Hearth::Login::Connect ();
+# ---- end app connect ----
 
 # Feature module `identity`: the suite's accounts, roles and sessions. No daemon
 # yet -- the schema (schema/identity/*.sql, applied on enable) and the
@@ -140,6 +143,9 @@ sub _link_out ($self, $a, $kind, $raw, $mail) {
     my %m = $kind eq 'reset'
         ? (subject => "Reset your password at $bd", body => "Hello,\n\nA new password for $a->{email} at $bd can be set here; the link works once, for $life:\n\n  $link\n")
         : (subject => "Your account at $bd", body => 'Hello' . (defined $a->{display_name} && length $a->{display_name} ? " $a->{display_name}" : '') . ",\n\nAn account was made for you at $bd: $a->{email}.\nSet your password here; the link works once, for $life:\n\n  $link\n\nThen sign in at " . $self->link_base . "/login\n");
+    # ---- app connect ---- the welcome mail carries the phone app's connect link and its QR (Hearth::Login::Connect; off with features.login.app.enabled: false)
+    if ($kind eq 'invite') { my %w = Hearth::Login::Connect::welcome_parts($self->config->load, $a->{email}); if (%w) { $m{body} .= "\n$w{text}"; $m{attachments} = $w{attachments} if $w{attachments} } }
+    # ---- end app connect ----
     eval { $self->mailer->send(to => $a->{email}, %m); 1 } or do {
         my $e = errmsg($@);
         eval { $self->store->mail_failed($a->{account_id}, $kind, $e) };

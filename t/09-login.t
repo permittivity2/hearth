@@ -651,7 +651,8 @@ my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI';
 my $mod = Hearth::Login->new(cli => $cli, name => 'login', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, http => $http);
 $mod->{wait_tries} = 2;   # tests must not wait 10 s for a daemon that is not there
-is_deeply [ $mod->http_sites ], [ { name => 'login', host => 'login', proxy => 'http://127.0.0.1:8081', metrics => 'http://127.0.0.1:8081', limit => Hearth::Login::LIMIT() }, { name => 'account', host => 'account', proxy => 'http://127.0.0.1:8081', extra => "    location = / { return 302 /account; }\n" } ], 'brings the login site (and says where /metrics goes) and the account site, where / is the account page';
+is_deeply [ $mod->http_sites ], [ { name => 'login', host => 'login', proxy => 'http://127.0.0.1:8081', metrics => 'http://127.0.0.1:8081', limit => Hearth::Login::LIMIT() }, { name => 'account', host => 'account', proxy => 'http://127.0.0.1:8081', extra => "    location = / { return 302 /account; }\n", limit => Hearth::Login::ACCOUNT_LIMIT() } ], 'brings the login site (and says where /metrics goes) and the account site, where / is the account page and the phone app\'s connect page and QR are limited';
+is Hearth::Login::ACCOUNT_LIMIT()->{paths}{'/app/qr'}{zone}, Hearth::Login::LIMIT()->{paths}{'/oauth/token'}{zone}, 'the QR shares the sign-in zone (one zone, one rate)';
 is $mod->status_text, 'not answering', 'status text when down';
 like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note without a database';
 {
@@ -841,6 +842,15 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     is scalar @mails, 1, 'invitation mailed'; is $mails[0]{to}, 'new@home.test', 'to them'; like $mails[0]{msg}, qr/^Subject: Your account at home\.test\r$/m, 'subject'; like $mails[0]{msg}, qr/Hello Newcomer,/, 'by name'; like $mails[0]{msg}, qr/works once, for 7 days/, 'seven days';
     my ($rawnew) = $mails[0]{msg} =~ m{/reset/(tokinvite\d+x+)}; ok $rawnew, 'an invite token';
     is $store->{tokens}{$rawnew}{hours}, 168, 'for 7 days';
+    # the welcome mail carries the phone app's connect link, and its QR as an inline attachment where Imager::QRCode is installed
+    like $mails[0]{msg}, qr{^  https://account\.home\.test/app/connect\?u=new%40home\.test\r$}m, 'the connect link, on the account site, for the address invited'; like $mails[0]{msg}, qr/never in the app/, 'and what the app is';
+    require Hearth::Login::Connect;
+    if (Hearth::Login::Connect::qr_available()) {
+        like $mails[0]{msg}, qr{^Content-Type: multipart/mixed; boundary="[^"]+"\r$}m, 'multipart: the QR attached';
+        like $mails[0]{msg}, qr{^Content-Type: image/png; name="hearth-connect\.png"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: inline; filename="hearth-connect\.png"\r\nContent-ID: <hearth-connect\@home\.test>\r$}m, 'the PNG inline with a Content-ID';
+        like $mails[0]{msg}, qr/scan the QR code attached \(hearth-connect\.png\)/, 'named in the text'; like $mails[0]{msg}, qr/\r\niVBORw0KGgo/, 'a PNG, base64';
+    }
+    else { like $mails[0]{msg}, qr{^Content-Type: text/plain; charset=utf-8\r$}m, 'no Imager::QRCode here: plain text, the link alone' }
     $tf->get_ok('/admin/accounts/show?email=new%40home.test')->status_is(200)->text_like('.notice' => qr/new\@home\.test added with the admin role; an invitation was mailed, it works once, for 7 days\./)->content_like(qr/<dt>Password<\/dt><dd>none yet: an invitation link sets the first one<\/dd>/)->text_is('#link .panel__title' => 'Invitation link', 'no password yet: the link panel is an invitation');
     $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'new@home.test' })->status_is(400)->text_like('.error' => qr/exists already/);
     $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'nope' })->status_is(400)->text_like('.error' => qr/is not an email address/);
@@ -1563,6 +1573,74 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     is Hearth::Identity::Store::mask_address('eve.backup@elsewhere.test'), 'e***@elsewhere.test'; is Hearth::Identity::Store::mask_address('nonsense'), '';
     ok Hearth::Identity::Store::in_suite('a@home.test', ['home.test']); ok Hearth::Identity::Store::in_suite('a@ann.home.test', ['home.test']), 'an account\'s own domain'; ok Hearth::Identity::Store::in_suite('a@Mail.Example', ['home.test', 'mail.example']);
     ok !Hearth::Identity::Store::in_suite('a@elsewhere.test', ['home.test']); ok !Hearth::Identity::Store::in_suite('a@nothome.test', ['home.test']), 'a longer name is not under it';
+}
+
+# ---- the phone app's connect link and QR (docs/login.md "The phone app: the connect link and the QR"): the page for anyone, the PNG,
+# the account page's "Get the app" block, /.well-known/assetlinks.json, the settings and their checks
+{
+    require Hearth::Login::Connect;
+    my $tc = Test::Mojo->new('Hearth::Login::App'); $tc->app->hearth($t->app->hearth); $tc->app->store($store); $tc->ua->max_redirects(0);
+    my $have_qr = Hearth::Login::Connect::qr_available();
+    # the page: the same for an account and for an address nobody has -- nothing is looked up
+    for my $u ('ann@home.test', 'Nobody.Here@elsewhere.test') {
+        my $e = Mojo::Util::url_escape(lc $u);
+        $tc->get_ok('/app/connect?u=' . Mojo::Util::url_escape($u))->status_is(200)->text_is('h1' => 'Hearth for Android')->content_like(qr/This is the sign-in link for <strong>\Q${\ lc $u}\E<\/strong> on <strong>home\.test<\/strong>/, "the page for $u")
+           ->element_exists(qq{a.btn-primary[href="hearth://connect?bd=home.test&u=$e"]}, 'the scheme link on the button')->element_exists(qq{a.btn-ghost[href="intent://connect?bd=home.test&u=$e#Intent;scheme=hearth;end"]}, 'the intent link without a package or a store: the scheme alone')
+           ->element_exists(qq{img.qr[src="/app/qr?u=$e"][width=320]}, 'the QR of this link')->element_exists('a[href="https://github.com/permittivity2/hearth-android"]', 'the stock source link')->element_exists_not('a[href*="play"]', 'no store link until one is set')
+           ->content_like(qr/nothing of yours is in this link but the address/)->element_exists_not('nav.sidenav--page', 'no bar: nobody is signed in')->element_exists_not('.topbar .account-menu');
+    }
+    $tc->get_ok('/app/connect')->status_is(200)->content_like(qr/This is the sign-in link for the Hearth suite at <strong>home\.test<\/strong>/, 'no address: the suite alone')->element_exists('a.btn-primary[href="hearth://connect?bd=home.test"]')->element_exists_not('img.qr', 'and no QR to show');
+    $tc->get_ok('/app/connect?u=a%26b%40home.test')->status_is(200)->content_like(qr/<strong>a&amp;b\@home\.test<\/strong>/, 'the address is escaped')->element_exists('a.btn-primary[href="hearth://connect?bd=home.test&u=a%26b%40home.test"]', 'and encoded in the links');
+    $tc->get_ok('/app/connect?u=%3Cscript%3Ealert(1)%3C/script%3E')->status_is(400)->text_like('.error' => qr/That is not an email address/, 'not an address: 400 and the page for the suite alone')->content_unlike(qr/<script>alert/)->element_exists('a.btn-primary[href="hearth://connect?bd=home.test"]');
+    $tc->get_ok('/app/connect?u=' . ('a' x 300) . '%40home.test')->status_is(400, 'too long for an address');
+    # the QR: a PNG about 320 px wide, cached a day; the same link encoded as the page shows
+    $tc->get_ok('/app/qr?u=ann%40home.test');
+    if ($have_qr) {
+        $tc->status_is(200)->header_is('Content-Type' => 'image/png')->header_is('Cache-Control' => 'public, max-age=86400');
+        my $png = $tc->tx->res->body; like $png, qr/^\x89PNG\r\n\x1a\n/, 'a PNG';
+        my ($w, $h) = unpack 'NN', substr($png, 16, 8); ok $w >= 280 && $w <= 360 && $w == $h, "about 320 px square ($w x $h)";
+        is $png, Hearth::Login::Connect::qr_png('https://account.home.test/app/connect?u=ann%40home.test'), 'the connect link itself is what it encodes';
+        require Imager; my $img = Imager->new; ok $img->read(data => $png, type => 'png'), 'readable';
+        is $img->getpixel(x => 1, y => 1)->rgba, 255, 'a white quiet zone around it'; is Hearth::Login::Connect::QR_MARGIN(), 4, 'of four modules';
+    }
+    else { $tc->status_is(503)->content_like(qr/libimager-qrcode-perl/, 'no Imager::QRCode here: 503 saying so'); diag 'Imager::QRCode is not installed: the PNG itself is not checked here (apt install libimager-qrcode-perl)' }
+    $tc->get_ok('/app/qr?u=nonsense')->status_is(400)->content_like(qr/u must be an email address/); $tc->get_ok('/app/qr')->status_is(400);
+    # assetlinks.json: [] until the package and a fingerprint are set
+    $tc->get_ok('/.well-known/assetlinks.json')->status_is(200)->header_is('Content-Type' => 'application/json;charset=UTF-8')->header_is('Cache-Control' => 'public, max-age=3600')->json_is('' => [], 'nothing named: an empty list');
+    # the account page's block, for a signed-in account: the link with its Copy, the QR, the bar's item
+    $store->create(email => 'phone@home.test', display_name => 'Phone', secret_hash => Hearth::Identity::Password::hash('open sesame'), roles => ['user']);
+    $tc->post_ok('/login' => form => { email => 'phone@home.test', password => 'open sesame', next => '/account' })->status_is(302)->header_is(Location => '/account');
+    $tc->get_ok('/account')->status_is(200)->text_is('nav.sidenav--page a.sidenav__item[href="#app"]' => 'Get the app', 'the bar\'s item')->text_is('section#app h2.panel__title' => 'Get the app')
+      ->element_exists('section#app .copyrow input[readonly][value="https://account.home.test/app/connect?u=phone%40home.test"]', 'the link as text')->element_exists('section#app .copyrow button.copy[data-copy="https://account.home.test/app/connect?u=phone%40home.test"]', 'with its Copy')
+      ->content_like(qr/your password is typed there, never in the app/)->content_like(qr/does your mail, your files and your notes/)->element_exists('section#app a[href="https://github.com/permittivity2/hearth-android"]');
+    if ($have_qr) { $tc->element_exists('section#app img.qr--connect[src="/app/qr?u=phone%40home.test"]', 'the QR') } else { $tc->content_like(qr/The QR cannot be drawn on this node/) }
+    like $tc->tx->res->body, qr/button\.copy/, 'the Copy script is on the page';
+    # the settings: the app named with its fingerprints and a store; and switched off
+    my %cfg = %{ $t->app->hearth };
+    my $fp = join ':', ('AB') x 32;
+    my $tn = Test::Mojo->new('Hearth::Login::App'); $tn->app->store($store); $tn->ua->max_redirects(0);
+    $tn->app->hearth({ %cfg, features => { login => { %{ $cfg{features}{login} }, app => { package => 'com.example.app', android_url => 'https://play.example/store/apps/details?id=com.example.app', github_url => 'https://git.example/me/hearth-android', sha256_fingerprints => [ lc $fp ] } } } });
+    $tn->get_ok('/.well-known/assetlinks.json')->status_is(200)->json_is('/0/relation' => ['delegate_permission/common.handle_all_urls'])->json_is('/0/target/namespace' => 'android_app')->json_is('/0/target/package_name' => 'com.example.app')->json_is('/0/target/sha256_cert_fingerprints' => [$fp], 'the package and its fingerprint, upper-cased');
+    $tn->get_ok('/app/connect?u=ann%40home.test')->status_is(200)->element_exists('a.btn-ghost[href="intent://connect?bd=home.test&u=ann%40home.test#Intent;scheme=hearth;package=com.example.app;S.browser_fallback_url=https%3A%2F%2Fplay.example%2Fstore%2Fapps%2Fdetails%3Fid%3Dcom.example.app;end"]', 'the intent link names the package and falls back to the store')
+       ->element_exists('a[href="https://play.example/store/apps/details?id=com.example.app"]', 'Get it on Google Play')->element_exists('a[href="https://git.example/me/hearth-android"]', 'the fork\'s source');
+    $tn->app->hearth({ %cfg, features => { login => { %{ $cfg{features}{login} }, app => { enabled => 0 } } } });
+    $tn->get_ok('/app/connect?u=ann%40home.test')->status_is(404)->content_like(qr/does not offer the phone app/, 'switched off: no page'); $tn->get_ok('/app/qr?u=ann%40home.test')->status_is(404);
+    $tn->get_ok('/.well-known/assetlinks.json')->status_is(200)->json_is('' => [], 'assetlinks still answers');
+    $tn->post_ok('/login' => form => { email => 'phone@home.test', password => 'open sesame', next => '/account' })->status_is(302)->header_is(Location => '/account');
+    $tn->get_ok('/account')->status_is(200)->element_exists_not('section#app')->element_exists_not('nav.sidenav--page a[href="#app"]', 'switched off: no block, no item');
+    # the feature's check names a bad setting
+    my $bad = Hearth::Login->new(cli => $cli, name => 'login', config => $cfg, fcfg => { enabled => 1, app => { enabled => 'maybe', package => 'nodots', android_url => 'ftp://x', sha256_fingerprints => 'AB:CD', nope => 1 } }, runner => $runner, http => $http); $bad->{wait_tries} = 2;
+    is_deeply [ grep { /features\.login\.app/ } @{ $bad->check->{problems} } ],
+              [ "features.login.app.enabled must be true or false (got 'maybe')", 'features.login.app.package must be an Android application id (reverse-domain words, like com.example.app)', 'features.login.app.android_url must be an https address',
+                'features.login.app.sha256_fingerprints must be a list of SHA-256 fingerprints (AA:BB:...)', "features.login.app: unknown key 'nope'" ], 'every bad setting named';
+    my $named = Hearth::Login->new(cli => $cli, name => 'login', config => $cfg, fcfg => { enabled => 1, app => { package => 'com.example.app' } }, runner => $runner, http => $http); $named->{wait_tries} = 2;
+    is_deeply $named->check->{problems}, [], 'a package alone is fine'; like join("\n", @{ $named->check->{notes} }), qr/no signing fingerprint is set/, 'but the doctor notes the https link opens a browser until a fingerprint is set';
+    is_deeply [ Hearth::Login::Connect::setting_problems({ app => 'yes' }) ], ['features.login.app must be a mapping: enabled, package, android_url, github_url, sha256_fingerprints'];
+    is_deeply Hearth::Login::Connect::settings({ base_domain => 'home.test' }), { enabled => 1, package => '', android_url => '', github_url => 'https://github.com/permittivity2/hearth-android', sha256_fingerprints => [] }, 'the defaults: on, no package, no store, the stock source';
+    is Hearth::Login::Connect::connect_url('home.test', 'Ann+1@Home.test'), 'https://account.home.test/app/connect?u=ann%2B1%40home.test', 'the link: the address lower-cased and encoded';
+    is Hearth::Login::Connect::scheme_url('home.test'), 'hearth://connect?bd=home.test'; ok Hearth::Login::Connect::email_ok('a.b@c.example'); ok !Hearth::Login::Connect::email_ok('a@b'); ok !Hearth::Login::Connect::email_ok('a"b@c.example'); ok !Hearth::Login::Connect::email_ok(undef);
+    is_deeply Hearth::Login::Connect::api_block('home.test', 'ann@home.test', Hearth::Login::Connect::settings({})), { connect_url => 'https://account.home.test/app/connect?u=ann%40home.test', android_url => undef, github_url => 'https://github.com/permittivity2/hearth-android' }, 'the API\'s block';
+    is_deeply [ Hearth::Login::Connect::welcome_parts({ base_domain => 'home.test', features => { login => { app => { enabled => 0 } } } }, 'a@home.test') ], [], 'off: nothing for the welcome mail';
 }
 
 done_testing;

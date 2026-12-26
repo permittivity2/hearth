@@ -441,6 +441,37 @@ $store->revoke_consent(1, $CID, via => 'api');
 $A->get_ok('/api/v1/account' => $bearer->($APPW))->status_is(401, 'disconnected: the token opens nothing');
 $A->post_ok('/mcp' => { %mcp_h, Authorization => "Bearer $APPW" } => json => $rpc->(50, 'ping'))->status_is(401)->header_is('WWW-Authenticate' => $PRM, 'and the MCP client is sent back into the flow');
 
+# ---- a phone app (RFC 8252): a private-use redirect scheme of the reverse-domain kind is registered, the scheme compared case-
+# insensitively; dotless and browser schemes are refused; the authorize and token endpoints send the code to it like any other
+{
+    $L->post_ok('/oauth/register' => \%from => json => { client_name => 'Hearth for Android', redirect_uris => ['COM.Example.App:/oauth2redirect', 'https://app.example.com/cb'], token_endpoint_auth_method => 'none' })
+      ->status_is(201)->json_is('/redirect_uris' => ['com.example.app:/oauth2redirect', 'https://app.example.com/cb'], 'a private-use scheme is taken, its scheme kept in lower case');
+    my $PH = $L->tx->res->json->{client_id};
+    for my $bad ('myapp:/cb', 'javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,x', 'http://evil.example/cb', 'com.example.app:/cb#frag', 'not a url', 'mailto:a@b.example') {
+        $L->post_ok('/oauth/register' => \%from => json => { redirect_uris => [$bad] })->status_is(400)->json_is('/error' => 'invalid_redirect_uri', "refused: $bad");
+    }
+    $L->tx->res->json; $L->post_ok('/oauth/register' => \%from => json => { redirect_uris => ['myapp:/cb'] })->json_like('/error_description' => qr/https, or http on localhost .* or a private-use scheme of the reverse-domain kind \(com\.example\.app:\/path\)/, 'the rule, said in full');
+    $L->post_ok('/oauth/register' => { 'X-Forwarded-For' => '198.51.100.8' } => json => { redirect_uris => ['org.example.thing://callback'] })->status_is(201)->json_is('/client_name' => 'An app at callback')->json_is('/redirect_uris/0' => 'org.example.thing://callback', 'a scheme with an authority: fine, named by its host');
+    $L->post_ok('/oauth/register' => { 'X-Forwarded-For' => '198.51.100.8' } => json => { redirect_uris => ['org.example.thing:/cb'] })->status_is(201)->json_is('/client_name' => 'An app at org.example.thing', 'no host: named by its scheme');
+    # the round trip to the scheme: Ann's consent, the code at com.example.app:/oauth2redirect, the token with the redirect_uri spelt as the app spells it
+    my $RD = 'com.example.app:/oauth2redirect';
+    $L->get_ok($auth->(client_id => $PH, redirect_uri => 'com.example.app:/other'))->status_is(400)->content_like(qr/not one registered for this app/, 'another path on the scheme: not registered');
+    $L->get_ok($auth->(client_id => $PH, redirect_uri => 'COM.EXAMPLE.APP:/oauth2redirect', state => 'ph1'))->status_is(200)->text_is('h1' => 'Allow Hearth for Android?', 'the scheme in any case: the consent page');
+    $L->post_ok('/oauth/authorize' => \%origin => form => { response_type => 'code', client_id => $PH, redirect_uri => $RD, scope => 'read write offline_access', state => 'ph1', code_challenge => $CH, code_challenge_method => 'S256', decision => 'allow' })
+      ->status_is(302)->header_like(Location => qr/^com\.example\.app:\/oauth2redirect\?code=[A-Za-z0-9]{48}&iss=https%3A%2F%2Flogin\.example\.com&state=ph1$/, 'allowed: the code travels to the private-use scheme');
+    my ($PCODE) = $L->tx->res->headers->location =~ /code=([A-Za-z0-9]+)/;
+    is $store->{codes}{$PCODE}{redirect_uri}, $RD, 'the code remembers the redirect URI in its one spelling';
+    $L->post_ok('/oauth/token' => \%from => form => { grant_type => 'authorization_code', client_id => $PH, redirect_uri => 'COM.Example.App:/oauth2redirect', code => $PCODE, code_verifier => $V })
+      ->status_is(200)->json_is('/token_type' => 'Bearer')->json_is('/scope' => 'write offline_access')->json_like('/access_token' => qr/^[A-Za-z0-9]{48}$/, 'the token: the scheme compared case-insensitively, the rest exactly');
+    is $store->{tokens}{ $L->tx->res->json->{access_token} }{kind}, 'app', 'an app token like any other';
+    $L->get_ok($auth->(client_id => $PH, redirect_uri => $RD, state => 'ph2'))->status_is(302)->header_like(Location => qr/^com\.example\.app:\/oauth2redirect\?code=/, 'the consent is remembered: straight to the code');
+    # the rule as data
+    is Hearth::Login::OAuth::redirect_uri_problem('com.example.app:/oauth2redirect'), undef; is Hearth::Login::OAuth::redirect_uri_problem('Org.Example.My-App://cb'), undef, 'case and hyphens';
+    like Hearth::Login::OAuth::redirect_uri_problem('myapp:/cb'), qr/private-use scheme/, 'no dot: refused'; like Hearth::Login::OAuth::redirect_uri_problem('javascript:alert(1)'), qr/private-use scheme/; like Hearth::Login::OAuth::redirect_uri_problem('http://a.example/cb'), qr/private-use scheme/, 'plain http elsewhere still refused';
+    ok Hearth::Login::OAuth::private_scheme('com.example.app'); ok !Hearth::Login::OAuth::private_scheme('https'); ok !Hearth::Login::OAuth::private_scheme('javascript'); ok !Hearth::Login::OAuth::private_scheme('a.'); ok !Hearth::Login::OAuth::private_scheme('.a');
+    is Hearth::Login::OAuth::normalize_redirect_uri('COM.Example.App://CallBack/X'), 'com.example.app://CallBack/X', 'the scheme lowered, the rest as given'; is Hearth::Login::OAuth::normalize_redirect_uri('nonsense'), 'nonsense'; is Hearth::Login::OAuth::normalize_redirect_uri(undef), undef;
+}
+
 # ---- the registry: the records and the reference page
 {
     my %by = map { $_->{id} => $_ } Hearth::API::Abilities::all();

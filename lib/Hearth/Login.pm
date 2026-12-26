@@ -6,6 +6,7 @@ use Hearth::Fleet::Overview ();
 use Hearth::Util qw(write_secret random_token table);
 use Hearth::Util ();
 use Hearth::Login::OAuth ();
+use Hearth::Login::Connect ();
 use Hearth::Identity::Store ();
 
 # Feature module `login` (CLI side; the daemon is Hearth::Login::App behind
@@ -29,6 +30,11 @@ use Hearth::Identity::Store ();
 #         registration: true            #   may apps register themselves (POST /oauth/register)
 #         registrations_per_hour: 10    #   how many one client address may register in an hour
 #         access_seconds: 3600          #   an app's access token; refresh_days: 90 -- its refresh token
+#       app:                            # the phone app's connect link and QR (Hearth::Login::Connect; docs/login.md "The phone app")
+#         enabled: true                 #   the "Get the app" block, the paragraph in the welcome mail, the API's `app` block
+#         package: com.example.app      #   the app's Android application id ('' = unknown: no intent link, assetlinks.json answers [])
+#         android_url: ''               #   the store listing; github_url: the source (default: the stock app's repository)
+#         sha256_fingerprints: []       #   the signing certificate's SHA-256 fingerprints for /.well-known/assetlinks.json
 #
 # The cookie-signing secret (Mojolicious' own session cookie: the form's CSRF token, flash notices) lives
 # in /etc/hearth/secrets/login.secret, made here on the first apply and carried by `hearth export |
@@ -65,12 +71,14 @@ sub prepare ($self) {
 # same daemon and the same cookie (Domain=<base_domain>). login.<base_domain>/account keeps working.
 # The login site limits two paths of the OAuth 2.1 flow and nothing else (the pages want no limit): the token endpoint at
 # the API's sign-in rate (the zone the api site names for /api/v1/auth/login: one zone, one rate) and the registration at
-# one a second -- a client over the rate is answered 429 as JSON by nginx itself (docs/web.md "Rate limits").
+# one a second -- a client over the rate is answered 429 as JSON by nginx itself (docs/web.md "Rate limits"). The account
+# site limits the phone app's connect page and its QR (drawn per request, for anyone) at the same sign-in rate.
 use constant LIMIT => { paths => { '/oauth/token' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 }, '/oauth/register' => { zone => 'hearth_oauth_register', rate => '1r/s', burst => 5 } } };
+use constant ACCOUNT_LIMIT => { paths => { '/app/connect' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 }, '/app/qr' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 } } };
 sub http_sites ($self) {
     my ($login) = $self->SUPER::http_sites;
     $login->{limit} = LIMIT;
-    return ($login, { name => 'account', host => 'account', proxy => $self->listen, extra => "    location = / { return 302 /account; }\n" });
+    return ($login, { name => 'account', host => 'account', proxy => $self->listen, extra => "    location = / { return 302 /account; }\n", limit => ACCOUNT_LIMIT });
 }
 sub verbs ($self) {
     return (
@@ -121,6 +129,8 @@ sub check ($self) {
     push @{ $r->{notes} }, 'the second factor is switched off for administrators (features.login.admin_second_factor: false): the admin page runs on the password alone' if defined $self->fcfg->{admin_second_factor} && !Hearth::Util::bool($self->fcfg->{admin_second_factor});
     push @{ $r->{problems} }, Hearth::Login::OAuth::setting_problems($self->fcfg);
     push @{ $r->{notes} }, 'apps cannot register themselves (features.login.oauth.registration: false): an AI client connects only once an operator registers it' if ref $self->fcfg->{oauth} eq 'HASH' && defined $self->fcfg->{oauth}{registration} && !Hearth::Util::bool($self->fcfg->{oauth}{registration});
+    push @{ $r->{problems} }, Hearth::Login::Connect::setting_problems($self->fcfg);
+    push @{ $r->{notes} }, Hearth::Login::Connect::setting_notes($self->fcfg);
     push @{ $r->{notes} }, 'no shared login secret yet (' . $self->secret_file . '; hearth apply makes one)' unless -f $self->secret_file;
     push @{ $r->{notes} }, $self->overview_note;
     return $r;

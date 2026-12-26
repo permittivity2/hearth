@@ -285,6 +285,12 @@ our $mailer = Hearth::Mailer->new(from => 'noreply@example.test', transport => s
     is $rc, 0, 'invite --mail ok' or diag $err; like $out, qr/an invitation was mailed to dog\@example\.test \(once, for 7 days\)/, 'says mailed';
     is scalar @mails, 1, 'one mail'; is $mails[0]{to}, 'dog@example.test', 'to them'; like $mails[0]{msg}, qr/^Subject: Your account at home\.test\r$/m, 'subject (base_domain)'; like $mails[0]{msg}, qr{https://login\.example\.test/reset/tokinvite\d+x+}, 'the link in the body';
     like $mails[0]{msg}, qr/^From: noreply\@example\.test\r$/m, 'from noreply'; like $mails[0]{msg}, qr/^Auto-Submitted: auto-generated\r$/m, 'auto-submitted';
+    # the phone app's connect link in the welcome mail, its QR attached where the module is installed (Hearth::Login::Connect; docs/login.md "The phone app")
+    like $mails[0]{msg}, qr{^  https://account\.home\.test/app/connect\?u=dog%40example\.test\r$}m, 'the connect link, on the suite\'s account site'; like $mails[0]{msg}, qr/your password is typed on this suite's own sign-in page, never in the app/, 'and what the app is';
+    require Hearth::Login::Connect;
+    if (Hearth::Login::Connect::qr_available()) { like $mails[0]{msg}, qr{^Content-Type: multipart/mixed; boundary=}m, 'multipart: the QR attached'; like $mails[0]{msg}, qr{^Content-Disposition: inline; filename="hearth-connect\.png"\r\nContent-ID: <hearth-connect\@home\.test>\r$}m, 'inline, with a Content-ID'; like $mails[0]{msg}, qr/scan the QR code attached \(hearth-connect\.png\)/, 'named in the text' }
+    else { like $mails[0]{msg}, qr{^Content-Type: text/plain; charset=utf-8\r$}m, 'no Imager::QRCode here: the link alone, plain text'; unlike $mails[0]{msg}, qr/QR code attached/, 'and the text does not promise one' }
+    @mails = (); ($rc, $out, $err) = run('account', 'reset-link', 'ann@example.test', '--mail'); is $rc, 0; like $mails[0]{msg}, qr/^Subject: Reset your password/m; unlike $mails[0]{msg}, qr{/app/connect}, 'a reset link is not a welcome: no connect paragraph';
     ($rc, $out, $err) = run('account', 'invite', 'fail@example.test', '--mail');
     is $rc, 1, 'a mail that fails: exit 1'; like $err, qr/could not mail fail\@example\.test through 127\.0\.0\.1:25 \(boom: refused\); hand the link over yourself, it works once, for 7 days:\n  https:\/\/login\.example\.test\/reset\//, 'the link is still given';
     ok((grep { $_->[0] eq 'mail_failed' } @{ $store->{calls} }), 'the failure is audited');

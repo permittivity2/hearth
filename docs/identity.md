@@ -27,6 +27,11 @@ sudo hearth account import [--dry-run] < accounts.jsonl  accounts from another s
 sudo hearth account check-schema                         the deletability rule, live
 ```
 
+`invite --mail` sends the suite's welcome mail: the link to set the password, and the phone app's connect
+link with its QR attached (`docs/login.md`, "The phone app: the connect link and the QR"; the QR needs
+`libimager-qrcode-perl`, a dependency of hearthd, and is left out where it is missing). `reset-link --mail`
+sends the link alone.
+
 Passwords are read from standard input (a hidden prompt on a terminal, or piped), never taken as
 arguments. They are stored as SHA-512 crypt(3) hashes with 100000 rounds; an imported account keeps the
 hash it came with (see Importing), and whatever prefix a stored hash has decides how it is checked.

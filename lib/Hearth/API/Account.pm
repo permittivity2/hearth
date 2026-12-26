@@ -10,6 +10,7 @@ use Hearth::Mail::BlockLink::Store ();
 use Hearth::Quotas ();
 use Hearth::Fleet::Requests ();
 use Hearth::Fleet::Store ();
+use Hearth::Login::Connect ();
 
 # The account's own half of the API (docs/api.md): what the account page at login.<base_domain>/account shows and
 # does, as JSON for a script or an app holding a token. The records are Hearth::API::Abilities' (account(): the
@@ -20,7 +21,8 @@ use Hearth::Fleet::Store ();
 # the page and the API never disagree.
 #
 #   GET    /api/v1/account                  account: who the token is -- address, name, roles, status, since, the recovery address,
-#                                           the own domain, the mailbox and drive limits and what they hold (Hearth::Quotas), the token
+#                                           the own domain, the mailbox and drive limits and what they hold (Hearth::Quotas), the phone
+#                                           app's connect link and where to get the app (`app`; Hearth::Login::Connect), the token
 #   PATCH  /api/v1/account                  set-account: {display_name, recovery_email} -- a key given is set, one left out is kept,
 #                                           null or "" clears
 #   GET    /api/v1/account/activity         activity: the account's audit rows in words, newest first (?limit=, ?before=<id>)
@@ -76,6 +78,14 @@ sub drive_block ($app) {
     return (drive => { webdav_url => 'https://webdav.' . $app->base_domain . '/' });
 }
 
+# the phone app's block of the account answer: the connect link for this address and where to get the app (docs/login.md "The phone
+# app"); absent when features.login.app.enabled is false here
+sub app_block ($app, $email) {
+    my $s = Hearth::Login::Connect::settings($app->hearth);
+    return () unless $s->{enabled};
+    return (app => Hearth::Login::Connect::api_block($app->base_domain, $email, $s));
+}
+
 # the limits and the use of an account as /account and the admin's show-account say them: { limits => { mail => { limit_mb,
 # own_limit, over }, drive }, usage => { mail => { bytes, messages, counted_ago }, drive => { bytes, files, counted_ago } } }
 # -- a feature without tables is absent from limits, one never counted absent from usage
@@ -126,6 +136,7 @@ sub account ($c) {
         domain => Hearth::Identity::Account::own_domain($me->{email}, mail_domains($app)),
         limits_and_usage($app, $me->{account_id}),
         drive_block($app),
+        app_block($app, $me->{email}),
         token => { kind => $me->{kind}, scope => $me->{scope}, name => $me->{name}, expires_at => iso($me->{expires_at}) },
     });
 }

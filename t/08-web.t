@@ -127,12 +127,14 @@ like $t, qr/root \/srv\/wiki;\n\s+index index\.html index\.htm;\n\s+location \/ 
     my ($sl, $pl) = $wl->sites;
     is_deeply $pl, [], 'no problems with the login feature on' or diag explain $pl;
     my %byl = map { $_->{name} => $_ } @$sl;
-    is_deeply $byl{account}, { name => 'account', hosts => ['account.home.test'], kind => 'proxy', proxy => 'http://127.0.0.1:8099', default => 0, source => 'login', auth => 0, extra => "    location = / { return 302 /account; }\n" }, 'the account site: the login daemon under its own name';
+    require Hearth::Login;
+    is_deeply $byl{account}, { name => 'account', hosts => ['account.home.test'], kind => 'proxy', proxy => 'http://127.0.0.1:8099', default => 0, source => 'login', auth => 0, extra => "    location = / { return 302 /account; }\n", limit => Hearth::Login::ACCOUNT_LIMIT() }, 'the account site: the login daemon under its own name, the phone app\'s connect page and QR limited';
     is $byl{login}{hosts}[0], 'login.home.test', 'next to the login site';
     my %tls = map { $_ => 1 } $wl->tls_names; ok $tls{'account.home.test'} && $tls{'login.home.test'} && $tls{'home.test'}, 'account.<base_domain> is on the certificate (tls_names: what the certificates feature asks)' or diag join ' ', sort keys %tls;
     my $tl = $wl->render($byl{account});
     like $tl, qr/server_name account\.home\.test;.*?location \/ \{\n\s+proxy_pass http:\/\/127\.0\.0\.1:8099;.*?\n    \}\n    location = \/ \{ return 302 \/account; \}\n/s, '/ on account.<base_domain> is the account page, the rest the daemon' or diag $tl;
     unlike $tl, qr/auth_request/, 'the daemon does its own sign-in check';
+    like $tl, qr/location = \/app\/qr \{\n\s+limit_req zone=hearth_api_login burst=10 nodelay;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8099;/, 'the QR path has its own location with the sign-in zone\'s limit' or diag $tl;
     unlink "$d/config.d/login.yml", "$d/features/login.yml";
 }
 

@@ -24,8 +24,10 @@ use Hearth::Identity::Store ();
 #                                                    and api.<bd> serves it too (metadata())
 #   POST /oauth/register           RFC 7591: {redirect_uris, client_name, client_uri, logo_uri, token_endpoint_auth_method: none,
 #                                  grant_types, response_types, scope} -> 201 {client_id, client_id_issued_at, ...}; https
-#                                  redirect URIs, or http on localhost / 127.0.0.1 / [::1]; a cap per client address an hour;
-#                                  features.login.oauth.registration: false turns it off (403, and the metadata names no endpoint)
+#                                  redirect URIs, http on localhost / 127.0.0.1 / [::1], or a private-use scheme of the
+#                                  reverse-domain kind (com.example.app:/oauth2redirect, RFC 8252 7.1: a phone app's); a cap per
+#                                  client address an hour; features.login.oauth.registration: false turns it off (403, and the
+#                                  metadata names no endpoint)
 #   GET  /oauth/authorize          client_id, redirect_uri (one of the registered, exactly), response_type=code, scope (read write
 #                                  offline_access; none asked = all three), state, code_challenge + code_challenge_method=S256,
 #                                  resource (RFC 8707; the API's address when given), prompt=consent (ask again) -> the sign-in
@@ -119,19 +121,36 @@ sub json_error ($c, $status, $error, $description, %h) {
     $c->render(json => { error => $error, error_description => $description }, status => $status);
     return undef;
 }
-# a redirect URI an app may register: https anywhere (a host, no fragment), or plain http on the loopback for a client that
-# listens on this machine (Claude Code, a CLI); undef with the reason otherwise
+# a redirect URI an app may register: https anywhere (a host, no fragment); plain http on the loopback for a client that
+# listens on this machine (Claude Code, a CLI); or a private-use scheme (RFC 8252 7.1) -- a reverse-domain name with at least
+# one dot, `com.example.app:/oauth2redirect`, what a phone app registers with its system -- compared case-insensitively.
+# Plain http anywhere else, javascript:, file:, data: and every other dotless scheme are refused. undef, or the reason.
+use constant SCHEME_RULE => 'a redirect URI is https, or http on localhost / 127.0.0.1 / [::1] for a client on this machine, or a private-use scheme of the reverse-domain kind (com.example.app:/path) for a phone app';
 sub redirect_uri_problem ($u) {
     return 'a redirect URI is a string' if !defined $u || ref $u;
     return 'a redirect URI is at most 512 characters' if length $u > 512;
+    return 'not a URL' unless $u =~ /^[A-Za-z][A-Za-z0-9+.-]*:/;
     my $url = eval { Mojo::URL->new($u) } or return 'not a URL';
     return 'a redirect URI carries no fragment' if defined $url->fragment;
     my ($scheme, $host) = (lc($url->scheme // ''), lc($url->host // ''));
-    return 'a redirect URI needs a host' unless length $host;
-    return undef if $scheme eq 'https';
-    return undef if $scheme eq 'http' && ($host eq 'localhost' || $host eq '127.0.0.1' || $host eq '[::1]' || $host eq '::1');
-    return 'a redirect URI is https, or http on localhost / 127.0.0.1 / [::1] for a client on this machine';
+    if ($scheme eq 'https' || $scheme eq 'http') {
+        return 'a redirect URI needs a host' unless length $host;
+        return undef if $scheme eq 'https';
+        return undef if $host eq 'localhost' || $host eq '127.0.0.1' || $host eq '[::1]' || $host eq '::1';
+        return SCHEME_RULE;
+    }
+    return undef if private_scheme($scheme);
+    return SCHEME_RULE;
 }
+# a private-use scheme of the reverse-domain kind: letters, digits and hyphens in two or more dot-separated words
+# (com.example.app, org.example.my-app); never one of the web's or a browser's own
+sub private_scheme ($scheme) {
+    return 0 unless defined $scheme && lc($scheme) =~ /^[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+$/;
+    return 0 if lc($scheme) =~ /^(?:https?|ftp|file|data|javascript|mailto|tel|sms|ws|wss|about|blob|chrome|vbscript)$/;
+    return 1;
+}
+# the one spelling of a redirect URI: the scheme in lower case (schemes are case-insensitive, RFC 3986 3.1); the rest as given
+sub normalize_redirect_uri ($u) { return $u unless defined $u && !ref $u && $u =~ /^([A-Za-z][A-Za-z0-9+.-]*):(.*)\z/s; return lc($1) . ":$2" }
 # a name an app gave of itself, fit to show on the consent page: one line, control characters gone, whitespace one space
 # each, trimmed, at most $max characters; undef when nothing is left
 sub clean_name ($s, $max) { return undef unless defined $s && !ref $s; $s =~ s/\s+/ /g; $s =~ s/\p{Cc}+//g; $s =~ s/^ | $//g; $s = substr($s, 0, $max) =~ s/ $//r if length $s > $max; return length $s ? $s : undef }
@@ -151,7 +170,7 @@ sub register ($c) {
     my $uris = $m->{redirect_uris};
     return json_error($c, 400, 'invalid_redirect_uri', 'redirect_uris is a list of one to ten URIs') unless ref $uris eq 'ARRAY' && @$uris && @$uris <= 10;
     for my $u (@$uris) { my $why = redirect_uri_problem($u); return json_error($c, 400, 'invalid_redirect_uri', $why) if defined $why }
-    my %seen; my @uris = grep { !$seen{$_}++ } @$uris;
+    my %seen; my @uris = grep { !$seen{$_}++ } map { normalize_redirect_uri($_) } @$uris;
     my $auth = $m->{token_endpoint_auth_method} // 'none';
     return json_error($c, 400, 'invalid_client_metadata', 'only public clients register themselves: token_endpoint_auth_method must be none (PKCE stands in for a secret)') unless !ref $auth && $auth eq 'none';
     my @grants = ref $m->{grant_types} eq 'ARRAY' ? @{ $m->{grant_types} } : qw(authorization_code refresh_token);
@@ -161,7 +180,8 @@ sub register ($c) {
     return json_error($c, 400, 'invalid_client_metadata', 'response_types may hold code alone') if grep { ref $_ || $_ ne 'code' } @responses;
     my $scope = scope_of($m->{scope}, DEFAULT_SCOPE);
     return json_error($c, 400, 'invalid_client_metadata', 'scope may hold read, write and offline_access') unless defined $scope;
-    my $name = clean_name($m->{client_name}, 64) // 'An app at ' . (Mojo::URL->new($uris[0])->host // 'somewhere');
+    my $first = Mojo::URL->new($uris[0]);
+    my $name = clean_name($m->{client_name}, 64) // 'An app at ' . ($first->host // $first->scheme // 'somewhere');     # a phone app's private scheme names it
     my $row = eval { $store->register_oauth_app(client_id => 'app_' . Hearth::Util::random_token(24, 'alnum'), name => $name, redirect_uris => \@uris, client_uri => https_url($m->{client_uri}),
                                                 logo_uri => https_url($m->{logo_uri}), scope => $scope, registered_by => $client, metadata => $m) };
     unless ($row) { $app->log->error('oauth: an app could not be registered: ' . Hearth::Util::errmsg($@)); return json_error($c, 500, 'server_error', 'the app could not be registered: ' . Hearth::Util::errmsg($@)) }
@@ -194,6 +214,7 @@ sub plain ($c, $status, $text) { $c->res->headers->cache_control('no-store'); $c
 # state, code_challenge, resource, prompt }, or undef after answering. A client of kind suite never gets here.
 sub authorize_request ($c, $client) {
     my %p = map { $_ => ($c->param($_) // '') } qw(response_type redirect_uri scope state code_challenge code_challenge_method resource prompt);
+    $p{redirect_uri} = normalize_redirect_uri($p{redirect_uri});     # the scheme case-insensitively, the rest exactly (the registered ones are kept this way)
     return plain($c, 400, 'The redirect URI is not one registered for this app.') unless length $p{redirect_uri} && grep { $_ eq $p{redirect_uri} } @{ $client->{redirect_uris} // [] };
     my $back = sub ($error, $why) { redirect_with($c, $p{redirect_uri}, error => $error, error_description => $why, state => $p{state}, iss => issuer($c->app->base_domain)); return undef };
     return $back->('unsupported_response_type', 'response_type must be code') unless $p{response_type} eq 'code';
@@ -284,7 +305,7 @@ sub token ($c, $client) {
         my $code = $store->take_oauth_code($c->param('code'));
         return json_error($c, 400, 'invalid_grant', 'the code is unknown, expired or was used already') unless $code;
         return json_error($c, 400, 'invalid_grant', 'the code belongs to another client') unless $code->{client_id} eq $client->{client_id};
-        return json_error($c, 400, 'invalid_grant', 'redirect_uri is not the one the code was made for') unless ($c->param('redirect_uri') // '') eq $code->{redirect_uri};
+        return json_error($c, 400, 'invalid_grant', 'redirect_uri is not the one the code was made for') unless normalize_redirect_uri($c->param('redirect_uri') // '') eq $code->{redirect_uri};
         return json_error($c, 400, 'invalid_grant', 'code_verifier does not match the code_challenge (PKCE S256)') unless verifier_ok($c->param('code_verifier'), $code->{code_challenge});
         my $t = eval { $store->issue_app_tokens(account_id => $code->{account_id}, client_id => $client->{client_id}, scope => $code->{scope} // DEFAULT_SCOPE, access_seconds => $set->{access_seconds}, refresh_days => $set->{refresh_days}) };
         unless ($t) { $app->log->error('oauth: tokens could not be minted: ' . Hearth::Util::errmsg($@)); return json_error($c, 500, 'server_error', 'the tokens could not be minted') }

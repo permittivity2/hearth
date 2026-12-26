@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Jeff Gardner <mailmasker-api01@forge.name>
 Build-Depends: debhelper-compat (= 13), perl (>= 5.36), libyaml-libyaml-perl,
  libxml-libxml-perl, libio-socket-ssl-perl, libdbi-perl, libdbd-pg-perl,
- libmojolicious-perl <!nocheck>, libemail-mime-perl <!nocheck>, libcryptx-perl <!nocheck>,
+ libmojolicious-perl <!nocheck>, libemail-mime-perl <!nocheck>, libcryptx-perl <!nocheck>, libimager-qrcode-perl <!nocheck>,
  dh-python, python3, python3-requests, python3-yaml, python3-argcomplete,
  python3-pytest <!nocheck>
 Standards-Version: 4.7.0
@@ -16,7 +16,7 @@ Rules-Requires-Root: no
 Package: hearthd
 Architecture: all
 Depends: ${misc:Depends}, ${perl:Depends}, perl (>= 5.36), libyaml-libyaml-perl,
- libxml-libxml-perl, libio-socket-ssl-perl, libdbi-perl, libdbd-pg-perl, libcryptx-perl, systemd, apt,
+ libxml-libxml-perl, libio-socket-ssl-perl, libdbi-perl, libdbd-pg-perl, libcryptx-perl, libimager-qrcode-perl, systemd, apt,
  unattended-upgrades
 Suggests: nginx, postgresql, libmojolicious-perl
 Description: self-hosted suite as one config-gated package
