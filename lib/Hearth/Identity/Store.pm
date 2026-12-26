@@ -391,6 +391,7 @@ sub _audit_where ($self, %o) {
     }
     if (defined $o{event}) { push @where, 'a.event = ?'; push @bind, $o{event} }
     if (defined $o{before} && $o{before} =~ /^\d+$/) { push @where, 'a.audit_id < ?'; push @bind, $o{before} + 0 }
+    if (defined $o{since} && $o{since} =~ /^\d+$/) { push @where, 'a.at >= to_timestamp(?)'; push @bind, $o{since} + 0 }   # unix seconds: the rows since that moment (the security facts count a day)
     return (\@where, \@bind);
 }
 sub audit_rows ($self, %o) {
@@ -405,6 +406,21 @@ sub audit_count ($self, %o) {
     my ($w, $b) = $self->_audit_where(%o);
     my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.audit a LEFT JOIN identity.accounts acc USING (account_id)' . (@$w ? ' WHERE ' . join(' AND ', @$w) : ''), undef, @$b);
     return $n + 0;
+}
+# how many rows of each event the same selection holds: { event => count } (hearth security facts: the last day by event)
+sub audit_event_counts ($self, %o) {
+    my ($w, $b) = $self->_audit_where(%o);
+    my $rows = $self->{dbh}->selectall_arrayref('SELECT a.event, count(*) FROM identity.audit a LEFT JOIN identity.accounts acc USING (account_id)' . (@$w ? ' WHERE ' . join(' AND ', @$w) : '') . ' GROUP BY a.event ORDER BY a.event', undef, @$b);
+    return { map { $_->[0] => $_->[1] + 0 } @$rows };
+}
+# how many accounts hold each role: { role => count }
+sub role_counts ($self) {
+    return { map { $_->[0] => $_->[1] + 0 } @{ $self->{dbh}->selectall_arrayref('SELECT role, count(*) FROM identity.account_roles GROUP BY role ORDER BY role') } };
+}
+# the live tokens by kind (personal, access, refresh, admin, app ...): { kind => count }; {} on a database without the table
+sub token_counts ($self) {
+    my $rows = eval { $self->{dbh}->selectall_arrayref('SELECT kind, count(*) FROM identity.oauth_tokens WHERE expires_at > now() GROUP BY kind ORDER BY kind') } // [];
+    return { map { $_->[0] => $_->[1] + 0 } @$rows };
 }
 
 sub purge_sessions ($self) {

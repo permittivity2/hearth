@@ -23,6 +23,7 @@ my %COMMANDS = (
     features => \&cmd_features, config   => \&cmd_config,
     logs     => \&cmd_logs,     doctor   => \&cmd_doctor,  fleet => \&cmd_fleet,
     export   => \&cmd_export,   import   => \&cmd_import,  mcp => \&cmd_mcp,
+    security => \&cmd_security,
     version  => \&cmd_version,  help     => \&cmd_help,
 );
 
@@ -44,7 +45,7 @@ sub run ($class, @argv) {
     my $fn = $COMMANDS{$cmd};
     my $rc = eval {
         if ($fn) {
-            if ($cmd !~ /^(?:logs|mcp|fleet)$/ && (my ($bad) = grep { /^--?[^-]/ } @argv)) { die "usage: unknown option '$bad'\n" }   # logs takes journalctl's own (-f, --lines, --since); mcp takes --list; fleet's verbs parse their own
+            if ($cmd !~ /^(?:logs|mcp|fleet|security)$/ && (my ($bad) = grep { /^--?[^-]/ } @argv)) { die "usage: unknown option '$bad'\n" }   # logs takes journalctl's own (-f, --lines, --since); mcp takes --list; fleet's and security's verbs parse their own
             return $self->$fn(@argv);
         }
         return $self->run_module($cmd, @argv);
@@ -387,8 +388,8 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
     require Hearth::Fleet;
     my $fleet = $self->{fleet} // Hearth::Fleet->new(cli => $self);
     if ($what =~ /^(?:help|-h|--help)$/) { $self->say($fleet->usage_text); return 0 }
-    if ($what =~ /^(?:overview|key|allow|deny|nodes|ask|run|exec|job|trust|forget|dns-challenge|requests)$/) { my $m = 'cmd_' . ($what =~ tr/-/_/r); return $fleet->$m(@nodes) // 0 }
-    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | overview | key | allow | deny | nodes | ask | run | exec | job | trust | forget | dns-challenge | requests   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
+    if ($what =~ /^(?:overview|key|allow|deny|nodes|ask|run|exec|job|trust|forget|dns-challenge|requests|security)$/) { my $m = 'cmd_' . ($what =~ tr/-/_/r); return $fleet->$m(@nodes) // 0 }
+    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | security [--json] [<node>...] | overview | key | allow | deny | nodes | ask | run | exec | job | trust | forget | dns-challenge | requests   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
     my %ro = ($what eq 'upgrade' || $what eq 'apply') ? _rollout_options($what, \@nodes) : ();     # --serial, --parallel <n>, --canary <node>, taken out of @nodes
     if (my ($bad) = grep { /^--?[^-]/ } @nodes) { die "usage: hearth fleet $what: unknown option '$bad'\n" }
     if ($what eq 'upgrade' || $what eq 'apply') {
@@ -436,6 +437,17 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
     }
     $self->say($bad ? "$bad of " . scalar(@a) . " node" . (@a == 1 ? '' : 's') . ' not ok' : scalar(@a) . ' node' . (@a == 1 ? '' : 's') . ', all ok');
     return $bad ? 1 : 0;
+}
+
+# `hearth security facts [--json] [--section <a,b>] [--fresh]` (docs/security.md): the security facts of this node as one JSON
+# document -- hashes, fingerprints, modes and counts, never a secret -- for a review that runs elsewhere (the fleet's masters
+# ask every node for it with `hearth fleet security`). Built-in like fleet: nothing to enable; the verbs live in Hearth::Security.
+sub cmd_security ($self, $what = 'facts', @args) {
+    require Hearth::Security;
+    my $sec = $self->{security} // Hearth::Security->new(cli => $self);
+    if ($what =~ /^(?:help|-h|--help)$/) { $self->say($sec->usage_text); return 0 }
+    die "usage: hearth security facts [--json] [--section <a,b>] [--fresh]   (hearth security help)\n" unless $what eq 'facts';
+    return $sec->cmd_facts(@args) // 0;
 }
 
 # a node joins the suite: `ssh a 'sudo hearth export' | ssh b 'sudo hearth import'` (Hearth::Join)
@@ -665,15 +677,21 @@ usage: hearth <command> [options]
                          per pool at once, the masters after, this node last; stops at a failed upgrade (--serial: one
                          node after the other in fleet.nodes order; --parallel <n>: at most n nodes in a wave)
   fleet apply [--serial] [--parallel <n>] [--canary <node>] [<node>...]   hearth apply on every node as a job, in the same waves
+  fleet security [--json] [<node>...]   every node's `hearth security facts` through its listener, ten nodes at a time: one line of
+                         counts per node (--json: every node's document; exit 1 when a node did not answer)
   fleet key              this node's master key (made once, root only); prints the line the nodes allow
   fleet allow "<line>" --from <addr>   let that master ask this node (hearth fleet allow lists them; deny removes one)
   fleet nodes            every node's fleet listener: answering, its certificate name, hearthd, last contact
-  fleet ask <node> status|doctor|features   a node's hearth --json <verb> through its listener (signed)
+  fleet ask <node> status|doctor|features|security   a node's hearth --json <verb> through its listener (signed)
   fleet run <node> apply|upgrade   start the job on the node through its listener and follow it (job <node> <id>)
   fleet exec <node> <verb> [<arg>...]   run hearth <verb> on that node through its listener (root there, no stdin)
   fleet trust <node> <name>   pin a node's certificate name by hand (a node of another suite); forget <node> clears a pin
   fleet requests [list|add <kind> [<json>]|run|cancel <id>]   the admin page's requests in the suite's database: list, queue,
                          cancel; run is what hearth-fleet-requests.timer does every minute (the features' facts, then the queue)
+  security facts [--json] [--section <a,b>] [--fresh]
+                         this node's security facts as one JSON document (os, packages, users, persistence, network,
+                         files, access, app): hashes, fingerprints, modes and counts, never a secret; the slow parts are
+                         cached a day (--fresh ignores that); without --json one line per section (docs/security.md)
   export                 the suite's identity as a bundle (secrets inside: pipe it) for another node's import
   import                 join the suite described by a bundle on stdin: ssh a 'sudo hearth export' | ssh b 'sudo hearth import'
   mcp [--list]           serve the Model Context Protocol on stdin/stdout: every verb here as a tool for an
@@ -697,7 +715,7 @@ EOT
 
 sub usage ($self, $rc, $msg = undef) {
     $self->say_err("hearth: $msg") if $msg;
-    $self->say_err("usage: hearth status|features|enable|disable|forget|start|stop|restart|apply|config|logs|doctor|fleet|export|import|mcp|<feature> <verb>|version|help  (hearth help for details)");
+    $self->say_err("usage: hearth status|features|enable|disable|forget|start|stop|restart|apply|config|logs|doctor|fleet|security|export|import|mcp|<feature> <verb>|version|help  (hearth help for details)");
     return $rc;
 }
 
