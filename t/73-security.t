@@ -135,7 +135,7 @@ my $runner = sub (@cmd) {
         }
         return (0, $out, '');
     }
-    if ($cmd[0] eq 'dpkg' && $cmd[1] eq '-V') { $verify_runs++; $main::verify_set = [ @cmd[ 2 .. $#cmd ] ]; return (1, "??5?????? c /etc/ssh/sshd_config\n??5??????   /usr/bin/sudo\nmissing   /usr/share/doc/sudo/README\n", '') }
+    if ($cmd[0] eq 'dpkg' && $cmd[1] eq '-V') { $verify_runs++; $main::verify_set = [ @cmd[ 2 .. $#cmd ] ]; return (1, "??5?????? c /etc/ssh/sshd_config\n??5??????   /usr/bin/sudo\n??5?????? c /etc/nftables.conf\n??5??????   /usr/lib/systemd/system/container-getty\@.service\nmissing   /usr/share/doc/sudo/README\n", '') }
     if ($cmd[0] eq 'dpkg' && $cmd[1] eq '-S') { my $out = ''; my $err = ''; for my $p (@cmd[ 2 .. $#cmd ]) { if ($OWNER{$p}) { $out .= "$OWNER{$p}: $p\n" } else { $err .= "dpkg-query: no path found matching pattern $p\n" } } return ($err ? 1 : 0, $out, $err) }
     if ($c eq 'ss -H -tulnp') {
         return (0, join('', map { "$_\n" }
@@ -283,8 +283,11 @@ is_deeply $pk->{not_fully_installed}, [ { name => 'broken', status => 'half-conf
 is $pk->{security_updates}{count}, 1, 'security updates waiting (Hearth::Node: the -security pocket alone)'; is_deeply $pk->{security_updates}{packages}, [qw(openssh-server)];
 is_deeply $pk->{origins}{foreign}, [ { name => 'localpkg', version => '1.0' } ], 'the package no apt source offers'; is $pk->{origins}{checked_packages}, 8; is scalar @{ $pk->{origins}{sources} }, 2, 'the sources'; ok !$pk->{origins}{cached}, 'first run: not from the cache';
 is_deeply $main::verify_set, [qw(hearthd libpam-modules nginx openssh-server postgresql redis-server sudo)], 'dpkg -V: the security set that is installed, libpam-*, the enabled features\' packages' or diag explain $main::verify_set;
-is_deeply $pk->{verify}{changed}, [ { path => '/etc/ssh/sshd_config', flags => '??5??????', conffile => JSON::PP::true }, { path => '/usr/bin/sudo', flags => '??5??????', conffile => JSON::PP::false } ], 'the changed files, conffile or not';
-is_deeply $pk->{verify}{missing_files}, [ { path => '/usr/share/doc/sudo/README', conffile => JSON::PP::false } ]; is $pk->{verify}{changed_count}, 2;
+is_deeply $pk->{verify}{changed}, [ { path => '/etc/ssh/sshd_config', flags => '??5??????', conffile => JSON::PP::true, why => undef }, { path => '/usr/bin/sudo', flags => '??5??????', conffile => JSON::PP::false, why => undef },
+                                    { path => '/etc/nftables.conf', flags => '??5??????', conffile => JSON::PP::true, why => 'written by the firewall feature' },
+                                    { path => '/usr/lib/systemd/system/container-getty@.service', flags => '??5??????', conffile => JSON::PP::false, why => 'rewritten by the container host when the container starts' } ], 'the changed files, conffile or not, with a reason where Hearth or the host wrote them' or diag explain $pk->{verify}{changed};
+is_deeply [ map { $_->{path} } @{ $pk->{verify}{unexplained} } ], [ '/etc/ssh/sshd_config', '/usr/bin/sudo' ], 'the unexplained ones'; is $pk->{verify}{unexplained_count}, 2;
+is_deeply $pk->{verify}{missing_files}, [ { path => '/usr/share/doc/sudo/README', conffile => JSON::PP::false } ]; is $pk->{verify}{changed_count}, 4;
 
 # ---- users --------------------------------------------------------------------------------------------------------------
 my $us = $doc->{sections}{users};
@@ -385,7 +388,7 @@ like Hearth::Security::counts_line($c), qr/^listeners unexpected 3 · outbound o
 my @lines = $sec->text_lines($doc);
 like $lines[0], qr/^hearth security facts -- sb52\.home\.test, hearthd \Q$Hearth::VERSION\E, 2027-01-15T\d\d:\d\d:\d\dZ, \d+ ms$/, 'the headline';
 like "@lines", qr/os\s+Ubuntu 26\.04 LTS, kernel 7\.0\.0-48-generic, up 14 d, REBOOT REQUIRED, security updates ran 3 d ago/, 'the os line';
-like "@lines", qr/packages\s+8 installed, 1 held, 1 security updates waiting, 1 from no apt source, dpkg -V: 2 changed files in 7 packages/, 'the packages line';
+like "@lines", qr/packages\s+8 installed, 1 held, 1 security updates waiting, 1 from no apt source, dpkg -V: 2 unexplained of 4 changed files in 7 packages/, 'the packages line';
 like "@lines", qr/users\s+7 accounts, 5 with a shell, uid 0: root evil, sudo: gardner mallory, 3 authorized_keys files, 4 keys, password set: 3, EMPTY PASSWORD: 1/, 'the users line';
 like "@lines", qr/persistence\s+9 unit files, 3 foreign, 2 cron files, 1 foreign, 1 user crontabs, rc\.local PRESENT, ld\.so\.preload absent, 2 kernel modules/, 'the persistence line';
 like "@lines", qr/network\s+14 listening, 3 unexpected, 2 outbound outside the suite, nft: 2 tables, 1 foreign/, 'the network line';

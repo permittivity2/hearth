@@ -471,6 +471,7 @@ EOT
     my $listen = "    listen 80$default;\n    listen [::]:80$default;\n";
     my ($ssl, $redirect) = ('', '');
     my $headers = join '', map { "    $_\n" } @safety[0..2];
+    my $safety_lines = join '', map { "    $_\n" } @safety;   # for the landing's one-name redirect block: it answers on 443 too, so HSTS rides with it
     # the shared look (stylesheet, logo, shell script) on every site, open to all, from the merged theme
     $headers .= "    location ^~ /_theme/ { alias " . Hearth::Theme::built_dir() . "/; expires 5m; access_log off; }\n";
     # a redirect to a path stays a path: behind an edge the request arrives on :8443, and an absolute
@@ -499,7 +500,7 @@ EOT
         $redirect =~ s/^(    server_name) .*;$/$1 $nr->{to};/m;
         my $scheme = $tls && $site->{https_redirect} ? 'https' : '$scheme';
         my $plain = "    listen 80;\n    listen [::]:80;\n" . ($ssl =~ s/ default_server;/;/gr);
-        $redirect = "server {\n$plain    server_name $nr->{from};\n    access_log $access_log;\n    error_log  $error_log;\n    return 301 $scheme://$nr->{to}\$request_uri;\n}\n$redirect";
+        $redirect = "server {\n$plain    server_name $nr->{from};\n    access_log $access_log;\n    error_log  $error_log;\n$safety_lines    return 301 $scheme://$nr->{to}\$request_uri;\n}\n$redirect";
     }
     return <<"EOT";
 # Managed by hearth (web feature) -- do not edit. Change features.web.sites.$name

@@ -706,6 +706,8 @@ jobs:
           sudo journalctl --no-pager -n 80 -u nginx.service || true
           sudo tail -n 40 /var/log/nginx/error.log || true
           ps -o pid,ppid,etimes,cmd -C nginx || true
+          sudo ss -tlnp || true                      # who holds :443 when nginx's reload says "Address already in use"
+          ps -o pid,ppid,etimes,cmd -C apache2 || true
           sudo journalctl --no-pager -n 120 -t hearth -u 'hearth-*' || true
           sudo journalctl --no-pager -n 40 -u 'prometheus-*' || true
           sudo hearth metrics status || true

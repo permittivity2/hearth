@@ -50,8 +50,27 @@ Each suite's directory in this run holds:
 - hearthd release days change the package set hash fleet-wide, restart Hearth's units and bump `hearthd` everywhere
   at once. Package version changes across all nodes on one day are an upgrade, not an intrusion. One node differing
   from the rest is worth a line.
-- Hearth runs transient units `hearth-job-*` and `hearth-verb-*` and owns `hearth.target.wants` and `*.d/hearth.conf`;
-  those are not foreign persistence.
+- Hearth runs transient units `hearth-job-*` and `hearth-verb-*` and owns `hearth.target.wants`, `*.d/hearth.conf` and
+  the monitor's `hearth-monitor.timer.d/interval.conf`; those are not foreign persistence. The template every node was
+  cloned from left `sshd-keygen.service.d/hearth-template.conf` and `netplan-configure.service.d/override.conf` on
+  every node; bad-ips writes `bad_ips*.service.d/user.conf` where it runs. All of them are in the baseline; a NEW
+  drop-in is the finding, not these.
+- `dpkg -V` reports files Hearth itself writes over a package's (`/etc/nftables.conf`, `/etc/opendkim.conf`,
+  `/etc/radicale/config`, Roundcube's `bootstrap.php` and its password plugin's config, Postfix's and Dovecot's files)
+  and `container-getty@.service`, which the container host (Proxmox) rewrites when a container starts; from 0.108.3
+  each changed file carries a `why` and `unexplained` lists the rest. A changed binary or library with no `why` is
+  the finding; a conffile of a feature's package is not.
+- The fleet listener refuses `unknown key` when a node that is not a master asks: an operator running `hearth <verb>`
+  on an ordinary node makes that node ask every other node with its own key, so a burst of refusals from one roster
+  address at one moment, on every node at once, is an operator's command. A steady drip from one address, or an
+  address outside the roster, is different. A refusal with `from ?` means the listener could not read the peer
+  address (the connection ended before the check); a few a day, not a finding.
+- `network.outbound` counts connections that arrived at one of the node's listening ports as `inbound` (nginx's
+  clients, the metrics node scraping, ssh sessions); only `outside` is what the node itself opened to somewhere
+  outside the suite.
+- `/etc/hearth/metrics/postgres-exporter.env` is mode 644 on the db nodes by design: it holds a socket DSN with no
+  password (the exporter's own user reads it). sshd's `X11Forwarding yes` and `AllowTcpForwarding yes` are Ubuntu's
+  defaults: hygiene at most, worth a line in the weekly, not every night.
 - The edges NAT the data plane out of the public addresses; the gateway floats between them (keepalived). Every node
   reaches the internet through an edge.
 - PowerDNS serves the zones with DNSSEC off (a known hygiene item, not a finding each night) and AXFR refused;

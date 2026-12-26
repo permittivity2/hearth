@@ -153,7 +153,7 @@ sub _facts_sets ($put, $node, $f) {
     $put->($node, 'held', $_->{name}, 'held') for _rows($pk->{held});
     $put->($node, 'foreign_packages', $_->{name}, $_->{version} // $_->{origin} // '?') for _rows(ref $pk->{origins} eq 'HASH' ? $pk->{origins}{foreign} : $pk->{foreign});
     if (ref $pk->{verify} eq 'HASH') {
-        $put->($node, 'verify', $_->{path}, ($_->{flags} // '?') . ($_->{conffile} ? ' conffile' : '')) for grep { defined $_->{path} } _rows($pk->{verify}{changed}, 'path');
+        $put->($node, 'verify', $_->{path}, ($_->{flags} // '?') . ($_->{conffile} ? ' conffile' : '') . (exists $_->{why} ? (defined $_->{why} ? " ($_->{why})" : ' UNEXPLAINED') : '')) for grep { defined $_->{path} } _rows($pk->{verify}{changed}, 'path');
         $put->($node, 'verify', "missing:$_->{path}", 'file missing') for grep { defined $_->{path} } _rows($pk->{verify}{missing_files}, 'path');
     }
     # users

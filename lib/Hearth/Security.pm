@@ -298,17 +298,32 @@ sub verify_set ($self, $ver) {
     }
     return sort grep { $ver->{$_} } keys %set;
 }
+# the files Hearth itself writes over a package's own (its features configure the packages they drive), and the one the
+# container host rewrites when a container starts: a change dpkg -V reports there has a reason; anything else is unexplained
+our %KNOWN_WRITES = (
+    '/etc/nftables.conf'                                       => 'written by the firewall feature',
+    '/etc/opendkim.conf'                                       => 'written by the mail feature',
+    '/etc/postfix/main.cf'                                     => 'written by the mail feature',
+    '/etc/postfix/master.cf'                                   => 'written by the mail feature',
+    '/etc/radicale/config'                                     => 'written by the calendar feature',
+    '/etc/roundcube/config.inc.php'                            => 'written by the webmail feature',
+    '/etc/roundcube/plugins/password/config.inc.php'           => 'written by the webmail feature',
+    '/usr/share/roundcube/program/lib/Roundcube/bootstrap.php' => 'patched by the webmail feature (the suite sign-in)',
+    '/usr/lib/systemd/system/container-getty@.service'         => 'rewritten by the container host when the container starts',
+    '/lib/systemd/system/container-getty@.service'             => 'rewritten by the container host when the container starts',
+);
 sub dpkg_verify ($self, $ver) {
     my @set = $self->verify_set($ver);
-    return { packages => [], changed => [], missing_files => [] } unless @set;
+    return { packages => [], changed => [], unexplained => [], missing_files => [] } unless @set;
     my ($rc, $out, $err) = $self->run('dpkg', '-V', @set);
     return { packages => \@set, changed => [], missing_files => [], error => 'dpkg -V failed: ' . errmsg($err || "exit $rc") } unless $rc == 0 || $rc == 1;
     my (@changed, @missing);
     for my $l (split /\n/, $out // '') {
         if ($l =~ /^missing\s+(?:(c)\s+)?(\/\S.*)$/) { push @missing, { path => $2, conffile => _true($1) }; next }
-        if ($l =~ /^([?.a-zA-Z0-9]{9})\s(.)\s(\/.*)$/) { push @changed, { path => $3, flags => $1, conffile => _true($2 eq 'c') }; next }
+        if ($l =~ /^([?.a-zA-Z0-9]{9})\s(.)\s(\/.*)$/) { push @changed, { path => $3, flags => $1, conffile => _true($2 eq 'c'), why => $KNOWN_WRITES{$3} }; next }
     }
-    return { packages => \@set, changed => \@changed, changed_count => scalar @changed, missing_files => \@missing };
+    my @unexplained = grep { !defined $_->{why} } @changed;
+    return { packages => \@set, changed => \@changed, changed_count => scalar @changed, unexplained => \@unexplained, unexplained_count => scalar @unexplained, missing_files => \@missing };
 }
 
 # ---- users ---------------------------------------------------------------------------------------------------
@@ -973,7 +988,7 @@ sub counts ($doc) {
         loose_modes => $n->(ref $fi->{hearth_etc} eq 'HASH' ? $fi->{hearth_etc}{loose_modes} : undef), temp_executables => $n->($fi->{temp_executables}),
         uid0 => (ref $us->{uid0} eq 'ARRAY' ? $us->{uid0} : []), keys => $n->($us->{key_count}), password_empty => $n->($us->{password_empty}),
         security_updates => $n->(ref $pk->{security_updates} eq 'HASH' ? $pk->{security_updates}{count} : undef), foreign_packages => $n->(ref $pk->{origins} eq 'HASH' ? $pk->{origins}{foreign} : undef),
-        verify_changed => $n->(ref $pk->{verify} eq 'HASH' ? $pk->{verify}{changed} : undef), reboot_required => (ref $os->{reboot_required} eq 'HASH' && $os->{reboot_required}{required}) ? 1 : 0,
+        verify_changed => $n->(ref $pk->{verify} eq 'HASH' ? ($pk->{verify}{unexplained} // $pk->{verify}{changed}) : undef), reboot_required => (ref $os->{reboot_required} eq 'HASH' && $os->{reboot_required}{required}) ? 1 : 0,
         ssh_failed => $n->(ref $ac->{ssh} eq 'HASH' && ref $ac->{ssh}{failed} eq 'HASH' ? $ac->{ssh}{failed}{total} : undef), ssh_accepted => $n->(ref $ac->{ssh} eq 'HASH' && ref $ac->{ssh}{accepted} eq 'HASH' ? $ac->{ssh}{accepted}{total} : undef),
         signin_failed => $n->(ref $d->{signin_failed} eq 'HASH' ? $d->{signin_failed}{total} : undef), token_refused => $n->(ref $d->{token_refused} eq 'HASH' ? $d->{token_refused}{total} : undef),
         fleet_refused => $n->(ref $ac->{fleet} eq 'HASH' ? $ac->{fleet}{refused} : undef), nft_foreign_tables => $n->(ref $ne->{nft} eq 'HASH' ? $ne->{nft}{foreign_tables} : undef),
@@ -1013,7 +1028,7 @@ sub text_lines ($self, $doc) {
     }
     if (my $p = $s->{packages}) {
         push @rows, [ 'packages', join(', ', "$p->{count} installed", scalar(@{ $p->{held} // [] }) . ' held', (ref $p->{security_updates} eq 'HASH' ? "$p->{security_updates}{count} security updates waiting" : 'security updates unknown'),
-                                       "$c->{foreign_packages} from no apt source", "dpkg -V: $c->{verify_changed} changed files in " . scalar(@{ $p->{verify}{packages} // [] }) . ' packages' . ($p->{verify}{cached} ? ' (cached)' : '')) ];
+                                       "$c->{foreign_packages} from no apt source", "dpkg -V: $c->{verify_changed} unexplained of " . ($p->{verify}{changed_count} // 0) . ' changed files in ' . scalar(@{ $p->{verify}{packages} // [] }) . ' packages' . ($p->{verify}{cached} ? ' (cached)' : '')) ];
     }
     if (my $u = $s->{users}) {
         my %sudo = %{ $u->{sudo_members} // {} };

@@ -50,8 +50,12 @@ hourly by the doctor's machinery), `origins` (one `apt-cache policy` pass over e
 `foreign` lists the ones whose installed version no configured source offers -- installed from a .deb by hand, or
 left behind by a source that is gone; `sources` the configured ones), `verify` (`dpkg -V` over a fixed security
 set -- openssh-server sudo passwd login libpam-* systemd bash coreutils util-linux nftables hearthd -- plus the
-enabled features' packages: `packages` checked, `changed` as `{ path, flags, conffile }`, `missing_files`; an
-edited conffile such as `/etc/ssh/sshd_config` is normal and marked `conffile: true`, a changed binary is not).
+enabled features' packages: `packages` checked, `changed` as `{ path, flags, conffile, why }`, `unexplained`,
+`missing_files`. `why` names the writer where Hearth knows it -- its features write over a few package files
+(`/etc/nftables.conf`, `/etc/opendkim.conf`, `/etc/radicale/config`, Roundcube's `bootstrap.php` and its password
+plugin's config, Postfix's main.cf) and the container host rewrites `container-getty@.service` when a container
+starts; `unexplained` is the rest: an edited conffile such as `/etc/ssh/sshd_config` is worth a look, a changed
+binary or library is a finding).
 
 ### users
 `count`, `with_shell` (name, uid, home, shell of every account with a login shell), `uid0` (every account with
