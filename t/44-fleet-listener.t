@@ -94,6 +94,15 @@ $app->runner($runner);
 $app->now(sub { $now });
 $app->audit_to(sub ($l) { push @audit, $l });
 $app->cache_seconds(0);      # every ask runs hearth here; the cache has its own section below
+ok $app->plugins->has_subscribers('before_server_start'), 'the listener hooks the server start (its sockets close on exec)';
+{
+    require Mojo::Server::Daemon; require Mojo::IOLoop::Server; require Fcntl;
+    my $d = Mojo::Server::Daemon->new(app => $app, listen => [ 'http://127.0.0.1:' . Mojo::IOLoop::Server->generate_port ], silent => 1);
+    $d->start; Mojo::IOLoop->one_tick;
+    my $h = $d->ioloop->acceptor($d->acceptors->[0])->handle;
+    ok((fcntl($h, Fcntl::F_GETFD(), 0) // 0) & Fcntl::FD_CLOEXEC(), 'the listening socket is close-on-exec: a child the daemon runs does not inherit it (Hearth::Util::close_listeners_on_exec)');
+    $d->stop;
+}
 $app->inline(1);             # the runs in this process, so the fakes above record what ran (the real children: the last section)
 
 # one signed request: the four headers for this method and path (a fresh nonce unless given)

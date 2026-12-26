@@ -150,7 +150,7 @@ my $runner = sub (@cmd) {
             'tcp   LISTEN 0 128 0.0.0.0:9999 0.0.0.0:* users:(("xmrig",pid=800,fd=3))',
             'tcp   LISTEN 0 128 10.11.0.52:6050 0.0.0.0:* users:(("python3",pid=900,fd=3))',
             'tcp   LISTEN 0 128 127.0.0.1:5232 0.0.0.0:* users:(("python3",pid=1000,fd=3))',
-            'tcp   LISTEN 0 4096 *:9113 *:* users:(("prometheus-ngin",pid=1100,fd=3))',
+            'tcp   LISTEN 0 4096 *:9113 *:* users:(("apt-cache",pid=1101,fd=3),("prometheus-ngin",pid=1100,fd=3))',
             'tcp   LISTEN 0 128 127.0.0.1:7777 0.0.0.0:* users:(("python3",pid=1200,fd=3))',
             'tcp   LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=100,fd=4))'), '');
     }
@@ -167,7 +167,7 @@ my $runner = sub (@cmd) {
             '0 0 10.11.0.52:443 198.51.100.7:52000 users:(("nginx",pid=201,fd=12))',
             '0 0 [::ffff:10.11.0.52]:40001 [::ffff:10.11.0.53]:8470 users:(("perl",pid=300,fd=12))'), '');
     }
-    return (0, "table inet badips {\n}\ntable ip evil {\n\tchain x {\n\t\ttype filter hook input priority 0;\n\t}\n}\n", '') if $c eq 'nft list ruleset';
+    return (0, "table inet badips {\n\tset bad4 {\n\t\ttype ipv4_addr\n\t\telements = { 198.51.100.1, 198.51.100.2 }\n\t}\n\tchain in {\n\t\ttype filter hook input priority -10;\n\t\tip saddr \@bad4 counter packets 12 bytes 480 drop\n\t}\n}\ntable ip evil {\n\tchain x {\n\t\ttype filter hook input priority 0;\n\t}\n}\n", '') if $c eq 'nft list ruleset';
     return (0, "default via 10.11.0.254 dev eth1 proto static\n10.11.0.0/24 dev eth1 proto kernel scope link src 10.11.0.52\n10.20.0.0/22 dev eth0 proto kernel scope link src 10.20.3.52\n", '') if $c eq 'ip -4 route show';
     return (0, "2: eth0    inet 10.20.3.52/22 brd 10.20.3.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 10.11.0.52/24 brd 10.11.0.255 scope global eth1\\       valid_lft forever preferred_lft forever\n", '') if $c eq 'ip -4 -o addr show scope global';
     if ($cmd[0] eq 'find') {
@@ -329,6 +329,7 @@ ok $by{'53/udp/127.0.0.53%lo'}{expected}; is $by{'53/udp/127.0.0.53%lo'}{why}, '
 ok $by{'6050/tcp/10.11.0.52'}{expected}; is $by{'6050/tcp/10.11.0.52'}{why}, 'firewall: open', 'a port in an open range';
 ok $by{'5232/tcp/127.0.0.1'}{expected}, 'radicale on the loopback, under python'; is $by{'5232/tcp/127.0.0.1'}{why}, 'unit of calendar: radicale.service', '... its unit is the calendar feature\'s'; is $by{'5232/tcp/127.0.0.1'}{unit}, 'radicale.service';
 ok $by{'9113/tcp/*'}{expected}, 'the nginx exporter'; is $by{'9113/tcp/*'}{why}, 'metrics: web (nginx)', '... a metrics job of the manifest';
+is $by{'9113/tcp/*'}{process}, 'prometheus-ngin', 'the daemon owns the socket, not the child that inherited it'; is $by{'9113/tcp/*'}{pid}, 1100;
 ok !$by{'7777/tcp/127.0.0.1'}{expected}, 'another python on the loopback, in a unit of nobody\'s: unexpected'; is $by{'7777/tcp/127.0.0.1'}{unit}, 'backdoor.service';
 ok !$by{'4444/tcp/0.0.0.0'}{expected}, '4444: unexpected'; is $by{'4444/tcp/0.0.0.0'}{process}, 'nc'; is $by{'4444/tcp/0.0.0.0'}{package}, 'netcat-openbsd'; ok !defined $by{'4444/tcp/0.0.0.0'}{why};
 ok !$by{'9999/tcp/0.0.0.0'}{expected}, '9999: unexpected'; ok !defined $by{'9999/tcp/0.0.0.0'}{package}, '... its binary is no package\'s'; is $by{'9999/tcp/0.0.0.0'}{exe}, '/opt/miner/xmrig';
@@ -336,7 +337,9 @@ is_deeply [ map { $_->{port} } @{ $ne->{unexpected} } ], [ 4444, 7777, 9999 ], '
 is $ne->{outbound}{connections}, 10; is $ne->{outbound}{inbound}, 3, 'the ssh session, the metrics node scraping the exporter (an IPv4-mapped peer), a client of nginx: arrived at a listening port, inbound';
 is $ne->{outbound}{inside}, 4, 'loopback, the fleet node (once as ::ffff:10.11.0.53), the database host: inside';
 is_deeply $ne->{outbound}{outside}, [ { peer => '1.1.1.1', port => 443, process => 'nc', pid => 401, count => 2 }, { peer => '203.0.113.9', port => 4444, process => 'xmrig', pid => 800, count => 1 } ], 'outbound outside the suite, aggregated';
-like $ne->{nft}{ruleset_sha256}, qr/^[0-9a-f]{64}$/; is_deeply $ne->{nft}{tables}, [ 'inet badips', 'ip evil' ]; is_deeply $ne->{nft}{foreign_tables}, ['ip evil'], 'a table Hearth did not write';
+like $ne->{nft}{ruleset_sha256}, qr/^[0-9a-f]{64}$/;
+is Hearth::Security::_nft_structure("set s {\n\telements = { 1.1.1.1, 2.2.2.2 }\n}\nip saddr \@s counter packets 1 bytes 2 drop\n"), Hearth::Security::_nft_structure("set s {\n\telements = { 3.3.3.3 }\n}\nip saddr \@s counter packets 999 bytes 9 drop\n"), 'the hash is of the structure: set elements and counters left out';
+isnt Hearth::Security::_nft_structure("tcp dport 22 accept\n"), Hearth::Security::_nft_structure("tcp dport 23 accept\n"), '... a changed rule still changes it'; is_deeply $ne->{nft}{tables}, [ 'inet badips', 'ip evil' ]; is_deeply $ne->{nft}{foreign_tables}, ['ip evil'], 'a table Hearth did not write';
 ok !$ne->{nft}{firewall_feature}, 'the firewall feature is off here'; like $ne->{nft}{note}, qr/a firewall Hearth did not write/, '... so the foreign-ruleset note';
 is $ne->{hosts}{lines}, 2; is_deeply $ne->{resolv}{nameservers}, [qw(1.1.1.1 8.8.8.8)]; is_deeply $ne->{resolv}{search}, ['home.test']; is scalar @{ $ne->{routes} }, 3;
 is_deeply $ne->{interfaces}, [ { iface => 'eth0', address => '10.20.3.52', prefix => 22 }, { iface => 'eth1', address => '10.11.0.52', prefix => 24 } ];
@@ -345,6 +348,7 @@ is_deeply $ne->{interfaces}, [ { iface => 'eth0', address => '10.20.3.52', prefi
 my $fi = $doc->{sections}{files};
 is $fi->{setuid}{count}, 3; is_deeply [ map { $_->{path} } @{ $fi->{setuid}{unowned} } ], ['/usr/local/bin/shx'], 'the setuid binary no package owns';
 ok((grep { "@$_" =~ /^find \S+ -xdev \( -type d -name lost\+found -prune \) -o -type f \( -perm -4000/ } @cmds), 'the setuid find prunes lost+found (the host\'s root owns it on an unprivileged container)');
+ok((grep { "@$_" =~ m{^find \S+/etc -xdev \( -path \S+/etc/hearth/tls -prune \) -o -type f -newer } } @cmds), 'the /etc changes find leaves /etc/hearth/tls out (certificates renew there by timer)');
 like $fi->{setuid}{unowned}[0]{sha256}, qr/^[0-9a-f]{64}$/, '... hashed'; is $fi->{setuid}{unowned}[0]{mode}, '4755'; is $fi->{setuid}{entries}[0]{package}, 'sudo';
 is_deeply $fi->{world_writable}{entries}, [ { path => '/etc/motd', mode => '666', owner => 'root', type => 'file' }, { path => '/srv/drop', mode => '777', owner => 'mallory', type => 'directory' } ];
 is $fi->{hearth_etc}{count}, 6; is_deeply $fi->{hearth_etc}{loose_modes}, ['secrets/loose.password'], 'a secret readable by others';

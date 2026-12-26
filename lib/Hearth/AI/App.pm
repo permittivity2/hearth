@@ -102,6 +102,7 @@ sub startup ($self) {
     $self->upstream_ua(Mojo::UserAgent->new->connect_timeout(10)->inactivity_timeout(_num($f->{inactivity_timeout}, $timeout))->request_timeout(_num($f->{request_timeout}, $timeout)));
     $self->max_request_size(_num($f->{max_body_mb}, 4) * 1024 * 1024);
     $self->hook(after_dispatch => sub ($c) { $c->res->headers->header('X-Hearth-Node' => $self->node_name); $c->res->headers->cache_control('no-store') });
+    $self->hook(before_server_start => sub ($server, $app) { require Hearth::Util; Hearth::Util::close_listeners_on_exec($server) });   # the listening sockets close on exec
 
     # who is calling: the suite's token, or a 401 already rendered
     $self->helper(authed => sub ($c) {

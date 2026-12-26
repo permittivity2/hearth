@@ -1,3 +1,24 @@
+hearthd (0.108.4) unstable; urgency=medium
+
+  [ daemons ]
+  * Every Hearth daemon (Mojolicious) kept its listening sockets
+    inheritable, so each child it ran -- a verb under the fleet listener,
+    apt-cache under hearth status, exiftool under the drive -- held the
+    socket too: ss named the child as the socket's user and a child that
+    outlived a restart kept the port. The listening sockets close on exec
+    now (Hearth::Util::close_listeners_on_exec, hooked at server start).
+
+  [ security ]
+  * The second collection on a suite tuned three more facts: a listening
+    socket's process is its owner (the daemon whose unit it is, else the
+    oldest), not a child that inherited it; the nftables hash is of the
+    ruleset's structure -- set elements and counters left out, so bad-ips's
+    bans and passing traffic no longer change it on every edge every night;
+    the files-changed-since-apply list leaves /etc/hearth/tls out, where
+    certificates and bundles renew by timer between applies.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 26 Dec 2026 07:30:24 -0600
+
 hearthd (0.108.3) unstable; urgency=medium
 
   [ web ]

@@ -89,13 +89,13 @@ expected, why }`. `expected` is true when the port is one the node is meant to a
 enabled feature's manifest `ports`, the `listen` URL of a feature's daemon, ssh, a daemon of the base system
 (systemd, openssh-server, chrony, the resolver, the dhcp client), or a loopback-bound daemon whose package belongs
 to an enabled feature (redis behind antispam, opendkim behind mail). `why` says which; `unexpected` lists the
-rest -- a socket nobody asked for. `outbound` -- the established connections (`connections`), how many arrived
+rest -- a socket nobody asked for; `process`/`pid` name the socket's owner -- the daemon, not a child that inherited the socket (since 0.108.4 Hearth's daemons close their listening sockets on exec, so no child holds them). `outbound` -- the established connections (`connections`), how many arrived
 at one of this node's listening ports (`inbound`: a client of nginx, the metrics node scraping an exporter, an
 ssh session -- not this node's doing), how many of the rest stay inside the suite (`inside`: loopback,
 link-local, this node's own networks, `fleet.nodes`/`edges`/`dns`/`metrics`/`ai`, the database host, every
 feature's vip and cluster members; an IPv4-mapped IPv6 peer `::ffff:a.b.c.d` is read as `a.b.c.d`) and
 `outside`: the connections this node opened to anywhere else, aggregated as `{ peer, port, process, pid,
-count }`. `nft` -- `firewall_feature` (on or off here), `ruleset_sha256`,
+count }`. `nft` -- `firewall_feature` (on or off here), `ruleset_sha256` (of the ruleset's structure: set elements and counters left out, so bad-ips's bans and passing traffic do not move it),
 `tables`, `foreign_tables` (anything but `inet hearth` and `inet badips`), `note` (the doctor's words when a
 firewall Hearth did not write is loaded) and `drift` (the firewall feature's own: the rules changed with the
 config but were not applied, the table is not loaded). `hosts` (hashed, lines), `resolv` (hash, `nameservers`,
@@ -109,7 +109,7 @@ set shows here). `world_writable` -- files and directories anyone may write unde
 /var/www /usr/local /opt (sticky directories apart). `hearth_etc` -- everything under /etc/hearth by name with
 mode, owner, group, size and type (`secrets/` included: the names, never a body), `count`, and `loose_modes`: a
 private file (secrets/*, fleet/master.key, a tls or ca key, a dkim .private) readable by others.
-`temp_executables` -- executables under /tmp, /var/tmp, /dev/shm. `etc_changed_since_apply` -- files under /etc
+`temp_executables` -- executables under /tmp, /var/tmp, /dev/shm. `etc_changed_since_apply` -- files under /etc (`/etc/hearth/tls` left out: certificates and bundles renew there by timer between applies)
 newer than the last `hearth apply` (the stamp `/run/hearth/applied`): `since`, `count`, `paths`.
 
 ### access (the last 24 hours of the journal, at most 20000 lines per source)

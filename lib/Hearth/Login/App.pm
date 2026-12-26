@@ -250,6 +250,7 @@ sub startup ($self) {
     Hearth::App::Metrics::install($self, app => 'login');   # /metrics for the metrics node (through nginx)
     $self->mode('production') unless $ENV{MOJO_MODE};
     push @{ $self->renderer->classes }, __PACKAGE__;
+    $self->hook(before_server_start => sub ($server, $app) { require Hearth::Util; Hearth::Util::close_listeners_on_exec($server) });   # the listening sockets close on exec
     # who this is: the cookie, or a bearer -- a session id first, else an API token (Hearth::App::current_from_token: the same
     # hash a session gives, plus api_token, kind and scope), so nginx's auth_request passes a token to every site of the suite
     $self->helper(current => sub ($c) {

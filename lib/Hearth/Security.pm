@@ -586,8 +586,19 @@ sub _split_addr ($s) { my ($a, $p) = $s =~ /^(.*):(\S+)$/ or return (undef, unde
 sub _is_loopback ($a) { return ($a // '') =~ /^(?:127\.|::1$|\[::1\]|localhost$)/ ? 1 : 0 }
 sub _is_linklocal ($a) { return ($a // '') =~ /^(?:169\.254\.|fe80:)/i ? 1 : 0 }
 sub _v4mapped ($a) { return defined $a && $a =~ /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i ? $1 : $a }   # a dual-stack socket shows IPv4 peers as ::ffff:a.b.c.d
-# the process part of an ss line: users:(("sshd",pid=1,fd=3),("sshd",pid=2,fd=3)) -> (name, pid)
-sub _ss_process ($rest) { return ($rest // '') =~ /users:\(\("([^"]*)",pid=(\d+)/ ? ($1, $2 + 0) : (undef, undef) }
+# the process part of an ss line: users:(("sshd",pid=1,fd=3),("sshd",pid=2,fd=3)) -> every (name, pid)
+sub _ss_users ($rest) { my @u; while (($rest // '') =~ /\("([^"]*)",pid=(\d+)/g) { push @u, [ $1, $2 + 0 ] } return @u }
+# the socket's owner among them: a daemon's child that inherited the socket (apt-cache under hearth status, systemd-run)
+# shows as a user of it too -- a process whose unit is a service of its own wins, the oldest (lowest pid) among those
+sub _ss_owner ($self, $rest) {
+    my @u = _ss_users($rest) or return (undef, undef);
+    my @svc = grep { my $un = $self->unit_of_pid($_->[1]) // ''; $un =~ /\.service$/ && $un !~ /^hearth-(?:verb|job)-/ } @u;
+    my ($pick) = sort { $a->[1] <=> $b->[1] } (@svc ? @svc : @u);
+    return @$pick;
+}
+# the ruleset's structure: set elements (bad-ips's bans come and go) and counters (every packet) left out, so the hash
+# says whether the RULES changed
+sub _nft_structure ($text) { my $t = $text; $t =~ s/elements\s*=\s*\{[^}]*\}/elements = { ... }/gs; $t =~ s/counter packets \d+ bytes \d+/counter/g; return $t }
 
 sub section_network ($self) {
     my %r;
@@ -600,7 +611,7 @@ sub section_network ($self) {
         next if $proto eq 'tcp' && $state ne 'LISTEN';
         my ($addr, $port) = _split_addr($local);
         next unless defined $port && $port =~ /^\d+$/;
-        my ($name, $pid) = _ss_process($rest);
+        my ($name, $pid) = $self->_ss_owner($rest);
         $pids{$pid} = 1 if $pid;
         push @listen, { proto => $proto, address => $addr, port => $port + 0, process => $name, pid => $pid };
     }
@@ -646,7 +657,7 @@ sub section_network ($self) {
             $total++;
             if (defined $lp && $listen_tcp{$lp}) { $inbound++; next }
             if (_is_loopback($pa) || _is_linklocal($pa) || $inside{$pa} || _in_prefixes($pa, \@prefixes)) { $inside++; next }
-            my ($name, $pid) = _ss_process($rest);
+            my ($name, $pid) = $self->_ss_owner($rest);
             my $k = join "\t", $pa, $pp // '?', $name // '?';
             $out_tally{$k}++;
             $out_meta{$k} //= { peer => $pa, port => ($pp // '?') =~ /^\d+$/ ? $pp + 0 : $pp, process => $name, pid => $pid };
@@ -661,7 +672,7 @@ sub section_network ($self) {
         ($rc, $out) = $self->run('nft', 'list', 'ruleset');
         if ($rc == 0) {
             my @tables = $out =~ /^table\s+(\S+\s+\S+)\s*\{/mg;
-            $nft{ruleset_sha256} = sha256_hex($out // '');
+            $nft{ruleset_sha256} = sha256_hex(_nft_structure($out // ''));   # the rules, not the bans or the counters
             $nft{tables} = \@tables;
             $nft{foreign_tables} = [ grep { my $t = $_; !grep { $t eq $_ } ('inet hearth', 'inet badips') } @tables ];
             require Hearth::Firewall;
@@ -780,7 +791,8 @@ sub section_files ($self) {
     my $stamp = $self->_p(Hearth::Apply::applied_stamp());
     $stamp = Hearth::Apply::applied_stamp() if !-e $stamp && -e Hearth::Apply::applied_stamp();
     if (my @st = stat $stamp) {
-        my @rows = $self->_find('files.etc_changed', $self->_p('/etc'), '-xdev', '-type', 'f', '-newer', $stamp, '-printf', '%p\t%m\t%u\n');
+        # /etc/hearth/tls is left out: certificates and bundles renew there by timer between applies (the outside probe watches them)
+        my @rows = $self->_find('files.etc_changed', $self->_p('/etc'), '-xdev', '(', '-path', $self->_p('/etc/hearth/tls'), '-prune', ')', '-o', '-type', 'f', '-newer', $stamp, '-printf', '%p\t%m\t%u\n');
         $r{etc_changed_since_apply} = { since => iso($st[9]), count => scalar @rows, paths => _cap([ map { $self->_unp($_->[0]) } @rows ]) };
     }
     else { $r{etc_changed_since_apply} = { since => undef, count => 0, paths => [] } }

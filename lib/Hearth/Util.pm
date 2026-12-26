@@ -6,9 +6,9 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use POSIX ();
 use Time::Local ();
-use Fcntl qw(:flock);
+use Fcntl qw(:flock F_GETFD F_SETFD FD_CLOEXEC);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text bytes_text DEFAULT_QUOTA random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers one_line throttle_words);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text bytes_text DEFAULT_QUOTA random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers one_line throttle_words close_listeners_on_exec);
 
 # Every account owns a domain: its address with the @ turned into a dot (ann@example.com owns
 # ann.example.com), and any address at it is the account's (docs/mail.md, "Every account's own
@@ -248,6 +248,21 @@ sub iso_time ($t) {
 }
 # the quota every mailbox and every drive folder has unless the config or the account says otherwise (features.mail.quota,
 # features.drive.quota, hearth mail|drive quota <email> <size>)
+# A Mojolicious daemon keeps its listening sockets inheritable ($^F is raised while it listens), so every child it runs
+# -- a verb under the fleet listener, exiftool under the drive, sendmail under the login -- would hold the socket too: ss
+# names the child as the socket's user, and a child that outlives a restart keeps the port. Hooked on before_server_start
+# (the acceptors exist a tick later): the listening sockets close on exec.
+sub close_listeners_on_exec ($server) {
+    $server->ioloop->next_tick(sub {
+        for my $id (@{ $server->acceptors }) {
+            my $acc = $server->ioloop->acceptor($id) or next;
+            my $h = $acc->handle or next;
+            fcntl($h, F_SETFD, FD_CLOEXEC);
+        }
+    });
+    return;
+}
+
 use constant DEFAULT_QUOTA => '1T';
 
 sub table ($head, @rows) {

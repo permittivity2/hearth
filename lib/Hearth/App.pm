@@ -62,6 +62,7 @@ sub hearth_startup ($self, $class) {
     # /metrics (Hearth::App::Metrics), first so no guard of the app's own is in its way; the app's name
     # is the class's middle word (Hearth::Notes::App -> notes)
     Hearth::App::Metrics::install($self, app => lc(($class =~ /^Hearth::([A-Za-z]+)/)[0] // 'hearth'));
+    $self->hook(before_server_start => sub ($server, $app) { require Hearth::Util; Hearth::Util::close_listeners_on_exec($server) });   # the listening sockets close on exec
     # who this is: the login's cookie, or `Authorization: Bearer <...>` -- a session id first (as a page's script sends it),
     # else an API token (docs/api.md): a sign-in, personal or admin token of the suite's API is good at every app, so a
     # script downloads a file from the drive with its token, and the API's relay reaches the app through its own site

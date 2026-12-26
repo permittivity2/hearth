@@ -132,6 +132,7 @@ sub startup ($self) {
     $self->mode('production') unless $ENV{MOJO_MODE};
     $self->hook(before_dispatch => sub ($c) { $c->stash(t0 => [Time::HiRes::gettimeofday()]) });
     $self->hook(after_dispatch => sub ($c) { $c->res->headers->header('X-Hearth-Node' => $self->node_name); $c->res->headers->cache_control('no-store') });
+    $self->hook(before_server_start => sub ($server, $app) { require Hearth::Util; Hearth::Util::close_listeners_on_exec($server) });   # the listening sockets close on exec
     my $r = $self->routes;
     $r->add_type(job => qr/[0-9]{8}-[0-9]{6}-[0-9a-f]{6}/);
     $r->add_type(bundle => qr/suite|domains-[1-9][0-9]*/);
