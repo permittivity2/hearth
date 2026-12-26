@@ -592,7 +592,7 @@ is $S->layout_of($erin), 'tree', 'and did nothing';
       my @c = Hearth::Drive::ensure_key($me, 1, sub { 3 }); like "@c", qr/MISSING, while 3 account keys were made with the suite's drive key: not making a new one/, 'account keys in the database: no new key'; ok !-e "$d/sec2/drive.key";
       @c = Hearth::Drive::ensure_key($me, 0, sub { 0 }); is_deeply \@c, [], 'encryption off: no key made';
       @c = Hearth::Drive::ensure_key($me, 1, sub { 0 }); like "@c", qr/^made the drive key \(\Q$d\E\/sec2\/drive\.key; hearth export carries it/, 'a new suite: the key made'; like slurp("$d/sec2/drive.key"), qr/^[0-9a-f]{64}\n$/, '64 hexadecimal characters';
-      is((stat "$d/sec2/drive.key")[2] & 0777, 0600, 'written 0600 (root:hearth-drive 0640 follows where the group exists)');
+      is((stat "$d/sec2/drive.key")[2] & 0777, defined getgrnam('hearth-drive') ? 0640 : 0600, 'written 0600, made 0640 (root:hearth-drive) where the group exists');
       @c = Hearth::Drive::ensure_key($me, 1, sub { 0 }); unlike "@c", qr/made/, 'made once' }
 }
 
