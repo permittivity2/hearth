@@ -46,7 +46,7 @@ sub serve ($c, $reader, %o) {
     my $ok = eval { $reader->seek_to($start); $first = $reader->read($left < PIECE ? $left : PIECE); 1 };
     unless ($ok) {
         my $e = $@ =~ s/\s+$//r;
-        $c->app->log->error("drive: $e");
+        $c->app->log->error(($o{log} // "drive") . ": $e");
         $h->remove($_) for qw(Content-Disposition Content-Range Accept-Ranges ETag Last-Modified);
         $h->content_type('text/plain; charset=utf-8');
         return $c->render(text => "$e\n", status => 500);
@@ -61,7 +61,7 @@ sub serve ($c, $reader, %o) {
         my $piece = eval { $reader->read($left < PIECE ? $left : PIECE) };
         if (!defined $piece || !length $piece) {
             my $e = defined $piece ? "the file $name ended early" : ($@ =~ s/\s+$//r);
-            $c->app->log->error("drive: $e (the download was cut off)");
+            $c->app->log->error(($o{log} // "drive") . ": $e (the download was cut off)");
             undef $step; $reader->close;
             if (my $s = Mojo::IOLoop->stream($c->tx->connection // '')) { $s->close }
             return;

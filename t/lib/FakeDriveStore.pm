@@ -17,7 +17,7 @@ use Unicode::Normalize qw(NFC);
 
 sub new ($class, %o) {
     die "FakeDriveStore->new needs root => <dir>\n" unless defined $o{root};
-    my $self = bless { root => $o{root}, rows => {}, seq => 0, locks => {}, layouts => {}, quotas => {}, calls => [], now => undef }, $class;
+    my $self = bless { root => $o{root}, rows => {}, seq => 0, locks => {}, layouts => {}, quotas => {}, calls => [], now => undef, encrypt => ($o{encrypt} ? 1 : 0) }, $class;
     make_path($o{root}) unless -d $o{root};
     return $self;
 }
@@ -117,19 +117,46 @@ sub new_file ($self, $parent, $name, %o) {
     return $row;
 }
 sub tmp_path ($self, $account_id, $uuid) { return "$self->{root}/$account_id/tmp/$uuid" }
+# ---- encryption at rest, as the real Store does it (Hearth::Drive::Crypt), with a made-up account key: key_id = the account id ----
+sub encrypt ($self, @set) { $self->{encrypt} = $set[0] ? 1 : 0 if @set; return $self->{encrypt} }
+sub _akey ($self, $id) { require Digest::SHA; return Digest::SHA::sha256("fake account key $id") }
+sub blob_writer ($self, $row) {
+    require Hearth::Drive::Crypt;
+    my $tmp = $self->tmp_path($row->{account_id}, $row->{blob});
+    make_path($tmp =~ s{/[^/]+$}{}r);
+    return $row->{_writer} = $self->{encrypt} ? Hearth::Drive::Crypt::Writer->new(path => $tmp, key => Hearth::Drive::Crypt::blob_key($self->_akey($row->{account_id}), $row->{blob}), key_id => $row->{account_id})
+                                              : Hearth::Drive::Crypt::PlainWriter->new(path => $tmp);
+}
+sub blob_encrypted ($self, $row) { require Hearth::Drive::Crypt; my $p = $self->blob_path($row) // return undef; return -f $p ? Hearth::Drive::Crypt::is_encrypted($p, $row->{size}) : undef }
+sub open_blob ($self, $row) {
+    require Hearth::Drive::Crypt;
+    my $p = $self->blob_path($row) // die "the file has no bytes\n";
+    die "the file $row->{blob} is missing from the store\n" unless -f $p;
+    return Hearth::Drive::Crypt::PlainReader->new(path => $p, name => $row->{blob}) unless Hearth::Drive::Crypt::is_encrypted($p, $row->{size});
+    my $h = Hearth::Drive::Crypt::read_header($p);
+    die "the file $row->{blob} cannot be read: the drive key $h->{key_id} is not account $row->{account_id}'s\n" unless $h->{key_id} == $row->{account_id};
+    return Hearth::Drive::Crypt::Reader->new(path => $p, key => Hearth::Drive::Crypt::blob_key($self->_akey($row->{account_id}), $row->{blob}), name => $row->{blob}, size => $row->{size});
+}
 sub blob_path ($self, $item) { return undef unless defined $item->{blob}; return "$self->{root}/$item->{account_id}/blobs/" . substr($item->{blob}, 0, 2) . "/$item->{blob}" }
 sub commit_blob ($self, $row) {
     $self->_note('commit_blob', $row->{item_id}, $row->{blob});
     my $p = delete $self->{pending}{ $row->{blob} } or die "no write in progress for blob $row->{blob}\n";
     my $live = $self->{rows}{ $row->{item_id} } or die "the row is gone\n";
     my $tmp = $self->tmp_path($row->{account_id}, $row->{blob});
+    my $size;
+    if (my $w = delete $row->{_writer}) { $size = $w->close }
+    elsif ($self->{encrypt} && -f $tmp) {      # plain bytes at tmp_path, encryption on: encrypted at the commit
+        my $w = Hearth::Drive::Crypt::Writer->new(path => "$tmp.enc", key => Hearth::Drive::Crypt::blob_key($self->_akey($row->{account_id}), $row->{blob}), key_id => $row->{account_id});
+        my $r = Hearth::Drive::Crypt::PlainReader->new(path => $tmp); Hearth::Drive::Crypt::pump($r, $w); $r->close; $size = $w->close; CORE::rename("$tmp.enc", $tmp);
+    }
     my @st = stat $tmp or die "nothing was written to $tmp: $!\n";
+    $size //= $st[7];
     my $dest = $self->blob_path($row);
     make_path($dest =~ s{/[^/]+$}{}r);
     rename $tmp, $dest or die "rename $tmp -> $dest: $!\n";
     my $old = $live->{blob};
     unlink $self->blob_path($live) if $p->{replace} && defined $old && $old ne $row->{blob};
-    @$live{qw(blob size mtime)} = ($row->{blob}, $st[7], $st[9]);
+    @$live{qw(blob size mtime)} = ($row->{blob}, $size, $st[9]);
     $live->{kind} = _kind($live->{name}); my %m = _mime_cols($live->{name}); @$live{qw(mime_type mime_subtype)} = @m{qw(mime_type mime_subtype)};
     $self->{rows}{ $live->{parent_id} }{mtime} = $self->_now if defined $live->{parent_id} && $self->{rows}{ $live->{parent_id} };
     return $live;
@@ -137,6 +164,7 @@ sub commit_blob ($self, $row) {
 sub abandon_blob ($self, $row) {
     $self->_note('abandon_blob', $row->{item_id}, $row->{blob});
     my $p = delete $self->{pending}{ $row->{blob} } or return 0;
+    if (my $w = delete $row->{_writer}) { eval { $w->abort } }
     unlink $self->tmp_path($row->{account_id}, $row->{blob});
     delete $self->{rows}{ $p->{item_id} } unless $p->{replace};     # a new file that never arrived leaves no row
     return 1;
@@ -196,7 +224,10 @@ sub copy ($self, $item, $new_parent, $name) {
         $new = $self->_insert(account_id => $new_parent->{account_id}, parent_id => $new_parent->{item_id}, name => $name, is_dir => 0, blob => _uuid(), size => $item->{size}, mtime => $item->{mtime}, kind => $item->{kind}, mime_type => $item->{mime_type}, mime_subtype => $item->{mime_subtype});
         my $dest = $self->blob_path($new);
         make_path($dest =~ s{/[^/]+$}{}r);
-        File::Copy::copy($self->blob_path($item), $dest) or die "copy: $!\n";
+        if ($self->blob_encrypted($item)) {      # a blob's key is its uuid's: the copy is decrypted and encrypted again under its own
+            my $r = $self->open_blob($item); my $tmp = { %$new }; my $w = $self->blob_writer($tmp); Hearth::Drive::Crypt::pump($r, $w); $w->close; CORE::rename($w->path, $dest) or die "copy: $!\n";
+        }
+        else { File::Copy::copy($self->blob_path($item), $dest) or die "copy: $!\n" }
     }
     return $new;
 }

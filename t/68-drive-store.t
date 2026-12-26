@@ -16,6 +16,7 @@ use Unicode::Normalize qw(NFC NFD);
 use FindBin ();
 use lib "$FindBin::Bin/../lib";
 use Hearth::Util qw(slurp spew_atomic);
+use Digest::SHA ();
 
 my $d = tempdir(CLEANUP => 1);
 my $root = "$FindBin::Bin/..";
@@ -36,6 +37,52 @@ SKIP: {
     $t->get_ok('/healthz')->status_is(200, 'healthz keeps answering (the daemon is alive, only the files are away)');
     $ms->set(0); $t->app->{maintenance_at} = 0;
     $t->get_ok('/')->status_is(302, 'off: the usual answer (a stranger is sent to sign in)');
+}
+
+# ---- the format of an encrypted blob (Hearth::Drive::Crypt), no database: round trip, ranges, a tampered tag, the wrong key -----------
+{
+    require Hearth::Drive::Crypt;
+    my $C = 'Hearth::Drive::Crypt';
+    my $key = Hearth::Drive::Crypt::random_key(); my $other = Hearth::Drive::Crypt::random_key();
+    is length $key, 32, 'a key is 32 bytes'; is Hearth::Drive::Crypt::key_from_text(Hearth::Drive::Crypt::key_to_text($key) . "\n"), $key, 'and travels as 64 hexadecimal characters';
+    ok !eval { Hearth::Drive::Crypt::key_from_text('xyz'); 1 }, 'a file that is no key is refused';
+    my $w = Hearth::Drive::Crypt::wrap($key, 7, $other); is length $w, 60, 'a wrapped account key: nonce, key, tag';
+    is Hearth::Drive::Crypt::unwrap($key, 7, $w), $other, 'unwrapped by the suite key';
+    ok !eval { Hearth::Drive::Crypt::unwrap($key, 8, $w); 1 }, 'not as another account (the account id is the associated data)'; like $@, qr/does not open with this suite's drive key/;
+    ok !eval { Hearth::Drive::Crypt::unwrap($other, 7, $w); 1 }, 'nor with another suite key';
+    isnt Hearth::Drive::Crypt::blob_key($key, 'a-uuid'), Hearth::Drive::Crypt::blob_key($key, 'b-uuid'), 'a key per blob, from its uuid';
+    is Hearth::Drive::Crypt::stored_size(0), 23, 'an empty file: the header alone'; is Hearth::Drive::Crypt::stored_size(65536), 23 + 65536 + 16, 'one whole chunk'; is Hearth::Drive::Crypt::stored_size(65537), 23 + 65537 + 32, 'and a byte more: two';
+    is Hearth::Drive::Crypt::plain_size(Hearth::Drive::Crypt::stored_size($_)), $_, "the arithmetic back for $_" for 0, 1, 65535, 65536, 65537, 204800, 3 * 65536;
+    ok !defined Hearth::Drive::Crypt::plain_size(23 + 10), 'a size no plaintext gives (a chunk without its tag)';
+    my $plain = join '', map { chr(($_ * 7 + 3) % 256) } 0 .. 204799;          # 200 KiB: three whole chunks and a part
+    my $bk = Hearth::Drive::Crypt::blob_key($key, 'blob-1');
+    my $wr = Hearth::Drive::Crypt::Writer->new(path => "$d/enc.bin", key => $bk, key_id => 42);
+    $wr->write(substr($plain, $_ * 10000, 10000)) for 0 .. 19; $wr->write(substr($plain, 200000));     # pieces that never line up with a chunk
+    is $wr->close, 204800, 'the writer counts the plaintext'; is -s "$d/enc.bin", Hearth::Drive::Crypt::stored_size(204800), 'header + 4 chunks with their tags';
+    my $disk = slurp("$d/enc.bin");
+    is substr($disk, 0, 11), 'HEARTHBLOB1', 'the magic'; is unpack('N', substr($disk, 11, 4)), 42, 'the key id'; is unpack('N', substr($disk, 15, 4)), 65536, 'the chunk size';
+    ok index($disk, substr($plain, 1000, 64)) < 0, 'no plaintext on the disk';
+    ok Hearth::Drive::Crypt::is_encrypted("$d/enc.bin", 204800), 'told apart by the header and the size'; ok !Hearth::Drive::Crypt::is_encrypted("$d/enc.bin", 204799), 'not with another size';
+    spew_atomic("$d/plain.bin", 'HEARTHBLOB1' . ("\0" x 50)); ok !Hearth::Drive::Crypt::is_encrypted("$d/plain.bin", 61), 'a plain file that begins with the magic is still plain (its size is the row\'s)';
+    my $rd = Hearth::Drive::Crypt::Reader->new(path => "$d/enc.bin", key => $bk, name => 'blob-1', size => 204800);
+    is $rd->size, 204800; is $rd->read(300000), $plain, 'read back whole';
+    for my $r ([0, 10], [70000, 140001], [65530, 65542], [65536, 65536], [65535, 1], [131072, 65536], [204790, 100], [100, 65536 * 3]) {
+        my ($at, $len) = @$r; $rd->seek_to($at);
+        is $rd->read($len), substr($plain, $at, $len), "the range at $at, $len bytes (" . ($at % 65536 ? 'inside a chunk' : 'on a boundary') . ')';
+    }
+    $rd->seek_to(204800); is $rd->read(10), '', 'at the end: nothing'; $rd->close;
+    ok !eval { Hearth::Drive::Crypt::Reader->new(path => "$d/enc.bin", key => $bk, name => 'blob-1', size => 5); 1 }, 'a row whose size does not add up'; like $@, qr/the file blob-1 is cut short or damaged/;
+    # the wrong key and a tampered tag: an error that names the blob, never a wrong byte
+    my $wrong = Hearth::Drive::Crypt::Reader->new(path => "$d/enc.bin", key => Hearth::Drive::Crypt::blob_key($other, 'blob-1'), name => 'blob-1');
+    ok !eval { $wrong->read(10); 1 }, 'the wrong key reads nothing'; like $@, qr/^the file blob-1 cannot be read: chunk 0 fails its check \(damaged, or not this suite's key\)/;
+    my $t = $disk; substr($t, 23 + 65536 + 16 + 65536 + 5, 1) ^.= "\x01"; spew_atomic("$d/tag.bin", $t);   # a byte of chunk 1's tag
+    my $tr = Hearth::Drive::Crypt::Reader->new(path => "$d/tag.bin", key => $bk, name => 'blob-1', size => 204800);
+    is $tr->read(1000), substr($plain, 0, 1000), 'chunk 0 is whole';
+    $tr->seek_to(65536 + 10); ok !eval { $tr->read(10); 1 }, 'a tampered tag'; like $@, qr/^the file blob-1 cannot be read: chunk 1 fails its check/, 'says which blob and which chunk';
+    my $sw = $disk; substr($sw, 23, 65552, substr($disk, 23 + 65552, 65552)) ; spew_atomic("$d/swap.bin", $sw);
+    ok !eval { Hearth::Drive::Crypt::Reader->new(path => "$d/swap.bin", key => $bk, name => 'blob-1')->read(10); 1 }, 'a chunk moved to another place fails (the index is in the associated data)';
+    my $empty = Hearth::Drive::Crypt::Writer->new(path => "$d/empty.bin", key => $bk, key_id => 1); is $empty->close, 0; is -s "$d/empty.bin", 23, 'an empty file';
+    is Hearth::Drive::Crypt::Reader->new(path => "$d/empty.bin", key => $bk)->read(10), '', 'reads as nothing';
 }
 
 my ($bindir) = grep { -x "$_/initdb" && -x "$_/pg_ctl" && -x "$_/postgres" } ((sort { $b cmp $a } glob('/usr/lib/postgresql/*/bin')), '/usr/bin', '/usr/local/bin');
@@ -434,6 +481,114 @@ is $S->layout_of($erin), 'tree', 'and did nothing';
     spew_atomic("$src/Docs/a.txt", 'a'); make_path("$src/readme.txt.d"); rename "$src/readme.txt.d", "$src/clash" ; spew_atomic("$src/clash/inside.txt", 'i');
     { my $r = $S->resolve($fay, 'readme.txt'); $S->rename($r, 'clash') }
     ($rc, $o, $x) = $run->('import', 'fay@home.test', $src); like $o, qr/^skipped clash \(a file stands where the folder would go\)$/m, 'a file where a folder would go: skipped, with what is under it' or diag $o;
+}
+
+# ---- encryption at rest over the store: keys, writes, reads, plain and encrypted side by side, the migration, fsck --verify, the doctor --
+{
+    my $sec = "$d/secrets"; make_path($sec); chmod 0700, $sec;
+    local $ENV{HEARTH_SECRETS_DIR} = $sec;
+    require Hearth::Drive::Crypt;
+    my $suite = Hearth::Drive::Crypt::random_key();
+    spew_atomic("$sec/drive.key", Hearth::Drive::Crypt::key_to_text($suite) . "\n", 0600);
+    my $E = Hearth::Drive::Store->new(dbh => $dbh, root => $sroot, encrypt => 1);        # the key from the file
+    my $P = Hearth::Drive::Store->new(dbh => $dbh, root => $sroot);                      # a plain writer on the same rows (encryption off)
+    my $gina = $mk->('gina@home.test');
+    my $groot = $E->root_of($gina);
+    ok $E->encrypted_flag($gina), 'a new account with encryption on is born encrypted (encrypted:<id>)'; ok !$E->encrypted_flag($ann), 'an older one is not';
+    my $plain = join '', map { chr(($_ * 13 + 1) % 256) } 0 .. 204799;
+    my $new = $E->new_file($groot, 'big.bin'); my $w = $E->blob_writer($new); $w->write(substr($plain, 0, 100000)); $w->write(substr($plain, 100000));
+    my $big = $E->commit_blob($new);
+    is $big->{size}, 204800, 'the row keeps the plaintext\'s size';
+    my $bp = $E->blob_path($big); is -s $bp, Hearth::Drive::Crypt::stored_size(204800), 'the blob is header + chunks + tags';
+    is substr(slurp($bp), 0, 11), 'HEARTHBLOB1', 'the blob begins with the magic'; ok slurp($bp) ne $plain && index(slurp($bp), substr($plain, 5000, 100)) < 0, 'and is not the plaintext';
+    is((stat $bp)[2] & 0777, 0640, 'the blob 0640');
+    my ($kid) = $dbh->selectrow_array('SELECT key_id FROM drive.keys WHERE account_id = ?', undef, $gina); ok $kid, 'the account\'s key: a row of drive.keys';
+    is unpack('N', substr(slurp($bp), 11, 4)), $kid, 'its id in the header';
+    my $wrapped = ($dbh->selectrow_array('SELECT wrapped FROM drive.keys WHERE account_id = ?', undef, $gina))[0]; is length $wrapped, 60, 'kept wrapped (60 bytes), never plain';
+    ok $E->blob_encrypted($big), 'blob_encrypted says so';
+    my $rd = $E->open_blob($big); ok $rd->encrypted; is $rd->size, 204800; is $rd->read(1 << 20), $plain, 'read back through the store';
+    $rd->seek_to(70000); is $rd->read(70001), substr($plain, 70000, 70001), 'a range across a chunk boundary'; $rd->close;
+    # the same account written plain (encryption turned off): both kinds side by side, each read right
+    my $pn = $P->new_file($groot, 'plain.txt'); spew_atomic($P->tmp_path($gina, $pn->{blob}), 'just text'); my $pr = $P->commit_blob($pn);
+    is slurp($P->blob_path($pr)), 'just text', 'a plain write stays plain'; ok !$E->blob_encrypted($pr), 'and is told apart';
+    is $E->open_blob($pr)->read(100), 'just text', 'read by the encrypting store too'; is $P->open_blob($big)->read(5), substr($plain, 0, 5), 'and the encrypted one by a store that does not encrypt (the key is all it needs)';
+    # a caller that wrote plain bytes at tmp_path: the commit encrypts them in one pass
+    my $cn = $E->new_file($groot, 'late.txt'); spew_atomic($E->tmp_path($gina, $cn->{blob}), 'late bytes'); utime 1_500_000_000, 1_500_000_000, $E->tmp_path($gina, $cn->{blob});
+    my $late = $E->commit_blob($cn); is $late->{size}, 10, 'the plaintext size'; ok $E->blob_encrypted($late), 'encrypted at the commit'; is $late->{mtime}, 1_500_000_000, 'the mtime kept'; ok !-e $E->tmp_path($gina, $cn->{blob}) . '.enc', 'nothing left in tmp/';
+    # copy, the upload in parts, with_plain_file
+    my $cp = $E->copy($big, $groot, 'copy.bin'); ok $E->blob_encrypted($cp), 'a copy is encrypted'; isnt $cp->{blob}, $big->{blob}; is $E->open_blob($cp)->read(1 << 20), $plain, 'with the same bytes';
+    my $m0 = $E->upload_start($groot, 'parts.bin', 204800, part_size => 1048576); $m0->{part_size} = 100000; $m0->{parts} = 3; Hearth::Drive::Store::_write_manifest($m0->{dir}, { map { $_ => $m0->{$_} } grep { !/^(?:dir|expired)$/ } keys %$m0 });
+    spew_atomic("$d/p$_", substr($plain, ($_ - 1) * 100000, 100000)) for 1 .. 3; $E->upload_part($E->upload($gina, $m0->{upload_id}), $_, "$d/p$_") for 1 .. 3;
+    my $fin = $E->upload_finish($E->upload($gina, $m0->{upload_id})); ok $E->blob_encrypted($fin), 'the upload in parts: encrypted as it is put together';
+    is $fin->{sha256}, Digest::SHA::sha256_hex($plain), 'its sha256 is the plaintext\'s'; is $E->open_blob($fin)->read(1 << 20), $plain;
+    my $seen; my $got = $E->with_plain_file($big, sub ($path) { $seen = $path; return slurp($path) });
+    is $got, $plain, 'with_plain_file hands a decrypted copy'; like $seen, qr{/$gina/tmp/[0-9a-f-]+\.plain-\d+$}, 'under the account\'s tmp/'; ok !-e $seen, 'gone after';
+    ok !eval { $E->with_plain_file($big, sub ($path) { die "boom\n" }); 1 }, 'a reader that dies'; ok !-e $seen, 'still gone';
+    is $E->with_plain_file($pr, sub ($path) { $path }), $P->blob_path($pr), 'a plain blob is read where it lies';
+    # the wrong suite key, a tampered blob: an error naming the blob
+    my $W = Hearth::Drive::Store->new(dbh => $dbh, root => $sroot, key => Hearth::Drive::Crypt::random_key());
+    ok !eval { $W->open_blob($big); 1 }, 'another suite key opens nothing'; like $@, qr/^the file \Q$big->{blob}\E cannot be read: the key of account $gina does not open with this suite's drive key/;
+    { my $bytes = slurp($bp); substr($bytes, 23 + 65552 + 100, 1) ^.= "\x80"; spew_atomic($bp, $bytes) }
+    my $tr = $E->open_blob($big); is $tr->read(10), substr($plain, 0, 10), 'chunk 0 is fine';
+    $tr->seek_to(65536); ok !eval { $tr->read(10); 1 }, 'a flipped byte in chunk 1'; like $@, qr/^the file \Q$big->{blob}\E cannot be read: chunk 1 fails its check/, 'is an error naming the blob, never a wrong byte';
+    # ---- the verbs: hearth drive encrypt [--back], fsck --verify, status, the doctor
+    spew_atomic("$d/hearth-enc.conf", "base_domain: home.test\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true, encrypt: true } }\n");
+    my $ecli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => Hearth::Config->new(conf_path => "$d/hearth-enc.conf") }, 'Hearth::CLI';
+    my $me = Hearth::Drive->new(cli => $ecli, name => 'drive', config => $ecli->{config}, fcfg => { enabled => 1, encrypt => 1 }, runner => sub { (0, '', '') }, connect => sub { $connect->() }, migrate => sub { () });
+    my $erun = sub (@argv) { my $o = ''; open my $fh, '>', \$o; $ecli->{out} = $fh; $ecli->{err} = $fh; my $rc = eval { $me->run(@argv) }; my $x = $@; close $fh; $ecli->{out} = \*STDOUT; $ecli->{err} = \*STDERR; return ($rc, $o, $x) };
+    # hank: files written plain before the switch
+    my $hank = $mk->('hank@home.test'); my $hroot = $P->root_of($hank); my %hb;
+    for my $i (1 .. 5) { my $r = $P->new_file($hroot, "f$i.txt"); spew_atomic($P->tmp_path($hank, $r->{blob}), "file $i " x ($i * 3000)); $hb{$i} = $P->commit_blob($r) }
+    $dbh->do("UPDATE drive.items SET sha256 = decode(?, 'hex') WHERE item_id = ?", undef, Digest::SHA::sha256_hex("file 1 " x 3000), $hb{1}{item_id});
+    my ($rc2, $o2, $x2) = $erun->('encrypt', '--account', 'hank@home.test'); like $x2, qr/^hearth drive encrypt runs under maintenance only/, 'refused outside maintenance';
+    $ecli->{opt}{'dry-run'} = 1; ($rc2, $o2, $x2) = $erun->('encrypt', '--account', 'hank@home.test'); delete $ecli->{opt}{'dry-run'};
+    is $rc2, 0, 'a dry run needs no maintenance' or diag $x2; like $o2, qr/^hank\@home\.test: would have encrypted 5 files \(0\.\d MB\), 0 encrypted already$/m or diag $o2; ok !$P->blob_encrypted($hb{1}), 'and changes nothing';
+    $S->set_maintenance(1);
+    { local $Hearth::Drive::Convert::ABORT_AFTER = 2; ($rc2, $o2, $x2) = $erun->('encrypt', '--account', 'hank@home.test') }
+    is $rc2, 1, 'a run cut short (killed half way)' or diag $o2; like $o2, qr/hank\@home\.test: stopped: stopped after 2 files \(a test\) -- run it again: it goes on where it stopped/;
+    is scalar(grep { $P->blob_encrypted($_) } values %hb), 2, 'two blobs encrypted, three still plain'; ok !$E->encrypted_flag($hank), 'not flagged yet';
+    is $P->open_blob($hb{$_})->read(20), substr("file $_ " x 3, 0, 20), "f$_ reads right half way, encrypted or not" for 1 .. 5;
+    ($rc2, $o2, $x2) = $erun->('encrypt', '--account', 'hank@home.test'); is $rc2, 0, 'run again' or diag "$x2 $o2";
+    like $o2, qr/^hank\@home\.test: encrypted 3 files \(0\.\d MB\), 2 encrypted already, [\d.]+ s$/m, 'it goes on where it stopped' or diag $o2; like $o2, qr/next: sudo hearth drive fsck --verify/;
+    is scalar(grep { $P->blob_encrypted($_) } values %hb), 5, 'all five encrypted'; ok $E->encrypted_flag($hank), 'and the account flagged';
+    is $P->open_blob($hb{$_})->read(1 << 20), "file $_ " x ($_ * 3000), "f$_ whole" for 1 .. 5;
+    is((stat $P->blob_path($hb{3}))[2] & 0777, 0640, 'the mode kept'); is((stat $P->blob_path($hb{3}))[9], $hb{3}{mtime}, 'the mtime kept');
+    ($rc2, $o2, $x2) = $erun->('fsck', '--verify', '--account', 'hank@home.test'); is $rc2, 0, 'fsck --verify' or diag "$x2 $o2";
+    like $o2, qr/^  5 encrypted, 0 plain; --verify: 5 read back whole$/m, 'every byte read back, the sha256 compared where kept' or diag $o2;
+    { my $bytes = slurp($P->blob_path($hb{2})); substr($bytes, 40, 1) ^.= "\x01"; spew_atomic($P->blob_path($hb{2}), $bytes) }
+    my $b2 = $hb{2}{blob};
+    ($rc2, $o2, $x2) = $erun->('fsck', '--verify', '--account', 'hank@home.test'); is $rc2, 1, 'a damaged blob fails the check';
+    like $o2, qr/1 UNREADABLE \(\Q$b2\E\)/, 'named by its uuid' or diag $o2;
+    ($rc2, $o2, $x2) = $erun->('fsck', '--account', 'hank@home.test'); like $o2, qr/^  5 encrypted, 0 plain$/m, 'without --verify only the header and the size are looked at';
+    ($rc2, $o2, $x2) = $erun->('encrypt', '--back', '--account', 'hank@home.test'); is $rc2, 1, '--back with one unreadable blob: exit 1';
+    like $o2, qr/decrypted 4 files .*, 1 COULD NOT BE READ \(\Q$b2\E\)/, 'the others decrypted, the bad one named' or diag $o2;
+    ok $E->encrypted_flag($hank), 'not unflagged while one failed';
+    $E->destroy($hb{2});
+    ($rc2, $o2, $x2) = $erun->('encrypt', '--back', '--account', 'hank@home.test'); is $rc2, 0 or diag $o2; ok !$E->encrypted_flag($hank), '--back unflags the account';
+    is slurp($P->blob_path($hb{$_})), "file $_ " x ($_ * 3000), "f$_ plain again on the disk" for 1, 3, 4, 5;
+    ($rc2, $o2, $x2) = $erun->('encrypt', '--account', 'hank@home.test'); is $rc2, 0; ok $P->blob_encrypted($hb{4}), 'and forth again';
+    ($rc2, $o2, $x2) = $erun->('status'); like $o2, qr/^  encryption: on \(new files are written encrypted\); \d+ accounts? encrypted, \d+ with a key/m, 'hearth drive status counts them' or diag $o2;
+    $S->set_maintenance(0);
+    { my $off = Hearth::Drive->new(cli => $ecli, name => 'drive', config => $ecli->{config}, fcfg => { enabled => 1 }, runner => sub { (0, '', '') }, connect => sub { $connect->() }, migrate => sub { () });
+      my $o3 = ''; open my $fh, '>', \$o3; local $ecli->{out} = $fh; local $ecli->{err} = $fh; eval { $off->run('encrypt') }; like $@, qr/^features\.drive\.encrypt is off: turn it on first/, 'encrypt refuses while the feature is off' }
+    # the doctor: the key missing, loose, wrong
+    my @p = @{ $me->key_problems }; like "@p", qr/the drive key \Q$sec\E\/drive\.key is mode 0600/, 'a key not 0640 root:hearth-drive is a problem';
+    rename "$sec/drive.key", "$sec/drive.key.away"; delete $me->{suite_key};
+    @p = @{ $me->key_problems }; is scalar @p, 1; like $p[0], qr/^features\.drive\.encrypt is on but the drive key \Q$sec\E\/drive\.key is missing: the encrypted files cannot be read .* hearth export on a drive node \| sudo hearth import here, or restore \/etc\/hearth from the backup/, 'the key moved away: a problem that says what it means';
+    like join("\n", @{ $me->check->{problems} }), qr/drive key .* is missing/, 'in the doctor\'s problems';
+    { my $off = Hearth::Drive->new(cli => $ecli, name => 'drive', config => $ecli->{config}, fcfg => { enabled => 1 }, connect => sub { $connect->() }, migrate => sub { () });
+      like join("\n", @{ $off->key_problems }), qr/^\d+ accounts have encrypted files but the drive key/, 'with the feature off but keys in the database: still a problem' }
+    spew_atomic("$sec/drive.key", Hearth::Drive::Crypt::key_to_text(Hearth::Drive::Crypt::random_key()) . "\n", 0640);
+    like join("\n", @{ $me->key_problems }), qr/is not the one the suite's account keys were made with/, 'a different key: a problem';
+    rename "$sec/drive.key.away", "$sec/drive.key";
+    unlike join("\n", @{ $me->key_problems }), qr/missing|not the one/, 'the key back: only the mode is left to say (a test cannot chown to root)';
+    # the apply's part: the key made when none is anywhere, never when the database holds account keys
+    { local $ENV{HEARTH_SECRETS_DIR} = "$d/sec2"; make_path("$d/sec2");
+      my @c = Hearth::Drive::ensure_key($me, 1, sub { 3 }); like "@c", qr/MISSING, while 3 account keys were made with the suite's drive key: not making a new one/, 'account keys in the database: no new key'; ok !-e "$d/sec2/drive.key";
+      @c = Hearth::Drive::ensure_key($me, 0, sub { 0 }); is_deeply \@c, [], 'encryption off: no key made';
+      @c = Hearth::Drive::ensure_key($me, 1, sub { 0 }); like "@c", qr/^made the drive key \(\Q$d\E\/sec2\/drive\.key; hearth export carries it/, 'a new suite: the key made'; like slurp("$d/sec2/drive.key"), qr/^[0-9a-f]{64}\n$/, '64 hexadecimal characters';
+      is((stat "$d/sec2/drive.key")[2] & 0777, 0600, 'written 0600 (root:hearth-drive 0640 follows where the group exists)');
+      @c = Hearth::Drive::ensure_key($me, 1, sub { 0 }); unlike "@c", qr/made/, 'made once' }
 }
 
 done_testing;

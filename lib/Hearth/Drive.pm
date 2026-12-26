@@ -366,7 +366,7 @@ sub check ($self) {
     push @{ $r->{notes} }, @{ $s{notes} };
     push @{ $r->{notes} }, 'the drive is in maintenance: the page and the API answer 503 until `hearth drive maintenance off`' if eval { $self->store->maintenance_on };
     push @{ $r->{problems} }, @{ $self->key_problems };
-    push @{ $r->{problems} }, "features.drive.encrypt must be true or false (got '$self->fcfg->{encrypt}')" if defined $self->fcfg->{encrypt} && !ref $self->fcfg->{encrypt} && $self->fcfg->{encrypt} !~ /^\s*(?:1|0|true|false|yes|no|on|off)\s*$/i;
+    push @{ $r->{problems} }, "features.drive.encrypt must be true or false (got '" . $self->fcfg->{encrypt} . "')" if defined $self->fcfg->{encrypt} && !ref $self->fcfg->{encrypt} && $self->fcfg->{encrypt} !~ /^\s*(?:1|0|true|false|yes|no|on|off)\s*$/i;
     my ($bad, $notes) = $self->index_health;
     push @{ $r->{problems} }, @$bad; push @{ $r->{notes} }, @$notes;
     push @{ $r->{notes} }, @{ $self->fsck_health };

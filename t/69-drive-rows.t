@@ -445,4 +445,50 @@ $ann->get_ok('/metrics')->content_like(qr/^hearth_drive_orphans\{app="drive"\} 1
 $dbh->do(q{UPDATE drive.settings SET value = regexp_replace(value, '"at":\d+', '"at":1') WHERE key = 'fsck'}); is $S->fsck_result->{at}, 1;
 ($rc, $o, $x) = $run->('fsck', '--account', 'ann@home.test'); is $rc, 0; is $S->fsck_result->{at}, 1, 'one account alone records nothing (the gauges are the whole suite\'s)';
 
+# ---- encryption at rest through the page: an upload stored encrypted, the download streamed by the daemon (Range, HEAD, the quick
+# view's policy, never X-Accel-Redirect for an encrypted blob), a plain blob still by X-Accel, the zip, a damaged blob a 500 that names it
+{
+    require Hearth::Drive::Crypt;
+    my $sec = "$d/esecrets"; make_path($sec); local $ENV{HEARTH_SECRETS_DIR} = $sec;
+    spew_atomic("$sec/drive.key", Hearth::Drive::Crypt::key_to_text(Hearth::Drive::Crypt::random_key()) . "\n", 0600);
+    delete $S->{key}; $S->encrypt(0);
+    my $oldplain = put($S->root_of($ANN), 'top.txt', 'top');          # written before the switch
+    my $ea = fresh(as => 'a' x 48, fcfg => { encrypt => 1 });
+    my $plain = join '', map { chr(($_ * 31 + 7) % 256) } 0 .. 199_999;
+    $ea->post_ok('/upload' => { %origin, %j } => form => { dir => '', file => [ { content => $plain, filename => 'enc.bin' }, { content => "\xff\xd8\xff" . ('j' x 70000), filename => 'enc.jpg' } ] })->status_is(200)->json_is('/uploaded' => 2);
+    ok $S->encrypt, 'the app turned its store\'s encryption on (features.drive.encrypt)';
+    my $enc = $S->resolve($ANN, 'enc.bin'); my $jpg = $S->resolve($ANN, 'enc.jpg');
+    is $enc->{size}, 200_000, 'the row: the plaintext size'; ok $S->blob_encrypted($enc) && $S->blob_encrypted($jpg), 'both stored encrypted';
+    is substr(blob_bytes($enc), 0, 11), 'HEARTHBLOB1', 'the blob begins with the header'; ok index(blob_bytes($enc), substr($plain, 1000, 200)) < 0, 'no plaintext on the disk';
+    $ea->get_ok("/d/$enc->{item_id}")->status_is(200)->header_is('Content-Length' => 200_000)->header_is('Accept-Ranges' => 'bytes')->header_is('ETag' => qq{"$enc->{blob}-$enc->{mtime}"}, 'the row\'s ETag')
+       ->header_like('Content-Disposition' => qr/^attachment; filename="enc\.bin"/); is $ea->tx->res->body, $plain, 'the whole file, decrypted by the daemon';
+    $ea->get_ok("/d/$enc->{item_id}" => { Range => 'bytes=70000-140000' })->status_is(206)->header_is('Content-Range' => 'bytes 70000-140000/200000')->header_is('Content-Length' => 70001);
+    is $ea->tx->res->body, substr($plain, 70000, 70001), 'a range across chunk boundaries';
+    $ea->get_ok("/d/$enc->{item_id}" => { Range => 'bytes=65530-65541' })->status_is(206); is $ea->tx->res->body, substr($plain, 65530, 12), 'a range on both sides of one boundary';
+    $ea->get_ok("/d/$enc->{item_id}" => { Range => 'bytes=-10' })->status_is(206)->header_is('Content-Range' => 'bytes 199990-199999/200000'); is $ea->tx->res->body, substr($plain, -10), 'a suffix range';
+    $ea->get_ok("/d/$enc->{item_id}" => { Range => 'bytes=199990-' })->status_is(206); is $ea->tx->res->body, substr($plain, 199990), 'an open range';
+    $ea->get_ok("/d/$enc->{item_id}" => { Range => 'bytes=300000-' })->status_is(416)->header_is('Content-Range' => 'bytes */200000', 'past the end: 416');
+    $ea->get_ok("/d/$enc->{item_id}" => { 'If-None-Match' => qq{"$enc->{blob}-$enc->{mtime}"} })->status_is(304, 'a fresh client: 304');
+    $ea->head_ok("/d/$enc->{item_id}")->status_is(200)->header_is('Content-Length' => 200_000)->content_is('', 'HEAD: the length, no body');
+    $ea->get_ok("/d/$enc->{item_id}" => { 'X-Hearth-Accel' => 1 })->status_is(200)->header_is('X-Accel-Redirect' => undef, 'through nginx: no X-Accel-Redirect for an encrypted blob (nginx cannot decrypt)');
+    is $ea->tx->res->body, $plain, 'the daemon streams it';
+    my $top = $S->item($oldplain->{item_id}); ok !$S->blob_encrypted($top), 'top.txt was written before: plain';
+    $ea->get_ok("/d/$top->{item_id}" => { 'X-Hearth-Accel' => 1 })->status_is(200)->content_is('')->header_like('X-Accel-Redirect' => qr{^/_hearth/blob/}, 'a plain blob: X-Accel-Redirect as before');
+    $ea->get_ok("/d/$jpg->{item_id}?inline=1")->status_is(200)->content_type_is('image/jpeg')->header_like('Content-Disposition' => qr/^inline; /)->header_like('Content-Security-Policy' => qr/^sandbox;/, 'the quick view: inline, with the policy');
+    is length $ea->tx->res->body, 70003; is substr($ea->tx->res->body, 0, 3), "\xff\xd8\xff", 'the picture\'s bytes';
+    # the zip: an encrypted file and a plain one side by side
+    $ea->post_ok('/zip' => { %origin, %j } => form => { id => [ $enc->{item_id}, $top->{item_id} ], back => '' })->status_is(200)->content_type_is('application/zip');
+    my $ze = zip_entries($ea->tx->res->body); is $ze->{'enc.bin'}{data}, $plain, 'the zip carries the decrypted bytes'; is $ze->{'top.txt'}{data}, 'top', 'and the plain file beside it';
+    # the index reads the facts from a decrypted copy, then removes it
+    ok !glob("$root/$ANN/tmp/*.plain-*"), 'no decrypted copy left in tmp/ by the upload\'s extraction';
+    # a damaged blob: a 500 that names it (the uuid, never the file's name), never a wrong byte
+    { my $b = blob_bytes($enc); substr($b, 30, 1) ^.= "\x01"; spew_atomic($S->blob_path($enc), $b) }
+    $ea->get_ok("/d/$enc->{item_id}")->status_is(500)->content_like(qr/the file \Q$enc->{blob}\E cannot be read: chunk 0 fails its check/, 'a damaged first chunk: 500 naming the blob');
+    $ea->get_ok("/d/$enc->{item_id}" => { Range => 'bytes=0-9' })->status_is(500);
+    # the encrypted file renamed into a folder and shared by link: the public link streams it too
+    my $tok = $S->create_share($ANN, 'enc.jpg', 'file', 0, item_id => $jpg->{item_id});
+    my $pub = fresh(fcfg => { encrypt => 1 }); $pub->get_ok("/s/$tok" => { 'X-Hearth-Accel' => 1 })->status_is(200)->header_is('X-Accel-Redirect' => undef); is length $pub->tx->res->body, 70003, 'a public link streams an encrypted file';
+    $S->destroy($enc); $S->destroy($jpg); $S->destroy($top); fresh(as => 'a' x 48)->get_ok('/healthz'); $S->encrypt(0);
+}
+
 done_testing;

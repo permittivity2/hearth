@@ -406,6 +406,15 @@ ok !$mp->{nginx_changed}, 'no reload of its own: the web feature re-renders the 
 like "@ch", qr/wrote \Q$d\E\/systemd\/hearth-drive\.service\.d\/hearth-root\.conf/, 'a drop-in: the root is not the default here'; like slurp("$d/systemd/hearth-drive.service.d/hearth-root.conf"), qr/^\[Service\]\nReadWritePaths=\Q$root\E$/m; like "@cmds", qr/systemctl daemon-reload/;
 unlike "@ch", qr/mode/, 'the root is 2750 already: nothing said about it';
 @cmds = (); my $m2 = mod(); @ch = $m2->prepare; unlike "@ch", qr/wrote|removed/, 'second prepare: nothing to write';
+# features.drive.encrypt: the group the key is read through (made before the user joins it), the key made by the first apply with it on
+like "@cmds", qr/groupadd --system (?:--gid 5003 )?hearth-drive/, 'the group hearth-drive is made (the drive key is read through it)' unless defined getgrnam('hearth-drive');
+ok !-e "$d/secrets/drive.key", 'no key while encryption is off';
+{ my $me = mod(fcfg => { encrypt => 1 }); my @c = $me->prepare; like "@c", qr/made the drive key \(\Q$d\E\/secrets\/drive\.key; hearth export carries it/, 'encrypt: true -- the first apply makes the key';
+  like slurp("$d/secrets/drive.key"), qr/^[0-9a-f]{64}\n$/, '32 random bytes as 64 hexadecimal characters';
+  unlike join(' ', $me->prepare), qr/made the drive key/, 'once';
+  like join("\n", @{ $me->check->{problems} }), qr/the drive key \Q$d\E\/secrets\/drive\.key is mode 0600 owner \d+ group \d+, not 0640 root:hearth-drive/, 'the doctor wants it 0640 root:hearth-drive (a test cannot chown it)' unless defined getgrnam('hearth-drive') && $> == 0;
+  like join("\n", @{ mod(fcfg => { encrypt => 'maybe' })->check->{problems} }), qr/features\.drive\.encrypt must be true or false \(got 'maybe'\)/, 'the switch is checked';
+  unlink "$d/secrets/drive.key"; }
 # reconcile: the daemon answers, nothing else to do (no folders made on apply, no nginx of its own)
 $nginx_active = 1; @cmds = ();
 $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"}) };   # the daemon answers (a silent one fails the apply)

@@ -647,7 +647,7 @@ sub get ($c) {
     if ($store->can('blob_encrypted') && $store->blob_encrypted($item)) {
         my $reader = eval { $store->open_blob($item) } or do { my $e = errmsg($@); $c->app->log->error("webdav: $e"); $h->remove('Content-Disposition'); return $c->plain(500, $e) };
         $c->inactivity_timeout(600);
-        return Hearth::Drive::Stream::serve($c, $reader, name => $item->{blob});
+        return Hearth::Drive::Stream::serve($c, $reader, name => $item->{blob}, log => "webdav");
     }
     if ($c->app->accel) {    # nginx serves the bytes from its internal location over the root: ranges, resumes, sendfile
         my $root = $c->app->root;

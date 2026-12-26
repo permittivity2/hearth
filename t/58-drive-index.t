@@ -179,6 +179,27 @@ SKIP: {
     { my $lost = $put->($R, 'lost.txt', 'x'); unlink $S->blob_path($lost); $dbh->do('UPDATE drive.items SET extractor_version = NULL WHERE item_id = ?', undef, $lost->{item_id});
       $r = $ix->sweep($ann, $S); ok $r->{ok}; is $r->{pending}, 1, 'a missing blob: pending, for fsck to say'; $S->destroy($lost) }
 
+    # an encrypted blob (features.drive.encrypt): ExifTool reads a decrypted copy under the account's tmp/, removed after
+    {
+        require Hearth::Drive::Crypt;
+        my $E = Hearth::Drive::Store->new(dbh => $dbh, root => $sroot, encrypt => 1, key => Hearth::Drive::Crypt::random_key());
+        my $bytes = $have_et ? do { jpeg("$d/x/enc.jpg", Make => 'Cipher', Model => 'Box 9', DateTimeOriginal => '2021:02:03 04:05:06', Keywords => 'secretword'); slurp("$d/x/enc.jpg") } : $JPEG;
+        my $row = $E->new_file($trip, 'enc.jpg'); spew_atomic($E->tmp_path($ann, $row->{blob}), $bytes); $row = $E->commit_blob($row);
+        ok $E->blob_encrypted($row), 'the photo is stored encrypted'; ok index(slurp($E->blob_path($row)), 'secretword') < 0, 'its keyword is not readable on the disk';
+        ok $ix->record_row($row, $E), 'record_row reads it through the store';
+        my @left = glob("$sroot/$ann/tmp/*.plain-*"); is scalar @left, 0, 'no decrypted copy left in tmp/';
+        SKIP: { skip 'Image::ExifTool is not installed', 2 unless $have_et;
+            my $f = $ix->facts($ann, 'Trip/enc.jpg', owner => 1); my %fv = map { $_->{key} => $_ } @{ $f->{facts} };
+            is $fv{'image.camera_model'}{value}, 'Box 9', 'the facts of an encrypted photo, read from its decrypted copy';
+            like (($dbh->selectrow_array("SELECT haystack FROM drive.items WHERE item_id = ?", undef, $row->{item_id}))[0], qr/secretword/, 'and searchable') }
+        $dbh->do('UPDATE drive.items SET extractor_version = NULL WHERE item_id = ?', undef, $row->{item_id});
+        $r = $ix->sweep($ann, $E); ok $r->{ok}; is $r->{pending}, 0, 'the sweep reads it too'; is scalar(() = glob("$sroot/$ann/tmp/*.plain-*")), 0, 'and leaves nothing behind';
+        my $plain_reader = Hearth::Drive::Store->new(dbh => $dbh, root => $sroot, key => Hearth::Drive::Crypt::random_key());
+        $dbh->do('UPDATE drive.items SET extractor_version = NULL WHERE item_id = ?', undef, $row->{item_id});
+        $r = $ix->sweep($ann, $plain_reader); ok $r->{ok}, 'a sweep with the wrong key does not fail the account'; is scalar(() = glob("$sroot/$ann/tmp/*.plain-*")), 0, 'nor leave a copy';
+        $E->destroy($row);
+    }
+
     # the search from the index
     my $find = sub (@a) { return $ix->find($ann, @a) };
     is_deeply [ map { $_->{rel} } @{ $find->('notes')->{hits} } ], ['notes.txt'], 'a word in the name';

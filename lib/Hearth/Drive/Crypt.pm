@@ -125,8 +125,8 @@ package Hearth::Drive::Crypt::Reader {
             die "the file $self->{name} cannot be read: $!\n" unless defined $n;
             die "the file $self->{name} is cut short at chunk $i\n" unless $n;
         }
-        my $pt = Crypt::AuthEnc::GCM::gcm_decrypt_verify('AES', $self->{key}, Hearth::Drive::Crypt::_nonce($self->{h}, $i), Hearth::Drive::Crypt::_ad($self->{h}, $i),
-                                                        substr($buf, 0, $len), substr($buf, $len));
+        my ($ct, $tag) = (substr($buf, 0, $len), substr($buf, $len));     # plain scalars: the XS reads a substr() argument wrongly
+        my $pt = Crypt::AuthEnc::GCM::gcm_decrypt_verify('AES', $self->{key}, Hearth::Drive::Crypt::_nonce($self->{h}, $i), Hearth::Drive::Crypt::_ad($self->{h}, $i), $ct, $tag);
         die "the file $self->{name} cannot be read: chunk $i fails its check (damaged, or not this suite's key)\n" unless defined $pt;
         @$self{qw(ci cbuf)} = ($i, $pt);
         return $pt;
