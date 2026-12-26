@@ -346,6 +346,7 @@ SKIP: {
     $t->get_ok('/api/v1/drive/item?path=Work%2Fnotes.txt' => \%r)->status_is(200)->json_is('/id' => $notes->{item_id}, 'and by path'); $t->get_ok('/api/v1/drive/item?id=999999' => \%r)->status_is(404)->json_is('/error' => 'no such file or folder', 'an id that is not yours: 404');
     $t->get_ok("/api/v1/drive/file?id=$notes->{item_id}" => \%r)->status_is(200)->content_is("notes\n")->header_like('Content-Disposition' => qr/filename="notes\.txt"/)->header_is('ETag' => qq{"$notes->{blob}-$notes->{mtime}"}, 'drive-download by id: the bytes and the headers through');
     $t->get_ok('/api/v1/drive/file' => \%r)->status_is(400)->json_is('/error' => 'path or id is required: the file inside your folder');
+    $t->get_ok("/api/v1/drive/file?id=$notes->{item_id}" => { %r, Range => 'bytes=1-3' })->status_is(206)->header_is('Content-Range' => 'bytes 1-3/6')->content_is('ote', 'drive-download passes a Range through: 206 from the drive');
     $t->post_ok('/api/v1/drive/rename' => \%w => json => { id => $notes->{item_id}, name => 'Notes.txt' })->status_is(200)->json_is('/path' => 'Work/Notes.txt')->json_is('/id' => $notes->{item_id}, 'drive-rename by id (a case-only rename of itself)');
     $t->post_ok('/api/v1/drive/rename' => \%w => json => { name => 'x' })->status_is(400)->json_is('/error' => 'path or id is required: the file or folder to rename');
     $t->post_ok('/api/v1/drive/mkdir' => \%w => json => { dir => 'Work', name => 'Api' })->status_is(200)->json_like('/id' => qr/^\d+$/)->json_is('/path' => 'Work/Api'); my $apid = $t->tx->res->json->{id};
