@@ -229,6 +229,12 @@ my $fs = link_of($ANN, 'notes.txt'); my $ft = $fs->{token}; my $nid = ann('notes
 like $ft, qr/^[A-Za-z0-9]{24}$/, 'a 24-character token'; is $fs->{kind}, 'file'; ok link_row($ft)->{expires_at} > time + 6 * 86400, 'seven days'; is $fs->{item_id}, ann('notes.txt')->{item_id}, 'the link names its row';
 $ann->get_ok('/shares')->status_is(200)->content_like(qr/Link made for notes\.txt, good for 7 days\. Copy it below\./)->content_like(qr{<tr class="new"><td class="n"><a class="name file" href="/d/\Q$nid\E"><svg class="icon icon--text".*?</svg>notes\.txt</a>})
     ->content_like(qr{<input class="form-input url" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E"})->content_like(qr/expires \d{4}-/)->content_like(qr/0 downloads/)->content_like(qr/>Revoke</);
+# the Sync to a device page: with the webdav feature on, the share's address and the Linux mount lines (the mount point is
+# /mnt/<the suite's first label>, the address the suite's own); without it, the banner that says what turns it on
+fresh(as => 'a' x 48, features => { webdav => { enabled => 1 } })->get_ok('/sync')->status_is(200)->content_like(qr{Address:   https?://webdav\.home\.test/})
+    ->content_like(qr{sudo apt install davfs2}, 'the Linux command line: the package')->content_like(qr{sudo mkdir -p /mnt/home\n})
+    ->content_like(qr{sudo mount -t davfs https?://webdav\.home\.test/ /mnt/home -o uid=\$\(id -u\),gid=\$\(id -g\)}, '... the mount with the suite\'s address and a mount point from its first label');
+$ann->get_ok('/sync')->status_is(200)->content_like(qr/is not switched on here/, 'without the webdav feature: the banner, no mount lines')->content_unlike(qr/davfs/);
 $ann->get_ok('/')->content_like(qr{notes\.txt</a></td>\s*<td class="s num">6 B</td>\s*<td class="sh"><a class="share__sum is-shared" href="/share\?id=\Q$nid\E" title="1 link">1 link</a></td>}, 'the row says so (the Shared column: a light link, the panel is the page\'s one popup)')
     ->content_like(qr{<td class="sh"><a class="share__sum" href="/share\?id=\Q$pid\E">no</a></td>}, 'nothing shared: no');
 $ann->get_ok('/share?path=notes.txt')->status_is(200)

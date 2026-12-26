@@ -1376,7 +1376,8 @@ sub sync ($c) {
     my $url = $c->req->url->to_abs;
     frame($c, undef);
     my $webdav = $c->app->on('webdav') ? 1 : 0;
-    $c->stash(dav => ($url->scheme // 'https') . '://webdav.' . $c->app->base_domain . '/', webdav => $webdav, email => $c->current->{email}, name => 'Sync to a device');
+    my ($label) = split /\./, $c->app->base_domain;      # the mount point's name on a Linux box: /mnt/<the suite's first label>
+    $c->stash(dav => ($url->scheme // 'https') . '://webdav.' . $c->app->base_domain . '/', webdav => $webdav, email => $c->current->{email}, mount => '/mnt/' . ($label // 'drive'), name => 'Sync to a device');
     return $c->render('sync');
 }
 
@@ -2558,6 +2559,11 @@ Password:  your account password, or a personal API token (the account page's To
 <li><strong>Windows</strong>: File Explorer, This PC, "Map network drive", the address above.</li>
 <li><strong>macOS</strong>: Finder, Go, "Connect to Server", the address above.</li>
 <li><strong>GNOME Files / KDE Dolphin</strong>: Other Locations, <code><%= $dav =~ s/^https/davs/r %></code>.</li>
+<li><strong>Linux, from the command line</strong> (a mount any program can use):
+<pre class="dav">sudo apt install davfs2          # dnf install davfs2 on Fedora/RHEL
+sudo mkdir -p <%= $mount %>
+sudo mount -t davfs <%= $dav %> <%= $mount %> -o uid=$(id -u),gid=$(id -g)</pre>
+The mount asks for the username and password above; to mount without a prompt, put the three on one line in <code>/etc/davfs2/secrets</code> (mode 0600): the address, your address, the password.</li>
 <li><strong>Android / iOS</strong>: a file manager with WebDAV (Solid Explorer, Documents, Cx File Explorer, ...), the address above.</li>
 </ul>
 <p class="drive-foot">Everything you see on this page is in that share, and the other way round. The share speaks WebDAV with locks, so programs that open files in place work too. What you delete there goes to the trash, like here. A token of its own for a phone means the phone never holds your password, and a read-only token means it can only read.</p>

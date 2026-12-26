@@ -38,8 +38,11 @@ answer `403 this token may only read`).
   files beside yours; the share keeps and lists them (the page and the API hide them), and composed and
   decomposed spellings of an accented name are one name (Finder sends decomposed UTF-8).
 - **GNOME Files, KDE Dolphin** -- *Other Locations*, `davs://webdav.<base_domain>/`.
-- **Linux, as a file system** -- `davfs2`: `sudo mount -t davfs https://webdav.<base_domain>/ /mnt/drive`
-  with the user name and password in `/etc/davfs2/secrets` (mode 0600), never on the command line.
+- **Linux, as a file system** -- `davfs2` (`sudo apt install davfs2`; `dnf install davfs2` on Fedora/RHEL), a mount
+  point, then `sudo mount -t davfs https://webdav.<base_domain>/ /mnt/<name> -o uid=$(id -u),gid=$(id -g)` (the
+  `uid`/`gid` make the files yours, not root's); the mount asks for the user name and password, or reads them from
+  `/etc/davfs2/secrets` (mode 0600), never from the command line. The drive's "Sync to a device" page shows these
+  lines with the suite's own address filled in.
 - **Android** -- a file manager with WebDAV (Solid Explorer, Cx File Explorer, Material Files, ...), the
   address above. **iOS** -- the Files app has no WebDAV of its own; Documents by Readdle, FE File Explorer and
   the like mount it.
