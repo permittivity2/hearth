@@ -67,8 +67,11 @@ RFC 4918 class 1 and 2 (`DAV: 1, 2`, `MS-Author-Via: DAV`), everything an ordina
 - **GET and HEAD**: the daemon decides and names the file (`Content-Type`, `ETag`, `Last-Modified`,
   `Content-Disposition: inline`) and hands nginx the blob with `X-Accel-Redirect` to the site's internal
   `/_hearth/blob/` location over the root, so **ranges, resumes and sendfile are nginx's**; the `ETag` stays the
-  daemon's, the one PROPFIND gave. A GET on a folder is a plain HTML listing.
-- **PUT** streams the body into the store's `tmp/` as it arrives and renames it into place when it is whole;
+  daemon's, the one PROPFIND gave. An **encrypted** blob (`features.drive.encrypt`, `docs/drive.md` "Encryption at
+  rest") is streamed by the daemon instead, decrypted as it goes, ranges by the chunks. A GET on a folder is a plain
+  HTML listing.
+- **PUT** streams the body into the store's `tmp/` as it arrives (encrypted on the way when the drive encrypts) and
+  renames it into place when it is whole;
   `Content-Length` is checked against the quota first (507) and against `max_file_mb` (413); 201 for a new
   name, 204 for a replaced one, 405 on a folder, 409 into a folder that is not there.
 - **DELETE goes to the trash** (the page's *Trash* shows it, *Restore* brings it back; it is gone for good
