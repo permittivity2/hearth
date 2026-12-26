@@ -1065,4 +1065,20 @@ SKIP: {
     $ia->post_ok('/delete' => \%origin => form => { path => 'renamed.jpg' })->status_is(302); ok !$IX->facts($IXA, 'renamed.jpg'), 'the trash hides it'; is $IX->find($IXA, 'renamed')->{total}, 0, 'and the search no longer offers it';
 }
 
+# ---- a name with a character outside ASCII (a curly apostrophe): the plain filename= of the download header stays ASCII and
+# filename*= carries the real name -- a wide character in the header had killed the response write, and nginx answered 502
+# to a share link (found on production, 2026-12-25). Its own folder and link, so the counts above are untouched.
+{
+    my $curly = "Uncle\x{2019}s notes.txt";
+    $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Curly' })->status_is(302);
+    $ann->post_ok('/upload' => \%origin => form => { dir => 'Curly', file => { content => "yum\n", filename => $curly } })->status_is(302);
+    my $disp = q{attachment; filename="Uncle_s notes.txt"; filename*=UTF-8''Uncle%E2%80%99s%20notes.txt};
+    $ann->get_ok('/d/Curly/Uncle%E2%80%99s%20notes.txt')->status_is(200)->content_is("yum\n")->header_is('Content-Disposition' => $disp, 'the page download: an ASCII filename= and the real name in filename*=');
+    $ann->post_ok('/share' => \%origin => form => { path => 'Curly', expires => 7 })->status_is(302);
+    my $ct = link_of($ANN, 'Curly')->{token}; my $visitor = fresh();
+    $visitor->get_ok("/s/$ct/Uncle%E2%80%99s%20notes.txt")->status_is(200)->content_is("yum\n")->header_is('Content-Disposition' => $disp, 'the share link too');
+    $visitor->get_ok("/s/$ct")->status_is(200)->content_like(qr/Uncle(?:&#8217;|&#x2019;|\x{2019})s notes\.txt/, 'listed under the folder link');
+    is Hearth::Drive::App::disposition('inline', qq{a"b\\c\r\nd\x{e9}.pdf}), q{inline; filename="a_b_c__d_.pdf"; filename*=UTF-8''a%22b%5Cc%0D%0Ad%C3%A9.pdf}, 'quotes, backslashes, line breaks and accents all leave the plain name';
+}
+
 done_testing;

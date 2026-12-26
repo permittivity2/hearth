@@ -195,6 +195,13 @@ my %VIEW = (
     (map { $_ => [ text => 'text/plain; charset=utf-8' ] } qw(txt text md markdown log nfo rst srt vtt csv tsv json yaml yml ini conf)),
 );
 my %VIEW_MIME = (heic => 'image/heic', heif => 'image/heif', avif => 'image/avif', mov => 'video/quicktime', m4v => 'video/mp4', ogv => 'video/ogg', svg => 'image/svg+xml', ico => 'image/x-icon');
+# the Content-Disposition of a download: the plain filename= is ASCII (every other character, a quote or a backslash
+# becomes _ -- a header is bytes, and a wide character in it killed the response write, so a name with a curly
+# apostrophe answered 502 through nginx), the real name in filename*= per RFC 6266/8187
+sub disposition ($kind, $name) {
+    my $safe = $name =~ s/[^\x20-\x7e]|["\\]/_/gr;
+    return qq{$kind; filename="$safe"; filename*=UTF-8''} . Mojo::Util::url_escape(Mojo::Util::encode('UTF-8', $name));
+}
 sub viewable ($name) {
     my ($ext) = lc($name // '') =~ /\.([a-z0-9]+)$/;
     my $v = defined $ext ? $VIEW{$ext} : undef;
@@ -613,10 +620,9 @@ sub send_row ($c, $row, $inline = 0) {
     my $path = store($c)->blob_path($row);
     return $c->missing('file') unless defined $path && -f $path;
     my $name = $row->{name};
-    my $safe = $name =~ s/["\r\n\\]/_/gr;
     my $kind = $inline ? Hearth::Drive::App::viewable($name) : undef;
     my $h = $c->res->headers;
-    $h->content_disposition(($kind ? 'inline' : 'attachment') . qq{; filename="$safe"; filename*=UTF-8''} . url_escape(encode('UTF-8', $name)));
+    $h->content_disposition(Hearth::Drive::App::disposition($kind ? 'inline' : 'attachment', $name));
     $h->content_type($kind ? Hearth::Drive::App::view_mime($name) : ((defined $row->{mime_type} && defined $row->{mime_subtype} ? "$row->{mime_type}/$row->{mime_subtype}" : undef) // $c->app->types->file_type($name) // 'application/octet-stream'));
     $h->header('X-Content-Type-Options' => 'nosniff');
     $h->header('Content-Security-Policy' => q{sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'}) if $kind && $kind ne 'pdf';
@@ -889,9 +895,8 @@ sub zip ($c) {
     return $refuse->('That is ' . Hearth::App::human_size($bytes) . ' together; one download is limited to ' . size_text($max_mb) . '. Tick fewer items.') if $max_mb && $bytes > $max_mb * 1048576;
     my @t = localtime;
     my $name = (length $drel ? $dir->{name} : 'Drive') . sprintf('-%04d-%02d-%02d.zip', $t[5] + 1900, $t[4] + 1, $t[3]);
-    my $safe = $name =~ s/["\r\n\\]/_/gr;
     $c->res->headers->content_type('application/zip');
-    $c->res->headers->content_disposition(qq{attachment; filename="$safe"; filename*=UTF-8''} . url_escape(encode('UTF-8', $name)));
+    $c->res->headers->content_disposition(Hearth::Drive::App::disposition('attachment', $name));
     $c->inactivity_timeout(600);                 # a big zip to a slow line
     # one piece per turn of the event loop: the next is made when the last has gone out, so memory stays flat
     my $step;

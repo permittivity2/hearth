@@ -1,3 +1,17 @@
+hearthd (0.104.1) unstable; urgency=medium
+
+  [ drive ]
+  * A file whose name holds a character outside ASCII (a curly apostrophe,
+    an accent) answered 502 Bad Gateway when downloaded from the page or a
+    share link: the plain filename= of Content-Disposition carried the
+    character as is, a header is bytes, and the daemon's response write
+    died ("Wide character in subroutine entry"). The plain name is ASCII
+    now (such characters, quotes and backslashes become _) and the real
+    name travels in filename*= as before; the zip download the same.
+    Found by Gardner on a shared folder.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 20:09:17 -0600
+
 hearthd (0.104.0) unstable; urgency=medium
 
   [ login ]
