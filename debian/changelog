@@ -1,3 +1,33 @@
+hearthd (0.109.0) unstable; urgency=medium
+
+  [ api ]
+  * mail-send takes attachments: file parts in a multipart body, or files of
+    the drive by id (fetched through the relay as the person); 36 MB of files
+    per message, and the record says so (file: type file) for a client to see.
+  * An upload in parts for a file over the 64 MB request: drive-upload-start,
+    -part (raw PUTs, resumable), -finish (sha256 checked), -cancel; the parts
+    live a day under the account's tmp/uploads; hearth-cli drive put chunks
+    files over 60 MB by itself.
+  * mail-changes: a phone's poll in one call -- every mailbox's counts and the
+    arrivals since a cursor; mail-read ?seen=1 marks read in the same call;
+    drive-share answers the item's links as rows with expires_at; the notes'
+    stamps are ISO 8601 UTC everywhere.
+  * The API daemon accepts a body up to the site's 64 MB (Mojolicious had
+    stopped at its own 16 MB: an upload through the relay over that failed).
+
+  [ security ]
+  * The facts count the suite's own public addresses as inside:
+    features.dns.public_ip where the node has it, and what <base_domain>
+    and login.<base_domain> resolve to -- a mail node's XOAUTH2 check
+    reaching login.<base_domain> through the gateway is not an outbound
+    connection outside the suite.
+
+  [ identity ]
+  * hearth account audit --since <when>: a span ago (90m, 24h, 7d), a date
+    (midnight UTC) or a stamp, beside --last; a reviewer pulls a day exactly.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 26 Dec 2026 09:28:21 -0600
+
 hearthd (0.108.4) unstable; urgency=medium
 
   [ daemons ]
