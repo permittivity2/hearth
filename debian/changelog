@@ -1,3 +1,42 @@
+hearthd (0.104.0) unstable; urgency=medium
+
+  [ login ]
+  * The second factor, steps 2 and 3. A code by mail: an account turns it
+    on once its recovery address is confirmed (a confirmation mail with
+    one button; an address inside the suite's own domains is refused,
+    since the mailbox is what the login protects). The sign-in's second
+    step then takes the authenticator's six digits, a recovery code, or
+    "Send me a code": a ten-digit code mailed to the recovery address
+    with an Approve link -- type the code, or press Approve in the mail
+    and the waiting page finishes the sign-in by itself ("This wasn't
+    me" ends the attempt). Three mails an hour, codes of ten minutes, one
+    use. The admin step-up takes the mailed code too. Notice mails go to
+    the account's own mailbox when the recovery address changes or the
+    mail factor goes on.
+  * Trusted browsers: "Trust this browser for 30 days" on the second step
+    keeps a signed device token (stored hashed, named from the browser);
+    a trusted browser skips the factor at sign-in, never at the admin
+    step-up. The Security block lists them with first and last seen,
+    Forget each and Forget all; "Last step-ups" names a mailed code.
+  * Enrolment for every account over the API: enable-mail-factor,
+    remove-mail-factor, send-mail-code, new-recovery-codes,
+    confirm-recovery-address, list-browsers, forget-browser,
+    forget-browsers, sign-in-second-factor; sign-in answers 403 with the
+    attempt and the methods for an account with a factor; admin-token
+    takes send: mail; set-account needs a code once a factor is on.
+    Six digits = the app, ten = a mailed code, else a recovery code, one
+    rule everywhere. Schema identity/013. hearth account 2fa
+    status|reset|require [--off]. hearth-cli: login [--mail] [--trust]
+    (the device token kept 0600 beside the profile), 2fa mail on|off,
+    2fa send, 2fa recovery-codes, 2fa confirm-address, 2fa browsers,
+    2fa forget <id>|--all. docs/login.md, docs/api.md, docs/identity.md.
+  * Note: an account with an enrolled factor is asked for it at the next
+    sign-in from a browser it has not trusted, on the page and in
+    hearth-cli; a script signing in as such an account needs a personal
+    token or a trusted-device token.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 19:28:02 -0600
+
 hearthd (0.103.0) unstable; urgency=medium
 
   [ calendar ]
