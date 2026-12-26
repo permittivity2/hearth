@@ -1,3 +1,19 @@
+hearthd (0.108.2) unstable; urgency=medium
+
+  [ security ]
+  * The first baselines of two suites tuned the facts: a connection that
+    arrived at one of the node's listening ports is inbound (a client of
+    nginx, the metrics node scraping an exporter, an ssh session), counted
+    apart and never listed as outbound; an IPv4-mapped IPv6 peer
+    (::ffff:a.b.c.d) is read as the IPv4 address it is, so the suite's own
+    nodes are inside; the monitor's hearth-monitor.timer.d/interval.conf is
+    Hearth's own drop-in, not a foreign unit; the setuid find prunes
+    lost+found (on an unprivileged container the host's root owns it and
+    nothing inside can read it, so every ext4-rooted node had reported a
+    missing piece).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 26 Dec 2026 06:58:00 -0600
+
 hearthd (0.108.1) unstable; urgency=medium
 
   [ security ]

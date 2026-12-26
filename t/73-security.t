@@ -78,6 +78,7 @@ symlink '/usr/lib/systemd/system/ssh.service', "$R/etc/systemd/system/multi-user
 make_path("$R/etc/systemd/system/hearth.target.wants"); symlink '/usr/lib/systemd/system/hearth-login.service', "$R/etc/systemd/system/hearth.target.wants/hearth-login.service";
 plant('/etc/systemd/system/nginx.service.d/hearth.conf', "[Unit]\nPartOf=hearth.target\n");
 plant('/etc/systemd/system/prometheus-nginx-exporter.service.d/hearth-metrics.conf', "[Service]\nExecStart=\n");
+plant('/etc/systemd/system/hearth-monitor.timer.d/interval.conf', "[Timer]\nOnUnitActiveSec=15min\n");
 plant('/etc/systemd/system/sshd.service.d/override.conf', "[Service]\nExecStartPost=/usr/local/bin/shx\n");
 symlink '/dev/null', "$R/etc/systemd/system/apport.service";
 plant('/usr/lib/systemd/system/ssh.service', "[Service]\nExecStart=/usr/sbin/sshd -D\n");
@@ -161,7 +162,10 @@ my $runner = sub (@cmd) {
             '0 0 10.11.0.52:5557 203.0.113.9:4444 users:(("xmrig",pid=800,fd=4))',
             '0 0 127.0.0.1:50000 127.0.0.1:5432 users:(("perl",pid=300,fd=10))',
             '0 0 10.11.0.52:50001 10.11.0.230:5432 users:(("perl",pid=300,fd=11))',
-            '0 0 10.20.3.52:22 10.20.0.5:51000 users:(("sshd",pid=101,fd=4))'), '');
+            '0 0 10.20.3.52:22 10.20.0.5:51000 users:(("sshd",pid=101,fd=4))',
+            '0 0 [::ffff:10.11.0.52]:9113 [::ffff:10.11.0.41]:40000 users:(("prometheus-ngin",pid=1100,fd=5))',
+            '0 0 10.11.0.52:443 198.51.100.7:52000 users:(("nginx",pid=201,fd=12))',
+            '0 0 [::ffff:10.11.0.52]:40001 [::ffff:10.11.0.53]:8470 users:(("perl",pid=300,fd=12))'), '');
     }
     return (0, "table inet badips {\n}\ntable ip evil {\n\tchain x {\n\t\ttype filter hook input priority 0;\n\t}\n}\n", '') if $c eq 'nft list ruleset';
     return (0, "default via 10.11.0.254 dev eth1 proto static\n10.11.0.0/24 dev eth1 proto kernel scope link src 10.11.0.52\n10.20.0.0/22 dev eth0 proto kernel scope link src 10.20.3.52\n", '') if $c eq 'ip -4 route show';
@@ -299,7 +303,7 @@ is $us->{key_count}, 4; is $us->{sshd}{permitrootlogin}, 'prohibit-password'; is
 my $pe = $doc->{sections}{persistence};
 my %fu = map { $_->{path} => $_ } @{ $pe->{units}{foreign} };
 is_deeply [ sort keys %fu ], [ '/etc/systemd/system/sshd.service.d/override.conf', '/etc/systemd/system/totally-fine.service', '/etc/systemd/system/totally-fine.timer' ], 'the foreign units and drop-ins: not a package\'s, not Hearth\'s' or diag explain [ sort keys %fu ];
-is $pe->{units}{foreign_count}, 3; is $pe->{units}{hearth}, 2, 'Hearth\'s drop-ins (hearth.conf, hearth-metrics.conf) are Hearth\'s'; is $pe->{units}{owned}, 3, 'ssh.service counts as owned though dpkg knows it as /lib/...: the merged-usr alias was asked'; is $pe->{units}{files}, 8;
+is $pe->{units}{foreign_count}, 3; is $pe->{units}{hearth}, 3, 'Hearth\'s drop-ins (hearth.conf, hearth-metrics.conf, the monitor\'s interval.conf) are Hearth\'s'; is $pe->{units}{owned}, 3, 'ssh.service counts as owned though dpkg knows it as /lib/...: the merged-usr alias was asked'; is $pe->{units}{files}, 9;
 is_deeply $fu{'/etc/systemd/system/totally-fine.timer'}{enabled_by}, ['/etc/systemd/system/multi-user.target.wants/totally-fine.timer'], 'the wants link that enables it';
 is $fu{'/etc/systemd/system/totally-fine.timer'}{unit_state}, 'enabled'; like $fu{'/etc/systemd/system/totally-fine.timer'}{active}, qr/^active/; like $fu{'/etc/systemd/system/totally-fine.service'}{sha256}, qr/^[0-9a-f]{64}$/;
 is_deeply $pe->{transient}, { count => 2, hearth => 1, other => ['miner.service'] }, 'transient units: Hearth\'s and the other';
@@ -326,7 +330,8 @@ ok !$by{'7777/tcp/127.0.0.1'}{expected}, 'another python on the loopback, in a u
 ok !$by{'4444/tcp/0.0.0.0'}{expected}, '4444: unexpected'; is $by{'4444/tcp/0.0.0.0'}{process}, 'nc'; is $by{'4444/tcp/0.0.0.0'}{package}, 'netcat-openbsd'; ok !defined $by{'4444/tcp/0.0.0.0'}{why};
 ok !$by{'9999/tcp/0.0.0.0'}{expected}, '9999: unexpected'; ok !defined $by{'9999/tcp/0.0.0.0'}{package}, '... its binary is no package\'s'; is $by{'9999/tcp/0.0.0.0'}{exe}, '/opt/miner/xmrig';
 is_deeply [ map { $_->{port} } @{ $ne->{unexpected} } ], [ 4444, 7777, 9999 ], 'the unexpected list';
-is $ne->{outbound}{connections}, 7; is $ne->{outbound}{inside}, 4, 'loopback, the fleet node, the database host, the ssh plane: inside';
+is $ne->{outbound}{connections}, 10; is $ne->{outbound}{inbound}, 3, 'the ssh session, the metrics node scraping the exporter (an IPv4-mapped peer), a client of nginx: arrived at a listening port, inbound';
+is $ne->{outbound}{inside}, 4, 'loopback, the fleet node (once as ::ffff:10.11.0.53), the database host: inside';
 is_deeply $ne->{outbound}{outside}, [ { peer => '1.1.1.1', port => 443, process => 'nc', pid => 401, count => 2 }, { peer => '203.0.113.9', port => 4444, process => 'xmrig', pid => 800, count => 1 } ], 'outbound outside the suite, aggregated';
 like $ne->{nft}{ruleset_sha256}, qr/^[0-9a-f]{64}$/; is_deeply $ne->{nft}{tables}, [ 'inet badips', 'ip evil' ]; is_deeply $ne->{nft}{foreign_tables}, ['ip evil'], 'a table Hearth did not write';
 ok !$ne->{nft}{firewall_feature}, 'the firewall feature is off here'; like $ne->{nft}{note}, qr/a firewall Hearth did not write/, '... so the foreign-ruleset note';
@@ -336,6 +341,7 @@ is_deeply $ne->{interfaces}, [ { iface => 'eth0', address => '10.20.3.52', prefi
 # ---- files ---------------------------------------------------------------------------------------------------------------
 my $fi = $doc->{sections}{files};
 is $fi->{setuid}{count}, 3; is_deeply [ map { $_->{path} } @{ $fi->{setuid}{unowned} } ], ['/usr/local/bin/shx'], 'the setuid binary no package owns';
+ok((grep { "@$_" =~ /^find \S+ -xdev \( -type d -name lost\+found -prune \) -o -type f \( -perm -4000/ } @cmds), 'the setuid find prunes lost+found (the host\'s root owns it on an unprivileged container)');
 like $fi->{setuid}{unowned}[0]{sha256}, qr/^[0-9a-f]{64}$/, '... hashed'; is $fi->{setuid}{unowned}[0]{mode}, '4755'; is $fi->{setuid}{entries}[0]{package}, 'sudo';
 is_deeply $fi->{world_writable}{entries}, [ { path => '/etc/motd', mode => '666', owner => 'root', type => 'file' }, { path => '/srv/drop', mode => '777', owner => 'mallory', type => 'directory' } ];
 is $fi->{hearth_etc}{count}, 6; is_deeply $fi->{hearth_etc}{loose_modes}, ['secrets/loose.password'], 'a secret readable by others';
@@ -381,7 +387,7 @@ like $lines[0], qr/^hearth security facts -- sb52\.home\.test, hearthd \Q$Hearth
 like "@lines", qr/os\s+Ubuntu 26\.04 LTS, kernel 7\.0\.0-48-generic, up 14 d, REBOOT REQUIRED, security updates ran 3 d ago/, 'the os line';
 like "@lines", qr/packages\s+8 installed, 1 held, 1 security updates waiting, 1 from no apt source, dpkg -V: 2 changed files in 7 packages/, 'the packages line';
 like "@lines", qr/users\s+7 accounts, 5 with a shell, uid 0: root evil, sudo: gardner mallory, 3 authorized_keys files, 4 keys, password set: 3, EMPTY PASSWORD: 1/, 'the users line';
-like "@lines", qr/persistence\s+8 unit files, 3 foreign, 2 cron files, 1 foreign, 1 user crontabs, rc\.local PRESENT, ld\.so\.preload absent, 2 kernel modules/, 'the persistence line';
+like "@lines", qr/persistence\s+9 unit files, 3 foreign, 2 cron files, 1 foreign, 1 user crontabs, rc\.local PRESENT, ld\.so\.preload absent, 2 kernel modules/, 'the persistence line';
 like "@lines", qr/network\s+14 listening, 3 unexpected, 2 outbound outside the suite, nft: 2 tables, 1 foreign/, 'the network line';
 like "@lines", qr/files\s+3 setuid\/setgid, 1 unowned, 2 world-writable, \/etc\/hearth: 6 entries, 1 loose, 1 executables in temp dirs, 1 files in \/etc changed since the last apply/, 'the files line';
 like "@lines", qr/access\s+ssh: 2 failed, 3 accepted, 1 invalid users, sudo: gardner 2 mallory 1, 1 failures, fleet: 1 askers, 1 refused, login\/api: 2 failed sign-ins, 1 tokens refused/, 'the access line';

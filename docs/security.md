@@ -67,8 +67,9 @@ permitemptypasswords, allowusers, allowgroups, port, ...), `sshd_config` (hashed
 
 ### persistence
 `units` -- every unit file and drop-in on disk (`files`), how many a package owns (`owned`), how many Hearth
-wrote (`hearth`: the `hearth.target.wants` links, the `*.d/hearth.conf` drop-ins, its transient
-`hearth-job-*`/`hearth-verb-*`/`hearth-cert-pull-*` units), and `foreign`: the rest, each with path, sha256,
+wrote (`hearth`: the `hearth.target.wants` links, the `*.d/hearth.conf` drop-ins, the monitor's
+`hearth-monitor.timer.d/interval.conf`, its transient `hearth-job-*`/`hearth-verb-*`/`hearth-cert-pull-*`
+units), and `foreign`: the rest, each with path, sha256,
 mode, owner, mtime, the `.wants` links that enable it (`enabled_by`), systemd's `unit_state` and `active`. A
 packaged unit a package knows under its `/lib/...` spelling counts as owned (both spellings are asked).
 `transient` (the transient units of the moment: Hearth's and `other`), `timers` (`active`), `cron` (`files`:
@@ -84,17 +85,21 @@ expected, why }`. `expected` is true when the port is one the node is meant to a
 enabled feature's manifest `ports`, the `listen` URL of a feature's daemon, ssh, a daemon of the base system
 (systemd, openssh-server, chrony, the resolver, the dhcp client), or a loopback-bound daemon whose package belongs
 to an enabled feature (redis behind antispam, opendkim behind mail). `why` says which; `unexpected` lists the
-rest -- a socket nobody asked for. `outbound` -- the established connections (`connections`), how many stay
-inside the suite (`inside`: loopback, link-local, this node's own networks, `fleet.nodes`/`edges`/`dns`/
-`metrics`/`ai`, the database host, every feature's vip and cluster members) and `outside`: the rest, aggregated
-as `{ peer, port, process, pid, count }`. `nft` -- `firewall_feature` (on or off here), `ruleset_sha256`,
+rest -- a socket nobody asked for. `outbound` -- the established connections (`connections`), how many arrived
+at one of this node's listening ports (`inbound`: a client of nginx, the metrics node scraping an exporter, an
+ssh session -- not this node's doing), how many of the rest stay inside the suite (`inside`: loopback,
+link-local, this node's own networks, `fleet.nodes`/`edges`/`dns`/`metrics`/`ai`, the database host, every
+feature's vip and cluster members; an IPv4-mapped IPv6 peer `::ffff:a.b.c.d` is read as `a.b.c.d`) and
+`outside`: the connections this node opened to anywhere else, aggregated as `{ peer, port, process, pid,
+count }`. `nft` -- `firewall_feature` (on or off here), `ruleset_sha256`,
 `tables`, `foreign_tables` (anything but `inet hearth` and `inet badips`), `note` (the doctor's words when a
 firewall Hearth did not write is loaded) and `drift` (the firewall feature's own: the rules changed with the
 config but were not applied, the table is not loaded). `hosts` (hashed, lines), `resolv` (hash, `nameservers`,
 `search`), `routes` (`ip -4 route`), `interfaces` (iface, address, prefix).
 
 ### files
-`setuid` -- every setuid/setgid file on the root filesystem (`find / -xdev`): `count`, `entries` (path, mode,
+`setuid` -- every setuid/setgid file on the root filesystem (`find / -xdev`, `lost+found` pruned: on an
+unprivileged container the host's root owns it and nothing inside can read it): `count`, `entries` (path, mode,
 package), `unowned` (the ones no package owns, with owner, group, size and sha256 -- a copied shell with the bit
 set shows here). `world_writable` -- files and directories anyone may write under /etc /usr /var/lib/hearth /srv
 /var/www /usr/local /opt (sticky directories apart). `hearth_etc` -- everything under /etc/hearth by name with

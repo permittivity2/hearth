@@ -415,6 +415,7 @@ sub _is_hearths ($self, $path) {
     return 1 if $p =~ m{/hearth\.target\.wants/};
     return 1 if $p =~ m{\.d/hearth(?:-(?:metrics|cluster|drive|edge|root|schedule|storage|backupserver))?\.conf$};   # the drop-ins hearth apply writes (Hearth::Systemd, the modules)
     return 1 if $p =~ m{/hearth-(?:job|verb|cert-pull)-[0-9a-z-]+\.service(?:\.d/.*)?$};
+    return 1 if $p =~ m{/hearth-monitor\.timer\.d/interval\.conf$};                              # the monitor's interval (Hearth::Monitor)
     return 0;
 }
 sub section_persistence ($self) {
@@ -569,6 +570,7 @@ sub unit_of_pid ($self, $pid) {
 sub _split_addr ($s) { my ($a, $p) = $s =~ /^(.*):(\S+)$/ or return (undef, undef); $a =~ s/^\[|\]$//g; return ($a, $p) }
 sub _is_loopback ($a) { return ($a // '') =~ /^(?:127\.|::1$|\[::1\]|localhost$)/ ? 1 : 0 }
 sub _is_linklocal ($a) { return ($a // '') =~ /^(?:169\.254\.|fe80:)/i ? 1 : 0 }
+sub _v4mapped ($a) { return defined $a && $a =~ /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i ? $1 : $a }   # a dual-stack socket shows IPv4 peers as ::ffff:a.b.c.d
 # the process part of an ss line: users:(("sshd",pid=1,fd=3),("sshd",pid=2,fd=3)) -> (name, pid)
 sub _ss_process ($rest) { return ($rest // '') =~ /users:\(\("([^"]*)",pid=(\d+)/ ? ($1, $2 + 0) : (undef, undef) }
 
@@ -612,24 +614,29 @@ sub section_network ($self) {
     @listen = sort { $a->{port} <=> $b->{port} || $a->{proto} cmp $b->{proto} || ($a->{address} // '') cmp ($b->{address} // '') } @listen;
     $r{listening} = \@listen;
     $r{unexpected} = [ grep { !$_->{expected} } @listen ];
-    # established connections to addresses outside the suite's planes
+    # established connections to addresses outside the suite's planes: a connection that arrived at one of this node's
+    # listening ports is inbound (a client of nginx, the metrics node scraping an exporter) -- only the ones this node
+    # opened count, and of those only the ones that leave the suite
     ($rc, $out) = $self->run('ss', '-H', '-tnp', 'state', 'established');
-    my (%out_tally, %out_meta, $total, $inside);
+    my (%out_tally, %out_meta, $total, $inside, $inbound);
     my %inside = $self->inside_addresses;
     my @prefixes = $self->own_prefixes;
+    my %listen_tcp = map { $_->{port} => 1 } grep { $_->{proto} eq 'tcp' } @listen;
     if ($rc == 0) {
         for my $l (split /\n/, $out // '') {
             my ($local, $peer, $rest) = $l =~ /^\s*(?:tcp\s+\S+\s+)?\d+\s+\d+\s+(\S+)\s+(\S+)\s*(.*)$/ or next;
             my ($la, $lp) = _split_addr($local); my ($pa, $pp) = _split_addr($peer);
             next unless defined $pa;
+            $pa = _v4mapped($pa);
             $total++;
+            if (defined $lp && $listen_tcp{$lp}) { $inbound++; next }
             if (_is_loopback($pa) || _is_linklocal($pa) || $inside{$pa} || _in_prefixes($pa, \@prefixes)) { $inside++; next }
             my ($name, $pid) = _ss_process($rest);
             my $k = join "\t", $pa, $pp // '?', $name // '?';
             $out_tally{$k}++;
             $out_meta{$k} //= { peer => $pa, port => ($pp // '?') =~ /^\d+$/ ? $pp + 0 : $pp, process => $name, pid => $pid };
         }
-        $r{outbound} = { connections => $total // 0, inside => $inside // 0, outside => _cap([ map { { %{ $out_meta{$_} }, count => $out_tally{$_} } } sort { $out_tally{$b} <=> $out_tally{$a} || $a cmp $b } keys %out_tally ]) };
+        $r{outbound} = { connections => $total // 0, inbound => $inbound // 0, inside => $inside // 0, outside => _cap([ map { { %{ $out_meta{$_} }, count => $out_tally{$_} } } sort { $out_tally{$b} <=> $out_tally{$a} || $a cmp $b } keys %out_tally ]) };
     }
     else { $self->miss('network.outbound', 'ss state established failed') }
     # the firewall: nft's ruleset hashed, its tables, the ones that are not Hearth's; the feature's own drift notes
@@ -719,7 +726,8 @@ sub _find ($self, $what, @args) {
 sub section_files ($self) {
     my %r;
     my $setuid = $self->cached('setuid', sub {
-        my @rows = $self->_find('files.setuid', $self->_p('/') || '/', '-xdev', '-type', 'f', '(', '-perm', '-4000', '-o', '-perm', '-2000', ')', '-printf', '%p\t%m\t%u\t%g\t%s\n');
+        # lost+found is pruned: on an unprivileged container the host's root owns it, so nothing inside can read it -- or hide in it
+        my @rows = $self->_find('files.setuid', $self->_p('/') || '/', '-xdev', '(', '-type', 'd', '-name', 'lost+found', '-prune', ')', '-o', '-type', 'f', '(', '-perm', '-4000', '-o', '-perm', '-2000', ')', '-printf', '%p\t%m\t%u\t%g\t%s\n');
         my @e = map { { path => $self->_unp($_->[0]), mode => $_->[1], owner => $_->[2], group => $_->[3], size => $_->[4] + 0 } } @rows;
         my $own = $self->dpkg_owners(map { $_->{path} } @e);
         for my $e (@e) {
