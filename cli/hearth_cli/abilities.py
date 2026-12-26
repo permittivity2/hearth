@@ -65,6 +65,9 @@ NAMES = {
     "calendar-add": ("cal", "new"), "calendar-update": ("cal", "edit"), "calendar-delete": ("cal", "rm"),
     "calendar-settings": ("cal", "settings"), "set-calendar-settings": ("cal", "set"),
     "calendar-suggestions": ("cal", "suggestions"), "save-suggestion": ("cal", "save-suggestion"), "dismiss-suggestion": ("cal", "dismiss-suggestion"),
+    # BEGIN calendar import: a file (or a zip of them) into the calendars, the imports so far, one import's status
+    "calendar-import": ("cal", "import"), "calendar-imports": ("cal", "imports"), "calendar-import-status": ("cal", "import-status"),
+    # END calendar import
     # the contacts: the address books, the list, one card, add, change, trash and restore, labels, favorites, the .vcf, an import
     "address-books": ("contacts", "books"), "contacts-list": ("contacts", "ls"), "contacts-get": ("contacts", "show"), "contacts-create": ("contacts", "new"),
     "contacts-update": ("contacts", "edit"), "contacts-delete": ("contacts", "rm"), "contacts-trash": ("contacts", "trash"), "contacts-restore": ("contacts", "restore"),
@@ -109,7 +112,7 @@ GROUP_HELP = {
     ("drive",): "your drive: list, get and put files, folders, the trash, shares by link or with a person, a zip of several",
     ("notes",): "your notes: list, new, show, edit, trash and restore, versions, notebooks, an export",
     ("mail",): "your mail, as you: mailboxes, messages, one message and its attachments, send, move, flag, trash, usage",
-    ("cal",): "your calendar: the calendars, the events of a range of days, one event, new, edit, rm (a series or one occurrence), the settings, the AI's suggestions",
+    ("cal",): "your calendar: the calendars, the events of a range of days, one event, new, edit, rm (a series or one occurrence), the settings, the AI's suggestions, an import of an .ics or a zip of them",
     ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import; Merge & fix (dups, merge, merge-all, not-dups, merge-suggest, ai-consent)",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
     ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete",
@@ -132,6 +135,7 @@ ARGUMENTS = {
     "notes-create": [("title", "1")], "notes-update": [],
     "mail-list": [("mailbox", "?")], "mail-move": [("to", "1")], "mail-send": [],
     "calendar-add": [("title", "1")], "calendar-update": [], "calendar-create": [("name", "1")],
+    "calendar-import": [("file", "1")],      # BEGIN/END calendar import: the one local file, streamed as the multipart part `file`
     "contacts-create": [], "contacts-update": [], "contacts-label": [("labels", "+")], "contacts-import": [("text", "1")],
     # ---- contacts-merge ----
     "contacts-merge": [("keep", "1"), ("drop", "1")], "contacts-not-duplicates": [("a", "1"), ("b", "1")], "contacts-merge-suggestion": [("a", "1"), ("b", "1")],
@@ -146,7 +150,15 @@ TEXT_FIELDS = ("text", "body", "content")
 # abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
 BYTES = {"drive-download", "drive-zip", "mail-attachment", "notes-export", "contacts-vcard"}
 # abilities that take files: the positionals are local paths, streamed as multipart; the other fields are form fields
-MULTIPART = {"drive-upload"}
+MULTIPART = {"drive-upload", "calendar-import"}
+# BEGIN calendar import
+# a body field that is a switch on the command line: `--replace` with no value sends true; left out, nothing is sent
+FLAGS = {("calendar-import", "replace")}
+# options of hearth-cli's own on a command, no field of the record's: (name, help); `--wait` polls calendar-import-status until done
+EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")]}
+# a multipart command that takes ONE local file as the part `file` (drive-upload takes many, and folders): the abilities named here
+ONE_FILE = {"calendar-import"}
+# END calendar import
 # the columns of a list's table, where the whole record would be too wide for a terminal (-j has every field)
 TABLE_COLUMNS = {
     "mail-list": ("uid", "date", "from", "subject"),
@@ -154,6 +166,7 @@ TABLE_COLUMNS = {
     "notes-list": ("note_id", "title", "notebook", "folder", "pinned", "updated_at"),
     "calendars": ("slug", "name", "color"), "calendar-events": ("start", "end", "title", "calendar", "location", "recurrence_id"),
     "calendar-suggestions": ("token", "when", "title", "where", "sender"),
+    "calendar-imports": ("import_id", "state", "file", "added", "skipped", "failed", "asked_at"),
     "contacts-list": ("uid", "name", "email", "tel", "org", "starred", "labels"), "contacts-trash": ("uid", "name", "email", "tel", "trashed"),
     "contacts-labels": ("name", "count"),
     # ---- contacts-merge ----
@@ -215,6 +228,11 @@ def is_text(param):
     return param.get("in") == "body" and param["name"] in TEXT_FIELDS
 
 
+def is_flag(ability_id, param):
+    """A body field that is a switch on the command line (FLAGS): true when given, nothing sent otherwise."""
+    return (ability_id, param["name"]) in FLAGS
+
+
 def _variants(word):
     out = {word}
     if word.endswith("ies"):
@@ -260,7 +278,7 @@ class Command:
         fields = [p for p in params if p.get("in") in ("body", "query") and p["name"] not in self.path_params]
         self.secret_required = [p for p in fields if is_secret(p) and p.get("required")]
         self.secret_optional = [p for p in fields if is_secret(p) and not p.get("required")]
-        plain = [dict(p, list=is_list(ability_id, p)) for p in fields if not is_secret(p)]
+        plain = [dict(p, list=is_list(ability_id, p), flag=is_flag(ability_id, p)) for p in fields if not is_secret(p)]
         spec = ARGUMENTS.get(ability_id)
         if spec is None:
             self.positionals = [dict(p, nargs="+" if p["list"] else "1") for p in plain if p.get("in") == "body" and p.get("required")]
@@ -273,6 +291,8 @@ class Command:
             rest = [dict(p, required=bool(p.get("required"))) for p in plain if p["name"] not in names]
             self.options = [p for p in rest if p["required"]] + [p for p in rest if not p["required"]]
         self.multipart = ability_id in MULTIPART
+        self.one_file = ability_id in ONE_FILE
+        self.extras = list(EXTRA_OPTIONS.get(ability_id, []))
         self.bytes = ability_id in BYTES
         self.columns = TABLE_COLUMNS.get(ability_id)
         # --body makes sense where a body can go: any POST, PUT or PATCH, and a DELETE whose record names body fields;
@@ -299,8 +319,9 @@ class Command:
         parts = list(self.words)
         parts += [f"<{n}>" for n in self.path_params]
         parts += [positional_usage(p) for p in self.positionals]
-        parts += [f"{option_name(p)} <value>" if p.get("required") else f"[{option_name(p)} <value>]" for p in self.options]
+        parts += [f"[{option_name(p)}]" if p.get("flag") else f"{option_name(p)} <value>" if p.get("required") else f"[{option_name(p)} <value>]" for p in self.options]
         parts += [f"[{option_name(p)}]" for p in self.secret_optional]
+        parts += [f"[--{name}]" for name, _ in self.extras]
         if self.bytes:
             parts.append("[-o <file>]")
         return " ".join(parts)
@@ -406,6 +427,10 @@ def build_call(cmd, args, read_secret, read_text=lambda s: s):
             (query if p.get("in") == "query" else body)[p["name"]] = value_of(p, raw, read_text)
     for p in cmd.options:
         raw = getattr(args, dest(p, "o"), None)
+        if p.get("flag"):
+            if raw:
+                (query if p.get("in") == "query" else body)[p["name"]] = True
+            continue
         if raw is not None:
             (query if p.get("in") == "query" else body)[p["name"]] = value_of(p, raw, read_text)
     for p in cmd.secret_required:
@@ -425,7 +450,7 @@ def _query_text(v):
 
 def missing_required(cmd, query, body):
     """The required options a command line left out (the raw body may have carried them): their option names."""
-    return [option_name(p) for p in cmd.options if p.get("required") and p["name"] not in (query if p.get("in") == "query" else body)]
+    return [option_name(p) for p in cmd.options if p.get("required") and not p.get("flag") and p["name"] not in (query if p.get("in") == "query" else body)]
 
 
 def usage_lines(index=None):

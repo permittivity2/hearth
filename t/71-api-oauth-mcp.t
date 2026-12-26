@@ -446,7 +446,7 @@ $A->post_ok('/mcp' => { %mcp_h, Authorization => "Bearer $APPW" } => json => $rp
     my %by = map { $_->{id} => $_ } Hearth::API::Abilities::all();
     is $by{'list-apps'}{path}, '/auth/apps'; is $by{'list-apps'}{scope}, 'read'; is $by{'revoke-app'}{method}, 'DELETE'; is $by{'revoke-app'}{path}, '/auth/apps/:client_id';
     is $by{'oauth-clients'}{who}, 'admin'; is $by{'delete-oauth-client'}{path}, '/admin/oauth-clients/:client_id';
-    ok((grep { exists $_->{mcp} && !$_->{mcp} } values %by) == 7, 'seven records are marked as no MCP tool (bytes in or out)');
+    ok((grep { exists $_->{mcp} && !$_->{mcp} } values %by) == 8, 'eight records are marked as no MCP tool (bytes in or out: the drive file, upload and zip, the mail attachment, the notes export, the contacts vcard and import, the calendar import)');
     ok !Hearth::API::App::not_for_apps($by{'check-token'}), 'check-token is for apps'; ok Hearth::API::App::not_for_apps($by{'create-token'}); ok Hearth::API::App::not_for_apps($by{'set-account'}); ok !Hearth::API::App::not_for_apps($by{'account'});
     my $f = Hearth::API::Reference->new(abilities => [ values %by ], base_domain => 'example.com')->files;
     like $f->{'apps-and-ai-clients.md'}, qr/^# Apps and AI clients: OAuth 2\.1 and the MCP server at api\.example\.com/, 'the page';

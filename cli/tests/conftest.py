@@ -98,6 +98,12 @@ PHASE2_ABILITIES = [
     _a("mail-flag", "Flag a message", "POST", "/mail/messages/{uid}/flags", "Seen or flagged, on or off.", [_p("uid", "path", True), _p("seen", "body", about="true or false."), _p("flagged", "body", about="true or false."), _p("mailbox", "body")]),
     _a("mail-delete", "Trash a message", "DELETE", "/mail/messages/{uid}", "Into the Trash.", [_p("uid", "path", True), _p("mailbox", "query")]),
     _a("mail-usage", "Mail usage", "GET", "/mail/usage", "How full the mailbox is."),
+    # BEGIN calendar import
+    _a("calendar-import", "Import a calendar file", "POST", "/calendar/imports", "An .ics or a .zip of them into your calendars.",
+       [_p("file", "body", True, "The .ics, .ical or .zip, as a multipart part."), _p("calendar", "body", about="The slug of one of your calendars; left out, new calendars from the file."), _p("replace", "body", about="true: an event already here is replaced.")]),
+    _a("calendar-imports", "List my imports", "GET", "/calendar/imports", "Your calendar imports, newest first.", [_p("limit", "query", about="How many.")]),
+    _a("calendar-import-status", "Show an import", "GET", "/calendar/imports/{import_id}", "One import of yours.", [_p("import_id", "path", True, "The import's id.")]),
+    # END calendar import
 ]
 
 
@@ -167,11 +173,38 @@ class FakeApi:
         self.consent = set()
         self.merged = []
         self.not_dups = []
+        self.imports = []     # the calendar imports: rows as the server answers them, with _email for whose they are
         self.mail = {4123: {"uid": 4123, "date": "2026-12-24T09:12:00Z", "from": "Ann Other <other@example.com>", "to": ["ann@example.com"], "subject": "The plan",
                             "flags": ["\\Seen"], "size": 48213, "has_attachments": True, "text": "Here is the plan.\n\nSee the attachment.\n",
                             "attachments": [{"n": 1, "name": "plan.pdf", "size": 44100, "content_type": "application/pdf", "data": b"%PDF-1.4 fake\r\n\x00\x01 plan"}]},
                      4124: {"uid": 4124, "date": "2026-12-24T10:30:00Z", "from": "shop@example.com", "to": ["ann@example.com"], "subject": "Your order",
                             "flags": [], "size": 2210, "has_attachments": False, "text": "Shipped.\n", "attachments": []}}
+
+    # BEGIN calendar import
+    def import_row(self, email, filename, size, fields, state):
+        """A row of calendar.imports as the server answers it: done with the counts for a small file, queued for a zip."""
+        n = len(self.imports) + 1
+        done = state == "done"
+        row = {"_email": email, "_polls": 0, "import_id": n, "state": state, "file": filename, "size": size, "target": fields.get("calendar") or None, "replace": fields.get("replace") in ("1", "true"),
+               "asked_at": "2026-12-25T10:00:00Z", "started_at": "2026-12-25T10:00:00Z" if done else None, "ended_at": "2026-12-25T10:00:02Z" if done else None, "progress": None,
+               "added": 10 if done else None, "replaced": 0 if done else None, "skipped": 0 if done else None, "failed": 0 if done else None, "events": 12 if done else None, "todos": 0 if done else None, "journals": 0 if done else None, "resources": 10 if done else None,
+               "calendars": [{"slug": fields.get("calendar") or "work", "name": "Work", "made": not fields.get("calendar"), "added": 10, "replaced": 0, "skipped": 0, "failed": 0, "events": 12}] if done else None,
+               "errors": [] if done else None, "skipped_members": [] if done else None, "error": None, "summary": "10 added, 0 replaced, 0 skipped, 0 failed (12 events in 1 calendar)" if done else None}
+        self.imports.append(row)
+        return {k: v for k, v in row.items() if not k.startswith("_")}
+
+    def import_advance(self, row):
+        """Every status call moves a queued import on: queued -> running (300 of 648) -> done with the real-shaped counts."""
+        if row["state"] not in ("queued", "running"):
+            return
+        row["_polls"] += 1
+        if row["_polls"] == 1:
+            row.update(state="running", started_at="2026-12-25T10:00:30Z", progress={"done": 300, "total": 648})
+        else:
+            row.update(state="done", ended_at="2026-12-25T10:00:52Z", progress=None, added=648, replaced=0, skipped=0, failed=0, events=655, todos=0, journals=0, resources=648,
+                       calendars=[{"slug": "sample-family-calendar", "name": "Sample Family Calendar", "made": True, "added": 648, "replaced": 0, "skipped": 0, "failed": 0, "events": 655}],
+                       errors=[], skipped_members=[], summary="648 added, 0 replaced, 0 skipped, 0 failed (655 events in 1 calendar)")
+    # END calendar import
 
     def index(self, roles):
         """The index as the account sees it: the admin abilities only for an account holding the admin role."""
@@ -364,6 +397,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, {"nodes": [{"name": "node-a", "ok": True}], "generated_at": "2026-12-24T10:00:00Z", "by": email})
         if method == "POST" and path == "/api/v1/admin/requests":
             return self.answer(201, {"request_id": 8, "kind": body.get("kind"), "args": {k: v for k, v in body.items() if k != "kind"}, "state": "queued"})
+        # BEGIN calendar import: a zip is queued (202) and moves on with every status call, an .ics is done at once
+        if method == "POST" and path == "/api/v1/calendar/imports":
+            if not isinstance(body, dict) or not body.get("files"):
+                return self.answer(400, {"error": "Choose a file first: an .ics or .ical, or a .zip of them."})
+            f = body["files"][0]
+            fields = dict(body.get("fields") or [])
+            if f["data"].startswith(b"PK\x03\x04"):
+                return self.answer(202, api.import_row(email, f["filename"], len(f["data"]), fields, "queued"))
+            if b"BEGIN:VCALENDAR" not in f["data"]:
+                return self.answer(400, {"error": "Nothing to import: the file is not a calendar (no BEGIN:VCALENDAR)."})
+            if fields.get("calendar") == "nope":
+                return self.answer(404, {"error": "No such calendar."})
+            return self.answer(200, api.import_row(email, f["filename"], len(f["data"]), fields, "done"))
+        if method == "GET" and path == "/api/v1/calendar/imports":
+            rows = [r for r in reversed(api.imports) if r["_email"] == email]
+            return self.answer(200, {"items": [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows], "total": len(rows)})
+        m = re.fullmatch(r"/api/v1/calendar/imports/(\d+)", path)
+        if method == "GET" and m:
+            for r in api.imports:
+                if r["import_id"] == int(m.group(1)) and r["_email"] == email:
+                    api.import_advance(r)
+                    return self.answer(200, {k: v for k, v in r.items() if not k.startswith("_")})
+            return self.answer(404, {"error": "No such import."})
+        # END calendar import
         if path.startswith("/api/v1/drive/"):
             return self.drive(method, path, query, body, email)
         if path.startswith("/api/v1/notes") or path == "/api/v1/notebooks":

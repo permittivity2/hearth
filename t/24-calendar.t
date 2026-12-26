@@ -47,7 +47,7 @@ is $site->{name}, 'calendar'; is $site->{host}, 'calendar'; is $site->{proxy}, '
 like $site->{extra}, qr/location = \/\.well-known\/caldav \{ return 301 \/; \}\n.*carddav.*\n\s+client_max_body_size 50m;/, 'the well-known redirects and a body size for big address books';
 is_deeply [ $m->firewall_ports ], [], 'nothing on the firewall';
 is_deeply [ $m->backup_paths ], ["$d/collections"], 'the collections are backed up';
-is_deeply [ $m->data ], [ { what => 'the calendars and address books', path => "$d/collections" }, { what => 'the calendar\'s AI consent (schema calendar)', db => 1 } ], 'forget keeps them unless --data';
+is_deeply [ $m->data ], [ { what => 'the calendars and address books', path => "$d/collections" }, { what => 'the calendar\'s AI consent and import queue (schema calendar)', db => 1 } ], 'forget keeps them unless --data';
 like $m->render_config, qr/^\[server\]\nhosts = 127\.0\.0\.1:5232\n/m, 'config: listen';
 like $m->render_config, qr/\[auth\]\n.*\ntype = http_x_remote_user\n\n/, 'config: the account comes from nginx (no lc_username: Radicale 3.1 does not know it)';
 like $m->render_config, qr/\[rights\]\ntype = owner_only/, 'config: owner only'; like $m->render_config, qr/filesystem_folder = \Q$d\E\/collections/, 'config: storage';
@@ -119,7 +119,7 @@ is_deeply [ $m->account_purge('ann@home.test') ], [], 'purge again: nothing';
     make_path("$root/ann\@home.test/cal"); spew_atomic("$root/ann\@home.test/cal/.Radicale.props", '{"tag":"VCALENDAR"}');
     is_deeply [ $m->account_objects('ann@home.test', account_id => 1) ], [ { what => 'calendars and address books', path => "$root/ann\@home.test", detail => '1 calendar, 0 address books, 0 items' } ], 'account_objects takes the id and does not need it';
     my %rq = $m->admin_requests;
-    is_deeply [ keys %rq ], ['calendar.purge-account'], 'one kind'; is $rq{'calendar.purge-account'}{code}, 'request_purge_account', 'its method';
+    is_deeply [ sort keys %rq ], ['calendar.import', 'calendar.purge-account'], 'two kinds: the purge and the page\'s import'; is $rq{'calendar.purge-account'}{code}, 'request_purge_account', 'its method'; is $rq{'calendar.import'}{code}, 'request_import', 'the import\'s (t/72 runs it)';
     is_deeply [ $m->request_purge_account({ email => 'Ann@home.test', account_id => 1 }) ], [ "removed the calendars and address books $root/ann\@home.test" ], 'the request purges'; ok !-d "$root/ann\@home.test", 'gone';
     is_deeply [ $m->request_purge_account({ email => 'ann@home.test', account_id => 1 }) ], [ "no calendars or address books for ann\@home.test under $d/collections/collection-root on this node" ], 'again: nothing there, said without failing';
     like((eval { $m->request_purge_account({}); 1 } ? '' : $@), qr/^calendar\.purge-account: no email given$/, 'no email: dies');
@@ -275,7 +275,8 @@ is_deeply [ $m->forget ], [], 'a config hearth did not write stays';
     like join(' ', @{ cal(fcfg => { ai => { enabled => 1, model => 'bad model!' } })->check->{problems} }), qr/ai\.model must be a model name/, 'a model name is checked';
     is_deeply [ grep { /model/ } @{ cal(fcfg => { ai => { enabled => 1, model => 'claude-sonnet-5-5', research_model => 'claude-opus-5-5' } })->check->{problems} } ], [], 'real names pass';
     my $sch = Hearth::DB::Schema->new(dbh => undef, dir => "$FindBin::Bin/../schema");
-    is_deeply [ map { $_->{name} } $sch->available('calendar') ], ['ai_consent', 'mail_links'], 'the calendar schema ships a migration';
+    is_deeply [ map { $_->{name} } $sch->available('calendar') ], ['ai_consent', 'mail_links', 'imports'], 'the calendar schema ships its migrations';
+    like slurp("$FindBin::Bin/../schema/calendar/003_imports.sql"), qr/account_id\s+bigint\s+NOT NULL REFERENCES identity\.accounts \(account_id\) ON DELETE CASCADE/, 'the imports are owned by the account too';
     like slurp("$FindBin::Bin/../schema/calendar/001_ai_consent.sql"), qr/account_id\s+bigint\s+NOT NULL REFERENCES identity\.accounts \(account_id\) ON DELETE CASCADE/, 'owned by the account: cascade';
 }
 

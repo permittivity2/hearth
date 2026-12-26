@@ -21,6 +21,9 @@ use Hearth::API::Abilities ();
 #   GET    /api/v1/calendar/suggestions                      calendar-suggestions  -> GET    /app/api/suggestions
 #   POST   /api/v1/calendar/suggestions/<token>/save         save-suggestion       -> POST   /app/api/suggestions/<token>/save
 #   POST   /api/v1/calendar/suggestions/<token>/dismiss      dismiss-suggestion    -> POST   /app/api/suggestions/<token>/dismiss
+#   POST   /api/v1/calendar/imports (multipart or raw body)  calendar-import       -> POST   /app/api/imports (the body as it came, the query too)
+#   GET    /api/v1/calendar/imports?limit=                   calendar-imports      -> GET    /app/api/imports
+#   GET    /api/v1/calendar/imports/<id>                     calendar-import-status -> GET   /app/api/imports/<id>
 #
 # The JSON bodies go through as they came; a path segment (the calendar's slug, the event's file) is checked here for
 # the shape CalDAV gives it -- one segment, nothing hidden -- before anything is relayed.
@@ -64,5 +67,18 @@ sub set_calendar_settings ($c) { return relay($c, path => '/app/api/settings', m
 sub calendar_suggestions ($c) { return relay($c, path => '/app/api/suggestions') }
 sub save_suggestion ($c) { my $t = token($c) // return; return relay($c, path => "/app/api/suggestions/$t/save", method => 'POST') }
 sub dismiss_suggestion ($c) { my $t = token($c) // return; return relay($c, path => "/app/api/suggestions/$t/dismiss", method => 'POST') }
+# ---- BEGIN calendar import (docs/calendar.md "Importing a calendar") ----
+# the file as it came -- a multipart part `file` with the fields, or the raw body with ?name=&calendar=&replace= -- to the app's import route
+sub calendar_import ($c) {
+    return $c->api_error(400, 'the body is the file: a multipart part named file (with calendar and replace fields), or the file itself with ?name=') unless $c->req->body_size;
+    return relay($c, path => '/app/api/imports', method => 'POST', body => 1, query => query($c));
+}
+sub calendar_imports ($c) { return relay($c, path => '/app/api/imports', query => query($c)) }
+sub calendar_import_status ($c) {
+    my $id = $c->param('import_id') // '';
+    return $c->api_error(404, 'No such import.') unless $id =~ /^\d{1,18}$/;
+    return relay($c, path => "/app/api/imports/$id");
+}
+# ---- END calendar import ----
 
 1;

@@ -12,6 +12,7 @@ use XML::LibXML;
 #   my $dav = Hearth::Calendar::DAV->new(base => 'http://127.0.0.1:5232');
 #   $dav->calendars($email)                         [ { href, slug, name, color } ] (the account's calendars that take events)
 #   $dav->events($email, $href, $from, $to)         [ { href, etag, ics } ] (a calendar-query REPORT with a time-range, UTC stamps)
+#   $dav->uids($email, $href)                       { uid => href } for every item of the calendar (a REPORT without a range; the import's)
 #   $dav->get($email, $href)                        { etag, ics } or undef (404)
 #   $dav->put($email, $href, $ics, etag => $e)      { status, etag, stale } (If-Match; create => 1 sends If-None-Match: * instead)
 #   $dav->delete($email, $href, etag => $e)         { status, stale }
@@ -96,6 +97,30 @@ XML
         push @e, { href => $xpc->findvalue('D:href', $resp), etag => $xpc->findvalue('.//D:getetag', $resp), ics => $ics };
     }
     return \@e;
+}
+
+# every item of a calendar by UID -- events, to-dos and journal entries alike -- so an import can tell what is there already
+# whatever file a client gave it: { uid => href }. A calendar-query with no time-range; Radicale answers every item.
+sub uids ($self, $email, $href) {
+    my $r = $self->request($email, 'REPORT', $href, depth => 1, body => <<'XML');
+<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop>
+<C:filter><C:comp-filter name="VCALENDAR"/></C:filter></C:calendar-query>
+XML
+    return {} if $r->{status} == 404;
+    _fail('REPORT', $r) unless $r->{status} == 207;
+    my $xpc = _xpc($r->{content});
+    my %u;
+    for my $resp ($xpc->findnodes('//D:response')) {
+        my $ics = $xpc->findvalue('.//C:calendar-data', $resp);
+        next unless length $ics;
+        my $item_href = $xpc->findvalue('D:href', $resp);
+        $ics =~ s/\r\n?/\n/g; $ics =~ s/\n[ \t]//g;
+        # the UID of the first component (a series' master and its overrides share it)
+        my ($uid) = $ics =~ /^UID(?:;[^:\n]*)?:(.*)$/m or next;
+        $uid =~ s/\s+$//; $uid =~ s/^"(.*)"$/$1/;
+        $u{$uid} = $item_href if length $uid;
+    }
+    return \%u;
 }
 
 sub get ($self, $email, $href) {

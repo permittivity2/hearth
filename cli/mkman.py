@@ -50,13 +50,14 @@ def command_entry(cmd):
     words = " ".join(cmd.words)
     args = " ".join([f"<{n}>" for n in cmd.path_params] + [abilities.positional_usage(p) for p in cmd.positionals])
     term = bold(f"hearth-cli {words}") + (" " + italic(args) if args else "")
-    opts = [(abilities.option_name(p) + " <value>", (p.get("about") or "") + (" Required." if p.get("required") else "") + (" Several: repeat the option." if p.get("list") else "")
+    opts = [(abilities.option_name(p) + ("" if p.get("flag") else " <value>"), (p.get("about") or "") + (" Required." if p.get("required") and not p.get("flag") else "") + (" Several: repeat the option." if p.get("list") else "")
              + (" @file reads a file, - standard input." if abilities.is_text(p) else "")) for p in cmd.options]
     opts += [(abilities.option_name(p), (p.get("about") or "") + " Asked for at the prompt.") for p in cmd.secret_optional]
+    opts += [("--" + name, help_text) for name, help_text in cmd.extras]
     who = WHO.get(a.get("who"), f"a signed-in account, scope {a.get('scope') or 'read'}")
     text = f".TP\n{term}\n{esc(a['title'])}: {esc(a['summary'])} ({esc(a['method'])} {esc(a['path'])}; {esc(who)}.)\n"
     for p in cmd.path_param_records + cmd.positionals:
-        about = p.get("about") or ("local files and folders; a folder goes up whole, with its path" if cmd.multipart else "")
+        about = p.get("about") or ("the local file (.ics, .ical or .zip), streamed up" if cmd.one_file else "local files and folders; a folder goes up whole, with its path" if cmd.multipart else "")
         if abilities.is_text(p):
             about += " @file reads a file, - standard input."
         if about:

@@ -440,7 +440,7 @@ sub seen_count () { return scalar @FakeApps::SEEN }
 # the index: the records are there, with their placeholders
 $t->get_ok('/api/v1' => \%read)->status_is(200);
 my %idx = map { $_->{id} => $_ } @{ $t->tx->res->json->{abilities} };
-is scalar(grep { /^(?:calendars|calendar-|set-calendar|save-suggestion|dismiss-suggestion)/ } keys %idx), 12, 'twelve calendar abilities in a plain account\'s index';
+is scalar(grep { /^(?:calendars|calendar-|set-calendar|save-suggestion|dismiss-suggestion)/ } keys %idx), 15, 'fifteen calendar abilities in a plain account\'s index';
 is scalar(grep { /^(?:address-books|contacts-)/ } keys %idx), 23, 'twenty-three contacts abilities (Merge & fix\'s eight among them)';
 is $idx{'calendar-event'}{path}, '/api/v1/calendar/events/{calendar}/{file}', 'an event is named by its calendar and its file'; is $idx{'contacts-get'}{path}, '/api/v1/contacts/{uid}'; is $idx{'contacts-unlabel'}{path}, '/api/v1/contacts/{uid}/labels/{label}';
 is $idx{'calendar-update'}{method}, 'PATCH'; is $idx{'calendar-update'}{scope}, 'write'; is $idx{'contacts-vcard'}{scope}, 'read';

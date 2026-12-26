@@ -38,7 +38,7 @@ $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";     # the fleet overview
 {
     my @all = Hearth::API::Abilities::all();
     is scalar @all, scalar(Hearth::API::Abilities::auth()) + scalar(Hearth::API::Abilities::account()) + scalar(Hearth::API::Abilities::mail()) + scalar(Hearth::API::Abilities::drive()) + scalar(Hearth::API::Abilities::notes()) + scalar(Hearth::API::Abilities::calendar()) + scalar(Hearth::API::Abilities::contacts()) + scalar(Hearth::API::Abilities::search()) + scalar(Hearth::API::Abilities::admin()), 'all = auth, account, mail, drive, notes, calendar, contacts, search, admin';
-    is scalar(Hearth::API::Abilities::calendar()), 12, 'twelve calendar abilities'; is scalar(Hearth::API::Abilities::contacts()), 23, 'twenty-three contacts abilities (fifteen, and Merge & fix\'s eight)';
+    is scalar(Hearth::API::Abilities::calendar()), 15, 'fifteen calendar abilities'; is scalar(Hearth::API::Abilities::contacts()), 23, 'twenty-three contacts abilities (fifteen, and Merge & fix\'s eight)';
     my %order; my $n = 0; $order{ $_->{id} } = $n++ for @all;
     ok $order{'mailboxes'} > $order{'set-block-link'} && $order{'drive-list'} > $order{'mail-usage'} && $order{'notes-list'} > $order{'drive-zip'} && $order{'search'} > $order{'notebooks'} && $order{'list-accounts'} > $order{'search'}, 'mail and the relayed groups sit between the account and the admin';
     ok $order{'notes-export'} < $order{'notes-get'}, 'notes-export is registered before notes-get: /notes/export is never read as an id';

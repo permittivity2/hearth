@@ -212,7 +212,8 @@ one is on every day its rule says, marked with a repeat sign (see below). Clicki
 every day/week/month/year, or the rule it has), and a Delete button; **New event** from the header
 (or from an empty day) is the same form. Times are shown and typed in `features.calendar.timezone`,
 the machine's zone when unset (`/etc/timezone`, else `/etc/localtime`, else UTC); the footer says which.
-An account without a calendar yet is offered one (a name, one button) -- or a phone can make it.
+An account without a calendar yet is offered one (a name, one button) -- or a phone can make it, or an import
+("Importing a calendar", below) brings one in.
 
 **Nothing is stored on the page's side.** The daemon, `hearth-calendar-web.service` (user `hearth-calendar`,
 `bin/hearth-calendar-web`, `Hearth::Calendar::App` on `web_listen`), speaks CalDAV to Radicale on the
@@ -264,7 +265,8 @@ series carrying `recurrence_id`); `POST /app/api/events {calendar, title, start,
 repeat}`; `GET|PATCH|DELETE /app/api/events/<calendar>/<file>[?recurrence_id=]` (one event, or one occurrence: a PATCH
 with `recurrence_id` writes a RECURRENCE-ID override, a DELETE an EXDATE -- what "This event only" does on the page;
 `etag` refuses a change over someone else's with 409); `GET|PUT /app/api/settings` (the zone and the week start, the
-account's mail-links switch); `GET /app/api/suggestions`, `POST /app/api/suggestions/<token>/save|dismiss`. Times are
+account's mail-links switch); `GET /app/api/suggestions`, `POST /app/api/suggestions/<token>/save|dismiss`; `POST /app/api/imports` (a file, see "Importing a
+calendar"), `GET /app/api/imports[?limit=]`, `GET /app/api/imports/<id>`. Times are
 ISO 8601 with the offset of `features.calendar.timezone` (`2026-01-20T16:00:00+01:00`), a whole-day event dates with
 the end exclusive (one day on the 15th: start `2026-01-15`, end `2026-01-16`); times come in the same way, an offset
 or `Z` honoured, none meaning the suite's zone. Every error is `{"error": "..."}`: 400 with the form's own sentence,
@@ -313,7 +315,8 @@ One directory per account under `/var/lib/radicale/collections/collection-root/<
 subdirectory per calendar or address book, one `.ics` or `.vcf` file per event or contact -- plain
 files. The **backup** feature archives the directory with the mailboxes (`docs/backup.md`), and
 `hearth account deprovision --purge` removes the account's directory with its mailbox.
-`hearth forget calendar` leaves the directory alone unless `--data`. The files are **on this node**, not
+`hearth forget calendar` leaves the directory alone unless `--data`; the schema `calendar` (the AI's consent, the mail links,
+the import queue) is the suite's database's. The files are **on this node**, not
 in the suite's database: a second calendar node needs them on shared storage and a floating address ("Several
 calendar nodes", below); unlike `notes`, it would otherwise start empty.
 
@@ -354,7 +357,7 @@ hearth calendar url                the address to give a phone (the web view is 
 hearth calendar accounts [--json]  per account: calendars, address books, items, size -- never the content
 hearth calendar propose-links      the arrival runner, once (hearth-calendar-propose.timer, every minute; "Mail links")
 hearth calendar purge              drop mail links past their days (hearth-calendar-purge.timer, daily)
-hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]   a calendar or an address book from another system (below)
+hearth calendar import <email> <file.ics|file.zip|file.vcf> [--name <display name>]   a calendar (or a zip of them) or an address book from another system (below)
 ```
 
 **Deleting an account** (`hearth account deprovision <email> --purge`, or Delete on the admin page) removes the account's
@@ -366,25 +369,91 @@ run as `radicale` through `runuser`, the user that owns the collections and the 
 unprivileged container; an address with a slash or a leading dot names nothing, and only `collection-root/<email>` itself
 is ever removed.
 
-## Importing
+## Importing a calendar
 
-`sudo hearth calendar import <email> <file.ics|file.vcf> [--name <display name>] [--dry-run]` brings a
-calendar or an address book from another system: an `.ics` with any number of `VEVENT`, `VTODO` and
-`VJOURNAL` components becomes one calendar collection of the account, a `.vcf` with any number of
-`VCARD`s one address book. Radicale's storage is plain files, so the import writes what Radicale would
-have written: `collection-root/<email>/<name>/.Radicale.props` (the tag and the display name) and one
-file per item -- `<uid>.ics`, each a `VCALENDAR` of its own around the one component, with the source's
-`PRODID` and the `VTIMEZONE` blocks the component refers to, alarms kept with their event; or
-`<uid>.vcf`, the card as it was. Owner `radicale`, directories `0750`, files `0640` (what Radicale's own umask
-makes; on a shared directory the backup reads the collections as radicale, `docs/backup.md`); Radicale's own lock
-is taken while writing. The display name is `--name`, else the file's `X-WR-CALNAME`, else its base
-name. A collection of the account with that name already (whatever its directory is called) takes the
-items that are not there yet, **by UID**, and the rest are left alone, so the import can be run again; a
-component without a UID gets one made from its content, so a second run finds it too. The account must
-exist (active or disabled). Reported: the collection, how many items were added (events, to-dos, journal
-entries, cards), how many were there already, and what was not taken (a `VFREEBUSY`, a `BEGIN`/`END` out
-of step -- exit 1 then). The parser is small and tolerant -- CRLF or LF, folded lines, nested components
--- and does not validate the items: what the old system wrote is what the phone gets.
+A person brings a calendar from another system themselves -- **from the calendar page**, **the API** or **hearth-cli** --
+with no root and no vip: an **`.ics`** (or `.ical`) file, what a phone, Outlook, Thunderbird or Apple Calendar exports, or the
+**`.zip`** Google Calendar gives (Settings, Import & export, Export: one `<address>.ics` per calendar; a Google Takeout of the
+calendar is the same zip under more folders). Everything in it comes in: every calendar of the file, with its events, series,
+reminders, attendees, attachments and whatever X- properties Google, Microsoft or Apple wrote. The reader and the writer are
+one module, `Hearth::Calendar::Import`, shared by the page, the API, the background worker and the root verb below.
+
+**What is read.** Each `.ics`/`.ical` member of a zip, at any depth, is one calendar (anything else in the zip -- `__MACOSX/`,
+dot files, a readme -- is left out); a plain `.ics` is one. A calendar's name is its `X-WR-CALNAME`, else the file's name without
+its extension, else *Imported*; `X-WR-TIMEZONE` is kept as its zone hint. Its `VEVENT`, `VTODO` and `VJOURNAL` components are
+grouped **by UID**: a series' master and every `RECURRENCE-ID` override of the same UID make **one** resource, written as one
+`VCALENDAR` with the file's `PRODID`, the `VTIMEZONE` blocks the components refer to and the components as they came --
+`VALARM`s inside their events, every X- property, `ATTENDEE`s, `ATTACH`es -- re-folded at 75 characters, CRLF. A component
+without a UID gets one made from its content, so a second run finds it. `METHOD:PUBLISH` or `REQUEST` on the file is dropped (a
+stored calendar object has none); CRLF or LF, folded lines, a UTF-8 BOM, whole-day `DATE` values, floating times, `EXDATE`,
+a `DTEND` left out, `DURATION` and a description of several KB all pass through unchanged. `VCARD`s and `VFREEBUSY`s in a
+calendar file are counted and skipped.
+
+**Where it goes.** Over CalDAV to Radicale **as the account** (`X-Remote-User`, exactly as the page writes an event), one `PUT`
+per UID, so Radicale's own index is right and a phone sees the events at its next sync. By default every calendar of the file
+goes into the account's calendar **of that name** -- there is one when the same calendar was imported before, so a newer export
+lands in the same place -- else a new calendar is made (`MKCALENDAR` with the name; a slug another calendar holds gets `-2`);
+or the person picks one of their calendars and everything goes into it. An event that is **there already, by UID** -- whatever
+file a client gave it -- is skipped and counted, unless *Replace events already here* is on, when the file's version goes over
+it. So importing the same file twice adds nothing. An event Radicale refuses is counted as failed with its reason (the first
+twenty kept).
+
+**At once, or in the background.** A file of **200 components or fewer** is imported inside the request and the answer has the
+counts. A bigger one -- thousands of events -- would outlive nginx's and the daemon's patience, so its bytes are kept in the
+suite's database (`calendar.imports`, schema `calendar/003`: account, file, target, replace, state, progress, result; the
+bytes as `bytea` until done) with a row of kind **`calendar.import`** `{import_id, account_id}` in `fleet.requests`, and **any
+calendar node's** `hearth fleet requests run` (every minute, `docs/fleet.md` "Admin requests and facts") claims it: it reads the
+bytes, writes the events over CalDAV to its own Radicale as the account, writes its progress to the row every 25 events and the
+result at the end, drops the bytes, and the fleet row says `import #12 for ann@example.com (export.zip): 648 added, 0 replaced,
+0 skipped, 0 failed (655 events in 1 calendar)`. The database rather than a spool directory because the web view's daemon
+(user `hearth-calendar`, not a pinned uid) cannot make a file `radicale` owns, and on a shared store root cannot read either:
+the database is the one place every member of a calendar pool and the worker read alike, and nothing of an upload touches a
+disk. An account may have **three** imports waiting or running at once (429 past that); finished rows stay **30 days**
+(`hearth calendar purge` drops them, the daily timer) and go with the account. **Account-scoped**: the page and the API show an
+account its own imports and nobody else's; `fleet.requests` is the administrator's view.
+
+**The page.** `calendar.<base_domain>/app/import` (a link in the sidebar, and on the no-calendar page): the file, *Into* (new
+calendars named as in the file, or one of the account's), *Replace events already here* (off), Import. A small file comes back
+imported with a notice; a big one shows a **status card** -- waiting for a calendar node, running (so many of so many events,
+a bar), done with the counts and the calendars made (linked), with failures, or failed with the reason -- that repaints every
+three seconds until it is done; the page lists the account's imports so far, newest first, each a card.
+
+**The API** (`docs/api.md`, "Calendar"): `POST /api/v1/calendar/imports` (**calendar-import**: a multipart part `file` with the
+fields `calendar` (a slug) and `replace`, or the file itself as the body with `?name=&calendar=&replace=`; 200 with the row
+done, 202 with the row queued; 400 for a file that is not a calendar or too big, 404 for a calendar that is not yours; not an MCP
+tool, it carries bytes), `GET /api/v1/calendar/imports[?limit=]` (**calendar-imports**), `GET /api/v1/calendar/imports/{import_id}`
+(**calendar-import-status**: `state`, `progress {done, total}`, then `added`, `replaced`, `skipped`, `failed`, `events`,
+`calendars`, `errors`, or `error`) -- relayed to the calendar app's `/app/api/imports` family on a calendar node.
+
+**hearth-cli:** `hearth-cli cal import export.zip` (queued: the import's id), `cal import export.zip --wait` (polls the status every
+two seconds and prints the counts), `cal import family.ics --calendar family --replace`, `cal imports` (a table), `cal
+import-status 12`.
+
+**Limits.** `features.calendar.import_max_mb` (50) is the biggest file; nginx's `client_max_body_size` on the calendar site is set
+from it (never under 50 MB, for the address books' photos), and the API site takes 64 MB in one request. A zip member may not
+unpack to more than that, every member together not to more than twice it, and a zip holds 500 files at most: a zip bomb is
+refused in words. The fixture `t/lib/CalendarFixture.pm` makes a synthetic Google export of a real one's shape (655 events, 7
+overrides, 106 alarms, two zones, Google's and Microsoft's X- properties) for `t/72-calendar-import.t` and the proofs.
+
+### The root verb
+
+`sudo hearth calendar import <email> <file.ics|file.zip|file.vcf> [--name <display name>] [--dry-run]` brings a
+calendar (or a zip of them) or an address book from another system for an administrator with the file on the server: an
+`.ics` with any number of `VEVENT`, `VTODO` and `VJOURNAL` components becomes one calendar collection of the account (a `.zip`
+one collection per member, named by each member's `X-WR-CALNAME`), a `.vcf` with any number of `VCARD`s one address book.
+Radicale's storage is plain files, so this verb writes what Radicale would have written: `collection-root/<email>/<name>/.Radicale.props`
+(the tag and the display name) and one file per item -- `<uid>.ics`, each a `VCALENDAR` of its own around one UID's
+components (read by the same `Hearth::Calendar::Import`: a series with its overrides is one file), with the source's `PRODID`
+and the `VTIMEZONE` blocks they refer to, alarms kept with their event; or `<uid>.vcf`, the card as it was. Owner `radicale`,
+directories `0750`, files `0640` (what Radicale's own umask makes; on a shared directory the backup reads the collections as
+radicale, `docs/backup.md`); Radicale's own lock is taken while writing; on a pool it runs on the vip holder only. The display
+name is `--name`, else the file's `X-WR-CALNAME`, else its base name. A collection of the account with that name already
+(whatever its directory is called) takes the items that are not there yet, **by UID**, and the rest are left alone, so the
+import can be run again; a component without a UID gets one made from its content, so a second run finds it too. The account
+must exist (active or disabled). Reported: the collection, how many items were added (events, to-dos, journal entries, cards),
+how many were there already, and what was not taken (a `VFREEBUSY`, a `BEGIN`/`END` out of step -- exit 1 then). The parser is
+small and tolerant -- CRLF or LF, folded lines, nested components -- and does not validate the items: what the old system wrote
+is what the phone gets.
 
 ```
 sudo hearth calendar import ann@example.com family.ics
@@ -393,6 +462,9 @@ ann@example.com: calendar "Family" at collection-root/ann@example.com/family (ne
 sudo hearth calendar import ann@example.com contacts.vcf --name Contacts
 ann@example.com: address book "Contacts" at collection-root/ann@example.com/contacts (new)
   added 57 items (57 cards), 0 already there
+sudo hearth calendar import ann@example.com ann@example.com.ical.zip
+ann@example.com: calendar "Sample Family Calendar" at collection-root/ann@example.com/sample-family-calendar (new)
+  added 648 items (648 events), 0 already there
 ```
 
 ## What hearth writes
@@ -403,7 +475,8 @@ removes hearth's): Radicale on `listen`, `auth type = http_x_remote_user`, `righ
 Radicale on the next `hearth apply`. The directories `/var/lib/radicale/collections` and
 `/var/cache/radicale` are made Radicale's own (the package leaves them root's, and the unit's
 `ProtectSystem=strict` only lets it write there). The nginx site adds the two well-known redirects, a
-50 MB body limit (address books with photos), and the `/app/` location for the web view (above). The web
+body limit of `features.calendar.import_max_mb` MB (50 at least: address books with photos, and an import's file), and the
+`/app/` location for the web view (above). The web
 view's service user `hearth-calendar` (group `hearth`) is made like the other daemons'. Certified: Radicale
 3.1 (Ubuntu 24.04) and 3.6 (26.04) (`features/calendar.yml`).
 
