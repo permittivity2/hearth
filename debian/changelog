@@ -1,3 +1,35 @@
+hearthd (0.107.0) unstable; urgency=medium
+
+  [ login ]
+  * The second factor, step 4: enforcement for administrators after a
+    grace. Granting the admin role marks the account as required (page,
+    API, hearth account add|invite --role admin, role grant), and the
+    first hearth apply on a login node after this release marks every
+    account that holds the role and was not marked yet, naming them, so
+    the clock starts at the upgrade. features.login.second_factor_grace_
+    days (7; 0 = none). Within the grace a required account without a
+    factor signs in as before and lands on the Security block with the
+    days left (a banner there too; the API's token carries second_factor
+    with grace_ends_at; hearth-cli prints the note). After it, the page
+    sign-in makes an enrolment-only session: every other site, the OAuth
+    door and the reference bounce to the login, which sends the person
+    to the Security block ("your sign-in is limited to setting up a
+    second factor"); confirming the authenticator or turning the code by
+    mail on clears it in the same request. The API's sign-in answers 403
+    "set up a second factor first" with how and grace_ended_at, no token,
+    audited login.refused (not counted by the throttle). Existing tokens
+    and the admin step-up are untouched; a plain account is untouched.
+    Schema identity/014. hearth account 2fa status|require say the grace;
+    role revoke leaves the mark, 2fa require --off lifts it (the next
+    apply marks an account still holding the role). The admin page's
+    Accounts list marks "required, none enrolled"; list-accounts,
+    show-account and grant-role carry second_factor.
+  * hearth apply restarts hearth-api when the login block it reads
+    changes (max_failures, session_days, admin_second_factor, the grace):
+    it had kept old values until a restart.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 22:25:30 -0600
+
 hearthd (0.106.0) unstable; urgency=medium
 
   [ login ]
