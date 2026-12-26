@@ -279,8 +279,14 @@ sub put_begin ($self, $tx) {
     @$put{qw(who row tmp replaced was parts prefix len)} = ($who, $row, $tmp, ($have ? 1 : 0), ($have ? $have->{size} // 0 : 0), $parts, $prefix, $len);
     # the body into the blob's writer as it arrives (encrypted on the way when the store encrypts: features.drive.encrypt), or
     # (a store without one) a file at tmp_path
-    my $asset = $store->can('blob_writer') ? Hearth::WebDAV::BlobAsset->new(writer => $store->blob_writer($row))
-                                           : Mojo::Asset::File->new(path => $tmp, cleanup => 0);
+    my $writer = $store->can('blob_writer') ? eval { $store->blob_writer($row) } : undef;
+    if ($store->can('blob_writer') && !$writer) {      # the drive key is not here (encryption on): nothing is written, and the log says why
+        my $e = Hearth::Util::errmsg($@);
+        $self->log->error("webdav: $e");
+        eval { $store->abandon_blob($row) };
+        return $fail->(500, $e);
+    }
+    my $asset = $writer ? Hearth::WebDAV::BlobAsset->new(writer => $writer) : Mojo::Asset::File->new(path => $tmp, cleanup => 0);
     $asset->handle unless $asset->isa('Hearth::WebDAV::BlobAsset');    # made now, so an empty body still leaves a file to commit
     $put->{asset} = $asset;
     $req->content->asset($asset);

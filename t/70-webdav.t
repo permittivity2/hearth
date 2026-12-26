@@ -445,6 +445,9 @@ req($bob, PROPFIND => '/', { Depth => 0 })->status_is(207, 'converted: answers')
     my $r2 = $store->resolve(1, 'Work/enc.bin');
     { open my $fh, '+<:raw', $store->blob_path($r2) or die; seek $fh, 25, 0; print {$fh} "\x00\x00"; close $fh }
     $e->get_ok('/Work/enc.bin')->status_is(500)->content_like(qr/the file \Q$r2->{blob}\E cannot be read: chunk 0 fails its check/, 'a damaged blob: 500 that names it');
+    { no warnings 'redefine'; local *FakeDriveStore::blob_writer = sub { die "the drive key /etc/hearth/secrets/drive.key cannot be read (No such file or directory): encrypted files cannot be read or written until it is back\n" };
+      $e->put_ok('/Work/keyless.txt' => 'x')->status_is(500)->content_like(qr/the drive key .* cannot be read/, 'no drive key: the PUT is a 500 that says so (never a dropped connection)');
+      ok !$store->resolve(1, 'Work/keyless.txt'), 'and leaves no row' }
     $store->destroy($_) for grep { $_ } map { $store->resolve(1, $_) } 'Work/enc.bin', 'Work/empty.bin', 'moved.bin', 'Work/before.txt';
     $store->encrypt(0);
 }
