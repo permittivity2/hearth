@@ -68,7 +68,7 @@ our %SECTION = (
     os              => [ hygiene => 'release, kernel, hearthd' ],
     etc_changed     => [ hygiene => 'files under /etc newer than the last apply' ],
     routes          => [ hygiene => 'routes' ],
-    token_counts    => [ hygiene => 'API token counts' ],
+    token_counts    => [ hygiene => 'admin token counts (a new one means a step-up happened)' ],
     cert_expiry     => [ hygiene => 'certificate end dates as served' ],
     zones           => [ hygiene => 'zones served (record counts)' ],
 );
@@ -226,18 +226,21 @@ sub _facts_sets ($put, $node, $f) {
     if (ref $ac->{ssh} eq 'HASH' && ref $ac->{ssh}{accepted} eq 'HASH') {
         $put->($node, 'ssh_accepted', join(' ', $_->{user} // '?', 'from', $_->{source} // '?', $_->{method} // '?', ($_->{fingerprint} // ())), 'accepted') for _rows($ac->{ssh}{accepted}{sessions});
     }
-    # app
+    # app -- the identity facts are the suite's (every identity node reads the same database), so they are keyed under
+    # the pseudo-node 'identity' once, not once per node; of the token counts only the admin tokens are diffed (a new one
+    # means a step-up happened) -- access, refresh, app and personal tokens come and go with ordinary use
     my $id = ref $ap->{identity} eq 'HASH' ? $ap->{identity} : {};
-    $put->($node, 'admins', $_->{email}, '2fa=' . ($_->{second_factor} // $_->{second_factor_kinds} // 'none') . (defined $_->{status} ? " status=$_->{status}" : '')) for grep { defined $_->{email} } _rows($id->{admins}, 'email');
+    my $suite_node = 'identity';
+    $put->($suite_node, 'admins', $_->{email}, '2fa=' . ($_->{second_factor} // $_->{second_factor_kinds} // 'none') . (defined $_->{status} ? " status=$_->{status}" : '')) for grep { defined $_->{email} } _rows($id->{admins}, 'email');
     my $oauth = ref $id->{oauth} eq 'HASH' ? $id->{oauth} : {};
-    $put->($node, 'oauth_clients', $_->{client_id} // $_->{id}, join(' ', ($_->{name} // '?'), 'kind=' . ($_->{kind} // '?'), ($_->{public} ? 'public' : ()), ($_->{registered_by} ? "by=$_->{registered_by}" : ()))) for grep { defined($_->{client_id} // $_->{id}) } _rows($oauth->{apps} // $id->{oauth_clients}, 'client_id');
-    $put->($node, 'oauth_clients', $_->{client_id}, ($_->{name} // '?') . ' (a suite client)') for grep { defined $_->{client_id} } _rows($oauth->{suite}, 'client_id');
-    if (ref $id->{roles} eq 'HASH') { $put->($node, 'role_counts', $_, $id->{roles}{$_}) for sort keys %{ $id->{roles} } }
-    if (ref $id->{tokens} eq 'HASH') { $put->($node, 'token_counts', $_, $id->{tokens}{$_}) for sort keys %{ $id->{tokens} } }
+    $put->($suite_node, 'oauth_clients', $_->{client_id} // $_->{id}, join(' ', ($_->{name} // '?'), 'kind=' . ($_->{kind} // '?'), ($_->{public} ? 'public' : ()), ($_->{registered_by} ? "by=$_->{registered_by}" : ()))) for grep { defined($_->{client_id} // $_->{id}) } _rows($oauth->{apps} // $id->{oauth_clients}, 'client_id');
+    $put->($suite_node, 'oauth_clients', $_->{client_id}, ($_->{name} // '?') . ' (a suite client)') for grep { defined $_->{client_id} } _rows($oauth->{suite}, 'client_id');
+    if (ref $id->{roles} eq 'HASH') { $put->($suite_node, 'role_counts', $_, $id->{roles}{$_}) for sort keys %{ $id->{roles} } }
+    if (ref $id->{tokens} eq 'HASH') { $put->($suite_node, 'token_counts', $_, $id->{tokens}{$_}) for grep { /^admin/ } sort keys %{ $id->{tokens} } }
     my $bi = ref $ap->{badips} eq 'HASH' ? $ap->{badips} : {};
     $put->($node, 'badips', $_, $bi->{$_}) for grep { defined $bi->{$_} } qw(role daemon_active table_loaded);
     my $dns = ref $ap->{dns} eq 'HASH' ? $ap->{dns} : {};
-    $put->($node, 'zones', $_->{name}, 'records=' . ($_->{records} // '?') . (defined $_->{sha256} ? " sha256=$_->{sha256}" : defined $_->{hash} ? " hash=$_->{hash}" : '')) for grep { defined $_->{name} } _rows($dns->{zones});
+    $put->('dns', 'zones', $_->{name}, 'records=' . ($_->{records} // '?') . (defined $_->{sha256} ? " sha256=$_->{sha256}" : defined $_->{hash} ? " hash=$_->{hash}" : '')) for grep { defined $_->{name} } _rows($dns->{zones});   # the dns pool serves one set of zones: keyed once
 }
 
 sub _outside_sets ($put, $o) {

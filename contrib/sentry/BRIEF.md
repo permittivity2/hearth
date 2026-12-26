@@ -68,6 +68,13 @@ Each suite's directory in this run holds:
 - `network.outbound` counts connections that arrived at one of the node's listening ports as `inbound` (nginx's
   clients, the metrics node scraping, ssh sessions); only `outside` is what the node itself opened to somewhere
   outside the suite.
+- The identity facts (admins, OAuth clients, role and token counts) are the suite's, read from the one database by every
+  identity node; the diff keys them once under the pseudo-node `identity`, and of the token counts only the admin tokens
+  (`token_counts`): access, refresh, app and personal tokens come and go with ordinary use (a phone signing in makes an
+  app, an access and a refresh token) and are context, not findings. The zones are keyed once under `dns` the same way.
+- A connection from a mail node to one of the suite's own public addresses on 443 (Dovecot's XOAUTH2 check asking
+  `login.<base_domain>`, which resolves to the edges' public addresses; the gateway hairpins it) is inside the suite,
+  allowlisted; `suite.json` lists the public addresses.
 - `/etc/hearth/metrics/postgres-exporter.env` is mode 644 on the db nodes by design: it holds a socket DSN with no
   password (the exporter's own user reads it). sshd's `X11Forwarding yes` and `AllowTcpForwarding yes` are Ubuntu's
   defaults: hygiene at most, worth a line in the weekly, not every night.
