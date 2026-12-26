@@ -324,7 +324,16 @@ event in `current`), `DELETE ...[?recurrence_id=&etag=]` (the file, or an EXDATE
 series or occurrence), `GET/PUT /calendar/settings` (the suite's zone and week start -- the calendar keeps none per
 account -- and the account's mail-links switches; the PUT sets `mail_links`; automatic proposals are agreed to on the
 page), `GET /calendar/suggestions`, `POST /calendar/suggestions/{token}/save|dismiss` (the AI's proposals from
-incoming mail, for an account that turned them on; 404 on a suite whose calendar AI is off). **Times** are ISO 8601
+incoming mail, for an account that turned them on; 404 on a suite whose calendar AI is off). <!-- BEGIN calendar import -->
+**Importing a calendar file** (`docs/calendar.md`, "Importing a calendar"): `POST /calendar/imports` (calendar-import: a
+multipart part `file` -- an .ics, .ical or a .zip of them, Google's export -- with the fields `calendar` (a slug; left out, new
+calendars named as in the file) and `replace` (true: an event there already, by UID, is replaced; off: skipped and counted), or
+the file itself as the body with `?name=&calendar=&replace=`; a file of a few hundred components or fewer is imported now and
+answers 200 with the counts, a bigger one 202 with its row queued for a calendar node's worker, within the minute; `mcp => 0`,
+it carries bytes), `GET /calendar/imports[?limit=]` (calendar-imports: the account's own, newest first), `GET
+/calendar/imports/{import_id}` (calendar-import-status: `state` queued | running with `progress {done, total}` | done with
+`added`, `replaced`, `skipped`, `failed`, `events`, `calendars`, `errors` | failed with `error`). The same file twice adds nothing.
+<!-- END calendar import --> **Times** are ISO 8601
 with the offset of the suite's calendar zone (`2026-01-20T16:00:00+01:00`) and are taken the same way (an offset or
 `Z` honoured, none meaning that zone); a whole-day event has dates with the end exclusive, as iCalendar has it (one
 day on the 15th: start `2026-01-15`, end `2026-01-16`). An event is named by its calendar's slug and its file (how
@@ -557,9 +566,11 @@ grouped by what it is about: `account show|set|activity`, `addresses list`, `blo
 `sessions list|end|end-others`, `tokens list|create|revoke`, `password change`, `invitation accept`; the apps
 through the API, `drive ls|tree|show|find|get|put|mkdir|mv|rename|rm|trash|restore|destroy|empty-trash|shares|share|
 unshare|grant|revoke-grant|shared|zip`, `notes ls|new|show|edit|rm|restore|versions|notebooks|export`, `search <words>
-[--in <source>]`, `mail boxes|ls|read|attachment|send|mv|flag|rm|usage`, `cal ls|mkcal|events|show|new|edit|rm|settings|set|suggestions|save-suggestion|dismiss-suggestion`
+[--in <source>]`, `mail boxes|ls|read|attachment|send|mv|flag|rm|usage`, `cal ls|mkcal|events|show|new|edit|rm|settings|set|suggestions|save-suggestion|dismiss-suggestion|import|imports|import-status`
 (`cal new "Dentist" --start 2026-01-20T16:00 --calendar family`; `cal events --from 2026-01-01 --to 2026-01-31`; `cal rm family 7f3a9c.ics
---recurrence-id 20260121T090000` takes one occurrence out), `contacts books|ls|show|new|edit|rm|trash|restore|labels|label|unlabel|star|unstar|vcard|import`
+--recurrence-id 20260121T090000` takes one occurrence out; <!-- BEGIN calendar import -->`cal import export.zip --wait` streams a
+calendar file up and, when the server queued it for the background, polls `cal import-status` every two seconds until the counts
+are in; `cal import family.ics --calendar family --replace`; `cal imports` is the table of the account's imports<!-- END calendar import -->), `contacts books|ls|show|new|edit|rm|trash|restore|labels|label|unlabel|star|unstar|vcard|import`
 (`contacts new --given Ann --family Other --emails ann@example.com --labels Friends`; `contacts label <uid> Work Friends`; `contacts import @contacts.vcf`;
 `contacts vcard <uid> -o ann.vcf`); and for an administrator `admin accounts
 list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
@@ -597,6 +608,12 @@ terminal when `python3-qrcode` is installed, and the ten recovery codes, shown o
 on; `2fa status`, `2fa disable`. Against a server whose index has no `/auth/admin-token` (a hearthd before the second
 factor) no code is asked for: an admin command is sent with the sign-in token and the server's answer is relayed as
 it is (`needs an admin token`).
+
+<!-- BEGIN calendar import -->**Switches and options of its own.** Two more small tables beside NAMES and ARGUMENTS: `FLAGS`
+names a body field that is a switch on the command line (`cal import --replace`: no value, true when given, nothing sent
+otherwise) and `EXTRA_OPTIONS` an option of hearth-cli's own that is no field of the record (`cal import --wait`); `ONE_FILE`
+names a multipart command that takes one local file as the part `file` (`cal import`, against `drive put`'s many files and
+folders). `Hearth::API::CLI` mirrors all three, so the reference's usage lines show `[--replace] [--wait]` as the help does.<!-- END calendar import -->
 
 **Files and prose.** An ability whose answer is a file -- `drive get` (the bytes of `/drive/file`), `drive zip`,
 `mail attachment`, `notes export`; anything the server answers with a `Content-Type` that is not JSON or a

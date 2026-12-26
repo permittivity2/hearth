@@ -6,6 +6,9 @@ use Hearth::Calendar::AI;
 use Hearth::Calendar::AI::Consent;
 use Hearth::Calendar::MailExtract ();
 use Hearth::Calendar::MailLinks ();
+use Hearth::Calendar::Import ();
+use Hearth::Calendar::Imports ();
+use Hearth::Fleet::Requests ();
 use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 
 # The calendar's web view: a month (a week, a day) of the signed-in account's calendars, and a
@@ -29,6 +32,15 @@ use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 #                                       adds an EXDATE to the master -- both a PUT of the whole file with If-Match
 #   POST /app/e/<calendar>/<file>/delete   DELETE (If-Match)
 #   POST /app/calendars/new             name=...  MKCALENDAR, for an account without a calendar yet
+#   GET  /app/import                    import a calendar file (docs/calendar.md "Importing a calendar"): the form -- an .ics/.ical, or a .zip
+#                                       of them (a Google Calendar export) -- into new calendars from the file or one calendar of the account's,
+#                                       "Replace events already here" (off); and the account's imports so far, each a status card
+#   POST /app/import                    file=<upload> calendar=<slug or empty> replace=1  a small file (INLINE_MAX components or fewer) is
+#                                       written now, over CalDAV as the account, exactly as an event from the form is; a bigger one is kept
+#                                       in calendar.imports (Hearth::Calendar::Imports) with a fleet request of kind calendar.import that a
+#                                       calendar node's `hearth fleet requests run` takes within the minute (Hearth::Calendar::request_import)
+#   GET  /app/import/<id>               one import's status card: queued, running (so many of so many), done with the counts, failed with why;
+#                                       repainted every few seconds while it runs. An account sees its own imports and no one else's
 #   The calendar's AI (features.calendar.ai, docs/calendar.md "AI"), all POSTs, JSON out; nothing is sent to the AI service
 #   before the account agreed to today's notice (calendar.ai_consent):
 #   POST /app/ai/consent                sha=<the notice's sha256> records the agreement (action=withdraw takes it back)
@@ -56,6 +68,13 @@ use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 #   PUT    /app/api/settings {mail_links}          the same, after the switch (auto_propose is agreed to on the page, where the notice is)
 #   GET    /app/api/suggestions                    { items: [ { token, title, when, where, kind, why, confidence, sender, subject, dated } ], total }
 #   POST   /app/api/suggestions/<token>/save       201 the event made in the first calendar;  POST .../dismiss  { ok }
+#   POST   /app/api/imports                        the import (above) for the API's calendar-import: a multipart part `file` with the fields
+#                                                  `calendar` and `replace`, or the file as the body with ?name=&calendar=&replace= -- 200 the
+#                                                  row, done at once (a small file), 202 the row, queued (a big one); 400 not a calendar, too big
+#   GET    /app/api/imports[?limit=]               { items: [ row ], total }: the account's imports, newest first (calendar-imports)
+#   GET    /app/api/imports/<id>                   one row (calendar-import-status): { import_id, state, file, size, target, replace, asked_at,
+#                                                  started_at, ended_at, progress: { done, total } | null, added, replaced, skipped, failed, events,
+#                                                  calendars: [ { slug, name, made, added, ... } ], errors, error (failed), summary }
 # Times are shown and typed in features.calendar.timezone (default: the machine's zone); a new
 # event is written with that TZID, an edited one keeps the zone it had. A recurring event is
 # shown on each of its days (Hearth::Calendar::RRule: the common rules; a rule it does not expand
@@ -64,6 +83,10 @@ use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 
 has config_ttl => 60;       # a changed timezone or listen is seen within a minute
 sub fcfg ($self) { return $self->feature('calendar') }
+# the biggest file an import takes (features.calendar.import_max_mb, 50), in bytes; nginx's client_max_body_size on the site matches
+sub import_max_bytes ($self) { return Hearth::Calendar::Import::max_mb($self->fcfg) * Hearth::Calendar::Import::MB }
+sub imports ($self) { return $self->store_for('calendar_imports', 'Hearth::Calendar::Imports') }
+sub requests ($self) { return $self->store_for('requests', 'Hearth::Fleet::Requests') }
 sub tz ($self) { my $tz = $self->fcfg->{timezone}; return valid_timezone($tz) ? $tz : system_timezone() }
 sub week_start ($self) { return lc($self->fcfg->{week_start} // 'monday') eq 'sunday' ? 6 : 0 }    # 0 = Monday, 6 = Sunday
 sub radicale ($self) { return ($self->fcfg->{listen} // 'http://127.0.0.1:5232') =~ s{/+$}{}r }
@@ -94,6 +117,7 @@ my @DAYS = qw(Monday Tuesday Wednesday Thursday Friday Saturday Sunday);
 
 sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
+    $self->max_request_size(0);      # an import's upload may be big: nginx's client_max_body_size on the site (features.calendar.import_max_mb) is the cap, not Mojolicious' 16 MB
     # who: nginx asked the login service and set this header from the answer (the client's own copy is overwritten)
     $self->helper(current => sub ($c) {
         return $c->stash->{current} if exists $c->stash->{current};
@@ -120,7 +144,10 @@ sub startup ($self) {
     $me->get('/m/:token' => $tok)->to('main#mail_link');
     $me->get('/suggestions')->to('main#suggestions');
     $me->get('/settings')->to('main#settings');
+    $me->get('/import')->to('main#import_form');
+    $me->get('/import/:id' => [ id => qr/\d+/ ])->to('main#import_status');
     my $act = $me->under('/')->to('main#same_origin');
+    $act->post('/import')->to('main#do_import');
     $act->post('/new')->to('main#create');
     $act->post('/e/#cal/#file')->to('main#save');
     $act->post('/e/#cal/#file/delete')->to('main#remove');
@@ -139,6 +166,9 @@ sub startup ($self) {
     $me->get('/api/events/#cal/#file')->to('main#api_event');
     $me->get('/api/settings')->to('main#api_settings');
     $me->get('/api/suggestions')->to('main#api_suggestions');
+    $me->get('/api/imports')->to('main#api_imports');
+    $me->get('/api/imports/:id' => [ id => qr/\d+/ ])->to('main#api_import_status');
+    $act->post('/api/imports')->to('main#api_import');
     $act->post('/api/calendars')->to('main#api_mkcalendar');
     $act->post('/api/events')->to('main#api_create');
     $act->patch('/api/events/#cal/#file')->to('main#api_update');
@@ -162,7 +192,7 @@ use Hearth;
 use Hearth::Calendar::RRule;
 use Hearth::Calendar::ICal qw(parse_vobject parse_props escape unescape parse_dt fmt_dt dt_line parse_duration fold
                               days_from_ymd ymd_from_days weekday days_in_month local_epoch epoch_local valid_timezone wall_add wall_key);
-use Hearth::Util qw(random_token);
+use Hearth::Util qw(random_token errmsg);
 use Time::Local ();
 
 sub healthz ($c) {
@@ -966,6 +996,134 @@ sub settings_save ($c) {
     return $c->redirect_to('/app/settings');
 }
 
+# ---- importing a calendar file (docs/calendar.md "Importing a calendar") ------------------------------------------------------
+# The page's form and the API's calendar-import meet in _import_take: the upload's bytes are looked at (Hearth::Calendar::Import::peek --
+# a calendar at all? how many components?), the target calendar checked, and then either the import runs here and now -- a file of
+# INLINE_MAX components or fewer, written over CalDAV as the account like any event from the form, the row recorded done -- or the
+# bytes go into calendar.imports and a fleet request of kind calendar.import brings a calendar node's worker to them within the
+# minute (Hearth::Calendar::request_import); the row is what the status card and the API show, and an account sees only its own.
+use constant IMPORTS_IN_FLIGHT => 3;     # queued or running imports an account may have at once
+sub imports ($c) { return $c->app->imports }
+# the bytes, the file's name and the options -> ({ row, inline }, undef) or (undef, $status, 'why')
+sub _import_take ($c, $bytes, $name, %o) {
+    my $id = $c->my_id // return (undef, 403, 'No account for this request.');
+    my $max = $c->app->import_max_bytes;
+    return (undef, 400, 'Choose a file first: an .ics or .ical, or a .zip of them.') unless defined $bytes && length $bytes;
+    return (undef, 400, sprintf('The file is too big (%d MB at most).', $max / Hearth::Calendar::Import::MB)) if length $bytes > $max;
+    $name = ($name // '') =~ s{.*[\\/]}{}r; $name =~ s/^\s+|\s+$//g; $name = substr($name, 0, 200) if length $name > 200;
+    $name = Hearth::Calendar::Import::is_zip($bytes) ? 'calendar.zip' : 'calendar.ics' unless length $name;
+    my $peek = eval { Hearth::Calendar::Import::peek(bytes => $bytes, name => $name, max_bytes => $max) };
+    return (undef, 400, _sentence($@)) unless $peek;
+    my $target = defined $o{target} && length $o{target} ? $o{target} : undef;
+    my $cals = eval { $c->cals } or return (undef, 503, 'The calendar server did not answer: ' . _clean($@));
+    return (undef, 404, 'No such calendar.') if defined $target && !grep { $_->{slug} eq $target } @$cals;
+    my $store = $c->imports;
+    my $replace = $o{replace} ? 1 : 0;
+    if ($peek->{components} <= Hearth::Calendar::Import::INLINE_MAX) {
+        # small: written now, as the account; the row says done
+        my $parsed = eval { Hearth::Calendar::Import::parse(bytes => $bytes, name => $name, max_bytes => $max) } or return (undef, 400, _sentence($@));
+        my $w = Hearth::Calendar::Import->new(dav => $c->app->dav, email => $c->me);
+        my $r = eval { $w->write($parsed, target => $target, replace => $replace) };
+        if (!$r) { my $e = errmsg($@); return (undef, ($e =~ /^No such calendar/ ? 404 : 503), ($e =~ /^No such calendar/ ? $e : 'The calendar server refused the import: ' . _clean($e))) }
+        my $row = eval {
+            my $iid = $store->add(account_id => $id, email => $c->me, file_name => $name, size => length $bytes, bytes => undef, target => $target, replace => $replace);
+            $store->start($iid, 'web'); $store->finish($iid, ok => 1, result => $r);
+            $store->get($iid, $id);
+        };
+        $c->app->log->warn('import: the row could not be recorded: ' . errmsg($@)) unless $row;
+        # recorded or not, the import happened: the answer is the result
+        $row //= { import_id => undef, state => 'done', file_name => $name, size => length $bytes, target => $target, replace => $replace, result => $r, asked_at => time, started_at => time, ended_at => time };
+        return ({ row => $row, inline => 1 }, undef);
+    }
+    # big: the bytes go to the database, a calendar node's worker takes them within the minute
+    my $waiting = eval { $store->in_flight($id) } // 0;
+    return (undef, 429, sprintf('You have %d import%s waiting or running already; wait for %s to finish.', $waiting, $waiting == 1 ? '' : 's', $waiting == 1 ? 'it' : 'them')) if $waiting >= IMPORTS_IN_FLIGHT;
+    my $iid = eval { $store->add(account_id => $id, email => $c->me, file_name => $name, size => length $bytes, bytes => $bytes, target => $target, replace => $replace) }
+        or return (undef, 503, 'The import could not be queued (the database did not answer): ' . _clean($@));
+    my $rid = eval { $c->app->requests->add(kind => 'calendar.import', args => { import_id => $iid + 0, account_id => $id + 0 }, asked_by => $c->me) };
+    unless ($rid) {
+        my $why = errmsg($@);
+        eval { $store->finish($iid, ok => 0, result => { error => "could not queue the import: $why" }) };
+        return (undef, 503, 'The import could not be queued: ' . _clean($why));
+    }
+    eval { $store->set_request($iid, $rid) };
+    return ({ row => $store->get($iid, $id), inline => 0, request_id => $rid }, undef);
+}
+# the reader's reason as a sentence: a capital where it starts with a word of ours, never on a file's name ("a.ics in the zip ...")
+sub _sentence ($e) { my $m = errmsg($e); $m = ucfirst $m if $m =~ /^(?:the|nothing|a|an) /; return "$m." }
+# a row as the API and the page's script see it
+sub _iso ($t) { return undef unless defined $t && $t =~ /^\d+$/; my @g = gmtime $t; return sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ', $g[5] + 1900, $g[4] + 1, $g[3], $g[2], $g[1], $g[0]) }
+sub _import_json ($c, $row) {
+    my ($r, $p) = ($row->{result}, $row->{progress});
+    my $done = ($row->{state} // '') eq 'done' && ref $r eq 'HASH';
+    return { import_id => (defined $row->{import_id} ? $row->{import_id} + 0 : undef), state => $row->{state}, file => $row->{file_name}, size => ($row->{size} // 0) + 0, target => $row->{target}, replace => _b($row->{replace}),
+             asked_at => _iso($row->{asked_at}), started_at => _iso($row->{started_at}), ended_at => _iso($row->{ended_at}),
+             progress => (ref $p eq 'HASH' ? { done => ($p->{done} // 0) + 0, total => ($p->{total} // 0) + 0 } : undef),
+             (map { $_ => ($done ? ($r->{$_} // 0) + 0 : undef) } qw(added replaced skipped failed events todos journals resources)),
+             calendars => ($done ? [ map { my $cal = $_; { slug => $cal->{slug}, name => $cal->{name}, made => _b($cal->{made}), map { $_ => 0 + ($cal->{$_} // 0) } qw(added replaced skipped failed events) } } @{ $r->{calendars} // [] } ] : undef),
+             errors => ($done ? [ @{ $r->{errors} // [] } ] : undef), skipped_members => ($done ? [ @{ $r->{skipped_members} // [] } ] : undef),
+             error => ($row->{state} eq 'failed' ? (ref $r eq 'HASH' ? $r->{error} // 'failed' : 'failed') : undef), summary => ($done ? Hearth::Calendar::Import::summary($r) : undef) };
+}
+sub _import_page ($c, $code) {     # like _page, but an account with no calendar yet may import (the import makes one)
+    my $cals = eval { $c->cals };
+    return $c->_fail($@) unless $cals;
+    return $code->();
+}
+sub import_form ($c) {
+    return $c->_import_page(sub {
+        my $id = $c->my_id;
+        my $rows = defined $id ? eval { [ $c->imports->list($id, limit => 20) ] } : undef;
+        $c->_common;
+        $c->stash(cals => $c->cals, view => 'import', rows => [ map { $c->_import_json($_) } @{ $rows // [] } ], unavailable => ($rows ? 0 : 1), max_mb => int($c->app->import_max_bytes / Hearth::Calendar::Import::MB), one => undef);
+        return $c->render('import');
+    });
+}
+sub import_status ($c) {
+    return $c->_import_page(sub {
+        my $row = defined $c->my_id ? eval { $c->imports->get($c->param('id'), $c->my_id) } : undef;
+        return $c->render(text => "No such import.\n", status => 404) unless $row;
+        $c->_common;
+        $c->stash(cals => $c->cals, view => 'import', rows => [], unavailable => 0, max_mb => int($c->app->import_max_bytes / Hearth::Calendar::Import::MB), one => $c->_import_json($row));
+        return $c->render('import');
+    });
+}
+sub do_import ($c) {
+    my $up = $c->req->upload('file');
+    my ($bytes, $name) = $up && $up->size ? ($up->slurp, $up->filename) : (undef, undef);
+    my ($t, $status, $err) = $c->_import_take($bytes, $name, target => $c->param('calendar'), replace => $c->param('replace'));
+    if ($err) { $c->flash(error => $err); return $c->redirect_to('/app/import') }
+    my $row = $t->{row};
+    if ($t->{inline}) { $c->flash(notice => 'Imported ' . $row->{file_name} . ': ' . Hearth::Calendar::Import::summary($row->{result}) . '.') }
+    else { $c->flash(notice => 'Queued ' . $row->{file_name} . ' (' . Hearth::App::human_size($row->{size}) . '): a calendar node imports it within the minute; this page follows it.') }
+    return $c->redirect_to(defined $row->{import_id} ? '/app/import/' . $row->{import_id} : '/app/import');
+}
+# the JSON family's: a multipart part `file` (with `calendar` and `replace` fields), or the file as the body with ?name=&calendar=&replace=
+sub api_import ($c) {
+    $c->res->headers->cache_control('no-store');
+    my ($bytes, $name, $target, $replace);
+    if (my $up = $c->req->upload('file')) { ($bytes, $name) = ($up->slurp, $up->filename // '') ; ($target, $replace) = ($c->param('calendar'), $c->param('replace')) }
+    else { $bytes = $c->req->body // ''; ($name, $target, $replace) = ($c->param('name') // '', $c->param('calendar'), $c->param('replace')) }
+    $replace = (defined $replace && $replace =~ /^(?:1|true|yes|on)$/i) ? 1 : 0;
+    my ($t, $status, $err) = $c->_import_take($bytes, $name, target => $target, replace => $replace);
+    return $c->_jerr($status, $err) if $err;
+    return $c->render(json => $c->_import_json($t->{row}), status => ($t->{inline} ? 200 : 202));
+}
+sub api_imports ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $id = $c->my_id // return $c->_jerr(403, 'No account for this request.');
+    my $limit = ($c->param('limit') // '') =~ /^\d+$/ ? $c->param('limit') : 20;
+    my $rows = eval { [ $c->imports->list($id, limit => $limit) ] } or return $c->_jerr(503, 'The imports are not available right now (the database did not answer).');
+    return $c->render(json => { items => [ map { $c->_import_json($_) } @$rows ], total => scalar @$rows });
+}
+sub api_import_status ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $id = $c->my_id // return $c->_jerr(403, 'No account for this request.');
+    my $row = eval { $c->imports->get($c->param('id'), $id) };
+    return $c->_jerr(503, 'The imports are not available right now (the database did not answer).') if $@;
+    return $c->_jerr(404, 'No such import.') unless $row;
+    return $c->render(json => $c->_import_json($row));
+}
+
 # ---- the JSON family, /app/api/... (the header above; docs/calendar.md "The JSON routes") ------------------------------------
 # What the pages do, answered as JSON for the API's relay and for a script with a token: the same CalDAV reads and writes as
 # the account, the same checks (_validate), the same files written (_put_new, _rewrite, _override, _exclude) -- so a phone, the
@@ -1322,6 +1480,7 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 <p class="hint"><a href="/app/suggestions">Suggestions<%= $sugg_n ? " ($sugg_n)" : '' %></a></p>
 % }
 <p class="hint"><a href="/app/settings">Mail links and settings</a></p>
+<p class="hint"><a href="/app/import">Import a calendar</a> (.ics, or a .zip of them)</p>
 <p class="hint">All times in <%= $tz %>. Phones: <code>https://<%= $c->req->url->to_abs->host %>/</code> with your email and password.</p>
 </aside>
 
@@ -1706,7 +1865,104 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 <p class="hint">Your account has no calendar on this server yet. Make one here, or let your phone make it (set the phone up with <code>https://<%= $c->req->url->to_abs->host %>/</code>, your email and your password). Either way both see the same events.</p>
 <form class="ev" method="post" action="/app/calendars/new"><div class="form-row"><label class="form-label" for="name">Name</label><input class="form-input title" type="text" id="name" name="name" value="<%= $suggest %>" maxlength="100" required></div>
 <div class="bar"><button type="submit" class="btn btn-primary">Make the calendar</button></div></form>
+<p class="hint">Or <a href="/app/import">import a calendar</a> from another system: an .ics file, or the .zip Google Calendar exports.</p>
 </main>
+
+@@ import.html.ep
+% layout 'calendar', title => ($one ? 'Import ' . $one->{file} : 'Import a calendar');
+<main class="app__main">
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+% if ($one) {
+<h2>Import</h2>
+%= include '_import_card', r => $one, live => 1
+<p class="bar"><a class="btn btn-ghost" href="/app/import">Import another</a><a class="btn btn-ghost" href="/app/">Back to the calendar</a></p>
+% } else {
+<h2>Import a calendar</h2>
+<p class="hint">An <strong>.ics</strong> (or .ical) file -- what a phone, Outlook, Thunderbird or Apple Calendar exports -- or the <strong>.zip</strong> Google Calendar gives (Settings, Import &amp; export, Export; or a Takeout): every calendar in it comes in, with its events, repeats, reminders and attendees as they are. An event that is here already (the same event imported before) is left alone, so importing the same file twice adds nothing. Up to <%= $max_mb %> MB.</p>
+<form class="ev" method="post" action="/app/import" enctype="multipart/form-data">
+<div class="form-row"><label class="form-label" for="file">File</label><input class="form-input" type="file" id="file" name="file" accept=".ics,.ical,.zip,text/calendar,application/zip" required></div>
+<div class="form-row"><label class="form-label" for="calendar">Into</label><select class="form-select" id="calendar" name="calendar">
+<option value="">New calendars, named as in the file</option>
+% for my $cc (@$cals) {
+<option value="<%= $cc->{slug} %>"><%= $cc->{name} %></option>
+% }
+</select></div>
+<label class="check"><input type="checkbox" name="replace" value="1"> Replace events already here with the file's version</label>
+<div class="bar"><button type="submit" class="btn btn-primary">Import</button><a class="btn btn-ghost" href="/app/">Cancel</a></div>
+</form>
+<p class="hint">A small file is in your calendar when this page comes back; a big one (thousands of events) is imported in the background within the minute, and its card below follows it. Your phone sees the events at its next sync.</p>
+%   if ($unavailable) {
+<p class="hint ai-off">Your earlier imports cannot be listed right now (the database did not answer).</p>
+%   } elsif (@$rows) {
+<h3>Your imports</h3>
+%     for my $r (@$rows) {
+%= include '_import_card', r => $r, live => 0
+%     }
+%   }
+% }
+</main>
+
+@@ _import_card.html.ep
+%# one import as a card: the file, the state, the counts or the progress or the reason; `live` repaints it while it runs
+% my $open = $r->{state} eq 'queued' || $r->{state} eq 'running';
+% my $pill = $r->{state} eq 'done' ? ($r->{failed} ? 'pill--warn' : 'pill--ok') : $r->{state} eq 'failed' ? 'pill--error' : 'pill--info';
+<div class="panel import-card" id="import-<%= $r->{import_id} // 'x' %>" data-import="<%= $r->{import_id} // '' %>" data-state="<%= $r->{state} %>">
+<div class="panel__body">
+<p><strong><%= $r->{file} %></strong> <small class="text-muted">(<%= human_size($r->{size}) %><%= $r->{asked_at} ? ', ' . $r->{asked_at} =~ s/T/ /r =~ s/:\d\dZ$//r : '' %>)</small> <span class="pill <%= $pill %> import-state"><%= $r->{state} eq 'done' ? ($r->{failed} ? 'done, with failures' : 'done') : $r->{state} eq 'running' ? 'running' : $r->{state} eq 'queued' ? 'waiting for a calendar node' : 'failed' %></span></p>
+% if ($r->{state} eq 'running' || $r->{state} eq 'queued') {
+%   my $p = $r->{progress} // { done => 0, total => 0 };
+<div class="progress" aria-hidden="true"><div class="progress__bar import-bar" style="width:<%= $p->{total} ? int(100 * $p->{done} / $p->{total}) : 0 %>%"></div></div>
+<p class="hint import-progress"><%= $p->{total} ? "$p->{done} of $p->{total} events written" : ($r->{state} eq 'running' ? 'reading the file' : 'queued; a calendar node takes it within the minute') %></p>
+% } elsif ($r->{state} eq 'done') {
+<p><%= $r->{summary} %><%= $r->{replace} ? ' -- events already here were replaced' : '' %>.</p>
+%   if (@{ $r->{calendars} // [] }) {
+<ul class="ai-facts">
+%     for my $cal (@{ $r->{calendars} }) {
+<li><a href="/app/?f=1&amp;show=<%= Mojo::Util::url_escape($cal->{slug}) %>"><%= $cal->{name} %></a><%= $cal->{made} ? ' (new)' : '' %>: <%= $cal->{added} %> added<%= $cal->{replaced} ? ", $cal->{replaced} replaced" : '' %><%= $cal->{skipped} ? ", $cal->{skipped} already there" : '' %><%= $cal->{failed} ? ", $cal->{failed} failed" : '' %></li>
+%     }
+</ul>
+%   }
+%   if (@{ $r->{errors} // [] }) {
+<details><summary class="hint">What failed (<%= scalar @{ $r->{errors} } %><%= $r->{failed} > @{ $r->{errors} } ? ' of ' . $r->{failed} : '' %>)</summary><ul class="ai-facts">
+%     for my $e (@{ $r->{errors} }) {
+<li><code><%= $e %></code></li>
+%     }
+</ul></details>
+%   }
+%   if (@{ $r->{skipped_members} // [] }) {
+<p class="hint">Left out of the zip: <%= join '; ', @{ $r->{skipped_members} } %>.</p>
+%   }
+% } else {
+<p class="banner banner--error"><%= $r->{error} // 'The import failed.' %></p>
+% }
+</div></div>
+% if ($live && $open && defined $r->{import_id}) {
+<noscript><meta http-equiv="refresh" content="5"></noscript>
+<script>
+(function () {
+  var card = document.getElementById('import-<%= $r->{import_id} %>'); if (!card) return;
+  function tick() {
+    fetch('/app/api/imports/<%= $r->{import_id} %>', { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.state) return setTimeout(tick, 5000);
+        if (j.state === 'done' || j.state === 'failed') { location.reload(); return; }
+        var p = j.progress, bar = card.querySelector('.import-bar'), text = card.querySelector('.import-progress'), pill = card.querySelector('.import-state');
+        if (pill) pill.textContent = j.state === 'running' ? 'running' : 'waiting for a calendar node';
+        if (p && p.total) { if (bar) bar.style.width = Math.floor(100 * p.done / p.total) + '%'; if (text) text.textContent = p.done + ' of ' + p.total + ' events written'; }
+        else if (text) text.textContent = j.state === 'running' ? 'reading the file' : 'queued; a calendar node takes it within the minute';
+        setTimeout(tick, 3000);
+      }, function () { setTimeout(tick, 5000); });
+  }
+  setTimeout(tick, 2000);
+})();
+</script>
+% }
 
 @@ fail.html.ep
 % layout 'calendar', title => 'Calendar';

@@ -728,6 +728,38 @@ my @CALENDAR = (
         params => [ { name => 'token', in => 'path', required => 1, about => 'The suggestion\'s token.', example => '...' } ],
         response => '{"ok": true, "token": "..."}',
     },
+    # ---- BEGIN calendar import (docs/calendar.md "Importing a calendar"; the records relay to the app's /app/api/imports family) ----
+    {
+        id => 'calendar-import', title => 'Import a calendar file', method => 'POST', path => '/calendar/imports', who => 'signed-in', scope => 'write',
+        mcp => 0,                 # bytes in: not an MCP tool (docs/api.md "Apps and AI clients")
+        summary => 'An .ics (or .ical) file, or a .zip of them (a Google Calendar export), into your calendars -- at once when small, in the background when big.',
+        description => 'Send the file as a multipart part named `file`, with the fields `calendar` (a slug from calendars: everything goes into that one; left out, every calendar in the file becomes a new calendar named as the file names it, " (2)" when you have one of that name already) and `replace` (true: an event that is here already, by UID, is replaced by the file\'s; off: it is skipped and counted). Or send the file itself as the body with `?name=<its name>&calendar=&replace=`. A series\' master and its changed occurrences are one event; alarms, attendees, attachments and every X- property come along. A file of a few hundred components or fewer is written now and the answer is 200 with the counts; a bigger one is queued -- 202 with the row, `state` queued -- and a calendar node imports it within the minute: calendar-import-status follows it. Importing the same file twice adds nothing. The size cap is features.calendar.import_max_mb (50 MB); a zip may not unpack to more than twice it.',
+        params => [ { name => 'file', in => 'body', required => 1, about => 'The .ics, .ical or .zip, as a multipart part.', example => '@export.zip' },
+                    { name => 'calendar', in => 'body', about => 'The slug of one of your calendars to import into; left out, new calendars from the file.', example => 'family' },
+                    { name => 'replace', in => 'body', about => 'true: an event already here (by UID) is replaced by the file\'s; the default skips it.', example => 'false' } ],
+        body_type => 'multipart/form-data', body => "file=\@export.zip\ncalendar=family",
+        curl => "curl -s -X POST '\$b/api/v1/calendar/imports' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -F file=\@export.zip",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->post('\$b/api/v1/calendar/imports' => {Authorization => \"Bearer \$ENV{TOKEN}\"} => form => {file => {file => 'export.zip'}})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
+        response => '{"import_id": 12, "state": "done", "file": "export.zip", "size": 38077, "target": null, "replace": false, "asked_at": "2026-12-25T10:00:00Z", "started_at": "2026-12-25T10:00:00Z", "ended_at": "2026-12-25T10:00:02Z", "progress": null, "added": 120, "replaced": 0, "skipped": 0, "failed": 0, "events": 123, "todos": 0, "journals": 0, "resources": 120, "calendars": [{"slug": "sample-family-calendar", "name": "Sample Family Calendar", "made": true, "added": 120, "replaced": 0, "skipped": 0, "failed": 0, "events": 123}], "errors": [], "skipped_members": [], "error": null, "summary": "120 added, 0 replaced, 0 skipped, 0 failed (123 events in 1 calendar)"}',
+        notes => [ 'A file that is not a calendar, or too big, answers 400 with a sentence (`{"error": "Nothing to import: the file is not a calendar (no BEGIN:VCALENDAR)."}`); a `calendar` that is not yours 404; more than three imports waiting or running already 429.',
+                   'The API takes bodies up to 64 MB in one request, whatever import_max_mb says above that.' ],
+    },
+    {
+        id => 'calendar-imports', title => 'List my imports', method => 'GET', path => '/calendar/imports', who => 'signed-in', scope => 'read',
+        summary => 'Your calendar imports, newest first: queued, running, done with the counts, or failed with why.',
+        description => 'Each row as calendar-import answers it; `progress` is `{done, total}` while one runs. Only your own: the imports of other accounts do not exist to you. Finished rows are kept for 30 days.',
+        params => [ { name => 'limit', in => 'query', about => 'How many, 20 by default, 200 at most.', example => '20' } ],
+        response => '{"items": [{"import_id": 12, "state": "running", "file": "export.zip", "size": 442320, "target": null, "replace": false, "asked_at": "2026-12-25T10:00:00Z", "started_at": "2026-12-25T10:00:30Z", "ended_at": null, "progress": {"done": 300, "total": 648}, "added": null, "replaced": null, "skipped": null, "failed": null, "events": null, "todos": null, "journals": null, "resources": null, "calendars": null, "errors": null, "skipped_members": null, "error": null, "summary": null}], "total": 1}',
+    },
+    {
+        id => 'calendar-import-status', title => 'Show an import', method => 'GET', path => '/calendar/imports/:import_id', who => 'signed-in', scope => 'read',
+        summary => 'One import of yours: its state, its progress while it runs, its counts once done.',
+        description => '`state` is queued (a calendar node takes it within the minute), running (`progress` says how far), done (`added`, `replaced`, `skipped`, `failed`, `events`, the `calendars` made or filled, the first `errors`) or failed (`error` says why). hearth-cli `cal import --wait` polls this.',
+        params => [ { name => 'import_id', in => 'path', required => 1, about => 'The import\'s id, from calendar-import or calendar-imports.', example => '12' } ],
+        response => '{"import_id": 12, "state": "done", "file": "export.zip", "size": 442320, "target": null, "replace": false, "asked_at": "2026-12-25T10:00:00Z", "started_at": "2026-12-25T10:00:30Z", "ended_at": "2026-12-25T10:00:52Z", "progress": null, "added": 648, "replaced": 0, "skipped": 0, "failed": 0, "events": 655, "todos": 0, "journals": 0, "resources": 648, "calendars": [{"slug": "sample-family-calendar", "name": "Sample Family Calendar", "made": true, "added": 648, "replaced": 0, "skipped": 0, "failed": 0, "events": 655}], "errors": [], "skipped_members": [], "error": null, "summary": "648 added, 0 replaced, 0 skipped, 0 failed (655 events in 1 calendar)"}',
+        notes => [ 'An import that is not yours, or none by that id, answers 404.' ],
+    },
+    # ---- END calendar import ----
 );
 
 my $CARD = '{"uid": "8d2e1f", "name": "Ann Other", "email": "ann@example.com", "tel": "+1 555 0100", "emails": [{"value": "ann@example.com", "type": "home", "pref": true}], "tels": [{"value": "+1 555 0100", "type": "cell", "pref": true}], "org": "Example Ltd", "title": "Engineer", "nickname": "", "starred": false, "labels": ["Friends"], "birthday": "1990-04-12", "has_photo": false, "book": "contacts", "updated": "2026-12-20T10:00:00Z", "etag": "\"e12\"", "n": {"family": "Other", "given": "Ann", "additional": "", "prefix": "", "suffix": ""}, "org_units": [], "urls": [], "addresses": [{"type": "home", "pobox": "", "ext": "", "street": "Main St 3", "city": "Springfield", "region": "", "code": "12345", "country": "", "text": "Main St 3\nSpringfield 12345"}], "note": "", "photo": null, "trashed": null, "version": "3.0"}';

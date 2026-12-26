@@ -1759,6 +1759,69 @@
       "who" : "signed-in"
     },
     {
+      "id" : "calendar-import",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The .ics, .ical or .zip, as a multipart part.",
+          "in" : "body",
+          "name" : "file",
+          "required" : true
+        },
+        {
+          "about" : "The slug of one of your calendars to import into; left out, new calendars from the file.",
+          "in" : "body",
+          "name" : "calendar",
+          "required" : false
+        },
+        {
+          "about" : "true: an event already here (by UID) is replaced by the file's; the default skips it.",
+          "in" : "body",
+          "name" : "replace",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/imports",
+      "scope" : "write",
+      "summary" : "An .ics (or .ical) file, or a .zip of them (a Google Calendar export), into your calendars -- at once when small, in the background when big.",
+      "title" : "Import a calendar file",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-imports",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "How many, 20 by default, 200 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/imports",
+      "scope" : "read",
+      "summary" : "Your calendar imports, newest first: queued, running, done with the counts, or failed with why.",
+      "title" : "List my imports",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-import-status",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The import's id, from calendar-import or calendar-imports.",
+          "in" : "path",
+          "name" : "import_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/calendar/imports/{import_id}",
+      "scope" : "read",
+      "summary" : "One import of yours: its state, its progress while it runs, its counts once done.",
+      "title" : "Show an import",
+      "who" : "signed-in"
+    },
+    {
       "id" : "address-books",
       "method" : "GET",
       "params" : [],

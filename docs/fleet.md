@@ -544,6 +544,10 @@ hearthd version and the one apt would install -- replaced every minute.
   `/var/log/hearth-fleet-upgrade-<stamp>.log`, so the roll-out outlives the worker's minute, and answers *started
   as <unit> on <host>*; a second one while it runs is refused). The backup, mail, drive and calendar features add
   `backup.run` (target = the node) and `<feature>.purge-account { email, account_id }` (`docs/backup.md`, `docs/mail.md`).
+  The calendar feature adds **`calendar.import { import_id, account_id }`** -- not a button of the admin page but a person's own
+  import of a calendar file too big for its request (`docs/calendar.md`, "Importing a calendar"): the calendar page or the API
+  queues the row with the file's bytes in `calendar.imports`, and any calendar node's worker writes the events over CalDAV as
+  the account and records progress and the result on that row; the fleet row's result is the one-line summary.
 
 ```
 hearth fleet requests                         the queue, newest first: id, kind, state (* = no feature here serves it), asked, by,

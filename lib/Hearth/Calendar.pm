@@ -11,6 +11,9 @@ use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Calendar::Web;
 use Hearth::Calendar::ICal qw(parse_vobject vprop fold system_timezone valid_timezone);
+use Hearth::Calendar::Import ();
+use Hearth::Calendar::DAV ();
+use Sys::Hostname ();
 use Hearth::Storage;
 use Hearth::VIP;
 use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
@@ -41,6 +44,8 @@ use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 #       web_listen: http://127.0.0.1:8085   # where the web view's daemon listens (nginx proxies /app/ to it)
 #       timezone: Europe/Paris              # the zone the web view shows and types times in (default: the machine's)
 #       week_start: monday                  # or sunday
+#       import_max_mb: 50                   # the biggest calendar file (.ics, or a .zip of them) a person may import from the page,
+#                                           # the API or hearth-cli; a zip may not unpack to more than twice it (docs/calendar.md, "Importing a calendar")
 #       storage: auto                       # local | shared | auto: are the collections on storage other nodes share
 #                                           # (docs/calendar.md, "Several calendar nodes"; Hearth::Storage)
 #       ai:                                 # the calendar's AI (docs/calendar.md, "AI"); needs fleet.ai (docs/ai.md)
@@ -56,7 +61,14 @@ use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 #                                       "propose automatically" on (hearth-calendar-propose.timer, every minute)
 #   hearth calendar purge               drop mail links past their days (hearth-calendar-purge.timer, daily)
 #   hearth calendar accounts [--json]   who has calendars and address books, how many items -- never the content
-#   hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]   a calendar or an address book from another system
+#   hearth calendar import <email> <file.ics|file.zip|file.vcf> [--name <display name>]   a calendar (or a zip of them) or an address book from another system
+#
+# A person's own import -- from the calendar page, the API (calendar-import) or hearth-cli (cal import) -- is the web
+# view's (Hearth::Calendar::App, "Importing a calendar" in docs/calendar.md): a small file is written over CalDAV inside
+# the request, a big one is kept in calendar.imports and done by the requests worker here (request_import, the kind
+# calendar.import that every calendar node serves) within the minute.
+
+use constant IMPORT_KEEP_DAYS => 30;      # finished imports of the page's stay this long in calendar.imports (hearth calendar purge)
 
 sub init ($self, %o) { $self->{runner} = $o{runner}; $self->{http} = $o{http}; $self->{connect} = $o{connect}; $self->{migrate} = $o{migrate} }
 sub dbh ($self) { return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
@@ -84,7 +96,7 @@ sub verbs ($self) {
         { name => 'accounts', args => '[--json]', summary => 'who has calendars and address books, how many items (never the content)', code => 'cmd_accounts', root => 1, read => 1 },
         { name => 'propose-links', args => '[--dry-run]', summary => 'the arrival runner: ask the AI about mail that came in for accounts that switched "propose automatically" on (what hearth-calendar-propose.timer runs, every minute)', code => 'cmd_propose_links', root => 1 },
         { name => 'purge', summary => 'drop mail links past their days, and the proposals with them (what hearth-calendar-purge.timer runs, daily)', code => 'cmd_purge', root => 1 },
-        { name => 'import', args => '<email> <file.ics|file.vcf> [--name <display name>] [--dry-run]', summary => 'a calendar (.ics: events, to-dos, journal entries) or an address book (.vcf: cards) from another system becomes a collection of the account; what is there already (by UID) is left alone', code => 'cmd_import', root => 1 },
+        { name => 'import', args => '<email> <file.ics|file.zip|file.vcf> [--name <display name>] [--dry-run]', summary => 'a calendar (.ics: events, to-dos, journal entries; a .zip of them, one collection each) or an address book (.vcf: cards) from another system becomes a collection of the account; what is there already (by UID) is left alone', code => 'cmd_import', root => 1 },
     );
 }
 
@@ -108,10 +120,12 @@ sub url ($self) {
 sub http_sites ($self) {
     my $web = $self->web->listen =~ s{/+$}{}r;
     my $bd = $self->config->load->{base_domain} // 'localhost';
+    my $body_mb = Hearth::Calendar::Import::max_mb($self->fcfg);
+    $body_mb = 50 if $body_mb < 50;       # address books with photos need the 50 MB whatever the import's cap says
     my $extra = <<"EOT";
     location = /.well-known/caldav { return 301 /; }
     location = /.well-known/carddav { return 301 /; }
-    client_max_body_size 50m;
+    client_max_body_size ${body_mb}m;
     # a browser at the root (or at Radicale's own page) goes to the web view; calendar clients
     # probe the root with PROPFIND/OPTIONS and go on to Radicale
     set \$hearth_to_app 0;
@@ -296,6 +310,7 @@ sub check ($self) {
     if ($arc == 0) { my $h = $self->health; push @problems, $self->unit . " is running but Radicale does not answer: $h->{error}" unless $h->{up} }
     push @problems, "timezone '" . $self->fcfg->{timezone} . "' is not a zone this machine knows (" . Hearth::Calendar::ICal::zoneinfo_dir() . ")" if defined $self->fcfg->{timezone} && !valid_timezone($self->fcfg->{timezone});
     push @problems, "week_start must be monday or sunday (got '" . $self->fcfg->{week_start} . "')" if defined $self->fcfg->{week_start} && lc $self->fcfg->{week_start} !~ /^(monday|sunday)$/;
+    push @problems, "import_max_mb must be a whole number of MB above 0 (got '" . $self->fcfg->{import_max_mb} . "')" if defined $self->fcfg->{import_max_mb} && $self->fcfg->{import_max_mb} !~ /^[1-9]\d*$/;
     my %s = Hearth::Storage::check($self, collections_dir(), $self->service_user);
     push @problems, @{ $s{problems} };
     push @notes, @{ $s{notes} };
@@ -375,6 +390,9 @@ sub cmd_purge ($self, @args) {
     unless ($store->tables_ok) { $self->say('calendar: no mail links table here (the schema is not migrated); nothing to drop'); return 0 }
     my $n = $self->dry_run ? 0 : $store->purge;
     $self->say("calendar: dropped $n expired mail link" . ($n == 1 ? '' : 's'));
+    # and the finished imports past their days (docs/calendar.md "Importing a calendar"): the rows, never the calendars made
+    my $imports = $self->imports;
+    if ($imports->tables_ok) { my $i = $self->dry_run ? 0 : $imports->purge(days => IMPORT_KEEP_DAYS); $self->say("calendar: dropped $i finished import" . ($i == 1 ? '' : 's') . ' older than ' . IMPORT_KEEP_DAYS . ' days') }
     return 0;
 }
 
@@ -409,23 +427,16 @@ sub cmd_accounts ($self, @args) {
 }
 
 # ---- import: a calendar or an address book from another system ----------------------------------
-# Radicale's multifilesystem storage is plain files, so an import writes what Radicale would have:
+# Radicale's multifilesystem storage is plain files, so this root verb writes what Radicale would have:
 # collection-root/<email>/<collection>/ with a .Radicale.props (JSON: the tag and the display name)
-# and one file per item -- <uid>.ics, each a VCALENDAR of its own around one VEVENT/VTODO/VJOURNAL
-# (with the VTIMEZONE blocks it refers to), or <uid>.vcf for a card. An item without a UID gets one
-# made from its content, so a second run of the same file finds it there. The parser is deliberately
-# simple: CRLF or LF, continuation lines unfolded, components by BEGIN/END, nested ones (VALARM) kept
-# with their parent. Radicale's own lock is taken while writing, when Radicale has made one.
+# and one file per item -- <uid>.ics, each a VCALENDAR of its own around one UID's components (a series'
+# master with its RECURRENCE-ID overrides, with the VTIMEZONE blocks they refer to), or <uid>.vcf for a
+# card. The reading is Hearth::Calendar::Import's, shared with the page's and the API's import (which write
+# over CalDAV as the account instead and need neither root nor the vip): an item without a UID gets one made
+# from its content, so a second run of the same file finds it there; a .zip of calendars (a Google export)
+# gives one collection per member. Radicale's own lock is taken while writing, when Radicale has made one.
 my %ITEM = (VEVENT => [ 'event', 'events' ], VTODO => [ 'to-do', 'to-dos' ], VJOURNAL => [ 'journal entry', 'journal entries' ], VCARD => [ 'card', 'cards' ]);
 
-# parse_vobject (the component splitter), vprop and fold live in Hearth::Calendar::ICal, shared with the web view.
-# a UID as a file name: Radicale wants one path component, not hidden, not ending in ~
-sub _item_file ($uid, $ext) {
-    my $n = $uid =~ s/[^A-Za-z0-9._@+-]/_/gr =~ s/^\.+//r =~ s/~+$//r;
-    $n = substr($n, 0, 200);
-    $n .= '-' . substr(sha1_hex($uid), 0, 8) if $n ne $uid;      # changed: keep two UIDs that differ only in what was replaced apart
-    return (length $n ? $n : 'item-' . substr(sha1_hex($uid), 0, 16)) . $ext;
-}
 # the UIDs of the items a collection already holds, from the files themselves (a client may have named them as it liked)
 sub _uids_in ($dir) {
     opendir my $dh, $dir or return {};
@@ -441,7 +452,7 @@ sub _uids_in ($dir) {
 sub cmd_import ($self, @args) {
     my $o = $self->getopts(\@args, 'name=s');
     my ($email, $file) = @args;
-    die "usage: hearth calendar import <email> <file.ics|file.vcf> [--name <display name>] [--dry-run]\n" if @args != 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    die "usage: hearth calendar import <email> <file.ics|file.zip|file.vcf> [--name <display name>] [--dry-run]\n" if @args != 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     die "usage: hearth calendar import: --name must be 1 to 100 characters\n" if defined $o->{name} && ($o->{name} !~ /\S/ || length $o->{name} > 100);
     die "$file is not a file\n" unless -f $file;
     # the import writes Radicale's files itself: on a pool only the node whose Radicale is live may
@@ -449,22 +460,47 @@ sub cmd_import ($self, @args) {
     my $a = $self->identity->find($email) or die "no account $email\n";
     die "$email is deleted; only an active or disabled account takes calendars\n" if $a->{status} eq 'deleted';
     my $raw = slurp($file);
+    my $rc = 0;
+    if (Hearth::Calendar::Import::is_zip($raw)) {
+        # a zip of calendars: one collection per member, named by its X-WR-CALNAME (or --name, every member into that one)
+        my $parsed = Hearth::Calendar::Import::parse(bytes => $raw, name => $file, max_bytes => Hearth::Calendar::Import::max_mb($self->fcfg) * Hearth::Calendar::Import::MB);
+        for my $cal (@{ $parsed->{calendars} }) {
+            $rc |= $self->_import_collection($email, 'VCALENDAR', $o->{name} // $cal->{name}, [ $self->_calendar_items($cal) ], cards => $cal->{cards}, other => $cal->{other}, bad => $cal->{bad});
+        }
+        $self->say("  skipped $_") for @{ $parsed->{skipped_members} };
+        return $rc || (@{ $parsed->{skipped_members} } ? 1 : 0);
+    }
+    my $kind = $file =~ /\.vcf$/i ? 'VADDRESSBOOK' : $file =~ /\.ics$/i ? 'VCALENDAR' : do { my $v = parse_vobject($raw =~ s/^\xEF\xBB\xBF//r); (grep { $_->{tag} eq 'VCARD' } @{ $v->{items} }) ? 'VADDRESSBOOK' : 'VCALENDAR' };
+    if ($kind eq 'VCALENDAR') {
+        my $cal = Hearth::Calendar::Import::parse_calendar($raw, name => $file);
+        die "nothing to import in $file: no VEVENT, VTODO or VJOURNAL component\n" unless @{ $cal->{resources} };
+        return $self->_import_collection($email, 'VCALENDAR', $o->{name} // $cal->{name}, [ $self->_calendar_items($cal) ], cards => $cal->{cards}, other => $cal->{other}, bad => $cal->{bad});
+    }
+    # an address book: one .vcf per card, as it came (a card without a UID gets one, after BEGIN)
     utf8::decode($raw);                                            # as characters (an invalid file stays bytes: Latin-1, re-encoded)
     my $v = parse_vobject($raw);
-    my $kind = $file =~ /\.vcf$/i ? 'VADDRESSBOOK' : $file =~ /\.ics$/i ? 'VCALENDAR' : (grep { $_->{tag} eq 'VCARD' } @{ $v->{items} }) ? 'VADDRESSBOOK' : 'VCALENDAR';
-    my @items = grep { ($_->{tag} eq 'VCARD') == ($kind eq 'VADDRESSBOOK') } @{ $v->{items} };
-    my $wrong = @{ $v->{items} } - @items;
-    die "nothing to import in $file: no " . ($kind eq 'VADDRESSBOOK' ? 'VCARD' : 'VEVENT, VTODO or VJOURNAL') . " component\n" unless @items;
-    for (@items) {
-        next if defined $_->{uid} && length $_->{uid};
-        $_->{uid} = 'hearth-' . substr(sha1_hex(join "\n", @{ $_->{lines} }), 0, 32);     # from the content: the same file imported twice is found
-        splice @{ $_->{lines} }, 1, 0, "UID:$_->{uid}";
-        $_->{made_uid} = 1;
+    my @cards = grep { $_->{tag} eq 'VCARD' } @{ $v->{items} };
+    die "nothing to import in $file: no VCARD component\n" unless @cards;
+    my @items;
+    for (@cards) {
+        my ($uid, $made) = ($_->{uid}, 0);
+        unless (defined $uid && length $uid) { $uid = 'hearth-' . substr(sha1_hex(join "\n", @{ $_->{lines} }), 0, 32); splice @{ $_->{lines} }, 1, 0, "UID:$uid"; $made = 1 }
+        push @items, { tag => 'VCARD', uid => $uid, made_uid => $made, text => join('', map { fold($_) . "\r\n" } @{ $_->{lines} }) };
     }
-    my $ext = $kind eq 'VADDRESSBOOK' ? '.vcf' : '.ics';
-    my $name = $o->{name} // ($kind eq 'VCALENDAR' ? $v->{props}{'X-WR-CALNAME'} : undef) // ($file =~ s{.*/}{}r =~ s/\.(ics|vcf)$//ir);
+    my $name = $o->{name} // ($file =~ s{.*/}{}r =~ s/\.(ics|vcf)$//ir);
+    return $self->_import_collection($email, 'VADDRESSBOOK', $name, \@items, wrong => (@{ $v->{items} } - @cards), other => $v->{other}, bad => $v->{bad});
+}
+# the items of a parsed calendar as the collection takes them: one per UID, the whole VCALENDAR text each
+sub _calendar_items ($self, $cal) {
+    return map { { tag => $_->{tag}, uid => $_->{uid}, made_uid => $_->{made_uid}, text => Hearth::Calendar::Import::resource_text($cal, $_) } } @{ $cal->{resources} };
+}
+# one collection of the account -- found by its display name (and kind), else made -- takes the items not there yet (by UID);
+# %faults: wrong (components of the other kind), cards (VCARDs in a calendar file), other (VFREEBUSY and such), bad (BEGIN/END out
+# of step). Says what it did; 1 when something was not taken
+sub _import_collection ($self, $email, $kind, $name, $items, %faults) {
     $name =~ s/^\s+|\s+$//g;
-    # the collection: one of the account's with that display name (and kind), else a new directory named after it
+    $name = $kind eq 'VCALENDAR' ? 'Imported' : 'contacts' unless length $name;
+    my $ext = $kind eq 'VADDRESSBOOK' ? '.vcf' : '.ics';
     my $udir = $self->user_dir($email);
     my ($cdir, $new);
     if (-d $udir) {
@@ -476,17 +512,16 @@ sub cmd_import ($self, @args) {
         }
     }
     unless ($cdir) {
-        my $slug = lc($name) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
-        $slug = substr($slug, 0, 60) || ($kind eq 'VCALENDAR' ? 'calendar' : 'contacts');
+        my $slug = Hearth::Calendar::Import::slug_of($name);
+        $slug = $kind eq 'VCALENDAR' ? 'calendar' : 'contacts' if $slug eq 'calendar' && $name !~ /calendar/i;
         my $try = $slug; my $i = 1;
         $try = $slug . '-' . ++$i while -e "$udir/$try";
         ($cdir, $new) = ("$udir/$try", 1);
     }
     my $have = $new ? {} : _uids_in($cdir);
-    my (@add, %kinds);
-    for (@items) { if ($have->{ $_->{uid} }) { $_->{there} = 1 } else { push @add, $_; $kinds{ $_->{tag} }++ } }
+    my (@add, %kinds, $there);
+    for (@$items) { if ($have->{ $_->{uid} }) { $there++ } else { push @add, $_; $kinds{ $_->{tag} }++ } }
     my $dry = $self->dry_run;
-    my $prodid = $v->{props}{PRODID} // '-//Hearth//import//EN';
     my $base = collections_dir();
     my $rel = $cdir =~ s{^\Q$base\E/}{}r;
     $self->say(sprintf('%s: %s "%s" at %s (%s)', $email, $kind eq 'VCALENDAR' ? 'calendar' : 'address book', $name, $rel, $new ? ($dry ? 'would be created' : 'new') : 'exists'));
@@ -507,27 +542,54 @@ sub cmd_import ($self, @args) {
             $own->("$cdir/.Radicale.props");
         }
         for my $it (@add) {
-            my @lines = @{ $it->{lines} };
-            if ($kind eq 'VCALENDAR') {
-                my %want = map { $_ => 1 } map { s/^"(.*)"$/$1/r } map { /;TZID=([^;:]+)/g } @lines;
-                @lines = ('BEGIN:VCALENDAR', 'VERSION:2.0', "PRODID:$prodid", (map { @{ $_->{lines} } } grep { defined $_->{tzid} && $want{ $_->{tzid} } } @{ $v->{timezones} }), @lines, 'END:VCALENDAR');
-            }
-            my $text = join('', map { fold($_) . "\r\n" } @lines);
-            utf8::encode($text);
-            my $path = "$cdir/" . _item_file($it->{uid}, $ext);
+            my $text = $it->{text};
+            utf8::encode($text) if utf8::is_utf8($text);
+            my $path = "$cdir/" . Hearth::Calendar::Import::item_file($it->{uid}, $ext);
             spew_atomic($path, $text, 0640);
             $own->($path);
         }
         close $lock if $lock;
     }
     my $made = grep { $_->{made_uid} } @add;
+    my $wrong = ($faults{wrong} // 0) + ($faults{cards} // 0);
     $self->say(sprintf('  %s %d item%s%s, %d already there%s%s%s%s', $dry ? 'would add' : 'added', scalar @add, @add == 1 ? '' : 's',
                        @add ? ' (' . join(', ', map { "$kinds{$_} " . $ITEM{$_}[ $kinds{$_} == 1 ? 0 : 1 ] } sort keys %kinds) . ')' : '',
-                       scalar(grep { $_->{there} } @items), $made ? "; $made had no UID and got one" : '',
+                       $there // 0, $made ? "; $made had no UID and got one" : '',
                        $wrong ? "; $wrong skipped (not " . ($kind eq 'VADDRESSBOOK' ? 'a card' : 'an event, to-do or journal entry') . ')' : '',
-                       $v->{other} ? "; $v->{other} other component" . ($v->{other} == 1 ? '' : 's') . ' skipped (VFREEBUSY and such)' : '',
-                       $v->{bad} ? "; $v->{bad} BEGIN/END out of step: what was in between is lost" : ''));
-    return ($wrong || $v->{other} || $v->{bad}) ? 1 : 0;
+                       $faults{other} ? "; $faults{other} other component" . ($faults{other} == 1 ? '' : 's') . ' skipped (VFREEBUSY and such)' : '',
+                       $faults{bad} ? "; $faults{bad} BEGIN/END out of step: what was in between is lost" : ''));
+    return ($wrong || $faults{other} || $faults{bad}) ? 1 : 0;
+}
+
+# ---- the page's import, in the background: the kind calendar.import (docs/fleet.md "Admin requests and facts") ------------
+# The calendar's web view (Hearth::Calendar::App) queues an import too big for its request as a row of calendar.imports
+# (the upload's bytes with it) and a fleet.requests row of this kind with { import_id, account_id }; the worker on any
+# calendar node reads the bytes, writes the events over CalDAV to this node's Radicale as the account -- exactly as the
+# page writes an event -- keeps the progress on the row and the result, and drops the bytes. No root, no vip: Radicale
+# is the writer, as for the page.
+sub imports ($self) { return $self->{imports} //= do { require Hearth::Calendar::Imports; Hearth::Calendar::Imports->new(dbh => $self->dbh) } }
+sub dav ($self) { return $self->{dav} //= Hearth::Calendar::DAV->new(base => $self->listen) }
+sub request_import ($self, $args = {}) {
+    my $id = $args->{import_id};
+    die "calendar.import: import_id is required (a row of calendar.imports)\n" unless defined $id && $id =~ /^\d+$/;
+    my $store = $self->imports;
+    my $row = $store->get_any($id) or die "calendar.import: no import #$id (purged, or never made)\n";
+    return ("import #$id for $row->{email} is $row->{state} already") unless $row->{state} eq 'queued';
+    my $host = eval { $self->cli->node->hostname } // Sys::Hostname::hostname();
+    $store->start($id, $host) or return ("import #$id for $row->{email} was taken by another node");
+    my $r = eval {
+        my $bytes = $store->bytes($id) // die "the file of import #$id is gone\n";
+        my $parsed = Hearth::Calendar::Import::parse(bytes => $bytes, name => $row->{file_name}, max_bytes => Hearth::Calendar::Import::max_mb($self->fcfg) * Hearth::Calendar::Import::MB);
+        my $w = Hearth::Calendar::Import->new(dav => $self->dav, email => $row->{email}, progress => sub ($done, $total) { $store->progress($id, $done, $total) if $done % 25 == 0 || $done == $total });
+        $w->write($parsed, target => $row->{target}, replace => $row->{replace});
+    };
+    if (my $e = $@) {
+        my $why = errmsg($e);
+        $store->finish($id, ok => 0, result => { error => $why });
+        die "import #$id for $row->{email} ($row->{file_name}): $why\n";
+    }
+    $store->finish($id, ok => 1, result => $r);
+    return ("import #$id for $row->{email} ($row->{file_name}): " . Hearth::Calendar::Import::summary($r), map { "  $_" } @{ $r->{errors} });
 }
 
 # ---- hearth account deprovision --purge, and the admin page's calendar.purge-account: the account's directory -----------
@@ -555,7 +617,8 @@ sub account_purge ($self, $email, %o) {
 }
 # the admin page (docs/login.md "Features"; the worker is hearth fleet requests, docs/fleet.md): calendar.purge-account { email, account_id }
 sub admin_requests ($self) {
-    return ('calendar.purge-account' => { summary => "remove a deleted account's calendars and address books from the store", code => 'request_purge_account' });
+    return ('calendar.purge-account' => { summary => "remove a deleted account's calendars and address books from the store", code => 'request_purge_account' },
+            'calendar.import' => { summary => "a person's calendar import (.ics, or a .zip of them) queued from the calendar page, the API or hearth-cli: written over CalDAV as the account", code => 'request_import' });
 }
 sub request_purge_account ($self, $args = {}) {
     my $email = $args->{email} // die "calendar.purge-account: no email given\n";
@@ -566,7 +629,7 @@ sub request_purge_account ($self, $args = {}) {
 
 # the backup feature archives the collections; forget keeps them unless --data
 sub backup_paths ($self) { return (collections_dir()) }
-sub data ($self) { return ({ what => 'the calendars and address books', path => collections_dir() }, { what => 'the calendar\'s AI consent (schema calendar)', db => 1 }) }
+sub data ($self) { return ({ what => 'the calendars and address books', path => collections_dir() }, { what => 'the calendar\'s AI consent and import queue (schema calendar)', db => 1 }) }
 sub forget ($self) {
     my @changed = Hearth::Storage::requires_mounts($self, $self->unit, collections_dir(), 0);
     my $path = config_path();

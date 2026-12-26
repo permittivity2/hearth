@@ -17,6 +17,9 @@ use Hearth;
 #   Hearth::API::CLI::builtin($a)      for an ability words() does not name: the built-in line, or what hearth-cli does instead
 #   Hearth::API::CLI::command($a)      { words, usage, example } or { builtin => '...' } (undef: not in hearth-cli at all)
 #   Hearth::API::CLI::usage_of(\@all)  { id => usage } for every ability that is a generated command (the test's dump)
+#
+# Beside NAMES and ARGUMENTS the mapping has FLAGS (a body field that is a switch: `--replace`, no value), EXTRA (options of
+# hearth-cli's own that are no field of the record: `--wait`) and MULTIPART (the positionals are local files): all mirrored.
 
 # NAMES of cli/hearth_cli/abilities.py: where an id goes. undef: a built-in covers it.
 my %NAMES = (
@@ -44,6 +47,9 @@ my %NAMES = (
     'calendar-add' => [qw(cal new)], 'calendar-update' => [qw(cal edit)], 'calendar-delete' => [qw(cal rm)],
     'calendar-settings' => [qw(cal settings)], 'set-calendar-settings' => [qw(cal set)],
     'calendar-suggestions' => [qw(cal suggestions)], 'save-suggestion' => [qw(cal save-suggestion)], 'dismiss-suggestion' => [qw(cal dismiss-suggestion)],
+    # BEGIN calendar import
+    'calendar-import' => [qw(cal import)], 'calendar-imports' => [qw(cal imports)], 'calendar-import-status' => [qw(cal import-status)],
+    # END calendar import
     'address-books' => [qw(contacts books)], 'contacts-list' => [qw(contacts ls)], 'contacts-get' => [qw(contacts show)], 'contacts-create' => [qw(contacts new)],
     'contacts-update' => [qw(contacts edit)], 'contacts-delete' => [qw(contacts rm)], 'contacts-trash' => [qw(contacts trash)], 'contacts-restore' => [qw(contacts restore)],
     'contacts-labels' => [qw(contacts labels)], 'contacts-label' => [qw(contacts label)], 'contacts-unlabel' => [qw(contacts unlabel)],
@@ -74,6 +80,7 @@ my %ARGUMENTS = (
     'notes-create' => [ [ title => '1' ] ], 'notes-update' => [],
     'mail-list' => [ [ mailbox => '?' ] ], 'mail-move' => [ [ to => '1' ] ], 'mail-send' => [],
     'calendar-add' => [ [ title => '1' ] ], 'calendar-update' => [], 'calendar-create' => [ [ name => '1' ] ],
+    'calendar-import' => [ [ file => '1' ] ],      # BEGIN/END calendar import: the one local file, streamed as the multipart part `file`
     'contacts-create' => [], 'contacts-update' => [], 'contacts-label' => [ [ labels => '+' ] ], 'contacts-import' => [ [ text => '1' ] ],
 );
 my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive-move ids', 'drive-zip ids', 'mail-send to', 'mail-send cc', 'mail-send bcc',
@@ -81,7 +88,13 @@ my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive
     'contacts-update emails', 'contacts-update tels', 'contacts-update urls', 'contacts-update labels', 'contacts-label labels');
 my %TEXT_FIELDS = map { $_ => 1 } qw(text body content);
 my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment notes-export contacts-vcard);
-my %MULTIPART = map { $_ => 1 } qw(drive-upload);
+my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import);
+# BEGIN calendar import
+# FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)
+my %FLAGS = map { $_ => 1 } ('calendar-import replace');
+# EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
+my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ]);
+# END calendar import
 my %METHOD_WORD = (GET => 'show', POST => 'add', PUT => 'set', PATCH => 'set', DELETE => 'remove');
 # the built-ins, for the abilities words() leaves out
 my %BUILTIN = (
@@ -92,6 +105,7 @@ my %BUILTIN = (
 );
 # a hand-written example where the generated one would mislead (the upload's positionals are local files, not form parts)
 my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg',
+               'calendar-import' => 'hearth-cli cal import export.zip --wait   # or --calendar family, --replace',
                'set-password' => 'hearth-cli admin accounts password 12 --reset-link true   # or --password: the new password is asked for at the prompt',
                'add-request' => 'hearth-cli admin requests add backup.run --node node-a');
 
@@ -99,6 +113,8 @@ sub placeholders ($a) { return $a->{path} =~ /[:#*]([A-Za-z_]\w*)/g }
 sub is_secret ($p) { return lc("$p->{name} " . ($p->{about} // '')) =~ /password/ ? 1 : 0 }
 sub is_list ($id, $p) { return 1 if $LIST_FIELDS{"$id $p->{name}"}; return lc($p->{about} // '') =~ /\b(?:a list of|one or more|repeatable)\b/ ? 1 : 0 }
 sub is_text ($p) { return ($p->{in} // '') eq 'body' && $TEXT_FIELDS{ $p->{name} } ? 1 : 0 }
+sub is_flag ($id, $p) { return $FLAGS{"$id $p->{name}"} ? 1 : 0 }
+sub extras ($id) { return @{ $EXTRA{$id} // [] } }
 sub option_name ($p) { return '--' . ($p->{name} =~ tr/_/-/r) }
 sub hidden ($a) { for my $h (@HIDDEN_PREFIXES) { return 1 if index($a->{path}, $h) == 0 } return 0 }
 
@@ -145,7 +161,7 @@ sub shape ($a) {
     my @fields = grep { ($_->{in} // '') =~ /^(?:body|query)$/ && !$is_path{ $_->{name} } } @params;
     my @secret_required = grep { is_secret($_) && $_->{required} } @fields;
     my @secret_optional = grep { is_secret($_) && !$_->{required} } @fields;
-    my @plain = map { +{ %$_, list => is_list($id, $_) } } grep { !is_secret($_) } @fields;
+    my @plain = map { +{ %$_, list => is_list($id, $_), flag => is_flag($id, $_) } } grep { !is_secret($_) } @fields;
     my (@pos, @opt);
     if (my $spec = $ARGUMENTS{$id}) {
         my %named = map { $_->[0] => 1 } @$spec;
@@ -159,7 +175,7 @@ sub shape ($a) {
         @opt = map { +{ %$_, required => 0 } } grep { !(($_->{in} // '') eq 'body' && $_->{required}) } @plain;
     }
     return { path => \@path_records, positionals => \@pos, options => \@opt, secret_required => \@secret_required, secret_optional => \@secret_optional,
-             bytes => ($BYTES{$id} ? 1 : 0), multipart => ($MULTIPART{$id} ? 1 : 0) };
+             bytes => ($BYTES{$id} ? 1 : 0), multipart => ($MULTIPART{$id} ? 1 : 0), extras => [ extras($id) ] };
 }
 sub positional_usage ($p) { my $w = "<$p->{name}>"; return $p->{nargs} eq '+' ? "$w..." : $p->{nargs} eq '?' ? "[$w]" : $w }
 
@@ -170,8 +186,9 @@ sub usage ($a, $all = undef) {
     my @parts = ('hearth-cli', @$w);
     push @parts, map { "<$_->{name}>" } @{ $s->{path} };
     push @parts, map { positional_usage($_) } @{ $s->{positionals} };
-    push @parts, map { $_->{required} ? option_name($_) . ' <value>' : '[' . option_name($_) . ' <value>]' } @{ $s->{options} };
+    push @parts, map { $_->{flag} ? '[' . option_name($_) . ']' : $_->{required} ? option_name($_) . ' <value>' : '[' . option_name($_) . ' <value>]' } @{ $s->{options} };
     push @parts, map { '[' . option_name($_) . ']' } @{ $s->{secret_optional} };
+    push @parts, map { '[--' . $_->[0] . ']' } @{ $s->{extras} };
     push @parts, '[-o <file>]' if $s->{bytes};
     return join ' ', @parts;
 }
@@ -232,6 +249,7 @@ sub example ($a, $all = undef) {
     }
     for my $p (grep { !$alt->{ $_->{name} } } @{ $s->{options} }) {
         my @v = example_values($p);
+        if ($p->{flag}) { push @parts, option_name($p) if @v && $v[0] eq 'true'; next }
         push @parts, map { (option_name($p), example_word($a, $p, $_)) } ($p->{list} ? @v : @v ? $v[0] : ());
     }
     push @parts, '-o', shell_word(bytes_name($a)) if $s->{bytes} && defined bytes_name($a);

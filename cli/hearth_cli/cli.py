@@ -28,6 +28,7 @@ import getpass
 import json
 import os
 import sys
+import time
 
 import argcomplete
 
@@ -312,6 +313,8 @@ class UsageError(ApiError):
 
 
 def run_ability(cmd, args, ctx):
+    if cmd.one_file:
+        return run_one_file(cmd, args, ctx)
     if cmd.multipart:
         return run_upload(cmd, args, ctx)
     method, path, query, body = abilities.build_call(cmd, args, read_secret, read_text)
@@ -441,6 +444,81 @@ def run_upload(cmd, args, ctx):
     return 0 if total["ok"] and not total["skipped"] else 1
 
 
+# BEGIN calendar import
+def _form_fields(cmd, args):
+    """The options of a multipart command as form fields (a flag as 1 when given, a value as text), and the usage check."""
+    fields = []
+    for p in cmd.options:
+        raw = getattr(args, abilities.dest(p, "o"), None)
+        if p.get("flag"):
+            if raw:
+                fields.append((p["name"], "1"))
+            continue
+        value = abilities.value_of(p, raw, read_text)
+        if value is not None:
+            fields.append((p["name"], "1" if value is True else "0" if value is False else str(value)))
+    missing = abilities.missing_required(cmd, {}, dict(fields))
+    if missing:
+        raise UsageError(f"{' '.join(cmd.words)}: the following arguments are required: {', '.join(missing)}")
+    return fields
+
+
+def status_path(ctx, cmd):
+    """Where an import is followed: the path of calendar-import-status in the account's index (its placeholder left to fill)."""
+    for a in (ctx.index or {}).get("abilities") or []:
+        if a.get("id") == f"{cmd.ability['id']}-status":
+            return a["path"]
+    return None
+
+
+def run_one_file(cmd, args, ctx):
+    """cal import: one local file streamed up as the multipart part `file`, the options as form fields (`--calendar family`,
+    `--replace`). The server imports a small file at once and answers its counts; a big one is queued (202, state queued) and
+    imported within the minute -- with --wait the status is polled every two seconds until it is done or failed, and the counts
+    are printed then; without it the row is printed as it stands (its import_id for `cal import-status`)."""
+    fields = _form_fields(cmd, args)
+    given = [getattr(args, abilities.dest(p, "a"), None) for p in cmd.positionals]
+    local = given[0] if given else None
+    if not local or not os.path.isfile(local):
+        raise ApiError(1, f"{local or '<file>'}: no such file")
+    body = MultipartBody(fields, [("file", local, os.path.basename(local))])
+    status, data, _ = ctx.session().call(cmd.ability["method"], cmd.ability["path"], who=cmd.ability.get("who") or "signed-in", data=body)
+    if not isinstance(data, dict):
+        ctx.emit(data)
+        return 0
+    wait = getattr(args, "x_wait", False)
+    path = status_path(ctx, cmd)
+    if wait and data.get("state") in ("queued", "running") and data.get("import_id") is not None and path:
+        where = path.replace("{import_id}", str(data["import_id"]))
+        if not ctx.json:
+            print(f"queued as import {data['import_id']}; waiting ...", file=sys.stderr)
+        while data.get("state") in ("queued", "running"):
+            time.sleep(2)
+            _, data, _ = ctx.session().call("GET", where, who=cmd.ability.get("who") or "signed-in")
+            if not isinstance(data, dict):
+                break
+            p = data.get("progress") or {}
+            if not ctx.json and p.get("total"):
+                print(f"  {p.get('done', 0)} of {p['total']} events written", file=sys.stderr)
+    return _say_import(data, ctx)
+
+
+def _say_import(data, ctx):
+    """One line about an import's row: done with its counts, queued with its id, failed with why; -j prints the row."""
+    state = data.get("state")
+    if state == "done":
+        cals = ", ".join(f"\"{c.get('name')}\"" + (" (new)" if c.get("made") else "") for c in data.get("calendars") or [])
+        ctx.say(f"imported {data.get('file')}: {data.get('summary') or 'done'}" + (f" into {cals}" if cals else "") + (f"; {len(data.get('errors') or [])} error(s): " + "; ".join(data.get("errors") or []) if data.get("failed") else ""), data)
+        return 1 if data.get("failed") else 0
+    if state == "failed":
+        ctx.say(f"the import of {data.get('file')} failed: {data.get('error') or 'no reason given'}", data)
+        return 1
+    ctx.say(f"queued {data.get('file')} as import {data.get('import_id')} ({state}): a calendar node imports it within the minute; "
+            f"{PROG} cal import-status {data.get('import_id')} follows it (or --wait next time)", data)
+    return 0
+# END calendar import
+
+
 def _raw_body(text):
     """--body: JSON, @file, or - for standard input."""
     if text == "-":
@@ -495,11 +573,16 @@ def add_ability_parser(parent, cmd):
         p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", help=rec.get("about") or f"the {rec['name']}")
     for rec in cmd.positionals:
         nargs = {"1": None, "?": "?", "+": "+"}[rec["nargs"]]
-        help_text = "local files and folders (a folder goes up whole, with its path)" if cmd.multipart else _field_help(rec)
+        help_text = "the local file (.ics, .ical or .zip), streamed up" if cmd.one_file else "local files and folders (a folder goes up whole, with its path)" if cmd.multipart else _field_help(rec)
         p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", nargs=nargs, help=help_text)
     for rec in cmd.options:
         # a required field is checked after parsing (run_ability), since --body or --body-file may carry it
+        if rec.get("flag"):
+            p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "o"), action="store_true", help=_field_help(rec))
+            continue
         p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "o"), metavar="<value>", help=_field_help(rec), action="append" if rec.get("list") else "store")
+    for name, help_text in cmd.extras:
+        p.add_argument(f"--{name}", dest=f"x_{name}", action="store_true", help=help_text)
     for rec in cmd.secret_optional:
         p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "s"), action="store_true", help=(rec.get("about") or "") + " (asked for at the prompt)")
     if cmd.takes_body:
