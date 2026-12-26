@@ -42,6 +42,9 @@ use constant LIMIT => { zone => 'hearth_webdav', rate => '50r/s', burst => 200 }
 sub default_port   ($self) { return 8088 }
 sub service_user   ($self) { return 'hearth-drive' }     # the drive's user: the blobs are its
 sub service_groups ($self) { return ('www-data', 'hearth-drive') }     # hearth-drive: the group the drive key is read through
+# The daemon reads the drive feature's block too (the root, max_file_mb, the quota, encrypt), so a change there restarts it at
+# apply as a change to its own does (Hearth::Daemon::config_view keeps only enabled/host/server of the other features).
+sub config_view ($self) { my $v = $self->SUPER::config_view; $v->{drive_settings} = $self->drive_cfg; return $v }
 sub drive_cfg ($self) { my $f = eval { $self->config->load->{features}{drive} }; return ref $f eq 'HASH' ? $f : {} }
 sub root ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->drive_cfg->{root} // DEFAULT_ROOT }
 sub max_file_mb ($self) { my $m = $self->drive_cfg->{max_file_mb}; return defined $m && $m =~ /^\d+$/ ? $m + 0 : 2048 }
