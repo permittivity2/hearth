@@ -424,7 +424,7 @@ my $http = sub ($url) { return $health{res} // { success => 0, status => 599, re
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI';
 sub mod (%o) { my $m = Hearth::WebDAV->new(cli => $cli, name => 'webdav', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http); $m->{wait_tries} = 1; return $m }
 my $m = mod();
-is $m->unit, 'hearth-webdav.service'; is $m->service_user, 'hearth-drive', 'runs as the drive\'s user (it reads and writes the blobs)'; is_deeply [ $m->service_groups ], ['www-data']; is $m->default_port, 8088; is $m->listen, 'http://127.0.0.1:8088';
+is $m->unit, 'hearth-webdav.service'; is $m->service_user, 'hearth-drive', 'runs as the drive\'s user (it reads and writes the blobs)'; is_deeply [ $m->service_groups ], ['www-data', 'hearth-drive'], 'www-data (nginx) and hearth-drive (the drive key)'; is $m->default_port, 8088; is $m->listen, 'http://127.0.0.1:8088';
 is $m->root, "$d/root", 'the drive\'s root'; is $m->max_file_mb, 300, 'the drive\'s max_file_mb';
 is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url)], 'the daemon verbs';
 my ($site) = $m->http_sites;

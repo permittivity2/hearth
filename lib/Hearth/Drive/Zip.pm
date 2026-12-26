@@ -11,11 +11,13 @@ use Fcntl qw(O_RDONLY);
 #
 # The caller plans the entries from the rows (Hearth::Drive::Store: the names are in the database, the bytes are
 # blobs) and hands them over in order, a folder before what is under it, names in UTF-8 bytes:
-#   my $z = Hearth::Drive::Zip->new(entries => [ { path => '<blob>', name => 'a.txt', size => 3, mtime => ... }, { name => 'Sub/', dir => 1, mtime => ... } ],
+#   my $z = Hearth::Drive::Zip->new(entries => [ { path => '<blob>', name => 'a.txt', size => 3, mtime => ..., open => sub { <reader> } }, { name => 'Sub/', dir => 1, mtime => ... } ],
 #                                   stored => sub ($name) { ... });    # true: keep this file as it is (compressed already)
 #   my ($files, $bytes) = $z->plan;          # what will go in and the total (the size guard reads it)
 #   while (defined(my $piece = $z->next_chunk)) { send $piece }
-# An entry whose name is valid UTF-8 is flagged so (EFS), so "Café/menü.txt" unpacks as written.
+# An entry whose name is valid UTF-8 is flagged so (EFS), so "Café/menü.txt" unpacks as written. An entry with `open` is read
+# through what it returns (Hearth::Drive::Store::open_blob: a plain or a decrypting reader, read($len) and close); a reader that
+# fails part way dies out of next_chunk (the caller cuts the download off: a quietly short file in a zip is worse).
 
 sub new ($class, %o) { return bless { given => $o{entries} // [], stored => $o{stored} // sub { 0 }, chunk => $o{chunk} // 262144, buf => '' }, $class }
 
@@ -38,6 +40,12 @@ sub next_chunk ($self) {
     my $buf = \$self->{buf};
     until (length $$buf) {
         return undef if $self->{done};
+        if (my $rd = $self->{reader}) {                                      # the file under way, through its reader
+            my $data = $rd->read($self->{chunk});
+            if (length $data) { $self->{zip}->print($data) }
+            else { $rd->close; delete $self->{reader} }
+            next;
+        }
         if (my $fh = $self->{fh}) {                                          # the file under way: one read of it
             my $n = sysread $fh, my $data, $self->{chunk};
             if ($n) { $self->{zip}->print($data) }
@@ -55,6 +63,7 @@ sub next_chunk ($self) {
         if ($self->{zip}) { $self->{zip}->newStream(%entry) or die "zip: $IO::Compress::Zip::ZipError\n" }
         else { $self->{zip} = IO::Compress::Zip->new($buf, %entry) or die "zip: $IO::Compress::Zip::ZipError\n" }
         next if $e->{dir};
+        if ($e->{open}) { $self->{reader} = $e->{open}->() if defined $e->{path} && -f $e->{path}; next }   # (a blob that will not open dies here)
         sysopen(my $fh, $e->{path}, O_RDONLY) or next;                       # gone since the plan: an empty entry stands for it
         $self->{fh} = $fh;
     }

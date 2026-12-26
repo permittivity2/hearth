@@ -57,7 +57,7 @@ require Hearth::DB::Schema; require Hearth::Drive::Store; require Hearth::Drive:
 my $schema = Hearth::DB::Schema->new(dbh => $dbh, dir => "$root/schema"); $schema->ensure;
 $schema->apply('identity');
 my @done = $schema->apply('drive');
-is_deeply [ map { sprintf '%03d_%s', $_->{version}, $_->{name} } @done ], [qw(001_quotas 002_shares 003_usage 004_grants 005_index 006_settings 007_items_tree)], 'the drive schema migrates to 007';
+is_deeply [ map { sprintf '%03d_%s', $_->{version}, $_->{name} } @done ], [qw(001_quotas 002_shares 003_usage 004_grants 005_index 006_settings 007_items_tree 008_keys)], 'the drive schema migrates to 008';
 is_deeply Hearth::Identity::Store->new(dbh => $dbh)->schema_offenders, [], 'every drive table with an account_id cascades from identity.accounts (drive.locks too)';
 my $mk = sub ($email) { $dbh->selectrow_array('INSERT INTO identity.accounts (email) VALUES (?) RETURNING account_id', undef, $email) };
 my ($ann, $bob) = ($mk->('ann@home.test'), $mk->('bob@home.test'));

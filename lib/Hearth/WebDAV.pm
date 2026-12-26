@@ -41,7 +41,7 @@ use constant LIMIT => { zone => 'hearth_webdav', rate => '50r/s', burst => 200 }
 
 sub default_port   ($self) { return 8088 }
 sub service_user   ($self) { return 'hearth-drive' }     # the drive's user: the blobs are its
-sub service_groups ($self) { return ('www-data') }
+sub service_groups ($self) { return ('www-data', 'hearth-drive') }     # hearth-drive: the group the drive key is read through
 sub drive_cfg ($self) { my $f = eval { $self->config->load->{features}{drive} }; return ref $f eq 'HASH' ? $f : {} }
 sub root ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->drive_cfg->{root} // DEFAULT_ROOT }
 sub max_file_mb ($self) { my $m = $self->drive_cfg->{max_file_mb}; return defined $m && $m =~ /^\d+$/ ? $m + 0 : 2048 }
@@ -71,7 +71,13 @@ sub listen_of ($cfg) {
 # root is not the default, RequiresMountsFor= on shared storage
 sub prepare ($self) {
     my $root = $self->root;
-    my @changed = $self->SUPER::prepare;
+    my @changed;
+    # the group the drive key (features.drive.encrypt) is read through, before the user joins it; the drive feature makes the key
+    unless (defined getgrnam('hearth-drive')) {
+        $self->_run('groupadd', '--system', Hearth::Storage::gid_args('hearth-drive'), 'hearth-drive') unless $self->dry_run;
+        push @changed, 'created group hearth-drive (its members read the drive key)';
+    }
+    push @changed, $self->SUPER::prepare;
     my $dp = dropin_path();
     if ($root ne DEFAULT_ROOT) {
         my $want = "# Written by hearth: features.drive.root is not the default.\n[Service]\nReadWritePaths=$root\n";

@@ -10,6 +10,7 @@ use Unicode::Normalize qw(NFC);
 use Hearth;
 use Hearth::App::Metrics ();
 use Hearth::Drive::Store ();
+use Hearth::Drive::Stream ();
 use Hearth::Util qw(parse_size DEFAULT_QUOTA one_line);
 
 # WebDAV at webdav.<base_domain>, served by Hearth over the drive's row model (docs/webdav.md): what Finder, Explorer,
@@ -77,7 +78,7 @@ sub store ($self, @set) {
     my $id = $self->identity;
     my $dbh = ($id->can('dbh') && $id->dbh) ? $id->dbh : Hearth::DB::Client->connect($self->hearth);
     require Hearth::Drive::Store;
-    return $stores->{store} = Hearth::Drive::Store->new(dbh => $dbh, root => $self->root);
+    return $stores->{store} = Hearth::Drive::Store->new(dbh => $dbh, root => $self->root, encrypt => Hearth::Util::bool($self->drive_cfg->{encrypt}));
 }
 
 # who this is when the password is a password: the login service's /auth with the request's Authorization header, as
@@ -276,8 +277,12 @@ sub put_begin ($self, $tx) {
     my $row = eval { $store->new_file($parent, $parts->[-1], ($have ? (replace => 1) : ())) } or return $fail->(409, 'the file could not be made: ' . Hearth::Util::errmsg($@));
     my $tmp = $store->tmp_path($who->{account_id}, $row->{blob});
     @$put{qw(who row tmp replaced was parts prefix len)} = ($who, $row, $tmp, ($have ? 1 : 0), ($have ? $have->{size} // 0 : 0), $parts, $prefix, $len);
-    my $asset = Mojo::Asset::File->new(path => $tmp, cleanup => 0);
-    $asset->handle;    # made now, so an empty body still leaves a file to commit
+    # the body into the blob's writer as it arrives (encrypted on the way when the store encrypts: features.drive.encrypt), or
+    # (a store without one) a file at tmp_path
+    my $asset = $store->can('blob_writer') ? Hearth::WebDAV::BlobAsset->new(writer => $store->blob_writer($row))
+                                           : Mojo::Asset::File->new(path => $tmp, cleanup => 0);
+    $asset->handle unless $asset->isa('Hearth::WebDAV::BlobAsset');    # made now, so an empty body still leaves a file to commit
+    $put->{asset} = $asset;
     $req->content->asset($asset);
     $tx->on(finish => sub ($tx) { eval { $self->store->abandon_blob($put->{row}) } if $put->{row} && !$put->{done} });
     return;
@@ -429,6 +434,21 @@ package Hearth::WebDAV::Sink;
 use Mojo::Base 'Mojo::Asset', -signatures;
 has size => 0;
 sub add_chunk ($self, $chunk = '') { $self->{size} += length $chunk; return $self }
+sub contains { return -1 }
+sub get_chunk { return '' }
+sub is_file { return 0 }
+sub move_to { return shift }
+sub mtime { return time }
+sub slurp { return '' }
+sub to_file { return Mojo::Asset::File->new }
+
+package Hearth::WebDAV::BlobAsset;
+# a PUT's body straight into the store's blob writer (Hearth::Drive::Store::blob_writer: plain, or encrypting as the bytes come);
+# its size is the plaintext's, what the body was. commit_blob closes the writer, abandon_blob removes what was written.
+use Mojo::Base 'Mojo::Asset', -signatures;
+has 'writer';
+sub add_chunk ($self, $chunk = '') { $self->writer->write($chunk); return $self }
+sub size ($self) { return $self->writer->size }
 sub contains { return -1 }
 sub get_chunk { return '' }
 sub is_file { return 0 }
@@ -621,7 +641,14 @@ sub get ($c) {
     $h->header('X-Content-Type-Options' => 'nosniff');
     $h->last_modified(Mojo::Date->new(Hearth::WebDAV::App::epoch($item->{mtime}) // time));
     $h->content_disposition('inline; filename="' . (encode('UTF-8', $name) =~ s/[^\x20-\x7e]|["\\]/_/gr) . "\"; filename*=UTF-8''" . Mojo::Util::url_escape(encode('UTF-8', $name)));
-    my $path = $c->app->store->blob_path($item) // return $c->plain(404, 'the file has no bytes yet');
+    my $store = $c->app->store;
+    my $path = $store->blob_path($item) // return $c->plain(404, 'the file has no bytes yet');
+    # an encrypted blob is sent from here, decrypted as it goes (nginx cannot), ranges and all (Hearth::Drive::Stream)
+    if ($store->can('blob_encrypted') && $store->blob_encrypted($item)) {
+        my $reader = eval { $store->open_blob($item) } or do { my $e = errmsg($@); $c->app->log->error("webdav: $e"); $h->remove('Content-Disposition'); return $c->plain(500, $e) };
+        $c->inactivity_timeout(600);
+        return Hearth::Drive::Stream::serve($c, $reader, name => $item->{blob});
+    }
     if ($c->app->accel) {    # nginx serves the bytes from its internal location over the root: ranges, resumes, sendfile
         my $root = $c->app->root;
         my $rel = $path =~ m{^\Q$root\E(/.+)$} ? $1 : return $c->plain(500, 'the file is not under the root');
@@ -649,7 +676,7 @@ sub put ($c) {
     $put->{done} = 1;
     my $store = $c->app->store;
     my $asset = $c->req->content->asset;
-    my $size = -f $put->{tmp} ? -s $put->{tmp} : undef;
+    my $size = ref $put->{asset} && $put->{asset}->isa('Hearth::WebDAV::BlobAsset') ? $put->{asset}->size : -f $put->{tmp} ? -s $put->{tmp} : undef;
     my $gone = sub ($status, $text) { eval { $store->abandon_blob($row) }; return $c->plain($status, $text) };
     return $gone->(500, 'the upload was lost before it could be kept') unless defined $size;
     return $gone->(400, "the body was $size bytes, Content-Length said $put->{len}") if defined $put->{len} && $size != $put->{len};

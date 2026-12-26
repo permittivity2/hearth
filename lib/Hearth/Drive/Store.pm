@@ -4,6 +4,7 @@ use File::Copy ();
 use Unicode::Normalize qw(NFC);
 use JSON::PP ();
 use Hearth::Drive::Extract ();
+use Hearth::Drive::Crypt ();
 
 # The SQL behind the drive (schema drive): quotas (001: one row per account that
 # has its own limit; everyone else has features.drive.quota), share links (002),
@@ -22,9 +23,13 @@ use Hearth::Drive::Extract ();
 # alone (MODE_PRIVATE 0700). The group-write bit of the old layout (0660/2770) was for nginx's dav module,
 # which wrote files itself; it is gone with it.
 
-sub new ($class, %o) { return bless { dbh => $o{dbh}, root => $o{root} }, $class }
+# encrypt => 1: new blobs are written encrypted (features.drive.encrypt; "encryption at rest" below); key => the suite key's 32
+# bytes (a verb that reads the key as root before it becomes hearth-drive hands it over), else read from key_file
+# (/etc/hearth/secrets/drive.key) at first need. Reading an encrypted blob needs the key whatever encrypt says.
+sub new ($class, %o) { return bless { dbh => $o{dbh}, root => $o{root}, encrypt => ($o{encrypt} ? 1 : 0), key => $o{key}, key_file => $o{key_file} }, $class }
 sub dbh ($self) { $self->{dbh} }
 sub root ($self, @set) { $self->{root} = $set[0] if @set; return $self->{root} }
+sub encrypt ($self, @set) { $self->{encrypt} = $set[0] ? 1 : 0 if @set; return $self->{encrypt} }
 # the marker file in an account's folder that says it is in the blobs-v1 layout (layout_of, below)
 use constant LAYOUT_MARKER => '.hearth-layout';
 use constant { MODE_DIR => 0750, MODE_FILE => 0640, MODE_PRIVATE => 0700, MODE_ROOT => 02750 };
@@ -234,7 +239,10 @@ sub root_of ($self, $id) {
     my $r = $dbh->selectrow_hashref("SELECT $ROW_COLS FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND name = ''", undef, $id);
     unless ($r) {
         # a new account's folder is born in this layout: the directory and the marker, so the tools that read the disk agree
-        if (defined $self->{root} && !-d $self->home_of($id)) { _mkdir($self->home_of($id)); eval { $self->set_layout($id, 'blobs-v1') } }   # MODE_DIR; the setgid bit and the group from the root
+        if (defined $self->{root} && !-d $self->home_of($id)) {
+            _mkdir($self->home_of($id)); eval { $self->set_layout($id, 'blobs-v1') };    # MODE_DIR; the setgid bit and the group from the root
+            eval { $self->set_encrypted($id, 1) } if $self->{encrypt};                  # with encryption on, born encrypted
+        }
         $dbh->do("INSERT INTO drive.items (account_id, parent_id, rel, name, is_dir, mtime, haystack) VALUES (?, NULL, '', '', true, ?, '') ON CONFLICT (account_id) WHERE parent_id IS NULL AND name = '' DO NOTHING", undef, $id, time);
         $r = $dbh->selectrow_hashref("SELECT $ROW_COLS FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND name = ''", undef, $id);
     }
@@ -392,9 +400,23 @@ sub new_file ($self, $parent, $name, %o) {
     return $self->item($id);
 }
 # the bytes are whole: tmp -> blobs/<ab>/<uuid>, size and mtime read from the file, kind and mime from the name; the row re-read
+# The bytes come one of two ways: through blob_writer($row) (encrypted as they arrive when the store encrypts), or as plain
+# bytes the caller put at tmp_path -- then, when the store encrypts, the commit encrypts them in one pass first. The row's size
+# is the plaintext's either way.
 sub commit_blob ($self, $row) {
     my $tmp = $self->tmp_path($row->{account_id}, $row->{blob});
+    my $size;
+    if (my $w = delete $row->{_writer}) { $size = $w->close }
+    elsif ($self->{encrypt} && -f $tmp) {
+        my @pst = stat $tmp;
+        my $w = $self->_writer_for($row->{account_id}, $row->{blob}, "$tmp.enc");
+        my $ok = eval { my $r = Hearth::Drive::Crypt::PlainReader->new(path => $tmp, name => $row->{blob}); Hearth::Drive::Crypt::pump($r, $w); $r->close; $size = $w->close; 1 };
+        unless ($ok) { my $e = $@; $w->abort; die $e }
+        utime $pst[8], $pst[9], "$tmp.enc";
+        CORE::rename("$tmp.enc", $tmp) or die "cannot place the bytes of $row->{name}: $!\n";
+    }
     my @st = stat $tmp or die "nothing was written for $row->{name}: $!\n";
+    $size //= $st[7];
     my $dest = $self->blob_path_of($row->{account_id}, $row->{blob});
     _mkdir($self->home_of($row->{account_id}) . '/blobs');
     _mkdir($dest =~ s{/[^/]+$}{}r);
@@ -402,14 +424,15 @@ sub commit_blob ($self, $row) {
     CORE::rename($tmp, $dest) or die "cannot place the bytes of $row->{name}: $!\n";
     my ($mt, $ms) = _mime_of($row->{name});
     $self->{dbh}->do('UPDATE drive.items SET blob = ?::uuid, size = ?, mtime = ?, kind = ?, mime_type = ?, mime_subtype = ?, extractor_version = NULL, haystack = lower(rel), sha256 = NULL WHERE item_id = ?',
-                     undef, $row->{blob}, $st[7], $st[9], _kind_of($row->{name}), $mt, $ms, $row->{item_id});
+                     undef, $row->{blob}, $size, $st[9], _kind_of($row->{name}), $mt, $ms, $row->{item_id});
     if (my $old = $row->{_old_blob}) { my $op = $self->blob_path_of($row->{account_id}, $old); unlink $op if defined $op && $old ne $row->{blob} }
     return $self->item($row->{item_id});
 }
 # the write did not finish: the tmp file goes, and the row too when it was new (a replaced file keeps what it had)
 sub abandon_blob ($self, $row) {
     my $tmp = $self->tmp_path($row->{account_id}, $row->{blob});
-    unlink $tmp;
+    if (my $w = delete $row->{_writer}) { eval { $w->abort } }
+    unlink $tmp, "$tmp.enc";
     $self->{dbh}->do('DELETE FROM drive.items WHERE item_id = ?', undef, $row->{item_id}) unless $row->{_replacing};
     return 1;
 }
@@ -491,19 +514,16 @@ sub upload_finish ($self, $m) {
     my $parent = $self->item($m->{parent_id});
     die "the folder is gone\n" unless $parent && $parent->{is_dir} && is_live($parent) && $parent->{account_id} == $m->{account_id};
     my $row = $self->new_file($parent, $m->{name}, replace => 1, size => $m->{size});
-    my $tmp = $self->tmp_path($row->{account_id}, $row->{blob});
     my $sha = Digest::SHA->new(256);
     my $ok = eval {
-        open my $out, '>', $tmp or die "cannot write the file: $!\n";
-        binmode $out;
+        my $out = $self->blob_writer($row);           # the parts put together and, with encryption on, encrypted in the same pass
         my $total = 0;
         for my $n (1 .. $m->{parts}) {
             open my $in, '<', "$m->{dir}/$n.part" or die "part $n is gone\n";
             binmode $in;
-            while (my $r = read $in, my $buf, 1048576) { print {$out} $buf or die "cannot write the file: $!\n"; $sha->add($buf); $total += $r }
+            while (my $r = read $in, my $buf, 1048576) { $out->write($buf); $sha->add($buf); $total += $r }
             close $in;
         }
-        close $out or die "cannot write the file: $!\n";
         die "the parts add up to $total bytes, not $m->{size}\n" unless $total == $m->{size};
         1;
     };
@@ -653,11 +673,11 @@ sub copy ($self, $item, $new_parent, $name = undef) {
         $self->copy($_, $f) for @{ $self->children($r) };
         return $f;
     }
-    my $src = $self->blob_path($r) // die "no bytes to copy\n";
+    $self->blob_path($r) // die "no bytes to copy\n";
     my $new = $self->new_file($p, $n, size => $r->{size}, mtime => $r->{mtime});
-    my $tmp = $self->tmp_path($new->{account_id}, $new->{blob});
-    unless (File::Copy::copy($src, $tmp)) { my $e = $!; $self->abandon_blob($new); die "cannot copy the bytes: $e\n" }
-    utime $r->{mtime}, $r->{mtime}, $tmp;
+    my $ok = eval { my $in = $self->open_blob($r); my $w = $self->blob_writer($new); Hearth::Drive::Crypt::pump($in, $w); $in->close; $w->close; 1 };
+    unless ($ok) { my $e = $@ =~ s/\s+$//r; $self->abandon_blob($new); die "cannot copy the bytes: $e\n" }
+    utime $r->{mtime}, $r->{mtime}, $self->tmp_path($new->{account_id}, $new->{blob});
     return $self->commit_blob($new);
 }
 
@@ -744,6 +764,143 @@ SQL
         push @out, map { my $l = _lock_fix($_); $l->{inherited} = 1; $l } @$up;
     }
     return \@out;
+}
+
+# ---- encryption at rest (Hearth::Drive::Crypt has the format; docs/drive.md "Encryption at rest") -------------------------------
+# The suite key (drive.key) wraps one key per account in drive.keys (008); a blob's key is derived from its account's key and its
+# uuid. Writes encrypt when the store does ($self->{encrypt}: features.drive.encrypt); reads tell the two kinds apart by the
+# header and the size, so plain and encrypted blobs are served side by side (an account half way through `hearth drive encrypt`).
+sub key_file ($self) { return $self->{key_file} // (($ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets') . '/drive.key') }
+sub keys_ok ($self) { my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('drive.keys') IS NOT NULL") }; return $ok ? 1 : 0 }
+# the suite key's 32 bytes; dies with the words an operator needs when it is not there
+sub suite_key ($self) {
+    return $self->{key} if defined $self->{key} && length $self->{key} == Hearth::Drive::Crypt::KEY_LEN;
+    my $f = $self->key_file;
+    open my $fh, '<', $f or die "the drive key $f cannot be read ($!): encrypted files cannot be read or written until it is back (hearth export | hearth import from a node of the suite, or the backup of /etc/hearth)\n";
+    my $text = do { local $/; <$fh> }; close $fh;
+    return $self->{key} = Hearth::Drive::Crypt::key_from_text($text);
+}
+# (key_id, key) of the account, made on first need: 32 random bytes wrapped by the suite key, one row per account
+sub account_key ($self, $id) {
+    if (my $c = $self->{akeys_by_account}{$id}) { return @$c }
+    my $suite = $self->suite_key;
+    my $row = $self->{dbh}->selectrow_arrayref('SELECT key_id, wrapped FROM drive.keys WHERE account_id = ?', undef, $id);
+    unless ($row) {
+        my $k = Hearth::Drive::Crypt::random_key();
+        my $sth = $self->{dbh}->prepare('INSERT INTO drive.keys (account_id, wrapped) VALUES (?, ?) ON CONFLICT (account_id) DO NOTHING');
+        $sth->bind_param(1, $id); $sth->bind_param(2, Hearth::Drive::Crypt::wrap($suite, $id, $k), { pg_type => 17 });     # 17: bytea
+        $sth->execute;
+        $row = $self->{dbh}->selectrow_arrayref('SELECT key_id, wrapped FROM drive.keys WHERE account_id = ?', undef, $id) or die "the key of account $id could not be made\n";
+    }
+    my $key = Hearth::Drive::Crypt::unwrap($suite, $id, $row->[1]);
+    $self->{akeys}{ $row->[0] } = [ $id, $key ];
+    $self->{akeys_by_account}{$id} = [ $row->[0] + 0, $key ];
+    return ($row->[0] + 0, $key);
+}
+# the account key a blob's header names; it must be the blob's own account's (a blob copied under another account opens nothing)
+sub key_by_id ($self, $key_id, $id) {
+    my $c = $self->{akeys}{$key_id};
+    unless ($c) {
+        my $row = $self->{dbh}->selectrow_arrayref('SELECT account_id, wrapped FROM drive.keys WHERE key_id = ?', undef, $key_id) or die "no drive key $key_id (the database and the files are not of one suite)\n";
+        $c = $self->{akeys}{$key_id} = [ $row->[0] + 0, Hearth::Drive::Crypt::unwrap($self->suite_key, $row->[0], $row->[1]) ];
+    }
+    die "the drive key $key_id is not account ${id}'s\n" unless $c->[0] == $id;
+    return $c->[1];
+}
+sub _writer_for ($self, $id, $uuid, $path, %o) {
+    my ($key_id, $akey) = $self->account_key($id);
+    return Hearth::Drive::Crypt::Writer->new(path => $path, key => Hearth::Drive::Crypt::blob_key($akey, $uuid), key_id => $key_id, sync => $o{sync});
+}
+# where the bytes of a new file row go: a writer into tmp/ (encrypting when the store encrypts) that commit_blob closes
+sub blob_writer ($self, $row) {
+    my $tmp = $self->tmp_path($row->{account_id}, $row->{blob});
+    my $w = $self->{encrypt} ? $self->_writer_for($row->{account_id}, $row->{blob}, $tmp) : Hearth::Drive::Crypt::PlainWriter->new(path => $tmp);
+    return $row->{_writer} = $w;
+}
+# a source into a new file row's writer: a path, a Mojo asset (anything with ->path or ->slurp), or a file handle; returns the writer
+sub write_blob ($self, $row, $src) {
+    my $w = $self->blob_writer($row);
+    $src = $src->asset if ref $src && $src->can('asset');                                   # a Mojo::Upload
+    if (ref $src && !($src->can('is_file') && $src->is_file)) { $w->write($src->slurp); return $w }   # a Mojo::Asset::Memory
+    my $path = ref $src ? $src->path : $src;
+    open my $fh, '<:raw', $path or die "cannot read the bytes: $!\n";
+    while (1) { my $n = sysread $fh, my $buf, 4 * Hearth::Drive::Crypt::CHUNK; die "cannot read the bytes: $!\n" unless defined $n; last unless $n; $w->write($buf) }
+    close $fh;
+    return $w;
+}
+# is the row's blob encrypted? (1 | 0; undef when there is no blob on the disk)
+sub blob_encrypted ($self, $row) {
+    my $r = ref $row eq 'HASH' && exists $row->{blob} && exists $row->{size} ? $row : ($self->_row($row) // return undef);
+    my $p = $self->blob_path_of($r->{account_id}, $r->{blob}) // return undef;
+    return undef unless -f $p;
+    return Hearth::Drive::Crypt::is_encrypted($p, $r->{size});
+}
+# the row's bytes to read: a Hearth::Drive::Crypt reader (plain or decrypting) with size, read, seek_to, close, encrypted.
+# Dies naming the blob (its uuid, never the person's file name) when it is missing, damaged or the key does not open it.
+sub open_blob ($self, $row) {
+    my $r = ref $row eq 'HASH' && exists $row->{blob} && exists $row->{size} ? $row : ($self->_row($row) // die "no such item\n");
+    my $p = $self->blob_path_of($r->{account_id}, $r->{blob}) // die "the file has no bytes\n";
+    die "the file $r->{blob} is missing from the store\n" unless -f $p;
+    return Hearth::Drive::Crypt::PlainReader->new(path => $p, name => $r->{blob}) unless Hearth::Drive::Crypt::is_encrypted($p, $r->{size});
+    my $h = Hearth::Drive::Crypt::read_header($p);
+    my $akey = eval { $self->key_by_id($h->{key_id}, $r->{account_id}) } // die "the file $r->{blob} cannot be read: " . ($@ =~ s/\s+$//r) . "\n";
+    return Hearth::Drive::Crypt::Reader->new(path => $p, key => Hearth::Drive::Crypt::blob_key($akey, $r->{blob}), name => $r->{blob}, size => $r->{size});
+}
+# $code->($path) over a plain file of the row's bytes: the blob itself when it is plain, else a decrypted copy under the account's
+# tmp/ (0600, the daemon's alone) removed when $code returns or dies (ExifTool wants a file)
+sub with_plain_file ($self, $row, $code) {
+    my $r = ref $row eq 'HASH' && exists $row->{blob} && exists $row->{size} ? $row : ($self->_row($row) // die "no such item\n");
+    my $p = $self->blob_path_of($r->{account_id}, $r->{blob}) // die "the file has no bytes\n";
+    return $code->($p) unless Hearth::Drive::Crypt::is_encrypted($p, $r->{size});
+    my $tmp = $self->tmp_path($r->{account_id}, "$r->{blob}.plain-$$");
+    my @out = eval {
+        my $in = $self->open_blob($r);
+        my $w = Hearth::Drive::Crypt::PlainWriter->new(path => $tmp);
+        Hearth::Drive::Crypt::pump($in, $w); $in->close; $w->close;
+        $code->($tmp);
+    };
+    my $e = $@;
+    unlink $tmp;
+    die $e if $e;
+    return wantarray ? @out : $out[0];
+}
+# one blob of the account to the other kind, in place: encrypted (back => 0) or plain (back => 1), through tmp/ with an fsync and a
+# rename over the old bytes, the mtime kept. Returns 1 when it changed it, 0 when it was that kind already (what makes the migration
+# resumable), dies on a blob it cannot read.
+sub recrypt_blob ($self, $row, %o) {
+    my $p = $self->blob_path_of($row->{account_id}, $row->{blob}) // return 0;
+    die "the file $row->{blob} is missing from the store\n" unless -f $p;
+    my $enc = Hearth::Drive::Crypt::is_encrypted($p, $row->{size});
+    return 0 if $o{back} ? !$enc : $enc;
+    my @st = stat $p;
+    my $tmp = $self->tmp_path($row->{account_id}, "$row->{blob}.crypt");
+    my $w = $o{back} ? Hearth::Drive::Crypt::PlainWriter->new(path => $tmp, sync => 1) : $self->_writer_for($row->{account_id}, $row->{blob}, $tmp, sync => 1);
+    my $ok = eval {
+        my $in = $self->open_blob($row);
+        Hearth::Drive::Crypt::pump($in, $w); $in->close;
+        my $n = $w->close;
+        die "the file $row->{blob} holds $n bytes, the drive says $row->{size}\n" unless $n == ($row->{size} // -1);
+        1;
+    };
+    unless ($ok) { my $e = $@; $w->abort; die $e }
+    chmod MODE_FILE, $tmp;
+    utime $st[8], $st[9], $tmp;
+    CORE::rename($tmp, $p) or do { my $e = $!; unlink $tmp; die "cannot put the file $row->{blob} in place: $e\n" };
+    return 1;
+}
+# the account's state in drive.settings: encrypted:<id> = 'yes' once every blob of it is (hearth drive encrypt's last step, root_of's
+# first for a new account with encryption on); --back removes it
+sub set_encrypted ($self, $id, $on) {
+    if ($on) { $self->{dbh}->do("INSERT INTO drive.settings (key, value) VALUES (?, 'yes') ON CONFLICT (key) DO UPDATE SET value = 'yes', updated_at = now()", undef, "encrypted:$id") }
+    else     { $self->{dbh}->do('DELETE FROM drive.settings WHERE key = ?', undef, "encrypted:$id") }
+    return 1;
+}
+sub encrypted_flag ($self, $id) { my ($v) = eval { $self->{dbh}->selectrow_array('SELECT value FROM drive.settings WHERE key = ?', undef, "encrypted:$id") }; return (defined $v && $v eq 'yes') ? 1 : 0 }
+# how many accounts carry the flag and how many have a key (the doctor: keys in the database mean files the suite key must open)
+sub encryption_counts ($self) {
+    my ($flagged) = eval { $self->{dbh}->selectrow_array("SELECT count(*) FROM drive.settings WHERE key LIKE 'encrypted:%' AND value = 'yes'") };
+    my ($keys) = $self->keys_ok ? eval { $self->{dbh}->selectrow_array('SELECT count(*) FROM drive.keys') } : (0);
+    return { accounts => ($flagged // 0) + 0, keys => ($keys // 0) + 0 };
 }
 
 # ---- the layout marker: which layout an account's folder is in (LAYOUT_MARKER, declared at the top) -----------------

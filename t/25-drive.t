@@ -369,8 +369,8 @@ my @migrated;
 sub mod (%o) { my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http, connect => sub { $connect->() }, migrate => sub { push @migrated, 1; return @{ $o{pending} // [] } }); $m->{wait_tries} = 1; $m->{identity} = $ids; $m->{store} = $S; return $m }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
-is $m->root, $root, 'root (from the test env)'; is $m->unit, 'hearth-drive.service'; is $m->service_user, 'hearth-drive'; is_deeply [ $m->service_groups ], ['www-data'], 'in www-data: nginx reads the blobs';
-is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota shares unshare grants ungrant index purge import convert maintenance fsck export)], 'the verbs (no recount: the rows are the truth, nothing is a running total)';
+is $m->root, $root, 'root (from the test env)'; is $m->unit, 'hearth-drive.service'; is $m->service_user, 'hearth-drive'; is_deeply [ $m->service_groups ], ['www-data', 'hearth-drive'], 'in www-data: nginx reads the blobs; in hearth-drive: the drive key';
+is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota shares unshare grants ungrant index purge import convert maintenance fsck encrypt export)], 'the verbs (no recount: the rows are the truth, nothing is a running total)';
 my ($site) = $m->http_sites;
 is $site->{name}, 'drive'; is $site->{auth}, 1, 'the page is behind the login (cookie)'; is $site->{proxy}, 'http://127.0.0.1:8083'; is_deeply $site->{proxy_headers}, { 'X-Hearth-Accel' => '1' }, 'the daemon is told the request came through nginx';
 like $site->{extra}, qr/client_max_body_size 2048m;\n\s+proxy_request_buffering off;/, 'big uploads, streamed';
