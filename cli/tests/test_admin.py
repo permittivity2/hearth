@@ -3,7 +3,7 @@ factor, an expired admin token, and today's server without the step-up."""
 
 import re
 
-from hearth_cli import store
+from hearth_cli import cli, store
 
 
 def test_admin_ability_steps_up_once_and_reuses_the_token(admin_signed_in, run, secrets):
@@ -11,7 +11,7 @@ def test_admin_ability_steps_up_once_and_reuses_the_token(admin_signed_in, run, 
     secrets.append("123456")
     code, out, err = run("admin", "fleet", "show")
     assert code == 0, err
-    assert secrets.prompts == ["authenticator code (or a recovery code): "]
+    assert secrets.prompts == ["authenticator code (or a recovery code; `mail` to have one mailed): "]
     paths = [(r[0], r[1]) for r in api.log]
     assert ("POST", "/api/v1/auth/admin-token") in paths
     step = [r for r in api.log if r[1] == "/api/v1/auth/admin-token"][0]
@@ -107,3 +107,36 @@ def test_todays_server_without_the_step_up(api_today, run, secrets):
     assert not any(r[1] == "/api/v1/auth/admin-token" for r in api_today.log)
     code, out, err = run("admin", "status")
     assert code == 0 and "no step-up" in out
+
+
+def test_the_step_up_with_a_mailed_code(admin_signed_in, run, secrets, monkeypatch):
+    """`mail` at the code prompt: a code and an approve link go to the recovery address, the code is typed, the admin token
+    comes; the next admin command asks nothing."""
+    api = admin_signed_in
+    api.factor["bob@example.com"].update(mail=True, recovery_email="bob.backup@example.net", confirmed=True)
+    secrets.append("mail")
+    monkeypatch.setattr(cli, "ask_mail_code", lambda to: "1234567890")
+    code, out, err = run("admin", "fleet", "show")
+    assert code == 0, err
+    steps = [r[3] for r in api.log if r[1] == "/api/v1/auth/admin-token"]
+    assert steps == [{"send": "mail"}, {"code": "1234567890"}]
+    assert "a code was mailed to a***@example.net" in err
+    assert api.mailed == [("step-up", "bob@example.com", "1234567890"), ("used", "bob@example.com", "1234567890")]
+    assert store.load_tokens("example.com")["admin_token"].startswith("admin-")
+    code, out, err = run("admin", "fleet", "show")
+    assert code == 0 and len(secrets.prompts) == 1
+
+
+def test_the_step_up_waits_for_the_mails_approval(admin_signed_in, run, secrets, monkeypatch):
+    api = admin_signed_in
+    api.factor["bob@example.com"].update(mail=True, recovery_email="bob.backup@example.net", confirmed=True)
+    secrets.append("mail")
+    monkeypatch.setattr(cli, "ask_mail_code", lambda to: "")
+    monkeypatch.setattr(cli, "SLEEP", lambda s: None)
+    api.auto_approve = True
+    code, out, err = run("admin", "fleet", "show")
+    assert code == 0, err
+    assert "waiting for the mail's Approve button" in err
+    steps = [r[3] for r in api.log if r[1] == "/api/v1/auth/admin-token"]
+    assert steps == [{"send": "mail"}, {}], "the approval found by the poll, then the token on an empty body"
+    assert any(r[:2] == ("GET", "/api/v1/auth/second-factor") for r in api.log)

@@ -15,6 +15,12 @@
           "in" : "body",
           "name" : "password",
           "required" : true
+        },
+        {
+          "about" : "The `browser_token` a sign-in with `trust: true` answered (sign-in-second-factor): this device is trusted and the second factor is not asked.",
+          "in" : "body",
+          "name" : "browser",
+          "required" : false
         }
       ],
       "path" : "/api/v1/auth/login",
@@ -227,11 +233,17 @@
       "who" : "anyone"
     },
     {
-      "id" : "admin-token",
+      "id" : "sign-in-second-factor",
       "method" : "POST",
       "params" : [
         {
-          "about" : "The six digits the authenticator app shows now.",
+          "about" : "The attempt the sign-in answered with.",
+          "in" : "body",
+          "name" : "attempt",
+          "required" : true
+        },
+        {
+          "about" : "The authenticator app's six digits, or the ten digits of the mailed code.",
           "in" : "body",
           "name" : "code",
           "required" : false
@@ -241,11 +253,52 @@
           "in" : "body",
           "name" : "recovery_code",
           "required" : false
+        },
+        {
+          "about" : "`mail`: mail a code and an approve link to the recovery address, then poll or send the code.",
+          "in" : "body",
+          "name" : "send",
+          "required" : false
+        },
+        {
+          "about" : "true: trust this device for 30 days (the answer carries `browser_token`).",
+          "in" : "body",
+          "name" : "trust",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/auth/login/second-factor",
+      "scope" : null,
+      "summary" : "The second step of a sign-in that answered 403 \"needs a second factor\": a code, a mailed code, or the mail's approval, then the token.",
+      "title" : "Finish a sign-in with the second factor",
+      "who" : "anyone"
+    },
+    {
+      "id" : "admin-token",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The six digits the authenticator app shows now, or the ten of a mailed code.",
+          "in" : "body",
+          "name" : "code",
+          "required" : false
+        },
+        {
+          "about" : "One of the recovery codes instead, used once.",
+          "in" : "body",
+          "name" : "recovery_code",
+          "required" : false
+        },
+        {
+          "about" : "`mail`: mail a code and an approve link to the recovery address (the mail factor must be on).",
+          "in" : "body",
+          "name" : "send",
+          "required" : false
         }
       ],
       "path" : "/api/v1/auth/admin-token",
       "scope" : "write",
-      "summary" : "Step up: a code from the authenticator app (or a recovery code) with a sign-in token of an administrator buys an admin token for an hour.",
+      "summary" : "Step up: a code from the authenticator app, a mailed code (or a recovery code) with a sign-in token of an administrator buys an admin token for an hour.",
       "title" : "Get the one-hour admin token",
       "who" : "signed-in"
     },
@@ -255,8 +308,121 @@
       "params" : [],
       "path" : "/api/v1/auth/second-factor",
       "scope" : "write",
-      "summary" : "Whether this account needs a second factor, what is enrolled, and how many recovery codes are left.",
+      "summary" : "Whether this account needs a second factor, what is enrolled, the recovery address and its confirmation, a mailed code on its way, the trusted browsers.",
       "title" : "Show my second factor",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "enable-mail-factor",
+      "method" : "POST",
+      "params" : [],
+      "path" : "/api/v1/auth/second-factor/mail",
+      "scope" : "write",
+      "summary" : "A one-time code mailed to the confirmed recovery address becomes a second factor, alone or beside the authenticator app.",
+      "title" : "Turn the code by mail on",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "remove-mail-factor",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The app's six digits or a mailed code's ten (not needed with the admin token).",
+          "in" : "body",
+          "name" : "code",
+          "required" : false
+        },
+        {
+          "about" : "A recovery code instead.",
+          "in" : "body",
+          "name" : "recovery_code",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/auth/second-factor/mail",
+      "scope" : "write",
+      "summary" : "The mailed code stops counting: with the admin token, or with a current code of any kind.",
+      "title" : "Turn the code by mail off",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "send-mail-code",
+      "method" : "POST",
+      "params" : [],
+      "path" : "/api/v1/auth/second-factor/mail/send",
+      "scope" : "write",
+      "summary" : "A ten-digit code and an approve link go to the recovery address, for this session: to turn a factor off, make new recovery codes, or step up.",
+      "title" : "Mail me a code",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "new-recovery-codes",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The app's six digits or a mailed code's ten (not needed with the admin token).",
+          "in" : "body",
+          "name" : "code",
+          "required" : false
+        },
+        {
+          "about" : "A recovery code instead.",
+          "in" : "body",
+          "name" : "recovery_code",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/auth/second-factor/recovery-codes",
+      "scope" : "write",
+      "summary" : "Ten fresh recovery codes for the authenticator app, shown once; the earlier ones are void.",
+      "title" : "Make new recovery codes",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "confirm-recovery-address",
+      "method" : "POST",
+      "params" : [],
+      "path" : "/api/v1/auth/recovery-address/confirm",
+      "scope" : "write",
+      "summary" : "Mail the recovery address its confirmation link; once its button is pressed the address may become the second factor.",
+      "title" : "Confirm the recovery address",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "list-browsers",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/auth/browsers",
+      "scope" : "read",
+      "summary" : "The browsers and devices that skip the second factor at sign-in for 30 days: name, where from, trusted since, last seen, until when.",
+      "title" : "List the trusted browsers",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "forget-browser",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The browser's id from list-browsers.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/browsers/{id}",
+      "scope" : "write",
+      "summary" : "The browser asks for the second factor at its next sign-in.",
+      "title" : "Forget a trusted browser",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "forget-browsers",
+      "method" : "DELETE",
+      "params" : [],
+      "path" : "/api/v1/auth/browsers",
+      "scope" : "write",
+      "summary" : "Every device asks for the second factor at its next sign-in.",
+      "title" : "Forget every trusted browser",
       "who" : "signed-in"
     },
     {
@@ -291,7 +457,7 @@
       "method" : "DELETE",
       "params" : [
         {
-          "about" : "The six digits the app shows now (not needed with the admin token).",
+          "about" : "The six digits the app shows now, or a mailed code's ten (not needed with the admin token).",
           "in" : "body",
           "name" : "code",
           "required" : false
@@ -330,9 +496,21 @@
           "required" : false
         },
         {
-          "about" : "Another address of yours, or null to clear it.",
+          "about" : "Another address of yours, or null to clear it. A new address gets its confirmation link mailed at once; with a second factor enrolled the change needs `code` or `recovery_code`.",
           "in" : "body",
           "name" : "recovery_email",
+          "required" : false
+        },
+        {
+          "about" : "With a second factor enrolled: the app's six digits or a mailed code's ten (not needed with the admin token).",
+          "in" : "body",
+          "name" : "code",
+          "required" : false
+        },
+        {
+          "about" : "A recovery code instead.",
+          "in" : "body",
+          "name" : "recovery_code",
           "required" : false
         }
       ],

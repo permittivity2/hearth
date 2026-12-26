@@ -34,8 +34,9 @@ sub verbs ($self) {
         { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
         { name => 'sessions', args => 'purge', summary => 'delete expired sessions and spent or expired one-time links', code => 'cmd_sessions', root => 1 },
         { name => 'audit', args => '[<email>] [--last <count>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes', code => 'cmd_audit', root => 1, read => 1 },
-        { name => '2fa', args => 'status <email>', summary => 'the account\'s second factor: the authenticator app (since when, last used), recovery codes left, the last step-ups', code => 'cmd_2fa', root => 1, read => 1 },
-        { name => '2fa', args => 'reset <email>', summary => 'remove the account\'s authenticator app and recovery codes (an administrator locked out of theirs): audited, the person told by mail; they enrol again on the account page', code => 'cmd_2fa', root => 1 },
+        { name => '2fa', args => 'status <email>', summary => 'the account\'s second factor: the authenticator app and the code by mail (since when, last used), recovery codes left, the recovery address and its confirmation, trusted browsers, the last step-ups', code => 'cmd_2fa', root => 1, read => 1 },
+        { name => '2fa', args => 'reset <email>', summary => 'remove the account\'s factors, recovery codes and trusted browsers (a person locked out of theirs): audited, the person told by mail; they enrol again on the account page', code => 'cmd_2fa', root => 1 },
+        { name => '2fa', args => 'require <email> [--off]', summary => 'an operator\'s mark: the account must have a second factor (the page sends it to enrol at sign-in and says so; the API\'s `required`); --off lifts it', code => 'cmd_2fa', root => 1 },
         # the administrator's exception: accounts make no aliases themselves -- every account owns <local>.<domain>,
         # and any address at it is the account's already (docs/mail.md); an exact row is for an address elsewhere,
         # a forward, a catch-all, or an import
@@ -371,28 +372,46 @@ sub cmd_audit ($self, @args) {
 
 # the second factor (docs/login.md "The second factor"): what an account has enrolled, and the operator's reset
 sub cmd_2fa ($self, $action = '', @args) {
-    $self->getopts(\@args);
+    my $opts = $self->getopts(\@args, 'off');
     my $email = shift @args;
-    die "usage: hearth account 2fa status|reset <email>\n" unless $action =~ /^(status|reset)$/ && defined $email && !@args;
+    die "usage: hearth account 2fa status|reset|require [--off] <email>\n" unless $action =~ /^(status|reset|require)$/ && defined $email && !@args;
     my $a = $self->_find($email);
     my $store = $self->store;
     my $f = $store->second_factor_of($a->{account_id});
+    my $mf = $store->can('mail_factor_of') ? eval { $store->mail_factor_of($a->{account_id}) } : undef;
     if ($action eq 'status') {
         my $left = ($f && $f->{confirmed}) ? $store->recovery_codes_left($a->{account_id}) : 0;
-        my @ups = ($f && $f->{confirmed}) ? $store->step_ups($a->{email}, 5) : ();
-        if ($self->opt('json')) { $self->json({ email => $a->{email}, factor => $f, recovery_codes_left => $left, step_ups => \@ups }); return 0 }
-        $self->say("$a->{email}: " . (!$f ? 'no second factor enrolled' : !$f->{confirmed} ? "an authenticator app enrolment was started $f->{enrolled_at} and not confirmed yet" :
-                   "authenticator app since $f->{enrolled_at}" . ($f->{last_used_at} ? ", last used $f->{last_used_at}" : '') . ", $left recovery code" . ($left == 1 ? '' : 's') . ' left'));
-        $self->say(map { my $d = eval { JSON::PP->new->decode($_->{details} // '{}') } // {}; sprintf('  step-up %s via %s%s%s', ($_->{at} =~ s/\.\d+//r =~ s/[+-]\d\d(:\d\d)?$//r), $d->{via} // 'page', ($d->{method} // '') eq 'recovery' ? ' (recovery code)' : '', defined $d->{client} ? " from $d->{client}" : '') } @ups);
+        my $any = (($f && $f->{confirmed}) || $mf) ? 1 : 0;
+        my @ups = $any ? $store->step_ups($a->{email}, 5) : ();
+        my $rec = $store->can('recovery_address') ? eval { $store->recovery_address($a->{account_id}) } : undef;
+        my @browsers = $store->can('trusted_browsers_of') ? eval { $store->trusted_browsers_of($a->{account_id}) } : ();
+        if ($self->opt('json')) { $self->json({ email => $a->{email}, factor => $f, mail_factor => $mf, recovery_codes_left => $left, recovery_address => $rec, required => ($a->{second_factor_required} ? JSON::PP::true : JSON::PP::false), trusted_browsers => \@browsers, step_ups => \@ups }); return 0 }
+        my @lines = (!$f ? () : !$f->{confirmed} ? ("an authenticator app enrolment was started $f->{enrolled_at} and not confirmed yet") :
+                     ("authenticator app since $f->{enrolled_at}" . ($f->{last_used_at} ? ", last used $f->{last_used_at}" : '') . ", $left recovery code" . ($left == 1 ? '' : 's') . ' left'));
+        push @lines, "code by mail to $mf->{address} since $mf->{enrolled_at}" . ($mf->{last_used_at} ? ", last used $mf->{last_used_at}" : '') if $mf;
+        $self->say("$a->{email}: " . (@lines ? join('; ', @lines) : 'no second factor enrolled') . ($a->{second_factor_required} ? ' (required of this account by an operator)' : ''));
+        $self->say('  recovery address: ' . ($rec ? "$rec->{address}, " . ($rec->{confirmed} ? "confirmed $rec->{confirmed_at}" : 'not confirmed') : 'none'));
+        $self->say('  trusted browsers: ' . (@browsers ? scalar(@browsers) : 'none'));
+        $self->say(map { sprintf('    %s · %s · from %s · trusted %s, last seen %s, until %s', $_->{name} // 'a browser', $_->{id}, $_->{client} // '?', map { s/\.\d+//r =~ s/[+-]\d\d(:\d\d)?$//r } @$_{qw(created_at last_seen_at expires_at)}) } @browsers);
+        $self->say(map { my $d = eval { JSON::PP->new->decode($_->{details} // '{}') } // {}; sprintf('  step-up %s via %s%s%s', ($_->{at} =~ s/\.\d+//r =~ s/[+-]\d\d(:\d\d)?$//r), $d->{via} // 'page', ($d->{method} // '') eq 'recovery' ? ' (recovery code)' : ($d->{method} // '') eq 'mail' ? ' (mailed code)' : '', defined $d->{client} ? " from $d->{client}" : '') } @ups);
         return 0;
     }
-    die "identity: $a->{email} has no second factor to reset\n" unless $f;
-    if ($self->dry_run) { $self->say("identity: would remove the authenticator app of $a->{email} and its recovery codes"); return 0 }
+    if ($action eq 'require') {
+        die "identity: the database has no second_factor_required column yet (identity 013): sudo hearth apply\n" unless $store->can('set_second_factor_required') && $store->mf_cols;
+        my $on = $opts->{off} ? 0 : 1;
+        if ($self->dry_run) { $self->say("identity: would " . ($on ? 'require a second factor of' : 'make a second factor optional for') . " $a->{email}"); return 0 }
+        $store->set_second_factor_required($a->{account_id}, $on, via => 'cli');
+        $self->say("identity: a second factor is " . ($on ? "required of $a->{email} from now on: without one the sign-in lands on the account page's Security block" : "optional for $a->{email} again"));
+        return 0;
+    }
+    die "identity: $a->{email} has no second factor to reset\n" unless $f || $mf;
+    if ($self->dry_run) { $self->say("identity: would remove the second factor of $a->{email} (" . join(', ', ($f ? 'the authenticator app and its recovery codes' : ()), ($mf ? 'the code by mail' : ())) . ') and its trusted browsers'); return 0 }
     $store->remove_second_factor($a->{account_id}, reset => 1, via => 'cli');
-    $self->say("identity: the second factor of $a->{email} was reset; they enrol again on the account page (Security)");
+    $store->forget_all_proofs($a->{account_id}) if $store->can('forget_all_proofs');
+    $self->say("identity: the second factor of $a->{email} was reset (the trusted browsers too); they enrol again on the account page (Security)");
     my $bd = $self->config->load->{base_domain};
     eval { $self->mailer->send(to => $a->{email}, subject => "Your second factor at $bd was reset",
-                               body => "Hello,\n\nAn operator removed the authenticator app and the recovery codes of $a->{email} at $bd. Nothing else about the account changed.\n\nIf you asked for this, set up an authenticator app again at " . $self->link_base . "/account#security -- an administrator needs one for the admin page.\nIf you did not, tell an administrator now.\n"); 1 }
+                               body => "Hello,\n\nAn operator removed the second factor of $a->{email} at $bd -- the authenticator app with its recovery codes, the code by mail, and the trusted browsers. Nothing else about the account changed.\n\nIf you asked for this, set a second factor up again at " . $self->link_base . "/account#security -- an administrator needs one for the admin page.\nIf you did not, tell an administrator now.\n"); 1 }
         or do { my $e = errmsg($@); eval { $store->mail_failed($a->{account_id}, '2fa-reset', $e) }; $self->say_err("identity: could not mail $a->{email} through " . $self->mailer->where . " ($e); tell them yourself") };
     return 0;
 }

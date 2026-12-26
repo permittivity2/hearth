@@ -20,7 +20,7 @@ use Hearth;
 
 # NAMES of cli/hearth_cli/abilities.py: where an id goes. undef: a built-in covers it.
 my %NAMES = (
-    'sign-in' => undef, 'refresh-token' => undef, 'sign-out' => undef, 'check-token' => undef,
+    'sign-in' => undef, 'refresh-token' => undef, 'sign-out' => undef, 'check-token' => undef, 'sign-in-second-factor' => undef,
     'change-password' => [qw(password change)],
     'list-sessions' => [qw(sessions list)], 'end-session' => [qw(sessions end)], 'sign-out-other-sessions' => [qw(sessions end-others)],
     'list-tokens' => [qw(tokens list)], 'create-token' => [qw(tokens create)], 'revoke-token' => [qw(tokens revoke)],
@@ -63,7 +63,7 @@ my %NAMES = (
     'list-domains' => [qw(admin domains)], 'show-domain' => [qw(admin domain)],
 );
 # abilities under these paths are hearth-cli built-ins of their own (2fa ..., the admin step-up): not generated
-my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token');
+my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token', '/auth/browsers', '/auth/recovery-address');
 # ARGUMENTS: the positionals of the few commands the rule would spell badly, in order, with how many each takes
 my %ARGUMENTS = (
     'search' => [ [ q => '+' ] ],
@@ -89,6 +89,11 @@ my %BUILTIN = (
     'refresh-token' => '(no command: hearth-cli refreshes the token by itself when a call answers 401)',
     'admin-token' => '(no command: hearth-cli asks for the authenticator code by itself when an admin command needs the token; `hearth-cli admin status` says how long it has left)',
     'second-factor' => 'hearth-cli 2fa status', 'enrol-totp' => 'hearth-cli 2fa enrol', 'confirm-totp' => 'hearth-cli 2fa confirm', 'remove-totp' => 'hearth-cli 2fa disable',
+    # the mail factor, the mailed code, new recovery codes, the recovery address's confirmation, the trusted browsers (identity 013)
+    'sign-in-second-factor' => '(no command: hearth-cli login asks for the code, or mails one with --mail, by itself; --trust keeps this device trusted for 30 days)',
+    'enable-mail-factor' => 'hearth-cli 2fa mail on', 'remove-mail-factor' => 'hearth-cli 2fa mail off', 'send-mail-code' => 'hearth-cli 2fa send',
+    'new-recovery-codes' => 'hearth-cli 2fa recovery-codes', 'confirm-recovery-address' => 'hearth-cli 2fa confirm-address',
+    'list-browsers' => 'hearth-cli 2fa browsers', 'forget-browser' => 'hearth-cli 2fa forget <id>', 'forget-browsers' => 'hearth-cli 2fa forget --all',
 );
 # a hand-written example where the generated one would mislead (the upload's positionals are local files, not form parts)
 my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg',

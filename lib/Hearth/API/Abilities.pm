@@ -1,6 +1,7 @@
 package Hearth::API::Abilities;
 use v5.36;
 use Carp ();
+use JSON::PP ();
 
 # The contract of the API: every ability's record -- id, title, method, path, who, scope, summary, description,
 # parameters, example body and answer, status, notes -- in the order the reference shows them, with no code attached.
@@ -42,9 +43,11 @@ my @AUTH = (
                      . 'asking for the password (nothing on the command line or in the shell\'s history) and `curl -n` reads from a `~/.netrc` of mode 0600; when both are sent '
                      . 'the header wins. Basic is base64, not secrecy: TLS protects it, as it protects the body.',
         params => [ { name => 'email', in => 'body', required => 1, about => 'The address of the account (or both in the Basic header, with no body).', example => 'you@example.com' },
-                    { name => 'password', in => 'body', required => 1, about => 'Its password.', example => '...' } ],
+                    { name => 'password', in => 'body', required => 1, about => 'Its password.', example => '...' },
+                    { name => 'browser', in => 'body', required => 0, about => 'The `browser_token` a sign-in with `trust: true` answered (sign-in-second-factor): this device is trusted and the second factor is not asked.', example => '...' } ],
         response => '{"token": "...", "refresh_token": "...", "expires_in": 86400, "token_type": "Bearer", "account_id": 12, "email": "you@example.com", "roles": ["user"], "scope": "write"}',
-        notes => [ 'An unknown address answers 401, the same as a wrong password.',
+        notes => [ 'An account with a second factor (an authenticator app, or a code by mail) on a device that is not trusted answers 403 `{"error": "needs a second factor", "how": "/auth/login/second-factor", "attempt": "...", "methods": ["totp"], "expires_in": 600}` instead of a token: finish with sign-in-second-factor.',
+                   'An unknown address answers 401, the same as a wrong password.',
                    'An Authorization header that is not Basic base64(email:password) answers 400. This is the one ability that reads Basic: every other reads a bearer token and nothing else, and answers a Basic header with the usual 401.',
                    'Ten failed sign-ins in fifteen minutes for an address or from a client address answer 429 with `Retry-After: 900` until the window passes.',
                    'The sign-in shows in the account page\'s sessions list as one made through the API, with the client address and user agent.' ],
@@ -157,27 +160,109 @@ my @AUTH = (
         response => '{"ok": true, "email": "you@example.com"}',
         notes => [ 'A token that was spent, has expired or is unknown answers 410 `{"error": "this link is not valid any more"}`, so does one of an account that is not active.' ],
     },
+    # the second factor at the sign-in (docs/login.md "The second factor"): the attempt the sign-in answered with, and what settles it
+    {
+        id => 'sign-in-second-factor', title => 'Finish a sign-in with the second factor', method => 'POST', path => '/auth/login/second-factor', who => 'anyone',
+        summary => 'The second step of a sign-in that answered 403 "needs a second factor": a code, a mailed code, or the mail\'s approval, then the token.',
+        description => 'When the account has a second factor and the client is not a trusted device, sign-in answers 403 `{"error": "needs a second factor", "how": "/auth/login/second-factor", "attempt": "...", "methods": ["totp", "mail"], "mail_to": "a***@example.net", "expires_in": 600}` '
+                     . 'instead of a token. Send the `attempt` here with `code` (the authenticator app\'s six digits, or the ten digits of a mailed code), `recovery_code`, or `send: "mail"` to have a code and an approve link mailed to the recovery address (202, three an hour); '
+                     . 'with `attempt` alone the call answers 202 while the mail\'s Approve button has not been pressed and the token once it has (poll every few seconds). The answer is the sign-in\'s: the token pair, the account, the scope. '
+                     . '`trust: true` adds `browser_token`, good for 30 days: sent as `browser` on the next sign-in, it skips the factor (the account page lists it under Trusted browsers, with Forget). The attempt lives ten minutes.',
+        params => [ { name => 'attempt', in => 'body', required => 1, about => 'The attempt the sign-in answered with.', example => '...' },
+                    { name => 'code', in => 'body', required => 0, about => 'The authenticator app\'s six digits, or the ten digits of the mailed code.', example => '492039' },
+                    { name => 'recovery_code', in => 'body', required => 0, about => 'One of the recovery codes instead, used once.', example => 'K7PQ2-XM4HC' },
+                    { name => 'send', in => 'body', required => 0, about => '`mail`: mail a code and an approve link to the recovery address, then poll or send the code.', example => 'mail' },
+                    { name => 'trust', in => 'body', required => 0, about => 'true: trust this device for 30 days (the answer carries `browser_token`).', example => JSON::PP::true } ],
+        response => '{"token": "...", "refresh_token": "...", "expires_in": 86400, "token_type": "Bearer", "account_id": 12, "email": "you@example.com", "roles": ["user"], "scope": "write", "browser_token": "...", "browser_expires_at": "2027-01-24T10:00:00Z"}',
+        notes => [ 'A code was mailed: 202 `{"sent": true, "to": "a***@example.net", "expires_in": 600}`; waiting for the mail\'s approval: 202 `{"waiting": true, "status": "sent", "expires_in": 540}`.',
+                   'A wrong code answers 401 `{"error": "that code is not right"}` (five wrong in ten minutes: 429 with `Retry-After: 600`); an attempt that is spent, refused from the mail, or older than ten minutes answers 410 `{"error": "this sign-in attempt is over: sign in again"}`.',
+                   'The approve link in the mail lands on a page with an Approve and a "This wasn\'t me" button; opening it alone does nothing, and the device that opens it is not signed in by it.' ],
+    },
     # the second factor and the admin step-up (docs/login.md "The second factor"; docs/api.md "Tokens")
     {
         id => 'admin-token', title => 'Get the one-hour admin token', method => 'POST', path => '/auth/admin-token', who => 'signed-in', scope => 'write',
-        summary => 'Step up: a code from the authenticator app (or a recovery code) with a sign-in token of an administrator buys an admin token for an hour.',
+        summary => 'Step up: a code from the authenticator app, a mailed code (or a recovery code) with a sign-in token of an administrator buys an admin token for an hour.',
         description => 'Every admin ability takes this token and no other: not an administrator\'s sign-in token (a day on a password alone), never a personal token. '
-                     . 'Send a sign-in token of an account with the admin role and the six-digit code the authenticator app shows now (or one of the recovery codes, spent by this); '
+                     . 'Send a sign-in token of an account with the admin role and the six-digit code the authenticator app shows now (or one of the recovery codes, spent by this), or -- with the mail factor on -- '
+                     . '`send: "mail"` first (202: a ten-digit code and an approve link go to the recovery address) and then the code, or an empty body once the mail\'s Approve button was pressed (GET /auth/second-factor says `challenge.status`); '
                      . 'the answer is a token of scope `admin`, kind `admin`, bound to the same session, good for `expires_in` seconds (an hour) -- then step up again, there is no refresh. '
                      . 'The step-up is audited (`admin.step_up`), and the account page shows the last ones.',
-        params => [ { name => 'code', in => 'body', required => 0, about => 'The six digits the authenticator app shows now.', example => '492039' },
-                    { name => 'recovery_code', in => 'body', required => 0, about => 'One of the recovery codes instead, used once.', example => 'K7PQ2-XM4HC' } ],
+        params => [ { name => 'code', in => 'body', required => 0, about => 'The six digits the authenticator app shows now, or the ten of a mailed code.', example => '492039' },
+                    { name => 'recovery_code', in => 'body', required => 0, about => 'One of the recovery codes instead, used once.', example => 'K7PQ2-XM4HC' },
+                    { name => 'send', in => 'body', required => 0, about => '`mail`: mail a code and an approve link to the recovery address (the mail factor must be on).', example => 'mail' } ],
         response => '{"token": "...", "expires_in": 3600, "expires_at": "2026-12-24T11:00:00Z", "scope": "admin", "token_type": "Bearer"}',
-        notes => [ 'Without an enrolled authenticator app: 403 `{"error": "an administrator needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)", "how": "/auth/second-factor"}`.',
+        notes => [ 'Without an enrolled factor: 403 `{"error": "an administrator needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)", "how": "/auth/second-factor"}`.',
                    'A wrong code answers 401 `{"error": "that code is not right"}`; after five wrong codes in ten minutes the account answers 429 with `Retry-After: 600` until they age out.',
+                   '`send: "mail"` answers 202 `{"sent": true, "to": "a***@example.net", "expires_in": 600}`; an empty body before the approval answers 400.',
                    'An account without the admin role answers 403 `{"error": "needs the admin role"}`; a personal token answers 400: the step-up starts from a sign-in.',
                    'A suite with `features.login.admin_second_factor: false` mints the token on the sign-in token alone, no code asked.' ],
     },
     {
         id => 'second-factor', title => 'Show my second factor', method => 'GET', path => '/auth/second-factor', who => 'signed-in', scope => 'write',
-        summary => 'Whether this account needs a second factor, what is enrolled, and how many recovery codes are left.',
-        description => '`required` is true for an administrator on a suite that asks admins for the factor (the default). `enrolled` lists the confirmed factors (`totp`: an authenticator app); `pending` says an enrolment was started and awaits its first code.',
-        response => '{"required": true, "enrolled": ["totp"], "pending": false, "recovery_codes_left": 10}',
+        summary => 'Whether this account needs a second factor, what is enrolled, the recovery address and its confirmation, a mailed code on its way, the trusted browsers.',
+        description => '`required` is true for an administrator on a suite that asks admins for the factor (the default), or for an account an operator requires one of. `enrolled` lists the confirmed factors '
+                     . '(`totp`: an authenticator app; `mail`: a code mailed to the recovery address, `mail_to` says where, masked); `pending` says an app enrolment was started and awaits its first code; `recovery_email` and `recovery_email_confirmed` '
+                     . 'say whether a mail factor could be turned on; `challenge` is the mailed code of this session when one is out (`status` sent, approved, refused or expired, `expires_in`); `trusted_browsers` counts the devices that skip the factor at sign-in.',
+        response => '{"required": true, "enrolled": ["totp", "mail"], "mail_to": "a***@example.net", "pending": false, "recovery_codes_left": 10, "recovery_email": "a***@example.net", "recovery_email_confirmed": true, "challenge": null, "trusted_browsers": 1}',
+    },
+    {
+        id => 'enable-mail-factor', title => 'Turn the code by mail on', method => 'POST', path => '/auth/second-factor/mail', who => 'signed-in', scope => 'write',
+        summary => 'A one-time code mailed to the confirmed recovery address becomes a second factor, alone or beside the authenticator app.',
+        description => 'The recovery address must be set (set-account), confirmed by the link mailed to it (confirm-recovery-address), and outside this suite\'s own domains: a mailbox the password opens cannot be the second factor. '
+                     . 'From then on a sign-in from an untrusted device may ask for a code mailed there (sign-in-second-factor), and so may the admin step-up (admin-token). A notice goes to the account\'s own mailbox.',
+        response => '{"enrolled": true, "to": "a***@example.net"}',
+        notes => [ 'No recovery address, one not confirmed yet, or one inside the suite answers 400 with the reason in words.' ],
+    },
+    {
+        id => 'remove-mail-factor', title => 'Turn the code by mail off', method => 'DELETE', path => '/auth/second-factor/mail', who => 'signed-in', scope => 'write',
+        summary => 'The mailed code stops counting: with the admin token, or with a current code of any kind.',
+        description => 'Send the one-hour admin token, or a sign-in token with `code` (the app\'s six digits, or the ten of a code mailed for this session by send-mail-code) or `recovery_code` in the body. The authenticator app, if enrolled, stays.',
+        params => [ { name => 'code', in => 'body', required => 0, about => 'The app\'s six digits or a mailed code\'s ten (not needed with the admin token).', example => '492039' },
+                    { name => 'recovery_code', in => 'body', required => 0, about => 'A recovery code instead.', example => 'K7PQ2-XM4HC' } ],
+        response => '{"enrolled": false}',
+        notes => [ 'The mail factor not on answers 404; a wrong code 401; the throttle of the step-up applies.' ],
+    },
+    {
+        id => 'send-mail-code', title => 'Mail me a code', method => 'POST', path => '/auth/second-factor/mail/send', who => 'signed-in', scope => 'write', status => 202,
+        summary => 'A ten-digit code and an approve link go to the recovery address, for this session: to turn a factor off, make new recovery codes, or step up.',
+        description => 'The code works for ten minutes, once, as `code` on admin-token, remove-totp, remove-mail-factor and new-recovery-codes with this session\'s token; the mail\'s Approve button approves the session\'s challenge instead '
+                     . '(GET /auth/second-factor shows `challenge.status`). Three mails an hour per account. A personal or an app\'s token has no session and cannot ask.',
+        response => '{"sent": true, "to": "a***@example.net", "expires_in": 600}',
+        notes => [ 'The mail factor not on answers 404; the fourth mail in an hour 429 with `Retry-After`.' ],
+    },
+    {
+        id => 'new-recovery-codes', title => 'Make new recovery codes', method => 'POST', path => '/auth/second-factor/recovery-codes', who => 'signed-in', scope => 'write',
+        summary => 'Ten fresh recovery codes for the authenticator app, shown once; the earlier ones are void.',
+        description => 'With the one-hour admin token, or with a current code (`code`: the app\'s six digits or a mailed code\'s ten; or `recovery_code`, spent by this). Keep them where you keep passwords.',
+        params => [ { name => 'code', in => 'body', required => 0, about => 'The app\'s six digits or a mailed code\'s ten (not needed with the admin token).', example => '492039' },
+                    { name => 'recovery_code', in => 'body', required => 0, about => 'A recovery code instead.', example => 'K7PQ2-XM4HC' } ],
+        response => '{"recovery_codes": ["K7PQ2-XM4HC", "..."]}',
+        notes => [ 'No confirmed authenticator app answers 400: the codes belong to one.' ],
+    },
+    {
+        id => 'confirm-recovery-address', title => 'Confirm the recovery address', method => 'POST', path => '/auth/recovery-address/confirm', who => 'signed-in', scope => 'write', status => 202,
+        summary => 'Mail the recovery address its confirmation link; once its button is pressed the address may become the second factor.',
+        description => 'The link lands on a page with one Confirm button and works once, for a day. The account page\'s Recovery address block does the same when an address is saved there.',
+        response => '{"sent": true, "to": "a***@example.net"}',
+        notes => [ 'No recovery address answers 400; one confirmed already answers 200 `{"confirmed": true}`.' ],
+    },
+    {
+        id => 'list-browsers', title => 'List the trusted browsers', method => 'GET', path => '/auth/browsers', who => 'signed-in', scope => 'read',
+        summary => 'The browsers and devices that skip the second factor at sign-in for 30 days: name, where from, trusted since, last seen, until when.',
+        description => 'What the account page\'s Security block lists. `id` is the handle forget-browser takes; `current` marks the device this call came from when it is one of them (hearth-cli sends its token as `browser` at sign-in). The admin step-up never skips the factor.',
+        response => '{"items": [{"id": "7a1c2e3f4b5d", "name": "Firefox on Linux", "client": "203.0.113.9", "created_at": "2026-12-25T10:00:00Z", "last_seen_at": "2026-12-25T18:00:00Z", "expires_at": "2027-01-24T10:00:00Z", "current": false}], "total": 1}',
+    },
+    {
+        id => 'forget-browser', title => 'Forget a trusted browser', method => 'DELETE', path => '/auth/browsers/:id', who => 'signed-in', scope => 'write',
+        summary => 'The browser asks for the second factor at its next sign-in.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The browser\'s id from list-browsers.', example => '7a1c2e3f4b5d' } ],
+        response => '{"ok": true}',
+        notes => [ 'A browser that is not the account\'s, or is gone already, answers 404.' ],
+    },
+    {
+        id => 'forget-browsers', title => 'Forget every trusted browser', method => 'DELETE', path => '/auth/browsers', who => 'signed-in', scope => 'write',
+        summary => 'Every device asks for the second factor at its next sign-in.',
+        response => '{"ok": true, "forgotten": 2}',
     },
     {
         id => 'enrol-totp', title => 'Enrol an authenticator app', method => 'POST', path => '/auth/second-factor/totp', who => 'signed-in', scope => 'write',
@@ -198,8 +283,8 @@ my @AUTH = (
     {
         id => 'remove-totp', title => 'Turn the authenticator app off', method => 'DELETE', path => '/auth/second-factor/totp', who => 'signed-in', scope => 'write',
         summary => 'The app and its recovery codes stop counting: with the admin token, or with a current code.',
-        description => 'Send the one-hour admin token, or a sign-in or personal token with `code` (the app\'s six digits) or `recovery_code` in the body. An administrator on a suite that asks for the factor is sent to enrol again at the next admin ability.',
-        params => [ { name => 'code', in => 'body', required => 0, about => 'The six digits the app shows now (not needed with the admin token).', example => '492039' },
+        description => 'Send the one-hour admin token, or a sign-in or personal token with `code` (the app\'s six digits, or the ten of a code mailed for this session) or `recovery_code` in the body. The code by mail, if on, stays the second factor. An administrator on a suite that asks for the factor and has no other is sent to enrol again at the next admin ability.',
+        params => [ { name => 'code', in => 'body', required => 0, about => 'The six digits the app shows now, or a mailed code\'s ten (not needed with the admin token).', example => '492039' },
                     { name => 'recovery_code', in => 'body', required => 0, about => 'A recovery code instead.', example => 'K7PQ2-XM4HC' } ],
         response => '{"enrolled": false}',
         notes => [ 'No app enrolled answers 404; a wrong code 401; the throttle of the step-up applies.' ],
@@ -218,8 +303,10 @@ my @ACCOUNT = (
         summary => 'Set the display name or the recovery address.',
         description => 'A key given is set, one left out is kept; null or an empty string clears it. The recovery address is another address of yours that a forgotten-password link may go to instead of the mailbox you may be locked out of; it cannot be the account\'s own address.',
         params => [ { name => 'display_name', in => 'body', about => 'The name shown beside the address, up to 100 characters.', example => 'You' },
-                    { name => 'recovery_email', in => 'body', about => 'Another address of yours, or null to clear it.', example => 'me@example.com' } ],
-        response => '{"account_id": 12, "email": "you@example.com", "display_name": "You", "recovery_email": "me@example.com", "changed": ["display_name", "recovery_email"]}',
+                    { name => 'recovery_email', in => 'body', about => 'Another address of yours, or null to clear it. A new address gets its confirmation link mailed at once; with a second factor enrolled the change needs `code` or `recovery_code`.', example => 'me@example.com' },
+                    { name => 'code', in => 'body', required => 0, about => 'With a second factor enrolled: the app\'s six digits or a mailed code\'s ten (not needed with the admin token).', example => '492039' },
+                    { name => 'recovery_code', in => 'body', required => 0, about => 'A recovery code instead.', example => 'K7PQ2-XM4HC' } ],
+        response => '{"account_id": 12, "email": "you@example.com", "display_name": "You", "recovery_email": "me@example.com", "recovery_email_confirmed": false, "changed": ["display_name", "recovery_email", "confirmation_mailed"]}',
     },
     {
         id => 'activity', title => 'Show my activity', method => 'GET', path => '/account/activity', who => 'signed-in', scope => 'read',

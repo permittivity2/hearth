@@ -37,7 +37,7 @@ REPO_INDEX = Path(__file__).resolve().parent.parent / "abilities.json"
 # Where an id goes: the group words then the command. None: a built-in command of hearth-cli covers it (login,
 # logout, whoami), so it is not generated. A one-word tuple is a command at the top of the tree (search).
 NAMES = {
-    "sign-in": None, "refresh-token": None, "sign-out": None, "check-token": None,
+    "sign-in": None, "refresh-token": None, "sign-out": None, "check-token": None, "sign-in-second-factor": None,
     "change-password": ("password", "change"),
     "list-sessions": ("sessions", "list"), "end-session": ("sessions", "end"), "sign-out-other-sessions": ("sessions", "end-others"),
     "list-tokens": ("tokens", "list"), "create-token": ("tokens", "create"), "revoke-token": ("tokens", "revoke"),
@@ -89,7 +89,7 @@ NAMES = {
 }
 
 # abilities whose paths start with these are built-ins of their own (2fa ..., the admin step-up): not generated
-HIDDEN_PREFIXES = ("/api/v1/auth/second-factor", "/api/v1/auth/admin-token")
+HIDDEN_PREFIXES = ("/api/v1/auth/second-factor", "/api/v1/auth/admin-token", "/api/v1/auth/browsers", "/api/v1/auth/recovery-address")
 
 GROUP_HELP = {
     ("account",): "your account: show it, change it, its activity",

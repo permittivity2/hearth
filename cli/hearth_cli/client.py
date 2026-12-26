@@ -237,24 +237,47 @@ class NotSignedIn(ApiError):
         super().__init__(401, message)
 
 
+class NeedsSecondFactor(ApiError):
+    """The sign-in wants the second factor before it hands out a token: the server's 403 with its `attempt`, the
+    `methods` the account has (totp, mail), `mail_to` (masked) when the mail factor is on, and how long the attempt
+    lives. finish_sign_in settles it."""
+
+    def __init__(self, body):
+        super().__init__(403, body.get("error") or "needs a second factor", body)
+        self.attempt = body.get("attempt")
+        self.methods = body.get("methods") or []
+        self.mail_to = body.get("mail_to")
+        self.expires_in = int(body.get("expires_in") or 600)
+
+
+# a mailed code's approval is waited for this long, asking every few seconds
+POLL_SECONDS = 3
+POLL_MAX = 600
+
+
 class Session:
     """A profile's tokens around a Client.
 
     ask_code is called with no arguments when an admin ability needs the one-hour admin token and none is held:
-    it answers the authenticator code (or a recovery code), or None when there is no one to ask. offers_step_up
-    says whether the server's index lists POST /api/v1/auth/admin-token: against a server without it an admin
-    ability is sent with the sign-in token and the server's answer is relayed as it is."""
+    it answers the authenticator code (or a recovery code), the word `mail` to have a code mailed, or None when there
+    is no one to ask; ask_mail_code is then called with the masked address and answers the mailed code, or an empty
+    string to wait for the mail's Approve button. say prints a line for the person (standard error). sleep is time's,
+    a test hands in its own. offers_step_up says whether the server's index lists POST /api/v1/auth/admin-token:
+    against a server without it an admin ability is sent with the sign-in token and the server's answer is relayed
+    as it is."""
 
-    def __init__(self, name, api, ca=None, ask_code=None, offers_step_up=False):
+    def __init__(self, name, api, ca=None, ask_code=None, offers_step_up=False, ask_mail_code=None, say=None, sleep=time.sleep):
         self.name = name
         self.client = Client(api, ca=ca)
         self.ask_code = ask_code
+        self.ask_mail_code = ask_mail_code
+        self.say = say or (lambda text: None)
+        self.sleep = sleep
         self.offers_step_up = offers_step_up
         self.tokens = store.load_tokens(name) if name else None
 
     # ---- the sign-in and its tokens
-    def sign_in(self, email, password):
-        _, body, _ = self.client.request("POST", "/api/v1/auth/login", basic=(email, password))
+    def _keep_pair(self, body, email):
         now = datetime.now(timezone.utc)
         self.tokens = {
             "token": body["token"], "refresh_token": body.get("refresh_token"),
@@ -262,7 +285,49 @@ class Session:
             "email": body.get("email") or email, "scope": body.get("scope"), "roles": body.get("roles") or [],
         }
         store.save_tokens(self.name, self.tokens)
+        if body.get("browser_token"):
+            store.save_browser(self.name, body["browser_token"], body.get("browser_expires_at"))
         return body
+
+    def sign_in(self, email, password, browser=None):
+        """The password as HTTP Basic; the trusted-device token, when this box holds one, in the body. Raises
+        NeedsSecondFactor when the account has a factor and the device is not trusted: finish_sign_in then."""
+        try:
+            _, body, _ = self.client.request("POST", "/api/v1/auth/login", basic=(email, password), json={"browser": browser} if browser else None)
+        except ApiError as e:
+            if e.status == 403 and e.body.get("how") == "/auth/login/second-factor" and e.body.get("attempt"):
+                raise NeedsSecondFactor(e.body) from None
+            raise
+        return self._keep_pair(body, email)
+
+    def finish_sign_in(self, attempt, email, code=None, send=False, trust=False):
+        """POST /auth/login/second-factor: a code (the app's six digits, the mail's ten, or a recovery code), `send`
+        to have a code mailed (answers the 202 body), or neither to ask whether the mail's Approve button was pressed
+        (None while it waits). A 200 keeps the pair, and the browser_token when trust was asked."""
+        body = {"attempt": attempt}
+        if send:
+            body["send"] = "mail"
+        elif code:
+            code = code.strip().replace(" ", "")
+            body["code" if re.fullmatch(r"\d{6,10}", code) else "recovery_code"] = code
+        if trust:
+            body["trust"] = True
+        status, ans, _ = self.client.request("POST", "/api/v1/auth/login/second-factor", json=body)
+        if status == 202:
+            return ans if send else None
+        return self._keep_pair(ans, email)
+
+    def wait_for_approval(self, attempt, email, trust=False):
+        """Poll the attempt every few seconds until the mail's Approve button signs it in; ApiError when it is refused
+        or runs out."""
+        waited = 0
+        while waited < POLL_MAX:
+            self.sleep(POLL_SECONDS)
+            waited += POLL_SECONDS
+            ans = self.finish_sign_in(attempt, email, trust=trust)
+            if ans is not None:
+                return ans
+        raise ApiError(410, "the mailed code was not approved in time: sign in again")
 
     def sign_out(self):
         """Ends the session on the server when it still can, and drops the tokens here either way."""
@@ -323,29 +388,61 @@ class Session:
             return 0
         return max(0, int((until - datetime.now(timezone.utc)).total_seconds()))
 
+    def _admin_token_call(self, body):
+        try:
+            return self._with_sign_in_token("POST", "/api/v1/auth/admin-token", json=body)
+        except ApiError as e:
+            if e.status == 403 and e.body.get("how"):
+                raise ApiError(403, "an administrator needs a second factor before the admin abilities: enrol one with "
+                                    "`hearth-cli 2fa enrol` (or `2fa mail on`), or in the Security section of the account page") from e
+            if e.status == 404 and "admin-token" not in (e.body.get("error") or ""):
+                raise ApiError(404, "the server does not offer /auth/admin-token yet: it needs a hearthd with the second factor") from e
+            raise
+
     def step_up(self):
-        """POST /auth/admin-token with the sign-in token and a code from ask_code: the one-hour admin token, saved."""
+        """POST /auth/admin-token with the sign-in token and a code from ask_code: the one-hour admin token, saved.
+        The word `mail` has a code and an approve link mailed to the recovery address first (the mail factor); the
+        mailed code is then asked for, or the mail's Approve button waited for."""
         if not self.tokens:
             raise NotSignedIn()
         code = self.ask_code() if self.ask_code else None
         if not code:
             raise ApiError(1, "an admin ability needs the authenticator code: run this from a terminal")
         code = code.strip().replace(" ", "")
-        body = {"code": code} if re.fullmatch(r"\d{6,8}", code) else {"recovery_code": code}
-        try:
-            _, ans, _ = self._with_sign_in_token("POST", "/api/v1/auth/admin-token", json=body)
-        except ApiError as e:
-            if e.status == 403 and e.body.get("how"):
-                raise ApiError(403, "an administrator needs a second factor before the admin abilities: enrol one with "
-                                    "`hearth-cli 2fa enrol`, or in the Security section of the account page") from e
-            if e.status == 404:
-                raise ApiError(404, "the server does not offer /auth/admin-token yet: it needs a hearthd with the second factor") from e
-            raise
+        if code.lower() == "mail":
+            _, sent, _ = self._admin_token_call({"send": "mail"})
+            self.say(f"a code was mailed to {sent.get('to') or 'your recovery address'}; it works for {int(sent.get('expires_in') or 600) // 60} minutes")
+            code = (self.ask_mail_code(sent.get("to")) if self.ask_mail_code else "") or ""
+            code = code.strip().replace(" ", "")
+            if not code:
+                self.say("waiting for the mail's Approve button...")
+                ans = self._wait_for_step_up()
+            else:
+                _, ans, _ = self._admin_token_call({"code": code})
+        else:
+            body = {"code": code} if re.fullmatch(r"\d{6,10}", code) else {"recovery_code": code}
+            _, ans, _ = self._admin_token_call(body)
         now = datetime.now(timezone.utc)
         self.tokens["admin_token"] = ans["token"]
         self.tokens["admin_expires_at"] = ans.get("expires_at") or _iso(now + timedelta(seconds=int(ans.get("expires_in") or 3600)))
         store.save_tokens(self.name, self.tokens)
         return ans["token"]
+
+    def _wait_for_step_up(self):
+        """GET /auth/second-factor every few seconds until the session's mailed code is approved, then the admin token
+        on an empty body; ApiError when it is refused or runs out."""
+        waited = 0
+        while waited < POLL_MAX:
+            self.sleep(POLL_SECONDS)
+            waited += POLL_SECONDS
+            _, state, _ = self._with_sign_in_token("GET", "/api/v1/auth/second-factor")
+            ch = state.get("challenge") or {}
+            if ch.get("status") == "approved":
+                _, ans, _ = self._admin_token_call({})
+                return ans
+            if ch.get("status") in ("refused", "expired") or not ch:
+                raise ApiError(410, "the mailed code was refused or ran out: try again")
+        raise ApiError(410, "the mailed code was not approved in time: try again")
 
     def drop_admin_token(self):
         if self.tokens and self.tokens.pop("admin_token", None) is not None:

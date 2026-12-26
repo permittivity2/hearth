@@ -8,6 +8,7 @@ use Mojo::Util ();
 use Hearth::Identity::Password;
 use Hearth::Identity::Store ();
 use Hearth::Identity::TOTP ();
+use Hearth::Identity::FactorMail ();
 use Hearth::Util ();
 use Hearth::App::Metrics ();
 
@@ -33,10 +34,20 @@ use Hearth::App::Metrics ();
 #                                                                   one-hour admin token {token, expires_in, expires_at, scope admin}: what every
 #                                                                   admin ability takes; 403 + how without an enrolled factor, 401 for a wrong
 #                                                                   code, 429 after five wrong ones in ten minutes
-#   GET    /api/v1/auth/second-factor      second-factor            {required, enrolled: ["totp"], pending, recovery_codes_left}
+#   GET    /api/v1/auth/second-factor      second-factor            {required, enrolled: ["totp", "mail"], mail_to, pending, recovery_codes_left, recovery_email,
+#                                                                   recovery_email_confirmed, challenge, trusted_browsers}
 #   POST   /api/v1/auth/second-factor/totp enrol-totp               start enrolling an authenticator app: {secret, otpauth, recovery_codes} once
 #   POST   /api/v1/auth/second-factor/totp/confirm  confirm-totp    {code}: the first code from the app; the factor counts from then on
 #   DELETE /api/v1/auth/second-factor/totp remove-totp              the admin token, or {code} / {recovery_code}: the app and its codes go
+#   POST   /api/v1/auth/login/second-factor sign-in-second-factor   {attempt, code | recovery_code | send: "mail" | trust}: the second step of a sign-in
+#                                                                   that answered 403 "needs a second factor" -> the token pair (identity 013)
+#   POST   /api/v1/auth/second-factor/mail enable-mail-factor       the code by mail on (the confirmed recovery address, outside the suite)
+#   DELETE /api/v1/auth/second-factor/mail remove-mail-factor       the admin token, or {code} / {recovery_code}: off
+#   POST   /api/v1/auth/second-factor/mail/send  send-mail-code     202 {sent, to, expires_in}: a code and an approve link to the recovery address, for this session
+#   POST   /api/v1/auth/second-factor/recovery-codes  new-recovery-codes  the admin token or a code: ten fresh codes, once
+#   POST   /api/v1/auth/recovery-address/confirm  confirm-recovery-address  202 {sent, to}: the confirmation link, mailed
+#   GET    /api/v1/auth/browsers           list-browsers            the trusted browsers: {id, name, client, created_at, last_seen_at, expires_at, current}
+#   DELETE /api/v1/auth/browsers/:id       forget-browser           one; DELETE /api/v1/auth/browsers  forget-browsers  every one
 #   POST   /api/v1/auth/password           change-password          {current, new} (write); every other session ends, as on the page
 #   GET    /api/v1/auth/sessions           list-sessions            items: {id, created_at, last_seen_at, expires_at, client, user_agent, via, current}
 #   DELETE /api/v1/auth/sessions/:id       end-session              one session by its id from the list (the current one too)
@@ -133,15 +144,77 @@ sub sign_in ($c) {
         $c->res->headers->header('Retry-After' => 900);
         return $c->api_error(429, 'too many failed sign-ins for this address or from here; wait 15 minutes');
     }
-    my $in = $store->api_login($email, $pw, ip => $client, ua => user_agent($c), token_seconds => token_seconds($c),
-                               session_days => int(feature($c, 'login', 'session_days', 30)) || 30);
-    unless ($in) {
+    my %session = (ip => $client, ua => user_agent($c), token_seconds => token_seconds($c), session_days => int(feature($c, 'login', 'session_days', 30)) || 30);
+    my $a = $store->can('check_credentials') ? $store->check_credentials($email, $pw) : undef;
+    unless ($a) {
+        # a store from before identity 013 (a fake in a test) signs in the old way
+        my $in = $store->can('check_credentials') ? undef : $store->api_login($email, $pw, %session);
+        return $c->render(json => signed_in($in)) if $in;
         eval { $store->login_failed($email, $client) };
         $c->app->log->warn('sign-in failed for ' . Hearth::Util::one_line($email) . " from $client");
         return $c->api_error(401, 'that email and password do not match an active account');
     }
-    return $c->render(json => { token => $in->{token}, refresh_token => $in->{refresh_token}, expires_in => $in->{expires_in} + 0, token_type => 'Bearer',
-                                account_id => $in->{account_id} + 0, email => $in->{email}, roles => $in->{roles}, scope => $in->{scope} });
+    # the second factor (identity 013): an account with one is asked for it before any session exists -- unless the body names a
+    # trusted device's token (sign-in-second-factor with trust: true handed it out)
+    my @kinds = eval { $store->factor_kinds($a->{account_id}) };
+    if (@kinds) {
+        my $browser = ref $c->req->json eq 'HASH' ? str($c->req->json, 'browser') : '';
+        my $trusted = length $browser ? eval { $store->trusted_browser($browser, $a->{account_id}) } : undef;
+        unless ($trusted) {
+            my $ch = eval { $store->create_challenge($a->{account_id}, kind => 'login', client => $client, user_agent => user_agent($c)) };
+            return $c->api_error(500, 'the second factor could not be asked for: ' . Hearth::Util::errmsg($@)) unless $ch;
+            my $mf = (grep { $_ eq 'mail' } @kinds) ? $store->mail_factor_of($a->{account_id}) : undef;
+            $c->res->headers->cache_control('no-store');
+            return $c->render(json => { error => 'needs a second factor', how => '/auth/login/second-factor', attempt => $ch->{attempt}, methods => \@kinds,
+                                        (defined $mf ? (mail_to => Hearth::Identity::Store::mask_address($mf->{address})) : ()), expires_in => Hearth::Identity::Store::MAIL_CODE_MINUTES * 60 }, status => 403);
+        }
+        return $c->render(json => signed_in($store->api_session($a, %session, factor => 'trusted')));
+    }
+    return $c->render(json => signed_in($store->api_session($a, %session)));
+}
+# the sign-in's answer, from what api_session (api_login) gave
+sub signed_in ($in, %more) {
+    return { token => $in->{token}, refresh_token => $in->{refresh_token}, expires_in => $in->{expires_in} + 0, token_type => 'Bearer',
+             account_id => $in->{account_id} + 0, email => $in->{email}, roles => $in->{roles}, scope => $in->{scope}, %more };
+}
+
+# POST /auth/login/second-factor: the attempt the sign-in answered with, and what settles it
+sub sign_in_second_factor ($c) {
+    my $b = body($c) or return;
+    my $store = $c->app->identity;
+    my $ch = eval { $store->challenge_by_attempt(str($b, 'attempt')) };
+    return $c->api_error(410, 'this sign-in attempt is over: sign in again') unless $ch && $ch->{kind} eq 'login' && $ch->{status} =~ /^(?:open|sent|approved)$/;
+    my $a = eval { $store->find_by_id($ch->{account_id}) };
+    return $c->api_error(410, 'this sign-in attempt is over: sign in again') unless $a && ($a->{status} // '') eq 'active';
+    my $me = { account_id => $a->{account_id}, email => $a->{email}, kind => 'attempt' };     # for the throttle and the audit rows
+    my ($code, $rc, $send) = (str($b, 'code'), str($b, 'recovery_code'), str($b, 'send'));
+    if (length $send) {
+        return $c->api_error(400, 'send takes "mail"') unless $send eq 'mail';
+        my $m = eval { mail_challenge($c, $ch->{challenge_id}, $a->{email}, 'login') } or return $c->api_error(429, Hearth::Util::errmsg($@));
+        return $c->render(json => { sent => \1, to => Hearth::Identity::Store::mask_address($m->{to}), expires_in => Hearth::Identity::Store::MAIL_CODE_MINUTES * 60 }, status => 202);
+    }
+    my $how;
+    if (length $code || length $rc) {
+        return if code_throttled($c, $me);
+        my $digits = Hearth::Identity::TOTP::normalize($code);
+        if (length $code && $digits =~ /^\d{10}$/) { $how = ($ch->{status} eq 'sent' && $store->check_mail_code($ch->{challenge_id}, $digits)) ? 'mail' : undef }
+        else { ($how) = check_code($c, $me, $b) }
+        return code_wrong($c, $me) unless $how;
+        $store->mark_challenge_approved($ch->{challenge_id}, $how) if $how ne 'mail';
+    }
+    elsif ($ch->{status} eq 'approved') { $how = 'mail' }
+    else {
+        return $c->render(json => { waiting => \1, status => $ch->{status}, expires_in => $ch->{expires_in} + 0 }, status => 202) if $ch->{status} eq 'sent';
+        return $c->api_error(400, 'code (from the authenticator app or the mail), recovery_code, or send: "mail" is required');
+    }
+    $store->complete_challenge($ch->{challenge_id});
+    my %more;
+    if ($b->{trust}) {
+        my $raw = $store->trust_browser($a->{account_id}, client => client($c), user_agent => user_agent($c), via => 'api');
+        %more = (browser_token => $raw, browser_expires_at => iso_time(time + Hearth::Identity::Store::TRUSTED_BROWSER_DAYS * 86400));
+    }
+    my $in = $store->api_session($a, ip => client($c), ua => user_agent($c), token_seconds => token_seconds($c), session_days => int(feature($c, 'login', 'session_days', 30)) || 30, factor => $how, proved => 1);
+    return $c->render(json => signed_in($in, %more));
 }
 
 sub refresh_token ($c) {
@@ -278,13 +351,59 @@ sub code_wrong ($c, $me) {
     $c->app->log->warn('second-factor code wrong for ' . Hearth::Util::one_line($me->{email}) . ' from ' . client($c));
     return $c->api_error(401, 'that code is not right');
 }
-# the code or the recovery code of a body: ('totp'|'recovery', undef) when it checks, (undef, 'why') when neither was sent
+# the code or the recovery code of a body: ('totp'|'mail'|'recovery', undef) when it checks, (undef, 'why') when neither was
+# sent. Six digits are the app's; ten are a code mailed for the token's session (send-mail-code: the session's challenge, spent
+# by the check); anything else in recovery_code is a recovery code.
 sub check_code ($c, $me, $b) {
     my ($code, $rc) = (str($b, 'code'), str($b, 'recovery_code'));
-    return (undef, 'code (from the authenticator app) or recovery_code is required') unless length $code || length $rc;
+    return (undef, 'code (from the authenticator app or the mail) or recovery_code is required') unless length $code || length $rc;
     my $store = $c->app->identity;
+    my $digits = Hearth::Identity::TOTP::normalize($code);
+    if (length $code && $digits =~ /^\d{10}$/ && $store->can('challenge_of_session')) {
+        my $ch = defined $me->{session_id} ? eval { $store->challenge_of_session($me->{session_id}) } : undef;
+        return (undef, undef) unless $ch && $ch->{status} eq 'sent' && $store->check_mail_code($ch->{challenge_id}, $digits);
+        $store->complete_challenge($ch->{challenge_id});
+        return ('mail', undef);
+    }
     my $how = length $code ? ($store->verify_totp($me->{account_id}, $code) ? 'totp' : undef) : ($store->spend_recovery_code($me->{account_id}, $rc, via_of($me)) ? 'recovery' : undef);
     return ($how, undef);
+}
+# does the account have a confirmed factor of any kind (a store from before identity 013 knows the app alone)
+sub has_factor ($c, $me) {
+    my $store = $c->app->identity;
+    return $store->can('has_factor') ? (eval { $store->has_factor($me->{account_id}) } ? 1 : 0) : do { my $f = eval { $store->second_factor_of($me->{account_id}) }; ($f && $f->{confirmed}) ? 1 : 0 };
+}
+# the mail factor of the account, or undef
+sub mail_factor ($c, $me) { my $store = $c->app->identity; return $store->can('mail_factor_of') ? scalar eval { $store->mail_factor_of($me->{account_id}) } : undef }
+# where the login's pages live: the approve and confirmation links point there
+sub login_base ($c) { return 'https://login.' . $c->app->base_domain }
+# a code mailed for a challenge: the store makes it, the mailer sends it with the approve link; { to }, or dies with the reason
+sub mail_challenge ($c, $cid, $email, $kind) {
+    my $store = $c->app->identity;
+    my $m = $store->mail_code_for($cid, client => client($c), via => 'api');
+    my $ch = $store->challenge($cid);
+    $c->app->mailer->send(to => $m->{to}, Hearth::Identity::FactorMail::code_mail(bd => $c->app->base_domain, email => $email, code => $m->{code}, link => login_base($c) . "/approve/$m->{link}", kind => $kind,
+                                                                                  client => $ch->{client}, browser => Hearth::Identity::Store::browser_name($ch->{user_agent}), minutes => Hearth::Identity::Store::MAIL_CODE_MINUTES));
+    $c->app->log->info('second-factor code mailed for ' . Hearth::Util::one_line($email) . " ($kind) to " . Hearth::Identity::Store::mask_address($m->{to}));
+    return { to => $m->{to} };
+}
+# the recovery address's confirmation link, mailed; 1, or 0 (logged) when it could not go
+sub send_confirmation ($c, $me) {
+    my $store = $c->app->identity;
+    my $ok = eval {
+        my $rec = $store->recovery_address($me->{account_id}) or die "no recovery address is set\n";
+        my $raw = $store->recovery_confirm_token($me->{account_id});
+        $c->app->mailer->send(to => $rec->{address}, Hearth::Identity::FactorMail::confirm_mail(bd => $c->app->base_domain, email => $me->{email}, link => login_base($c) . "/confirm/$raw", hours => 24));
+        1;
+    };
+    $c->app->log->warn("the confirmation mail for $me->{email} could not be sent: " . Hearth::Util::errmsg($@)) unless $ok;
+    return $ok ? 1 : 0;
+}
+# the account's own mailbox hears that its recovery address changed (someone with the password alone could have done it)
+sub notice_recovery_changed ($c, $me, $address) {
+    eval { $c->app->mailer->send(to => $me->{email}, Hearth::Identity::FactorMail::recovery_changed(bd => $c->app->base_domain, email => $me->{email}, address => $address)); 1 }
+        or $c->app->log->warn("the recovery-address notice to $me->{email} could not be sent: " . Hearth::Util::errmsg($@));
+    return 1;
 }
 
 sub admin_token ($c) {
@@ -295,12 +414,27 @@ sub admin_token ($c) {
     my $store = $c->app->identity;
     my $method = 'none';
     if (second_factor_required($c)) {
-        my $f = eval { $store->second_factor_of($me->{account_id}) };
-        return $c->api_error(403, 'an administrator needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)', how => '/auth/second-factor') unless $f && $f->{confirmed};
-        return if code_throttled($c, $me);
-        (my $how, my $why) = check_code($c, $me, $b);
-        return $c->api_error(400, $why) if defined $why;
-        return code_wrong($c, $me) unless $how;
+        return $c->api_error(403, 'an administrator needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)', how => '/auth/second-factor') unless has_factor($c, $me);
+        if (str($b, 'send') eq 'mail') {
+            # a code and an approve link to the recovery address for this session; the code comes back here, or the approval does
+            return $c->api_error(404, 'the code by mail is not on for this account') unless mail_factor($c, $me);
+            my $ch = eval { $store->create_challenge($me->{account_id}, kind => 'step-up', session_id => $me->{session_id}, client => client($c), user_agent => user_agent($c)) } or return $c->api_error(500, 'the code could not be made: ' . Hearth::Util::errmsg($@));
+            my $m = eval { mail_challenge($c, $ch->{challenge_id}, $me->{email}, 'step-up') } or do { $c->res->headers->header('Retry-After' => 3600); return $c->api_error(429, Hearth::Util::errmsg($@)) };
+            return $c->render(json => { sent => \1, to => Hearth::Identity::Store::mask_address($m->{to}), expires_in => Hearth::Identity::Store::MAIL_CODE_MINUTES * 60, poll => '/auth/second-factor' }, status => 202);
+        }
+        my ($how, $why);
+        if (!length str($b, 'code') && !length str($b, 'recovery_code') && $store->can('challenge_of_session')) {
+            # an empty body: the session's challenge approved from the mail
+            my $ch = eval { $store->challenge_of_session($me->{session_id}) };
+            if ($ch && $ch->{status} eq 'approved' && $store->complete_challenge($ch->{challenge_id})) { $how = 'mail' }
+            else { return $c->api_error(400, $ch && $ch->{status} eq 'sent' ? 'the mailed code has not been approved yet: send it as code, or press Approve in the mail' : 'code (from the authenticator app or the mail), recovery_code, or send: "mail" is required') }
+        }
+        else {
+            return if code_throttled($c, $me);
+            ($how, $why) = check_code($c, $me, $b);
+            return $c->api_error(400, $why) if defined $why;
+            return code_wrong($c, $me) unless $how;
+        }
         $method = $how;
     }
     my $up = $store->admin_step_up($me->{account_id}, $me->{session_id}, method => $method, client => client($c), via_of($me));
@@ -311,8 +445,94 @@ sub second_factor ($c) {
     my $me = $c->api_current;
     my $store = $c->app->identity;
     my $f = $store->second_factor_of($me->{account_id});
-    return $c->render(json => { required => bool(is_admin($me) && second_factor_required($c)), enrolled => [ ($f && $f->{confirmed}) ? 'totp' : () ],
-                                pending => bool($f && !$f->{confirmed}), recovery_codes_left => ($f && $f->{confirmed}) ? $store->recovery_codes_left($me->{account_id}) + 0 : 0 });
+    my $mf = mail_factor($c, $me);
+    my $rec = $store->can('recovery_address') ? scalar eval { $store->recovery_address($me->{account_id}) } : undef;
+    my $ch = ($store->can('challenge_of_session') && defined $me->{session_id}) ? scalar eval { $store->challenge_of_session($me->{session_id}) } : undef;
+    my $acct = eval { $store->find_by_id($me->{account_id}) } // {};
+    my @browsers = $store->can('trusted_browsers_of') ? eval { $store->trusted_browsers_of($me->{account_id}) } : ();
+    return $c->render(json => { required => bool((is_admin($me) && second_factor_required($c)) || $acct->{second_factor_required}), enrolled => [ (($f && $f->{confirmed}) ? 'totp' : ()), ($mf ? 'mail' : ()) ],
+                                ($mf ? (mail_to => Hearth::Identity::Store::mask_address($mf->{address})) : ()),
+                                pending => bool($f && !$f->{confirmed}), recovery_codes_left => ($f && $f->{confirmed}) ? $store->recovery_codes_left($me->{account_id}) + 0 : 0,
+                                recovery_email => ($rec ? Hearth::Identity::Store::mask_address($rec->{address}) : undef), recovery_email_confirmed => bool($rec && $rec->{confirmed}),
+                                challenge => (($ch && $ch->{status} =~ /^(?:sent|approved|refused|expired)$/) ? { status => $ch->{status}, to => Hearth::Identity::Store::mask_address($ch->{sent_to}), expires_in => $ch->{expires_in} + 0 } : undef),
+                                trusted_browsers => scalar(@browsers) + 0 });
+}
+
+# ---- the mail factor, a mailed code, new recovery codes, the recovery address's confirmation, trusted browsers (identity 013) ----
+
+sub enable_mail_factor ($c) {
+    my $me = $c->api_current;
+    my $store = $c->app->identity;
+    my $r = eval { $store->enrol_mail_factor($me->{account_id}, domains => Hearth::API::Account::mail_domains($c->app), via_of($me)) } or return $c->api_error(400, Hearth::Util::errmsg($@));
+    my $f = eval { $store->second_factor_of($me->{account_id}) };
+    eval { $c->app->mailer->send(to => $me->{email}, Hearth::Identity::FactorMail::mail_factor_on(bd => $c->app->base_domain, email => $me->{email}, address => $r->{address}, also_totp => ($f && $f->{confirmed}) ? 1 : 0)); 1 }
+        or $c->app->log->warn("the mail-factor notice to $me->{email} could not be sent: " . Hearth::Util::errmsg($@));
+    return $c->render(json => { enrolled => \1, to => Hearth::Identity::Store::mask_address($r->{address}) });
+}
+sub remove_mail_factor ($c) {
+    my $me = $c->api_current;
+    my $b = body($c) or return;
+    my $store = $c->app->identity;
+    return $c->api_error(404, 'the code by mail is not on') unless mail_factor($c, $me);
+    if (($me->{kind} // '') ne 'admin') {
+        return if code_throttled($c, $me);
+        my ($how, $why) = check_code($c, $me, $b);
+        return $c->api_error(400, $why) if defined $why;
+        return code_wrong($c, $me) unless $how;
+    }
+    $store->remove_mail_factor($me->{account_id}, via_of($me));
+    return $c->render(json => { enrolled => \0 });
+}
+sub send_mail_code ($c) {
+    my $me = $c->api_current;
+    my $store = $c->app->identity;
+    return $c->api_error(400, 'a mailed code belongs to a sign-in\'s session: a personal or an app\'s token has none') unless defined $me->{session_id};
+    return $c->api_error(404, 'the code by mail is not on for this account') unless mail_factor($c, $me);
+    my $ch = eval { $store->create_challenge($me->{account_id}, kind => 'step-up', session_id => $me->{session_id}, client => client($c), user_agent => user_agent($c)) } or return $c->api_error(500, 'the code could not be made: ' . Hearth::Util::errmsg($@));
+    my $m = eval { mail_challenge($c, $ch->{challenge_id}, $me->{email}, 'step-up') } or do { $c->res->headers->header('Retry-After' => 3600); return $c->api_error(429, Hearth::Util::errmsg($@)) };
+    return $c->render(json => { sent => \1, to => Hearth::Identity::Store::mask_address($m->{to}), expires_in => Hearth::Identity::Store::MAIL_CODE_MINUTES * 60 }, status => 202);
+}
+sub new_recovery_codes ($c) {
+    my $me = $c->api_current;
+    my $b = body($c) or return;
+    my $store = $c->app->identity;
+    my $f = eval { $store->second_factor_of($me->{account_id}) };
+    return $c->api_error(400, 'no authenticator app is enrolled: the recovery codes belong to one') unless $f && $f->{confirmed};
+    if (($me->{kind} // '') ne 'admin') {
+        return if code_throttled($c, $me);
+        my ($how, $why) = check_code($c, $me, $b);
+        return $c->api_error(400, $why) if defined $why;
+        return code_wrong($c, $me) unless $how;
+    }
+    my $codes = eval { $store->new_recovery_codes($me->{account_id}, via_of($me)) } or return $c->api_error(400, Hearth::Util::errmsg($@));
+    return $c->render(json => { recovery_codes => $codes });
+}
+sub confirm_recovery_address ($c) {
+    my $me = $c->api_current;
+    my $store = $c->app->identity;
+    my $rec = eval { $store->recovery_address($me->{account_id}) } or return $c->api_error(400, 'no recovery address is set: set-account with recovery_email first');
+    return $c->render(json => { confirmed => \1, to => Hearth::Identity::Store::mask_address($rec->{address}) }) if $rec->{confirmed};
+    return $c->api_error(500, 'the confirmation mail could not be sent; the log says why') unless send_confirmation($c, $me);
+    return $c->render(json => { sent => \1, to => Hearth::Identity::Store::mask_address($rec->{address}) }, status => 202);
+}
+sub browser_row ($b, $mine) {
+    return { id => $b->{id}, name => $b->{name}, client => $b->{client}, created_at => iso_time($b->{created_at}), last_seen_at => iso_time($b->{last_seen_at}), expires_at => iso_time($b->{expires_at}), current => bool(defined $mine && $b->{id} eq $mine) };
+}
+sub list_browsers ($c) {
+    my $me = $c->api_current;
+    my $mine = Hearth::Identity::Store::browser_handle(ref $c->req->json eq 'HASH' ? str($c->req->json, 'browser') : scalar $c->param('browser'));
+    my @rows = map { browser_row($_, $mine) } $c->app->identity->trusted_browsers_of($me->{account_id});
+    return $c->render(json => { items => \@rows, total => scalar @rows });
+}
+sub forget_browser ($c) {
+    my $me = $c->api_current;
+    return $c->api_error(404, 'no such trusted browser of yours') unless $c->app->identity->forget_browser($me->{account_id}, $c->param('id') // '', via_of($me));
+    return $c->render(json => { ok => \1 });
+}
+sub forget_browsers ($c) {
+    my $me = $c->api_current;
+    my $n = $c->app->identity->forget_browsers($me->{account_id}, via_of($me));
+    return $c->render(json => { ok => \1, forgotten => $n + 0 });
 }
 
 sub enrol_totp ($c) {
@@ -350,7 +570,8 @@ sub remove_totp ($c) {
         return $c->api_error(400, $why) if defined $why;
         return code_wrong($c, $me) unless $how;
     }
-    $store->remove_second_factor($me->{account_id}, via_of($me));
+    # the app and its codes alone (identity 013: the code by mail, if on, stays); a store from before takes everything
+    $store->can('remove_totp') ? $store->remove_totp($me->{account_id}, via_of($me)) : $store->remove_second_factor($me->{account_id}, via_of($me));
     return $c->render(json => { enrolled => \0 });
 }
 

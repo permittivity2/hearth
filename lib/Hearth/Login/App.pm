@@ -15,6 +15,7 @@ use Hearth::Quotas ();
 use Hearth::Identity::Account ();
 use Hearth::Identity::Admin ();
 use Hearth::Identity::TOTP ();
+use Hearth::Identity::FactorMail ();
 use Hearth::API::Abilities ();
 use Hearth::API::Reference ();
 use Hearth::Markdown ();
@@ -58,12 +59,35 @@ use Hearth::Login::OAuth ();
 #                                         in letters and the ten recovery codes, once
 #   POST /account/second-factor/confirm   code: the app's first code; the factor counts from then on
 #   POST /account/second-factor/off       code (the app's, or a recovery code): the app and its codes go
-# The second factor (docs/login.md, "The second factor"): an administrator's session proves it once an hour for the
-# admin page -- under('/admin') sends a session whose proof is older to /second-factor and back, and an admin without
-# a factor to the account page's Security block to enrol:
-#   GET  /second-factor             the code form (?next=/admin/... to go back to)
-#   POST /second-factor             code (six digits from the app, or a recovery code) -> the session's second_factor_at is
-#                                   now, back to next; a wrong code 401 and the form, five wrong in ten minutes 429
+#   POST /account/second-factor/mail/on   the mail factor on: a code mailed to the confirmed recovery address (outside the suite) is
+#                                         the second factor, alone or beside the app
+#   POST /account/second-factor/mail/off  code (a current code of any kind): the mail factor off
+#   POST /account/second-factor/send      mail a code to the recovery address for this session (to turn a factor off, change the
+#                                         recovery address, or step up on the admin page) -- three an hour
+#   POST /account/second-factor/recovery-codes   code: ten new recovery codes for the app, shown once
+#   POST /account/recovery/confirm        mail the recovery address its confirmation link
+#   POST /account/browsers/forget         id (a trusted browser's handle) or all=1: the browser is asked for the factor again
+# The second factor (docs/login.md, "The second factor"). After the password, an account with a confirmed factor is asked
+# for it -- unless this browser was trusted for 30 days -- before any session exists:
+#   GET  /login/second-factor       the challenge page: the app's code or a recovery code, "Send a code to a***@..." for the mail
+#                                   factor, "Trust this browser for 30 days"; while a code is out, the page polls and continues
+#                                   by itself once the mail's Approve button was pressed. The attempt is a cookie (hearth_attempt,
+#                                   ten minutes) naming a challenge row; nobody is signed in yet.
+#   POST /login/second-factor       code (six digits: the app; ten: the mailed code; else a recovery code), or approved=1 once the
+#                                   link did it, or cancel=1 -> the session, 302 to next; trust=1 sets the trusted-browser cookie
+#   POST /login/second-factor/send  mail the code and the approve link to the recovery address
+#   GET  /login/second-factor/status  {"status": "open|sent|approved|refused|expired"} for the page's poll
+#   GET  /approve/<token>           the approve page the mail links to: what asked, from where, when; Approve / This wasn't me.
+#                                   GET changes nothing (link scanners fetch every URL in a message)
+#   POST /approve/<token>           decision=approve|refuse: the waiting page continues, or the attempt ends. The clicker is
+#                                   not signed in by it: the link approves one attempt, never the device that opened it
+#   GET  /confirm/<token>           the recovery address's confirmation page (from the mail); POST /confirm/<token> confirms it
+# An administrator's session proves the factor once an hour for the admin page -- under('/admin') sends a session whose
+# proof is older to /second-factor and back, and an admin without a factor to the account page's Security block to enrol:
+#   GET  /second-factor             the code form (?next=/admin/... to go back to); with the mail factor, a Send button and the poll
+#   POST /second-factor             code (six digits from the app, ten from the mail, or a recovery code) or approved=1 -> the
+#                                   session's second_factor_at is now, back to next; a wrong code 401 and the form, five wrong in
+#                                   ten minutes 429; POST /second-factor/send mails a code, GET /second-factor/status is the poll
 #   GET  /account/api               the API as this account may use it (docs/login.md "The API"): the abilities from
 #                                   Hearth::API::Abilities -- the user ones, and for an administrator the admin group marked as
 #                                   needing the one-hour admin token -- each with its page (Hearth::API::Reference), how to install
@@ -250,10 +274,30 @@ sub startup ($self) {
     $act->post('/second-factor/totp')->to('main#totp_enrol');
     $act->post('/second-factor/confirm')->to('main#totp_confirm');
     $act->post('/second-factor/off')->to('main#totp_off');
+    $act->post('/second-factor/mail/on')->to('main#mail_factor_on');
+    $act->post('/second-factor/mail/off')->to('main#mail_factor_off');
+    $act->post('/second-factor/send')->to('main#account_send_code');
+    $act->post('/second-factor/recovery-codes')->to('main#recovery_codes_new');
+    $act->post('/recovery/confirm')->to('main#recovery_confirm_mail');
+    $act->post('/browsers/forget')->to('main#browser_forget');
     $me->get('/suggest')->to('main#account_suggest');      # the account's own addresses for the Block/Unblock box
-    # the admin page's step-up: the code form, and the code (from a page of ours)
+    # the second factor at the sign-in (no session yet: the attempt cookie names the challenge), the approve page the mail links
+    # to, the recovery address's confirmation page
+    $r->get('/login/second-factor')->to('main#login_factor_form');
+    $r->get('/login/second-factor/status')->to('main#login_factor_status');
+    my $lf = $r->under('/login/second-factor')->to('main#same_origin');
+    $lf->post('/')->to('main#login_factor');
+    $lf->post('/send')->to('main#login_factor_send');
+    $r->get('/approve/:token')->to('main#approve_form');
+    $r->under('/approve/:token')->to('main#same_origin')->post('/')->to('main#approve');
+    $r->get('/confirm/:token')->to('main#confirm_form');
+    $r->under('/confirm/:token')->to('main#same_origin')->post('/')->to('main#confirm');
+    # the admin page's step-up: the code form, the code (from a page of ours), a mailed code, the poll
     $r->get('/second-factor')->to('main#second_factor_form');
-    $r->under('/second-factor')->to('main#same_origin')->post('/')->to('main#second_factor');
+    $r->get('/second-factor/status')->to('main#second_factor_status');
+    my $sfr = $r->under('/second-factor')->to('main#same_origin');
+    $sfr->post('/')->to('main#second_factor');
+    $sfr->post('/send')->to('main#second_factor_send');
     # the click-to-block link from a mail: GET only shows, POST (from a page of ours) blocks
     $r->get('/block/:token')->to('main#block_form');
     # OAuth2 for the suite's own apps that cannot ride the cookie (Roundcube): code, token, who, is-it-live -- and OAuth 2.1
@@ -315,6 +359,14 @@ use Mojo::Util ();
 use Mojo::URL;
 use Hearth;
 use Hearth::Identity::Password;
+# the second factor's two cookies (identity 013): a browser the person trusted for 30 days, and a sign-in waiting for its factor
+use constant BROWSER_COOKIE => 'hearth_browser';
+use constant ATTEMPT_COOKIE => 'hearth_attempt';
+# ...and its words
+use constant NEED_FACTOR    => 'The admin page needs a second factor: set up an authenticator app (or the code by mail) here first.';
+use constant CODE_WRONG     => 'That code is not right. Enter the six digits the app shows now, the ten from the mail, or a recovery code.';
+use constant CODE_THROTTLED => 'Too many wrong codes. Wait ten minutes and try again.';
+use constant CODE_BROKEN    => 'The second factor could not be checked on this node; its log says why.';
 
 sub healthz ($c) {
     my $db = eval { $c->app->store->count_sessions; 'ok' } // 'error';
@@ -359,12 +411,23 @@ sub account ($c, %o) {
     my $sf = $c->factor_of($s->{account_id});
     my $pending = ($sf && !$sf->{confirmed}) ? eval { $store->pending_totp($s->{account_id}) } : undef;
     my $otpauth = defined $pending ? Hearth::Identity::TOTP::otpauth($pending, $s->{email}, $c->app->base_domain) : undef;
-    my @step_ups = ($sf && $sf->{confirmed}) ? map { audit_row($_) } eval { $store->step_ups($s->{email}, 5) } : ();
+    # the mail factor (identity 013): on or off, the recovery address and whether it is confirmed and outside the suite, the
+    # trusted browsers (this one marked), a code mailed for this session; the last step-ups
+    my $mf = $c->mail_factor_of($s->{account_id});
+    my $rec = eval { $store->recovery_address($s->{account_id}) };
+    my $in_suite = $rec ? Hearth::Identity::Store::in_suite($rec->{address}, $c->app->mail_domains) : 0;
+    my $mine = Hearth::Identity::Store::browser_handle($c->cookie(BROWSER_COOKIE));
+    my @browsers = map { +{ %$_, mine => (defined $mine && $_->{id} eq $mine) ? 1 : 0 } } eval { $store->trusted_browsers_of($s->{account_id}) };
+    my $ch = eval { $store->challenge_of_session($s->{session_id}) };
+    my $any = (($sf && $sf->{confirmed}) || $mf) ? 1 : 0;
+    my @step_ups = $any ? map { audit_row($_) } eval { $store->step_ups($s->{email}, 5) } : ();
     # the Tokens block says what the identity 011 migration did to a personal token of scope admin, while that row is recent
     my @revoked_admin = grep { ($_->{detail}{reason} // '') =~ /admin token/ } map { audit_row($_) } eval { $store->audit_rows(email => $s->{email}, event => 'token.revoked', limit => 20) };
     $c->stash(s => $s, own_domain => $c->own_domain, %d, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'),
               sf => $sf, pending_key => $pending, otpauth => $otpauth, qr => (defined $otpauth ? qr_data_uri($otpauth) : undef),
               recovery_codes => $o{recovery_codes}, recovery_left => (($sf && $sf->{confirmed}) ? eval { $store->recovery_codes_left($s->{account_id}) } // 0 : 0),
+              mf => $mf, rec => $rec, rec_in_suite => $in_suite, rec_masked => ($rec ? Hearth::Identity::Store::mask_address($rec->{address}) : ''), browsers => \@browsers,
+              code_out => (($ch && $ch->{status} eq 'sent') ? $ch : undef), any_factor => $any, required => ($s->{second_factor_required} ? 1 : 0),
               step_ups => \@step_ups, admin_factor => ((is_admin($s) && $c->app->admin_second_factor) ? 1 : 0), revoked_admin => \@revoked_admin,
               nav => $c->account_nav(\%d), nav_label => 'Your account', nav_anchors => 1);
     return $c->render('account', status => ($o{error} ? 400 : 200));
@@ -516,10 +579,50 @@ sub sessions_clear ($c) {
 # account's own address.
 sub recovery_set ($c) {
     my $s = $c->current;
+    my $store = $c->app->store;
     my $email = $c->param('recovery_email') // '';
-    eval { $c->app->store->set_recovery_email($s->{account_id}, $email); 1 } or return $c->account(error => ucfirst($@ =~ s/\s+$//r) . '.');
-    $c->flash(notice => ($email =~ /\S/) ? 'Recovery address saved: a forgot-password link goes there from now on.' : 'Recovery address cleared: a forgot-password link goes to your mailbox here.');
-    return $c->redirect_to('/account');
+    my $cur = eval { $store->recovery_address($s->{account_id}) };
+    return $c->redirect_to('/account#recovery') if defined $cur && lc($email =~ s/^\s+|\s+$//gr) eq lc $cur->{address};     # unchanged: nothing to do, the confirmation stays
+    # with a factor enrolled the change needs a current code: the recovery address is where the mail factor's codes go
+    if ($c->any_factor($s->{account_id})) {
+        return $c->account(error => CODE_THROTTLED) if $c->code_throttled($s);
+        my $how = $c->code_ok($s, $c->param('code') // '');
+        return $c->account(error => CODE_BROKEN) if $how && $how eq 'error';
+        unless ($how) { $c->code_wrong($s); return $c->account(error => 'Changing the recovery address needs a current code: the app\'s six digits, a mailed code, or a recovery code.') }
+    }
+    eval { $store->set_recovery_email($s->{account_id}, $email); 1 } or return $c->account(error => ucfirst($@ =~ s/\s+$//r) . '.');
+    my $set = $email =~ /\S/ ? 1 : 0;
+    my $notice = $set ? 'Recovery address saved: a forgot-password link goes there from now on. Confirm it to make it a second factor.' : 'Recovery address cleared: a forgot-password link goes to your mailbox here.';
+    $notice .= ' The mail factor is off: it was bound to the old address.' if $cur && $c->mail_factor_was($s);
+    # the mailbox here hears of it, in case someone else did this with the password
+    eval { $c->app->mailer->send(to => $s->{email}, Hearth::Identity::FactorMail::recovery_changed(bd => $c->app->base_domain, email => $s->{email}, address => ($set ? lc($email =~ s/^\s+|\s+$//gr) : undef))); 1 }
+        or $c->app->log->warn("the recovery-address notice to $s->{email} could not be sent: " . Hearth::Util::errmsg($@));
+    # the confirmation mail goes out at once when an address was set
+    if ($set) {
+        my $sent = eval { $c->send_confirmation($s) };
+        $notice .= $sent ? ' A confirmation mail is on its way to it.' : ' The confirmation mail could not be sent: ' . Hearth::Util::errmsg($@);
+    }
+    $c->flash(notice => $notice);
+    return $c->redirect_to('/account#recovery');
+}
+# did the account have the mail factor before the recovery address changed (the store removed it): the audit's last word
+sub mail_factor_was ($c, $s) { my ($last) = eval { $c->app->store->audit_rows(email => $s->{email}, event => 'second_factor.removed', limit => 1) }; return $last && ($last->{details} // '') =~ /"reason":"the recovery address changed"/ ? 1 : 0 }
+# POST /account/recovery/confirm: the confirmation link, mailed to the recovery address
+sub recovery_confirm_mail ($c) {
+    my $s = $c->current;
+    my $rec = eval { $c->app->store->recovery_address($s->{account_id}) } or return $c->account(error => 'No recovery address is set.');
+    return $c->account(notice => "$rec->{address} is confirmed already.") if $rec->{confirmed};
+    eval { $c->send_confirmation($s); 1 } or return $c->account(error => 'The confirmation mail could not be sent: ' . Hearth::Util::errmsg($@));
+    $c->flash(notice => "A confirmation mail is on its way to $rec->{address}: open its link and press Confirm. The link works once, for a day.");
+    return $c->redirect_to('/account#recovery');
+}
+# the confirmation mail to the recovery address: a one-time link to /confirm/<token>; dies with the reason
+sub send_confirmation ($c, $s) {
+    my $store = $c->app->store;
+    my $rec = $store->recovery_address($s->{account_id}) or die "no recovery address is set\n";
+    my $raw = $store->recovery_confirm_token($s->{account_id});
+    $c->app->mailer->send(to => $rec->{address}, Hearth::Identity::FactorMail::confirm_mail(bd => $c->app->base_domain, email => $s->{email}, link => $c->link_base . "/confirm/$raw", hours => 24));
+    return 1;
 }
 
 # one of the account's personal API tokens, revoked by its handle (docs/api.md: the API mints them, this page lists
@@ -548,7 +651,6 @@ sub app_revoke ($c) {
 # the admin page: admin_only sends a stale session to /second-factor and back. The wrong-code throttle is the store's
 # count of second_factor.failed rows (five in ten minutes), as the sign-in's is.
 
-use constant NEED_FACTOR => 'The admin page needs a second factor: set up an authenticator app here first.';
 
 # the account's factor, or undef -- a store that cannot say (the tables not there yet) counts as none enrolled
 sub factor_of ($c, $id) { return scalar eval { $c->app->store->second_factor_of($id) } }
@@ -567,9 +669,6 @@ sub code_wrong ($c, $s) {
     $c->app->log->warn('second-factor code wrong for ' . Hearth::Util::one_line($s->{email}) . ' from ' . $c->tx->remote_address);
     return 1;
 }
-use constant CODE_WRONG     => 'That code is not right. Enter the six digits the app shows now, or a recovery code.';
-use constant CODE_THROTTLED => 'Too many wrong codes. Wait ten minutes and try again.';
-use constant CODE_BROKEN    => 'The second factor could not be checked on this node; its log says why.';
 # the QR the authenticator app scans, as a PNG data URI -- when Imager::QRCode is installed (libimager-qrcode-perl, which
 # the login feature installs); undef otherwise, and the key in letters with the otpauth link stand alone
 sub qr_data_uri ($text) {
@@ -580,25 +679,195 @@ sub qr_data_uri ($text) {
     return 'data:image/png;base64,' . Mojo::Util::b64_encode($png, '');
 }
 
-# GET /second-factor: the code form, for a signed-in account with a confirmed app (one without is sent to enrol)
+# GET /second-factor: the code form, for a signed-in account with a confirmed factor (one without is sent to enrol): the
+# app's code or a recovery code, and with the mail factor a Send button -- while a code is out the page says so and polls
 sub second_factor_form ($c, %o) {
     my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->to_string));
     my $f = $c->factor_of($s->{account_id});
-    unless ($f && $f->{confirmed}) { $c->flash(notice => NEED_FACTOR); return $c->redirect_to('/account#security') }
+    my $mf = $c->mail_factor_of($s->{account_id});
+    unless (($f && $f->{confirmed}) || $mf) { $c->flash(notice => NEED_FACTOR); return $c->redirect_to('/account#security') }
+    my $ch = $mf ? eval { $c->app->store->challenge_of_session($s->{session_id}) } : undef;
     $c->res->headers->cache_control('no-store');
-    $c->stash(s => $s, next => $c->param('next') // '', error => $o{error});
+    $c->stash(s => $s, next => $c->param('next') // '', error => $o{error}, notice => $o{notice} // $c->flash('notice'), totp => (($f && $f->{confirmed}) ? 1 : 0), mf => $mf,
+              mf_masked => ($mf ? Hearth::Identity::Store::mask_address($mf->{address}) : ''), code_out => (($ch && $ch->{status} eq 'sent') ? $ch : undef), approved => (($ch && $ch->{status} eq 'approved') ? 1 : 0),
+              mode => 'step-up', action => '/second-factor', status_url => '/second-factor/status', send_action => '/second-factor/send');
     return $c->render('second_factor', status => $o{status} // 200);
 }
-# POST /second-factor: the code; right, and the session's proof is now, back to next (a page under /admin)
+# POST /second-factor: the code (six digits: the app; ten: the mailed code; else a recovery code), or approved=1 once the
+# mail's Approve button did it; right, and the session's proof is now, back to next (a page under /admin)
 sub second_factor ($c) {
     my $s = $c->current or return $c->redirect_to('/login?next=%2Fsecond-factor');
     my $store = $c->app->store;
-    return $c->second_factor_form(error => CODE_THROTTLED, status => 429) if $c->code_throttled($s);
-    my $how = eval { $store->second_factor_ok($s->{account_id}, $c->param('code') // '', via => 'page') };
-    if (my $e = $@) { $c->app->log->error('second factor: ' . Hearth::Util::errmsg($e)); return $c->second_factor_form(error => CODE_BROKEN, status => 500) }
-    unless ($how) { $c->code_wrong($s); return $c->second_factor_form(error => CODE_WRONG, status => 401) }
+    my $how;
+    if ($c->param('approved')) {
+        my $ch = eval { $store->challenge_of_session($s->{session_id}) };
+        return $c->second_factor_form(error => 'Not approved yet: press Approve in the mail, or type the code from it.', status => 409) unless $ch && $ch->{status} eq 'approved' && eval { $store->complete_challenge($ch->{challenge_id}) };
+        $how = 'mail';
+    }
+    else {
+        return $c->second_factor_form(error => CODE_THROTTLED, status => 429) if $c->code_throttled($s);
+        $how = $c->code_ok($s, $c->param('code') // '');
+        return $c->second_factor_form(error => CODE_BROKEN, status => 500) if $how && $how eq 'error';
+        unless ($how) { $c->code_wrong($s); return $c->second_factor_form(error => CODE_WRONG, status => 401) }
+    }
     $store->admin_step_up($s->{account_id}, $s->{session_id}, token => 0, method => $how, via => 'page', client => $c->tx->remote_address);
     return $c->redirect_to(_admin_next($c->param('next')));
+}
+# POST /second-factor/send: a code to the recovery address for this session, then the form again (which polls)
+sub second_factor_send ($c) {
+    my $s = $c->current or return $c->redirect_to('/login?next=%2Fsecond-factor');
+    $c->mail_factor_of($s->{account_id}) or return $c->second_factor_form(error => 'The mail factor is not on for your account.', status => 400);
+    my $m = eval { $c->mail_code_to_session($s, next => _admin_next($c->param('next'))) } or return $c->second_factor_form(error => ucfirst(Hearth::Util::errmsg($@)) . '.', status => 429);
+    $c->flash(notice => 'A code is on its way to ' . Hearth::Identity::Store::mask_address($m->{to}) . '. Type it here, or press Approve in the mail: this page continues by itself.');
+    return $c->redirect_to('/second-factor?next=' . Mojo::Util::url_escape($c->param('next') // ''));
+}
+# GET /second-factor/status: the session's challenge, for the page's poll
+sub second_factor_status ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $s = $c->current or return $c->render(json => { status => 'none' }, status => 401);
+    my $ch = eval { $c->app->store->challenge_of_session($s->{session_id}) };
+    return $c->render(json => { status => $ch ? $ch->{status} : 'none' });
+}
+
+# ---- the second factor at the sign-in: the challenge page, the approve page, the confirmation page ------------------------
+
+# the sign-in attempt the cookie names, alive and not spent: the challenge row, or undef (the cookie is then dropped)
+sub attempt ($c) {
+    my $raw = $c->cookie(ATTEMPT_COOKIE) or return undef;
+    my $ch = eval { $c->app->store->challenge_by_attempt($raw) };
+    return $ch if $ch && $ch->{kind} eq 'login' && $ch->{status} =~ /^(?:open|sent|approved)$/;
+    $c->cookie(ATTEMPT_COOKIE() => '', { %{ $c->_cookie_opts }, expires => 1 });
+    return undef;
+}
+# the account of an attempt (its row is read fresh: a suspension in between counts)
+sub attempt_account ($c, $ch) { my $a = eval { $c->app->store->find_by_id($ch->{account_id}) }; return ($a && $a->{status} eq 'active') ? $a : undef }
+# GET /login/second-factor
+sub login_factor_form ($c, %o) {
+    my $ch = $c->attempt or do { $c->flash(notice => 'That sign-in has run out: sign in again.'); return $c->redirect_to('/login') };
+    my $a = $c->attempt_account($ch) or return $c->redirect_to('/login');
+    my $f = $c->factor_of($a->{account_id});
+    my $mf = $c->mail_factor_of($a->{account_id});
+    $c->res->headers->cache_control('no-store');
+    $c->stash(s => { email => $a->{email} }, next => '', error => $o{error}, notice => $o{notice} // $c->flash('notice'), totp => (($f && $f->{confirmed}) ? 1 : 0), mf => $mf,
+              mf_masked => ($mf ? Hearth::Identity::Store::mask_address($mf->{address}) : ''), code_out => ($ch->{status} eq 'sent' ? $ch : undef), approved => ($ch->{status} eq 'approved' ? 1 : 0),
+              mode => 'login', action => '/login/second-factor', status_url => '/login/second-factor/status', send_action => '/login/second-factor/send');
+    return $c->render('second_factor', status => $o{status} // 200);
+}
+# POST /login/second-factor: the code or the approval, then the session; cancel=1 drops the attempt
+sub login_factor ($c) {
+    my $store = $c->app->store;
+    my $ch = $c->attempt or do { $c->flash(notice => 'That sign-in has run out: sign in again.'); return $c->redirect_to('/login') };
+    if ($c->param('cancel')) { eval { $store->cancel_challenge($ch->{challenge_id}) }; $c->cookie(ATTEMPT_COOKIE() => '', { %{ $c->_cookie_opts }, expires => 1 }); return $c->redirect_to('/login') }
+    my $a = $c->attempt_account($ch) or return $c->redirect_to('/login');
+    my $how;
+    if ($c->param('approved')) {
+        return $c->login_factor_form(error => 'Not approved yet: press Approve in the mail, or type the code from it.', status => 409) unless $ch->{status} eq 'approved';
+        $how = 'mail';
+    }
+    else {
+        my $pseudo = { account_id => $a->{account_id}, email => $a->{email} };
+        return $c->login_factor_form(error => CODE_THROTTLED, status => 429) if $c->code_throttled($pseudo);
+        my $digits = Hearth::Identity::TOTP::normalize($c->param('code') // '');
+        if ($digits =~ /^\d{10}$/) {
+            $how = ($ch->{status} eq 'sent' && eval { $store->check_mail_code($ch->{challenge_id}, $digits) }) ? 'mail' : undef;
+        }
+        else {
+            $how = eval { $store->second_factor_ok($a->{account_id}, $c->param('code') // '', via => 'page') };
+            if (my $e = $@) { $c->app->log->error('second factor: ' . Hearth::Util::errmsg($e)); return $c->login_factor_form(error => CODE_BROKEN, status => 500) }
+        }
+        unless ($how) { $c->code_wrong($pseudo); return $c->login_factor_form(error => CODE_WRONG, status => 401) }
+    }
+    # the mailed code's challenge is approved by the check; the others approve it here, so one completion spends it
+    eval { $store->mark_challenge_approved($ch->{challenge_id}, $how) } if $how ne 'mail';
+    eval { $store->complete_challenge($ch->{challenge_id}) };
+    $c->cookie(ATTEMPT_COOKIE() => '', { %{ $c->_cookie_opts }, expires => 1 });
+    $c->trust_this_browser($a) if $c->param('trust');
+    return $c->start_session($a, $ch->{next_path}, factor => $how, proved => 1);
+}
+# POST /login/second-factor/send
+sub login_factor_send ($c) {
+    my $ch = $c->attempt or do { $c->flash(notice => 'That sign-in has run out: sign in again.'); return $c->redirect_to('/login') };
+    my $a = $c->attempt_account($ch) or return $c->redirect_to('/login');
+    $c->mail_factor_of($a->{account_id}) or return $c->login_factor_form(error => 'The mail factor is not on for this account.', status => 400);
+    my $m = eval { $c->mail_challenge($ch->{challenge_id}, $a->{email}, 'login') } or return $c->login_factor_form(error => ucfirst(Hearth::Util::errmsg($@)) . '.', status => 429);
+    $c->flash(notice => 'A code is on its way to ' . Hearth::Identity::Store::mask_address($m->{to}) . '. Type it here, or press Approve in the mail: this page continues by itself.');
+    return $c->redirect_to('/login/second-factor');
+}
+# GET /login/second-factor/status: the attempt's state, for the page's poll
+sub login_factor_status ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $raw = $c->cookie(ATTEMPT_COOKIE);
+    my $ch = $raw ? eval { $c->app->store->challenge_by_attempt($raw) } : undef;
+    return $c->render(json => { status => $ch ? $ch->{status} : 'none' });
+}
+# the session, once the password (and the factor, when there is one) checked: the cookie, and off to next -- or to the
+# Security block when an operator requires a factor of the account and none is enrolled
+sub start_session ($c, $a, $next, %o) {
+    my $store = $c->app->store;
+    my $id = Hearth::Login::App::_random(48);
+    $store->create_session(session_id => $id, account_id => $a->{account_id}, days => $c->app->session_days, client => $c->tx->remote_address, (defined $o{factor} ? (factor => $o{factor}) : ()));
+    eval { $store->session_proved($id) } if $o{proved} && $store->can('session_proved');
+    $c->cookie($c->app->cookie_name => $id, { %{ $c->_cookie_opts }, expires => time + $c->app->session_days * 86400 });
+    if ($a->{second_factor_required} && !$c->any_factor($a->{account_id})) {
+        $c->flash(notice => 'Your account must have a second factor: set up an authenticator app or the code by mail here.');
+        return $c->redirect_to('/account#security');
+    }
+    return $c->redirect_to($c->_safe_next($next));
+}
+# the trusted browser the cookie names, for this account, or undef
+sub trusted_browser_of ($c, $id) {
+    my $raw = $c->cookie(BROWSER_COOKIE) or return undef;
+    my $store = $c->app->store;
+    return $store->can('trusted_browser') ? scalar eval { $store->trusted_browser($raw, $id) } : undef;
+}
+# "Trust this browser for 30 days": a token of its own in a cookie, bound to the account
+sub trust_this_browser ($c, $a) {
+    my $raw = eval { $c->app->store->trust_browser($a->{account_id}, client => $c->tx->remote_address, user_agent => scalar $c->req->headers->user_agent, via => 'page') } or return 0;
+    $c->cookie(BROWSER_COOKIE() => $raw, { %{ $c->_cookie_opts }, expires => time + Hearth::Identity::Store::TRUSTED_BROWSER_DAYS * 86400 });
+    return 1;
+}
+
+# GET /approve/<token>: what is asking, from where, when -- and the two buttons. Nothing changes on a GET.
+sub approve_form ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $ch = eval { $c->app->store->challenge_by_link($c->param('token')) };
+    return $c->render('approve_gone', status => 404) unless $ch && $ch->{status} eq 'sent';
+    my $a = eval { $c->app->store->find_by_id($ch->{account_id}) } or return $c->render('approve_gone', status => 404);
+    $c->stash(ch => $ch, email => $a->{email}, browser => Hearth::Identity::Store::browser_name($ch->{user_agent}), ago => ago_text($ch->{created_epoch}), done => undef);
+    return $c->render('approve');
+}
+# POST /approve/<token>: decision=approve|refuse
+sub approve ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $store = $c->app->store;
+    my $decision = $c->param('decision') // '';
+    my $r = $decision eq 'approve' ? eval { $store->approve_challenge($c->param('token'), client => $c->tx->remote_address) }
+          : $decision eq 'refuse'  ? eval { $store->refuse_challenge($c->param('token'), client => $c->tx->remote_address) } : undef;
+    return $c->render('approve_gone', status => 410) unless $r;
+    my $a = eval { $store->find_by_id($r->{account_id}) };
+    $c->app->log->info("second-factor attempt of " . Hearth::Util::one_line($a ? $a->{email} : $r->{account_id}) . " ($r->{kind}) " . ($decision eq 'approve' ? 'approved' : 'refused') . ' from ' . $c->tx->remote_address);
+    $c->stash(ch => $r, email => ($a ? $a->{email} : ''), browser => '', ago => '', done => $decision);
+    return $c->render('approve');
+}
+# GET /confirm/<token>: the recovery address's confirmation page; POST confirms
+sub confirm_form ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $t = $c->_token;
+    return $c->render('expired', status => 404) unless $t && $t->{kind} eq 'confirm' && $t->{status} eq 'active';
+    my $rec = eval { $c->app->store->recovery_address($t->{account_id}) } or return $c->render('expired', status => 410);
+    $c->stash(t => $t, address => $rec->{address}, done => 0);
+    return $c->render('confirm');
+}
+sub confirm ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $store = $c->app->store;
+    my $t = $c->_token;
+    return $c->render('expired', status => 410) unless $t && $t->{kind} eq 'confirm' && $t->{status} eq 'active';
+    my $rec = eval { $store->recovery_address($t->{account_id}) } or return $c->render('expired', status => 410);
+    $store->spend_token($c->param('token'));
+    $store->confirm_recovery_email($t->{account_id}, via => 'page');
+    $c->stash(t => $t, address => $rec->{address}, done => 1);
+    return $c->render('confirm');
 }
 # where to go after the step-up: a page under /admin, else the admin home
 sub _admin_next ($next) { return (defined $next && $next =~ m{^/admin(?:/[A-Za-z0-9_./-]*)?(?:\?[A-Za-z0-9_.%=&@+-]*)?$} && $next !~ m{//}) ? $next : '/admin' }
@@ -620,19 +889,121 @@ sub totp_confirm ($c) {
     $c->flash(notice => 'Your authenticator app is enrolled.' . ((is_admin($s) && $c->app->admin_second_factor) ? ' The admin page asks for a code from it once an hour.' : ''));
     return $c->redirect_to('/account#security');
 }
-# POST /account/second-factor/off: a current code (or a recovery code), and the app with its codes goes
+# POST /account/second-factor/off: a current code (the app's, a mailed one, or a recovery code), and the app with its codes
+# goes; the mail factor, when on, stays
 sub totp_off ($c) {
     my $s = $c->current;
     my $store = $c->app->store;
     my $f = $c->factor_of($s->{account_id}) or return $c->account(error => 'No authenticator app is enrolled.');
     if ($f->{confirmed}) {
         return $c->account(error => CODE_THROTTLED) if $c->code_throttled($s);
-        my $how = eval { $store->second_factor_ok($s->{account_id}, $c->param('code') // '', via => 'page') };
-        if (my $e = $@) { $c->app->log->error('second factor: ' . Hearth::Util::errmsg($e)); return $c->account(error => CODE_BROKEN) }
+        my $how = $c->code_ok($s, $c->param('code') // '');
+        return $c->account(error => CODE_BROKEN) if $how && $how eq 'error';
         unless ($how) { $c->code_wrong($s); return $c->account(error => CODE_WRONG) }
     }
-    $store->remove_second_factor($s->{account_id}, via => 'page');
-    $c->flash(notice => 'The authenticator app is turned off and its recovery codes are void.' . ((is_admin($s) && $c->app->admin_second_factor) ? ' Set one up again before using the admin page.' : ''));
+    ($store->can('remove_totp') ? $store->remove_totp($s->{account_id}, via => 'page') : $store->remove_second_factor($s->{account_id}, via => 'page'));
+    my $mf = $c->mail_factor_of($s->{account_id});
+    $c->flash(notice => 'The authenticator app is turned off and its recovery codes are void.' . ($mf ? " The code by mail to $mf->{address} stays your second factor." : (is_admin($s) && $c->app->admin_second_factor) ? ' Set one up again before using the admin page.' : ''));
+    return $c->redirect_to('/account#security');
+}
+
+# ---- the mail factor, a mailed code for this session, new recovery codes, trusted browsers (identity 013) --------------
+
+
+# the account's mail factor, or undef (a store without the function, or without the tables, counts as none)
+sub mail_factor_of ($c, $id) { my $store = $c->app->store; return $store->can('mail_factor_of') ? scalar eval { $store->mail_factor_of($id) } : undef }
+# any confirmed factor: the app or the mail
+sub any_factor ($c, $id) { my $f = $c->factor_of($id); return (($f && $f->{confirmed}) || $c->mail_factor_of($id)) ? 1 : 0 }
+# one code of any kind, typed by a signed-in person: six digits are the app's, ten a code mailed for this session (the
+# Security block's "Send me a code", or the step-up's), anything else a recovery code. 'totp' | 'mail' | 'recovery' when it
+# checks, undef when it does not, 'error' when the store could not say (logged). The caller counts a wrong one (code_wrong).
+sub code_ok ($c, $s, $code) {
+    my $store = $c->app->store;
+    my $digits = Hearth::Identity::TOTP::normalize($code);
+    if ($digits =~ /^\d{10}$/ && $store->can('challenge_of_session')) {
+        my $ch = eval { $store->challenge_of_session($s->{session_id}) };
+        if (my $e = $@) { $c->app->log->error('second factor: ' . Hearth::Util::errmsg($e)); return 'error' }
+        return undef unless $ch && $ch->{status} eq 'sent';
+        return undef unless eval { $store->check_mail_code($ch->{challenge_id}, $digits) };
+        eval { $store->complete_challenge($ch->{challenge_id}) };
+        return 'mail';
+    }
+    my $how = eval { $store->second_factor_ok($s->{account_id}, $code, via => 'page') };
+    if (my $e = $@) { $c->app->log->error('second factor: ' . Hearth::Util::errmsg($e)); return 'error' }
+    return $how;
+}
+# a code mailed for the session (a step-up challenge; an earlier open one of the session is replaced): { to }, or dies
+sub mail_code_to_session ($c, $s, %o) {
+    my $store = $c->app->store;
+    my $ch = $store->create_challenge($s->{account_id}, kind => 'step-up', session_id => $s->{session_id}, client => $c->tx->remote_address, user_agent => scalar $c->req->headers->user_agent, next => $o{next});
+    return $c->mail_challenge($ch->{challenge_id}, $s->{email}, 'step-up');
+}
+# the mail for a challenge: the code and the approve link to the recovery address; { to }, or dies
+sub mail_challenge ($c, $cid, $email, $kind) {
+    my $store = $c->app->store;
+    my $m = $store->mail_code_for($cid, client => $c->tx->remote_address, via => 'page');
+    my $ch = $store->challenge($cid);
+    $c->app->mailer->send(to => $m->{to}, Hearth::Identity::FactorMail::code_mail(bd => $c->app->base_domain, email => $email, code => $m->{code}, link => $c->link_base . "/approve/$m->{link}", kind => $kind,
+                                                                                  client => $ch->{client}, browser => Hearth::Identity::Store::browser_name($ch->{user_agent}), minutes => Hearth::Identity::Store::MAIL_CODE_MINUTES));
+    $c->app->log->info("second-factor code mailed for " . Hearth::Util::one_line($email) . " ($kind) to " . Hearth::Identity::Store::mask_address($m->{to}));
+    return { to => $m->{to} };
+}
+# POST /account/second-factor/mail/on
+sub mail_factor_on ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my $r = eval { $store->enrol_mail_factor($s->{account_id}, domains => $c->app->mail_domains, via => 'page') } or return $c->account(error => ucfirst(Hearth::Util::errmsg($@)) . '.');
+    my $f = $c->factor_of($s->{account_id});
+    eval { $c->app->mailer->send(to => $s->{email}, Hearth::Identity::FactorMail::mail_factor_on(bd => $c->app->base_domain, email => $s->{email}, address => $r->{address}, also_totp => ($f && $f->{confirmed}) ? 1 : 0)); 1 }
+        or $c->app->log->warn("the mail-factor notice to $s->{email} could not be sent: " . Hearth::Util::errmsg($@));
+    $c->flash(notice => "A code mailed to $r->{address} is your second factor from now on" . (($f && $f->{confirmed}) ? ', beside the authenticator app' : '') . '. A browser you have not trusted asks for it at sign-in.');
+    return $c->redirect_to('/account#security');
+}
+# POST /account/second-factor/mail/off: a current code of any kind
+sub mail_factor_off ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    $c->mail_factor_of($s->{account_id}) or return $c->account(error => 'The mail factor is not on.');
+    return $c->account(error => CODE_THROTTLED) if $c->code_throttled($s);
+    my $how = $c->code_ok($s, $c->param('code') // '');
+    return $c->account(error => CODE_BROKEN) if $how && $how eq 'error';
+    unless ($how) { $c->code_wrong($s); return $c->account(error => CODE_WRONG) }
+    $store->remove_mail_factor($s->{account_id}, via => 'page');
+    my $f = $c->factor_of($s->{account_id});
+    $c->flash(notice => 'The code by mail is turned off.' . (($f && $f->{confirmed}) ? ' The authenticator app stays your second factor.' : (is_admin($s) && $c->app->admin_second_factor) ? ' Set a factor up again before using the admin page.' : ' Your account has no second factor now.'));
+    return $c->redirect_to('/account#security');
+}
+# POST /account/second-factor/send: a code to the recovery address for this session
+sub account_send_code ($c) {
+    my $s = $c->current;
+    $c->mail_factor_of($s->{account_id}) or return $c->account(error => 'The mail factor is not on: there is no address to send a code to.');
+    my $m = eval { $c->mail_code_to_session($s) } or return $c->account(error => ucfirst(Hearth::Util::errmsg($@)) . '.');
+    $c->flash(notice => 'A code is on its way to ' . Hearth::Identity::Store::mask_address($m->{to}) . '. It works for ten minutes, here and on the admin page.');
+    return $c->redirect_to('/account#security');
+}
+# POST /account/second-factor/recovery-codes: a current code, and ten new ones are shown once
+sub recovery_codes_new ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    return $c->account(error => CODE_THROTTLED) if $c->code_throttled($s);
+    my $how = $c->code_ok($s, $c->param('code') // '');
+    return $c->account(error => CODE_BROKEN) if $how && $how eq 'error';
+    unless ($how) { $c->code_wrong($s); return $c->account(error => CODE_WRONG) }
+    my $codes = eval { $store->new_recovery_codes($s->{account_id}, via => 'page') } or return $c->account(error => ucfirst(Hearth::Util::errmsg($@)) . '.');
+    return $c->account(recovery_codes => $codes, notice => 'Ten new recovery codes; the earlier ones are void. They are not shown again.');
+}
+# POST /account/browsers/forget: one trusted browser by its handle, or all=1
+sub browser_forget ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    if ($c->param('all')) {
+        my $n = eval { $store->forget_browsers($s->{account_id}, via => 'page') } // 0;
+        $c->flash(notice => $n ? "Forgot $n trusted browser" . ($n == 1 ? '' : 's') . ': every browser asks for the second factor at its next sign-in.' : 'No trusted browsers.');
+    }
+    else {
+        my $ok = eval { $store->forget_browser($s->{account_id}, $c->param('id') // '', via => 'page') };
+        $c->flash(notice => $ok ? 'The browser is forgotten: it asks for the second factor at its next sign-in.' : 'No such trusted browser: nothing to do.');
+    }
     return $c->redirect_to('/account#security');
 }
 
@@ -691,8 +1062,7 @@ sub admin_only ($c) {
     if (!$s) { $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string)); return undef }
     unless (is_admin($s)) { $c->render(text => "The admin page is for accounts with the admin role.\n", status => 403); return undef }
     return 1 unless $c->app->admin_second_factor;
-    my $f = $c->factor_of($s->{account_id});
-    unless ($f && $f->{confirmed}) { $c->flash(notice => NEED_FACTOR); $c->redirect_to('/account#security'); return undef }
+    unless ($c->any_factor($s->{account_id})) { $c->flash(notice => NEED_FACTOR); $c->redirect_to('/account#security'); return undef }
     return 1 if stepped_up($s);
     $c->redirect_to('/second-factor?next=' . Mojo::Util::url_escape($c->req->url->path_query));
     return undef;
@@ -897,7 +1267,8 @@ sub admin_account_page ($c, $a, %o) {
     my @recent = map { audit_row($_) } @audit[0 .. ($#audit < 9 ? $#audit : 9)];
     return $c->admin_render('admin_account', active => 'accounts', a => $a, roles => \@roles, sessions => scalar @sessions, last_login => $last_login, recent => \@recent,
                             limits => $c->limits, has_password => (eval { $store->password_hash($a->{account_id}) } ? 1 : 0), me => ($a->{account_id} == $s->{account_id} ? 1 : 0),
-                            store_features => [ $c->store_features ], sf => $c->factor_of($a->{account_id}), %o);
+                            store_features => [ $c->store_features ], sf => $c->factor_of($a->{account_id}), mf => $c->mail_factor_of($a->{account_id}),
+                            browsers => scalar(my @b = eval { $store->trusted_browsers_of($a->{account_id}) }), required => ($a->{second_factor_required} ? 1 : 0), %o);
 }
 
 # POST /admin/accounts: a new account with a password (the Invite page's second form)
@@ -1309,10 +1680,23 @@ sub login ($c) {
         $c->stash(error => 'That email and password do not match an active account.', email => $email, next => $next);
         return $c->render('form', status => 401);
     }
-    my $id = Hearth::Login::App::_random(48);
-    $store->create_session(session_id => $id, account_id => $a->{account_id}, days => $c->app->session_days, client => $c->tx->remote_address);
-    $c->cookie($c->app->cookie_name => $id, { %{ $c->_cookie_opts }, expires => time + $c->app->session_days * 86400 });
-    return $c->redirect_to($c->_safe_next($next));
+    # the second factor (identity 011/013): an account with a confirmed factor is asked for it before any session exists --
+    # unless this browser was trusted for 30 days (the cookie's token, bound to the account)
+    if ($c->any_factor($a->{account_id})) {
+        my $trusted = $c->trusted_browser_of($a->{account_id});
+        unless ($trusted) {
+            my $ch = eval { $store->create_challenge($a->{account_id}, kind => 'login', client => $client, user_agent => scalar $c->req->headers->user_agent, next => $c->_safe_next($next)) };
+            if ($ch) {
+                $c->cookie(ATTEMPT_COOKIE() => $ch->{attempt}, { %{ $c->_cookie_opts }, expires => time + Hearth::Identity::Store::MAIL_CODE_MINUTES * 60 });
+                return $c->redirect_to('/login/second-factor');
+            }
+            $c->app->log->error('the second factor could not be asked for: ' . Hearth::Util::errmsg($@));
+            $c->stash(error => 'The second factor could not be asked for on this node; its log says why.', email => $email, next => $next);
+            return $c->render('form', status => 500);
+        }
+        return $c->start_session($a, $next, factor => 'trusted');
+    }
+    return $c->start_session($a, $next);
 }
 
 sub logout ($c) {
@@ -1684,6 +2068,12 @@ function show(){var h=location.hash;if(!h||h.length<2)return;var d=document.getE
 var links=nav.querySelectorAll('a.sidenav__item');for(var j=0;j<links.length;j++){var on=links[j].getAttribute('href')===h;links[j].classList.toggle('is-active',on);if(on)links[j].setAttribute('aria-current','page');else links[j].removeAttribute('aria-current')}
 var t=document.getElementById('pane-toggle');if(t)t.checked=false}
 window.addEventListener('hashchange',show);show()})();
+/* the second factor's page while a mailed code is out: #factor[data-waiting="1"] asks data-status every three seconds and, once the
+   mail's Approve button was pressed, posts the hidden form (approved=1) -- the same button a person without the script presses */
+(function(){var f=document.getElementById('factor');if(!f||f.getAttribute('data-waiting')!=='1')return;var url=f.getAttribute('data-status'),done=false;
+function poll(){if(done)return;fetch(url,{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.ok?r.json():{}}).then(function(a){
+  if(a.status==='approved'){done=true;var fm=document.getElementById('approved-form');if(fm)fm.submit()}else if(a.status==='refused'||a.status==='expired'||a.status==='none'){done=true;location.reload()}}).catch(function(){})}
+setInterval(poll,3000)})();
 </script>
 </body></html>
 
@@ -1745,20 +2135,52 @@ window.addEventListener('hashchange',show);show()})();
 </div>
 
 @@ second_factor.html.ep
-%# the admin page's step-up: one code, back to where the admin was going
-% layout 'hearth', title => 'Confirm it is you', app_name => 'Sign in', menu_email => $s->{email};
-<div class="narrow">
-<h1>Confirm it is you</h1>
+%# the second factor: at the sign-in (mode login: the attempt cookie names the challenge, nobody is signed in yet) and the admin
+%# page's step-up (mode step-up: the session's). One code box for every kind -- the app's six digits, the mail's ten, a recovery
+%# code -- a Send button when the mail factor is on, and while a code is out the page polls status_url and continues by itself
+%# once the mail's Approve button was pressed (the hidden form posts approved=1; without the script the button does the same).
+% layout 'hearth', title => ($mode eq 'login' ? 'Your second factor' : 'Confirm it is you'), app_name => 'Sign in', menu_email => ($mode eq 'login' ? '' : $s->{email});
+% my $what = join(' or ', ($totp ? 'the six-digit code your authenticator app shows' : ()), ($mf ? 'the ten-digit code mailed to ' . $mf_masked : ()));
+<div class="narrow" id="factor" data-status="<%= $status_url %>" data-waiting="<%= $code_out ? 1 : 0 %>">
+<h1><%= $mode eq 'login' ? 'Your second factor' : 'Confirm it is you' %></h1>
 % if ($error) {
 <p class="banner banner--error error"><%= $error %></p>
 % }
-<p class="lead">The admin page asks for your second factor once an hour. Enter the six-digit code your authenticator app shows, or one of your recovery codes.</p>
-<form method="post" action="/second-factor" class="panel"><div class="panel__body">
+% if (stash('notice')) {
+<p class="banner banner--ok notice"><%= stash('notice') %></p>
+% }
+<p class="lead"><%= $mode eq 'login' ? "Signing in as $s->{email}. Enter $what" : "The admin page asks for your second factor once an hour. Enter $what" %><%= $totp ? ', or one of your recovery codes' : '' %>.</p>
+% if ($approved) {
+<form method="post" action="<%= $action %>" class="panel" id="approved-form"><div class="panel__body">
+  <input type="hidden" name="next" value="<%= $next %>"><input type="hidden" name="approved" value="1">
+  <p>Approved from the mail. <button type="submit" class="btn btn-primary">Continue</button></p>
+</div></form>
+% } else {
+<form method="post" action="<%= $action %>" class="panel"><div class="panel__body">
   <input type="hidden" name="next" value="<%= $next %>">
   <div class="form-row"><label class="form-label" for="code">Code</label>
   <input class="form-input" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required autofocus></div>
-  <div class="form-actions"><button type="submit" class="btn btn-primary">Continue</button><a class="btn btn-ghost" href="/account#security">Your account</a></div>
+%   if ($mode eq 'login') {
+  <div class="form-row"><label class="check"><input type="checkbox" name="trust" value="1"> <span>Trust this browser for 30 days: it will not ask for the second factor at sign-in again (the admin page still does)</span></label></div>
+%   }
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Continue</button><%== $mode eq 'login' ? '<button type="submit" class="btn btn-ghost" name="cancel" value="1" formnovalidate>Cancel</button>' : '<a class="btn btn-ghost" href="/account#security">Your account</a>' %></div>
 </div></form>
+%   if ($mf) {
+<form method="post" action="<%= $send_action %>" class="panel"><div class="panel__body">
+  <input type="hidden" name="next" value="<%= $next %>">
+%     if ($code_out) {
+  <p>A code was mailed to <%= $mf_masked %> <%= ago_text($code_out->{sent_epoch}) %>; it works for ten minutes. Type it above, or press <b>Approve</b> in the mail: this page continues by itself.</p>
+  <div class="form-actions"><button type="submit" class="btn btn-ghost">Send another</button></div>
+%     } else {
+  <p><%= $totp ? 'No phone at hand? ' : '' %>A ten-digit code and an approve link can be mailed to <%= $mf_masked %>.</p>
+  <div class="form-actions"><button type="submit" class="btn">Send me a code</button></div>
+%     }
+</div></form>
+%     if ($code_out) {
+<form method="post" action="<%= $action %>" id="approved-form" hidden><input type="hidden" name="next" value="<%= $next %>"><input type="hidden" name="approved" value="1"><button type="submit" class="btn btn-ghost">I approved it in the mail -- continue</button></form>
+%     }
+%   }
+% }
 </div>
 
 @@ oauth_consent.html.ep
@@ -1784,6 +2206,55 @@ window.addEventListener('hashchange',show);show()})();
 <p class="form-hint">Only what you can do yourself: an app never gets more than your account has, never your password, and never the administrator's abilities. You can disconnect it any time under <a href="/account#apps">Connected apps</a> on your account page.<% if ($client_link) { %> The app says it lives at <a href="<%= $client_link %>" rel="noopener nofollow"><%= $client_link %></a>.<% } %> Its id is <code><%= $client->{client_id} %></code>.</p>
   <div class="form-actions"><button type="submit" class="btn btn-primary" name="decision" value="allow">Allow</button><button type="submit" class="btn btn-ghost" name="decision" value="deny">Deny</button></div>
 </div></form>
+</div>
+
+@@ approve.html.ep
+%# the approve page the code mail links to (docs/login.md "The second factor"): what asks, from where, when -- Approve or This
+%# wasn't me, both a POST. GET changes nothing; the clicker is not signed in by any of it.
+% layout 'hearth', title => 'Approve this sign-in?', app_name => 'Sign in';
+% my $asks = $ch->{kind} eq 'step-up' ? 'The admin page (or an admin command)' : 'A sign-in';
+<div class="narrow">
+% if ($done) {
+<h1><%= $done eq 'approve' ? 'Approved' : 'Ended' %></h1>
+%   if ($done eq 'approve') {
+<p class="lead"><%= $asks %> for <%= $email %> may go on: the page that asked continues by itself. This device is not signed in by this -- nothing else to do here.</p>
+%   } else {
+<p class="lead">The attempt is ended and nothing was signed in. Someone who is not you knows the password of <%= $email %>: sign in and change it at the account page, then look at Security there.</p>
+%   }
+% } else {
+<h1>Approve this <%= $ch->{kind} eq 'step-up' ? 'step-up' : 'sign-in' %>?</h1>
+<p class="lead"><%= $asks %> for <strong><%= $email %></strong> is waiting for its second factor: from <%= $ch->{client} // 'an unknown address' %> (<%= $browser %>), <%= $ago %>.</p>
+<form method="post" action="/approve/<%= param('token') %>" class="panel"><div class="panel__body">
+  <p>If that is you, press Approve: the page that asked goes on by itself. If it is not, press "This wasn't me": the attempt ends, and you should change your password.</p>
+  <div class="form-actions"><button type="submit" class="btn btn-primary" name="decision" value="approve">Approve</button><button type="submit" class="btn btn-danger" name="decision" value="refuse">This wasn't me</button></div>
+</div></form>
+% }
+</div>
+
+@@ approve_gone.html.ep
+% layout 'hearth', title => 'This link has expired', app_name => 'Sign in';
+<div class="narrow">
+<h1>This link has expired</h1>
+<p class="lead">It approved nothing: the attempt it belonged to is over -- finished, ended, or older than ten minutes. If you are still signing in, ask for a new code from the page that waits.</p>
+<p><a class="btn btn-ghost" href="/login">Sign in</a></p>
+</div>
+
+@@ confirm.html.ep
+%# the recovery address's confirmation page (from its mail): one button, then the address counts as confirmed
+% layout 'hearth', title => 'Confirm your recovery address', app_name => 'Sign in';
+<div class="narrow">
+% if ($done) {
+<h1>Confirmed</h1>
+<p class="lead"><%= $address %> is the confirmed recovery address of <%= $t->{email} %>: a forgotten-password link goes there, and it may become the account's second factor (Security on the account page).</p>
+<p><a class="btn btn-ghost" href="/account#security">Your account</a></p>
+% } else {
+<h1>Confirm your recovery address</h1>
+<p class="lead"><%= $t->{email} %> named <strong><%= $address %></strong> as its recovery address. Confirm that this mailbox is yours.</p>
+<form method="post" action="/confirm/<%= param('token') %>" class="panel"><div class="panel__body">
+  <p>A forgotten-password link for <%= $t->{email} %> goes to this address, and a one-time sign-in code may, once the code by mail is turned on. Nothing happens if you do not press the button.</p>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Confirm</button></div>
+</div></form>
+% }
 </div>
 
 @@ expired.html.ep
@@ -1971,21 +2442,33 @@ window.addEventListener('hashchange',show);show()})();
 </div></section>
 
 <section class="panel" id="security"><div class="panel__head"><h2 class="panel__title">Security</h2></div><div class="panel__body">
+% my $code_hint = 'a current code: the app\'s six digits' . ($mf ? ', the ten from a mailed code' : '') . ($sf && $sf->{confirmed} ? ', or a recovery code' : '');
+% if ($any_factor) {
+<p>Second factor: <%= join(' and ', ($sf && $sf->{confirmed} ? 'an authenticator app' : ()), ($mf ? "a code by mail to $mf->{address}" : ())) %>. A browser you have not trusted asks for it when you sign in<%= $admin_factor ? '; the admin page and the API\'s admin abilities ask for it once an hour, every browser' : '' %>.<%= $required ? ' An operator requires a second factor of this account.' : '' %></p>
+% } elsif (!defined $pending_key) {
+<p>Second factor: none.<%= $required ? ' An operator requires one of this account: set one up below.' : $admin_factor ? ' As an administrator you need one: the admin page and the API\'s admin abilities ask for a six-digit code from an authenticator app, or a code mailed to your recovery address, once an hour, on top of your password.' : ' An authenticator app on your phone, or a code mailed to your recovery address, adds a second step to your password when you sign in from a browser you have not trusted.' %></p>
+% }
+% if ($code_out) {
+<p class="banner banner--ok">A code was mailed to <%= $rec_masked %> <%= ago_text($code_out->{sent_epoch}) %>; it works for ten minutes here and on the admin page.</p>
+% }
+<h3>Authenticator app</h3>
 % if ($sf && $sf->{confirmed}) {
-<p>An authenticator app is enrolled since <%= when_text($sf->{enrolled_at}) %><%= $sf->{last_used_at} ? ', last used ' . when_text($sf->{last_used_at}) : '' %>. <%= $recovery_left %> recovery code<%= $recovery_left == 1 ? '' : 's' %> left<%= $recovery_left ? ' -- each works once in place of the app' : ': turn the app off and set it up again for new ones' %>.<%= $admin_factor ? ' The admin page and the API\'s admin abilities ask for a code from it once an hour.' : '' %></p>
+<p>Enrolled since <%= when_text($sf->{enrolled_at}) %><%= $sf->{last_used_at} ? ', last used ' . when_text($sf->{last_used_at}) : '' %>. <%= $recovery_left %> recovery code<%= $recovery_left == 1 ? '' : 's' %> left<%= $recovery_left ? ' -- each works once in place of the app' : '' %>.</p>
+%   if ($recovery_codes) {
+<h3>Your recovery codes</h3>
+<p>Each works once in place of the app. Keep them where you keep passwords: they are not shown again.</p>
+<pre class="codes"><%= join "\n", @$recovery_codes %></pre>
+%   }
+<form method="post" action="/account/second-factor/recovery-codes">
+  <div class="form-row"><label class="form-label" for="rc-code">New recovery codes <small>(<%= $code_hint %>)</small></label>
+  <input class="form-input" id="rc-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required></div>
+  <div class="form-actions"><button type="submit" class="btn">Make ten new recovery codes</button></div>
+</form>
 <form method="post" action="/account/second-factor/off">
-  <div class="form-row"><label class="form-label" for="off-code">Turn it off <small>(a current code from the app, or a recovery code)</small></label>
+  <div class="form-row"><label class="form-label" for="off-code">Turn it off <small>(<%= $code_hint %>)</small></label>
   <input class="form-input" id="off-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required></div>
   <div class="form-actions"><button type="submit" class="btn btn-danger">Turn the authenticator app off</button></div>
 </form>
-%   if (@$step_ups) {
-<h3>Last step-ups</h3>
-<ul class="sessions">
-%     for my $u (@$step_ups) {
-<li><%= when_text($u->{at}) %> · <%= ($u->{detail}{via} // '') eq 'api' ? 'through the API' : 'on the admin page' %><%= ($u->{detail}{method} // '') eq 'recovery' ? ' with a recovery code' : '' %><%= length($u->{client} // '') ? " · from $u->{client}" : '' %></li>
-%     }
-</ul>
-%   }
 % } elsif (defined $pending_key) {
 <p>Scan this with your authenticator app (Google Authenticator, Aegis, 1Password, Apple Passwords and the like), or type the key into it, then enter the six-digit code the app shows to finish. Nothing counts until you do.</p>
 %   if ($qr) {
@@ -2004,16 +2487,66 @@ window.addEventListener('hashchange',show);show()})();
 </form>
 <form method="post" action="/account/second-factor/totp"><div class="form-actions"><button type="submit" class="btn btn-ghost">Start over with a new key</button></div></form>
 % } else {
-<p>Second factor: none.<%= $admin_factor ? ' As an administrator you need one: the admin page and the API\'s admin abilities ask for a six-digit code from an authenticator app once an hour, on top of your password.' : ' An authenticator app on your phone adds a six-digit code to your password for administrator work; a plain account may set one up all the same.' %></p>
+<p>None. Google Authenticator, Aegis, 1Password, Apple Passwords and the like: six digits every thirty seconds, nothing travels but the code.</p>
 <form method="post" action="/account/second-factor/totp"><div class="form-actions"><button type="submit" class="btn btn-primary">Set up an authenticator app</button></div></form>
+% }
+<h3>Code by mail</h3>
+% if ($mf) {
+<p>On since <%= when_text($mf->{enrolled_at}) %>: a ten-digit code and an approve link are mailed to <%= $mf->{address} %> (your recovery address) when asked<%= $mf->{last_used_at} ? '; last used ' . when_text($mf->{last_used_at}) : '' %>. Three mails an hour.</p>
+<form method="post" action="/account/second-factor/send"><div class="form-actions"><button type="submit" class="btn">Send me a code</button><span class="form-hint">for turning a factor off, new recovery codes, or a change of the recovery address</span></div></form>
+<form method="post" action="/account/second-factor/mail/off">
+  <div class="form-row"><label class="form-label" for="mail-off-code">Turn it off <small>(<%= $code_hint %>)</small></label>
+  <input class="form-input" id="mail-off-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required></div>
+  <div class="form-actions"><button type="submit" class="btn btn-danger">Turn the code by mail off</button></div>
+</form>
+% } elsif (!$rec) {
+<p>Off. Set a recovery address below and confirm it; then a code mailed there can be your second factor, alone or beside the app.</p>
+% } elsif ($rec_in_suite) {
+<p>Off. Your recovery address <%= $rec->{address} %> is inside this suite: a mailbox your password opens cannot be the second factor. Set one elsewhere below to use a code by mail.</p>
+% } elsif (!$rec->{confirmed}) {
+<p>Off. Confirm your recovery address <%= $rec->{address} %> first (below); then a code mailed there can be your second factor.</p>
+% } else {
+<p>Off. A ten-digit code and an approve link mailed to <%= $rec->{address} %> (your confirmed recovery address) can be your second factor, alone or beside the app.</p>
+<form method="post" action="/account/second-factor/mail/on"><div class="form-actions"><button type="submit" class="btn btn-primary">Turn the code by mail on</button></div></form>
+% }
+<h3>Trusted browsers <small>(<%= scalar @$browsers %>)</small></h3>
+% if (@$browsers) {
+<p>These sign in with the password alone until the day named; the admin page asks for the factor all the same. Forget one you do not recognise.</p>
+<div class="rows">
+%   for my $b (@$browsers) {
+<div class="item"><div class="who"><%= $b->{name} // 'a browser' %><%= $b->{mine} ? ' (this one)' : '' %><small>from <%= $b->{client} // '?' %> · trusted <%= when_text($b->{created_at}) %> · last seen <%= when_text($b->{last_seen_at}) %> · until <%= when_text($b->{expires_at}) %></small></div>
+<div class="acts"><form method="post" action="/account/browsers/forget"><input type="hidden" name="id" value="<%= $b->{id} %>"><button type="submit" class="btn btn-sm">Forget</button></form></div></div>
+%   }
+</div>
+<form method="post" action="/account/browsers/forget"><input type="hidden" name="all" value="1"><div class="form-actions"><button type="submit" class="btn btn-danger">Forget all</button></div></form>
+% } else {
+<p>None. "Trust this browser for 30 days" at a sign-in puts one here.</p>
+% }
+% if (@$step_ups) {
+<h3>Last step-ups</h3>
+<ul class="sessions">
+%   for my $u (@$step_ups) {
+<li><%= when_text($u->{at}) %> · <%= ($u->{detail}{via} // '') eq 'api' ? 'through the API' : 'on the admin page' %><%= ($u->{detail}{method} // '') eq 'recovery' ? ' with a recovery code' : ($u->{detail}{method} // '') eq 'mail' ? ' with a mailed code' : '' %><%= length($u->{client} // '') ? " · from $u->{client}" : '' %></li>
+%   }
+</ul>
 % }
 </div></section>
 
 <section class="panel" id="recovery"><div class="panel__head"><h2 class="panel__title">Recovery address</h2></div><div class="panel__body">
-<p>Where a "forgot your password" link is mailed. Without one it goes to your mailbox here -- the one you may be locked out of when you need the link. Another address of yours; leave the box empty to clear it.</p>
+<p>Where a "forgot your password" link is mailed. Without one it goes to your mailbox here -- the one you may be locked out of when you need the link. Another address of yours; leave the box empty to clear it. Once confirmed by the link mailed to it, it can also be your second factor (Security above).</p>
+% if ($rec) {
+<p><%= $rec->{address} %>: <%= $rec->{confirmed} ? 'confirmed ' . when_text($rec->{confirmed_at}) : 'not confirmed yet' %>.</p>
+%   if (!$rec->{confirmed}) {
+<form method="post" action="/account/recovery/confirm"><div class="form-actions"><button type="submit" class="btn">Send the confirmation mail again</button></div></form>
+%   }
+% }
 <form method="post" action="/account/recovery">
   <div class="form-row"><label class="form-label" for="recovery_email">Recovery address</label>
   <input class="form-input" id="recovery_email" name="recovery_email" type="email" value="<%= $s->{recovery_email} // '' %>" autocomplete="email" spellcheck="false"></div>
+% if ($any_factor) {
+  <div class="form-row"><label class="form-label" for="recovery-code">Your second factor <small>(a change needs <%= $code_hint %>)</small></label>
+  <input class="form-input" id="recovery-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false"></div>
+% }
   <div class="form-actions"><button type="submit" class="btn">Save</button></div>
 </form>
 </div></section>
@@ -2240,7 +2773,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <dt>Last sign-in</dt><dd><%= $last_login ? when_text($last_login->{at}) : 'none among the last 200 events of this account' %></dd>
   <dt>Sessions</dt><dd><%= $sessions %> open</dd>
   <dt>Password</dt><dd><%= $has_password ? 'set' : 'none yet: an invitation link sets the first one' %></dd>
-  <dt>Second factor</dt><dd><%= $sf && $sf->{confirmed} ? 'authenticator app since ' . when_text($sf->{enrolled_at}) . ($sf->{last_used_at} ? ', last used ' . when_text($sf->{last_used_at}) : '') : $sf ? 'an authenticator app enrolment was started, not confirmed' : 'none' . ($has_admin ? ' -- the admin page and the API\'s admin abilities will ask for one' : '') %><% if ($sf && !$me) { %> (<code>sudo hearth account 2fa reset <%= $a->{email} %></code> on the administrator box removes it)<% } %></dd>
+  <dt>Second factor</dt><dd><%= join('; ', ($sf && $sf->{confirmed} ? 'authenticator app since ' . when_text($sf->{enrolled_at}) . ($sf->{last_used_at} ? ', last used ' . when_text($sf->{last_used_at}) : '') : $sf ? 'an authenticator app enrolment was started, not confirmed' : ()), ($mf ? 'a code by mail to ' . $mf->{address} . ' since ' . when_text($mf->{enrolled_at}) : ())) || 'none' . ($has_admin ? ' -- the admin page and the API\'s admin abilities will ask for one' : '') %><%= $browsers ? "; $browsers trusted browser" . ($browsers == 1 ? '' : 's') : '' %><%= $required ? '; required of this account by an operator' : '' %><% if (($sf || $mf) && !$me) { %> (<code>sudo hearth account 2fa reset <%= $a->{email} %></code> on the administrator box removes everything)<% } %></dd>
 </dl>
 </div></section>
 

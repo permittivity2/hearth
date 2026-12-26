@@ -106,11 +106,35 @@ in `identity.oauth_tokens` (migrations `identity/010` and `011`):
    (`admin.step_up`). A suite that wants no second factor of its administrators sets `features.login.
    admin_second_factor: false`: the admin token is then minted on the sign-in token alone.
 
-   The factor itself through the API: `GET /auth/second-factor` (`required`, `enrolled`, `pending`,
-   `recovery_codes_left`), `POST /auth/second-factor/totp` (start enrolling: `secret`, `otpauth`, ten
-   `recovery_codes`, shown once; 409 while a confirmed app is enrolled), `POST /auth/second-factor/totp/confirm`
-   `{code}` (the app's first code; the factor counts from then), `DELETE /auth/second-factor/totp` (the admin
-   token, or `{code}` / `{recovery_code}`).
+   The factor itself through the API: `GET /auth/second-factor` (`required`, `enrolled`: `totp` and/or `mail`,
+   `mail_to`, `pending`, `recovery_codes_left`, `recovery_email` and `recovery_email_confirmed`, `challenge` -- a
+   mailed code of this session on its way: `status`, `to`, `expires_in` -- and `trusted_browsers`), `POST
+   /auth/second-factor/totp` (start enrolling: `secret`, `otpauth`, ten `recovery_codes`, shown once; 409 while a
+   confirmed app is enrolled), `POST /auth/second-factor/totp/confirm` `{code}` (the app's first code; the factor
+   counts from then), `DELETE /auth/second-factor/totp` (the admin token, or `{code}` / `{recovery_code}`).
+
+   **The code by mail** (`docs/login.md`, "The code by mail"): `POST /auth/second-factor/mail` turns it on -- the
+   recovery address must be set (`set-account`), confirmed (`POST /auth/recovery-address/confirm` mails the link;
+   `set-account` with a new address mails it at once) and outside the suite's domains -- `DELETE
+   /auth/second-factor/mail` turns it off (the admin token, or a code). `POST /auth/second-factor/mail/send` (202
+   `{sent, to, expires_in}`) mails a ten-digit code and an approve link to the recovery address for the token's
+   session: the code is then `code` on `admin-token`, `remove-totp`, `remove-mail-factor`, `new-recovery-codes` and
+   `set-account` (a recovery address changes only with a current code once a factor is on); the mail's Approve button
+   approves the session's challenge instead, and `admin-token` with an empty body then mints the token. `admin-token`
+   takes `send: "mail"` itself (202) for the step-up. Three mails an hour per account; five tries per mailed code.
+   `POST /auth/second-factor/recovery-codes` (the admin token, or a code) answers ten fresh codes once.
+
+   **The sign-in asks.** With a factor of either kind on the account and no trusted device named, `POST
+   /auth/login` answers `403 {"error": "needs a second factor", "how": "/auth/login/second-factor", "attempt":
+   "...", "methods": ["totp", "mail"], "mail_to": "a***@example.net", "expires_in": 600}` instead of a token: no
+   session exists yet. `POST /auth/login/second-factor` with the `attempt` and `code` (the app's six digits or a
+   mailed code's ten), `recovery_code`, or `send: "mail"` (202; then the code, or poll with the attempt alone: 202
+   `{"waiting": true}` until the mail's Approve button, then the token) answers what sign-in would have -- plus,
+   with `trust: true`, a `browser_token` good for 30 days: sent as `browser` in the body of the next `POST
+   /auth/login` it skips the factor (the sign-in itself keeps HTTP Basic for the password). `GET /auth/browsers`
+   lists the trusted devices (`id`, `name` from the user agent, `client`, since, last seen, until; `current` when
+   `?browser=` names this one), `DELETE /auth/browsers/:id` and `DELETE /auth/browsers` forget them. The admin
+   step-up never skips the factor. A spent, refused or stale attempt answers 410.
 
 **Scopes.** `read` < `write` < `admin`. A sign-in token is `write`, an administrator's too -- a day on a
 password alone is not what should run the fleet -- and a refresh keeps it; a personal token is `read` or

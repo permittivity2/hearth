@@ -150,8 +150,17 @@ class FakeApi:
         self.refresh = {}     # refresh token -> email
         self.spent_refresh = set()
         self.blocks = {"ann@example.com": ["deals@ann.example.com"], "bob@example.com": []}
-        self.factor = {}      # email -> {"enrolled": bool, "recovery": [...]}
+        self.factor = {}      # email -> {"enrolled": bool, "recovery": [...], "mail": bool, "recovery_email": ..., "confirmed": bool}
         self.code_tries = collections.Counter()
+        # the second factor at the sign-in (identity 013): the attempts a sign-in with a factor answered, the mailed codes, a
+        # session's challenge, the trusted browsers (token -> {email, id, name}); auto_approve makes the first poll find the
+        # mail's Approve button pressed
+        self.attempts = {}
+        self.challenge = {}
+        self.browsers = {}
+        self.mailed = []
+        self.auto_approve = False
+        self.na = 0
         self.log = []
         self.expire_next_bearer = False
         self.n = 0
@@ -173,7 +182,8 @@ class FakeApi:
         """The index as the account sees it: the admin abilities only for an account holding the admin role."""
         # the shipped index carries the step-up abilities since the server grew them; a hearthd from before
         # the second factor (api_today) is the shipped index without them
-        step_up_ids = {a["id"] for a in STEP_UP_ABILITIES} | {"remove-totp"}
+        step_up_ids = {a["id"] for a in STEP_UP_ABILITIES} | {"remove-totp", "sign-in-second-factor", "enable-mail-factor", "remove-mail-factor", "send-mail-code",
+                                                               "new-recovery-codes", "confirm-recovery-address", "list-browsers", "forget-browser", "forget-browsers"}
         shipped = phase2_index()["abilities"]
         base = shipped if self.step_up else [a for a in shipped if a["id"] not in step_up_ids]
         return {"version": "v1", "hearthd": "9.9.9-fake", "abilities": [a for a in base if a["who"] != "admin" or "admin" in roles]}
@@ -281,7 +291,47 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer(429, {"error": "too many failed sign-ins for this address or from here; wait 15 minutes"}, {"Retry-After": "900"})
             if not acct or acct["password"] != pw:
                 return self.answer(401, {"error": "that email and password do not match an active account"})
+            # the second factor before any token (identity 013), unless the body names a trusted device's token
+            f = api.factor.get(email) or {}
+            methods = (["totp"] if f.get("enrolled") else []) + (["mail"] if f.get("mail") else [])
+            if methods and not (api.browsers.get(body.get("browser") or "", {}).get("email") == email):
+                api.na += 1
+                attempt = f"attempt-{api.na:04d}-" + "a" * 40
+                api.attempts[attempt] = {"email": email, "status": "open", "code": None}
+                ans = {"error": "needs a second factor", "how": "/auth/login/second-factor", "attempt": attempt, "methods": methods, "expires_in": 600}
+                if "mail" in methods:
+                    ans["mail_to"] = "a***@example.net"
+                return self.answer(403, ans)
             return self.answer(200, api.pair(email))
+        if method == "POST" and path == "/api/v1/auth/login/second-factor":
+            att = api.attempts.get(body.get("attempt") or "")
+            if not att or att["status"] == "used":
+                return self.answer(410, {"error": "this sign-in attempt is over: sign in again"})
+            email = att["email"]
+            f = api.factor.get(email) or {}
+            if body.get("send") == "mail":
+                att["status"], att["code"] = "sent", "1234567890"
+                api.mailed.append(("login", email, att["code"]))
+                return self.answer(202, {"sent": True, "to": "a***@example.net", "expires_in": 600})
+            ok = False
+            if body.get("code") or body.get("recovery_code"):
+                ok = (body.get("code") == "123456" and f.get("enrolled")) or (att["status"] == "sent" and body.get("code") == att["code"]) or (body.get("recovery_code") in f.get("recovery", []))
+                if not ok:
+                    return self.answer(401, {"error": "that code is not right"})
+            elif att["status"] == "approved" or (att["status"] == "sent" and api.auto_approve):
+                ok = True
+            elif att["status"] == "sent":
+                return self.answer(202, {"waiting": True, "status": "sent", "expires_in": 540})
+            else:
+                return self.answer(400, {"error": "code (from the authenticator app or the mail), recovery_code, or send: \"mail\" is required"})
+            att["status"] = "used"
+            ans = api.pair(email)
+            if body.get("trust"):
+                api.na += 1
+                tok = f"browser-{api.na:04d}-" + "b" * 40
+                api.browsers[tok] = {"email": email, "id": f"7a1c2e3f4b{api.na:02d}", "name": "hearth-cli on Linux"}
+                ans["browser_token"], ans["browser_expires_at"] = tok, "2027-01-24T10:00:00Z"
+            return self.answer(200, ans)
         if method == "POST" and path == "/api/v1/auth/refresh":
             rt = body.get("refresh_token")
             if rt in api.refresh:
@@ -368,8 +418,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.search(method, query, email)
         if path.startswith("/api/v1/mail/"):
             return self.mail(method, path, query, body, email)
-        if api.step_up and path.startswith("/api/v1/auth/second-factor") or path == "/api/v1/auth/admin-token":
-            return self.second_factor(method, path, body, me, email)
+        if api.step_up and path.startswith(("/api/v1/auth/second-factor", "/api/v1/auth/browsers", "/api/v1/auth/recovery-address")) or path == "/api/v1/auth/admin-token":
+            return self.second_factor(method, path, body, me, email, query)
         return self.answer(404, {"error": "no such ability"})
 
     # ---- the drive: files in memory, folders as a set, the trash as a list
@@ -607,27 +657,108 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, {"ok": True, "uid": msg["uid"], "from_mailbox": query.get("mailbox") or "INBOX", "to": "Trash"})
         return self.answer(404, {"error": "no such ability"})
 
-    def second_factor(self, method, path, body, me, email):
+    def second_factor(self, method, path, body, me, email, query=None):
         api = self.api
         f = api.factor.setdefault(email, {"enrolled": False, "recovery": []})
+        ch = api.challenge.get(email)
+
+        def code_ok():
+            """A current code of any kind: the app's, a mailed one for the session, a recovery code (spent)."""
+            if body.get("code") == "123456" and f["enrolled"]:
+                return True
+            if ch and ch.get("status") == "sent" and body.get("code") == ch.get("code"):
+                api.challenge.pop(email, None)
+                api.mailed.append(("used", email, body["code"]))
+                return True
+            if body.get("recovery_code") in f["recovery"]:
+                f["recovery"].remove(body["recovery_code"])
+                return True
+            return False
+
         if path == "/api/v1/auth/admin-token":
             if not api.step_up:
                 return self.answer(404, {"error": "no such ability"})
             if "admin" not in api.accounts[email]["roles"]:
                 return self.answer(403, {"error": "needs the admin role"})
-            if not f["enrolled"]:
+            if not f["enrolled"] and not f.get("mail"):
                 return self.answer(403, {"error": "an administrator needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)", "how": "/auth/second-factor"})
             if api.code_tries[email] >= 5:
                 return self.answer(429, {"error": "too many wrong codes; wait ten minutes"}, {"Retry-After": "600"})
-            ok = body.get("code") == "123456" or (body.get("recovery_code") in f["recovery"])
-            if body.get("recovery_code") in f["recovery"]:
-                f["recovery"].remove(body["recovery_code"])
-            if not ok:
+            if body.get("send") == "mail":
+                if not f.get("mail"):
+                    return self.answer(404, {"error": "the code by mail is not on for this account"})
+                api.challenge[email] = {"status": "sent", "code": "1234567890"}
+                api.mailed.append(("step-up", email, "1234567890"))
+                return self.answer(202, {"sent": True, "to": "a***@example.net", "expires_in": 600, "poll": "/auth/second-factor"})
+            admin = {"token": api.mint(email, "admin", "admin"), "expires_in": 3600, "scope": "admin", "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))}
+            if not body.get("code") and not body.get("recovery_code"):
+                if ch and ch.get("status") == "approved":
+                    api.challenge.pop(email, None)
+                    return self.answer(200, admin)
+                return self.answer(400, {"error": "code (from the authenticator app or the mail), recovery_code, or send: \"mail\" is required"})
+            if not code_ok():
                 api.code_tries[email] += 1
                 return self.answer(401, {"error": "that code is not right"})
-            return self.answer(200, {"token": api.mint(email, "admin", "admin"), "expires_in": 3600, "scope": "admin", "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))})
+            return self.answer(200, admin)
         if method == "GET" and path == "/api/v1/auth/second-factor":
-            return self.answer(200, {"required": True, "enrolled": ["totp"] if f["enrolled"] else [], "recovery_codes_left": len(f["recovery"])})
+            if ch and ch.get("status") == "sent" and api.auto_approve:
+                ch["status"] = "approved"
+            return self.answer(200, {"required": True, "enrolled": (["totp"] if f["enrolled"] else []) + (["mail"] if f.get("mail") else []), "pending": False, "recovery_codes_left": len(f["recovery"]),
+                                     **({"mail_to": "a***@example.net"} if f.get("mail") else {}),
+                                     "recovery_email": "a***@example.net" if f.get("recovery_email") else None, "recovery_email_confirmed": bool(f.get("confirmed")),
+                                     "challenge": {"status": ch["status"], "to": "a***@example.net", "expires_in": 500} if ch else None,
+                                     "trusted_browsers": sum(1 for b in api.browsers.values() if b["email"] == email)})
+        if method == "POST" and path == "/api/v1/auth/second-factor/mail":
+            if not f.get("recovery_email"):
+                return self.answer(400, {"error": "set a recovery address first (Recovery address on the account page)"})
+            if not f.get("confirmed"):
+                return self.answer(400, {"error": "confirm the recovery address first: a confirmation mail with a link goes to it"})
+            f["mail"] = True
+            return self.answer(200, {"enrolled": True, "to": "a***@example.net"})
+        if method == "DELETE" and path == "/api/v1/auth/second-factor/mail":
+            if not f.get("mail"):
+                return self.answer(404, {"error": "the code by mail is not on"})
+            if me["kind"] != "admin" and not code_ok():
+                return self.answer(401, {"error": "that code is not right"})
+            f["mail"] = False
+            return self.answer(200, {"enrolled": False})
+        if method == "POST" and path == "/api/v1/auth/second-factor/mail/send":
+            if not f.get("mail"):
+                return self.answer(404, {"error": "the code by mail is not on for this account"})
+            api.challenge[email] = {"status": "sent", "code": "1234567890"}
+            api.mailed.append(("send", email, "1234567890"))
+            return self.answer(202, {"sent": True, "to": "a***@example.net", "expires_in": 600})
+        if method == "POST" and path == "/api/v1/auth/second-factor/recovery-codes":
+            if not f["enrolled"]:
+                return self.answer(400, {"error": "no authenticator app is enrolled: the recovery codes belong to one"})
+            if me["kind"] != "admin" and not code_ok():
+                return self.answer(401, {"error": "that code is not right"})
+            f["recovery"] = [f"nc{i:02d}-aaaa-bbbb" for i in range(10)]
+            return self.answer(200, {"recovery_codes": list(f["recovery"])})
+        if method == "POST" and path == "/api/v1/auth/recovery-address/confirm":
+            if not f.get("recovery_email"):
+                return self.answer(400, {"error": "no recovery address is set: set-account with recovery_email first"})
+            if f.get("confirmed"):
+                return self.answer(200, {"confirmed": True, "to": "a***@example.net"})
+            api.mailed.append(("confirm", email, None))
+            return self.answer(202, {"sent": True, "to": "a***@example.net"})
+        if method == "GET" and path == "/api/v1/auth/browsers":
+            mine = (query or {}).get("browser")
+            items = [{"id": b["id"], "name": b["name"], "client": "203.0.113.9", "created_at": "2026-12-25T10:00:00Z", "last_seen_at": "2026-12-25T18:00:00Z", "expires_at": "2027-01-24T10:00:00Z", "current": tok == mine}
+                     for tok, b in api.browsers.items() if b["email"] == email]
+            return self.answer(200, {"items": items, "total": len(items)})
+        if method == "DELETE" and path == "/api/v1/auth/browsers":
+            gone = [tok for tok, b in api.browsers.items() if b["email"] == email]
+            for tok in gone:
+                del api.browsers[tok]
+            return self.answer(200, {"ok": True, "forgotten": len(gone)})
+        if method == "DELETE" and path.startswith("/api/v1/auth/browsers/"):
+            bid = path.rsplit("/", 1)[1]
+            gone = [tok for tok, b in api.browsers.items() if b["email"] == email and b["id"] == bid]
+            if not gone:
+                return self.answer(404, {"error": "no such trusted browser of yours"})
+            del api.browsers[gone[0]]
+            return self.answer(200, {"ok": True})
         if method == "POST" and path == "/api/v1/auth/second-factor/totp":
             f["pending"] = True
             return self.answer(200, {"secret": "JBSWY3DPEHPK3PXP", "otpauth": f"otpauth://totp/example.com:{email}?secret=JBSWY3DPEHPK3PXP&issuer=example.com",
