@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "deny": ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch", "Task", "Agent", "Skill", "mcp__*"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [ { "type": "command", "command": "__SENTRY_DIR__/guard-hook.sh" } ]
+      }
+    ]
+  }
+}

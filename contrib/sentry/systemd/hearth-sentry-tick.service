@@ -1,0 +1,11 @@
+[Unit]
+Description=Hearth sentry: the hourly look at the alerts firing; a security-class alert wakes the analyst
+Documentation=file://%h/gits/hearth/contrib/sentry/README.md
+
+[Service]
+Type=oneshot
+TimeoutStartSec=40min
+EnvironmentFile=%h/claude/hearth/sentry-secrets/env
+Environment=SENTRY_CONFIG=%h/claude/hearth/sentry/suites.yml
+ExecStart=%h/gits/hearth/contrib/sentry/run.sh tick
+Nice=10

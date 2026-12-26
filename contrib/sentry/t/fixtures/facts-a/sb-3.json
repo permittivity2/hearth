@@ -1,0 +1,492 @@
+{
+   "at" : "2026-12-26T05:00:00Z",
+   "base_domain" : "example.net",
+   "cache" : {
+      "file" : "/var/lib/hearth/security-cache.json",
+      "ttl_seconds" : 72000,
+      "used" : [
+         "origins",
+         "verify",
+         "setuid",
+         "world_writable"
+      ],
+      "written" : false
+   },
+   "hearthd" : "0.108.0",
+   "hostname" : "sb-3",
+   "missing" : [],
+   "node" : "sb-3.example.net",
+   "root" : true,
+   "sections" : {
+      "access" : {
+         "at" : "2026-12-26T05:00:00Z",
+         "daemons" : {
+            "accounts_targeted" : 0,
+            "lines" : 10,
+            "refused_account_throttled" : 0,
+            "second_factor_wrong" : {
+               "by_source" : {},
+               "total" : 0
+            },
+            "signin_failed" : {
+               "by_source" : {},
+               "total" : 0
+            },
+            "signin_throttled" : {
+               "by_source" : {},
+               "total" : 0
+            },
+            "token_refused" : {
+               "by_source" : {},
+               "total" : 0
+            },
+            "webdav_failed" : {
+               "by_source" : {},
+               "total" : 0
+            }
+         },
+         "fleet" : {
+            "asks" : {
+               "master-key from 192.0.2.97" : {
+                  "paths" : {
+                     "GET /doctor" : 440,
+                     "GET /status" : 440
+                  },
+                  "results" : {
+                     "200" : 880
+                  },
+                  "total" : 880
+               }
+            },
+            "lines" : 900,
+            "masters_seen" : [
+               {
+                  "at" : "2026-12-26T04:59:00Z",
+                  "from" : "192.0.2.97",
+                  "label" : "master-key"
+               }
+            ],
+            "refused" : []
+         },
+         "last" : [],
+         "mcp" : {
+            "calls" : 0,
+            "clients" : {},
+            "errors" : 0,
+            "tools" : {}
+         },
+         "ms" : 600,
+         "ssh" : {
+            "accepted" : {
+               "sessions" : [
+                  {
+                     "count" : 3,
+                     "fingerprint" : "SHA256:OPERATORKEYFINGERPRINT000000000000000000000",
+                     "key_type" : "ED25519",
+                     "method" : "publickey",
+                     "source" : "192.0.2.200",
+                     "user" : "me"
+                  }
+               ],
+               "total" : 3
+            },
+            "failed" : {
+               "by_source" : {},
+               "total" : 0
+            },
+            "invalid_users" : {},
+            "lines" : 40,
+            "preauth_closed_by_source" : {}
+         },
+         "sudo" : {
+            "by_user" : {
+               "me" : {
+                  "as" : {
+                     "root" : 4
+                  },
+                  "count" : 4
+               }
+            },
+            "commands" : {
+               "/usr/bin/hearth" : 4
+            },
+            "failures" : 0
+         },
+         "window" : "-24h"
+      },
+      "app" : {
+         "at" : "2026-12-26T05:00:00Z",
+         "identity" : {
+            "accounts" : {
+               "active" : 2,
+               "suspended" : 0
+            },
+            "admin_count" : 1,
+            "admin_second_factor_required" : true,
+            "admins" : [
+               {
+                  "email" : "admin@example.com",
+                  "second_factor" : "totp",
+                  "second_factor_required" : true,
+                  "status" : "active"
+               }
+            ],
+            "admins_without_second_factor" : 0,
+            "audit_24h" : {
+               "login" : 2
+            },
+            "oauth" : {
+               "apps" : [],
+               "suite" : [
+                  {
+                     "client_id" : "hearth-webmail",
+                     "created_at" : "2026-12-19",
+                     "name" : "Roundcube"
+                  }
+               ]
+            },
+            "roles" : {
+               "admin" : 1
+            },
+            "tokens" : {
+               "admin" : 0,
+               "app" : 0,
+               "personal" : 2
+            }
+         },
+         "ms" : 50
+      },
+      "files" : {
+         "at" : "2026-12-26T05:00:00Z",
+         "etc_changed_since_apply" : {
+            "count" : 0,
+            "paths" : [],
+            "since" : "2026-12-25T20:00:00Z"
+         },
+         "hearth_etc" : {
+            "count" : 2,
+            "entries" : [
+               {
+                  "group" : "root",
+                  "mode" : "0640",
+                  "owner" : "root",
+                  "path" : "hearth.conf",
+                  "size" : 300,
+                  "type" : "file"
+               },
+               {
+                  "group" : "root",
+                  "mode" : "0700",
+                  "owner" : "root",
+                  "path" : "secrets",
+                  "size" : 4096,
+                  "type" : "directory"
+               }
+            ],
+            "loose_modes" : []
+         },
+         "ms" : 800,
+         "setuid" : {
+            "count" : 2,
+            "entries" : [
+               {
+                  "mode" : "4755",
+                  "package" : "sudo",
+                  "path" : "/usr/bin/sudo"
+               },
+               {
+                  "mode" : "4755",
+                  "package" : "passwd",
+                  "path" : "/usr/bin/passwd"
+               }
+            ],
+            "unowned" : []
+         },
+         "temp_executables" : [],
+         "world_writable" : {
+            "count" : 0,
+            "entries" : []
+         }
+      },
+      "network" : {
+         "at" : "2026-12-26T05:00:00Z",
+         "hosts" : {
+            "group" : "root",
+            "mode" : "0644",
+            "mtime" : 1797000000,
+            "owner" : "root",
+            "sha256" : "h1",
+            "size" : 200
+         },
+         "interfaces" : [
+            {
+               "address" : "192.0.2.53",
+               "iface" : "eth1",
+               "prefix" : 24
+            }
+         ],
+         "listening" : [
+            {
+               "address" : "0.0.0.0",
+               "exe" : "/usr/sbin/sshd",
+               "expected" : true,
+               "package" : "openssh-server",
+               "pid" : 700,
+               "port" : 22,
+               "process" : "sshd",
+               "proto" : "tcp",
+               "unit" : "ssh.service",
+               "why" : "ssh"
+            },
+            {
+               "address" : "192.0.2.53",
+               "exe" : "/usr/bin/perl",
+               "expected" : true,
+               "package" : "perl-base",
+               "pid" : 800,
+               "port" : 8470,
+               "process" : "hearth-fleet",
+               "proto" : "tcp",
+               "unit" : "hearth-fleet.service",
+               "why" : "firewall: fleet"
+            }
+         ],
+         "ms" : 120,
+         "nft" : {
+            "drift" : [],
+            "firewall_feature" : true,
+            "foreign_tables" : [],
+            "ruleset_sha256" : "nft53",
+            "tables" : [
+               "inet hearth"
+            ]
+         },
+         "outbound" : {
+            "connections" : 12,
+            "inside" : 12,
+            "outside" : []
+         },
+         "resolv" : {
+            "nameservers" : [
+               "192.0.2.254"
+            ],
+            "search" : [
+               "example.net"
+            ],
+            "sha256" : "r1"
+         },
+         "routes" : [
+            "default via 192.0.2.254 dev eth1"
+         ],
+         "unexpected" : []
+      },
+      "os" : {
+         "at" : "2026-12-26T05:00:00Z",
+         "boot_id" : "b53",
+         "container" : true,
+         "kernel" : "7.0.0-48-generic",
+         "ms" : 3,
+         "reboot_required" : {
+            "packages" : [],
+            "required" : false
+         },
+         "release" : {
+            "id" : "ubuntu",
+            "name" : "Ubuntu 26.04 LTS",
+            "version" : "26.04"
+         },
+         "timezone" : "Etc/UTC",
+         "unattended_upgrades" : {
+            "installed" : true,
+            "last_run" : "2026-12-26T02:10:00Z",
+            "last_run_age_seconds" : 10200
+         },
+         "uptime_seconds" : 590000
+      },
+      "packages" : {
+         "at" : "2026-12-26T05:00:00Z",
+         "count" : 612,
+         "hearthd" : "0.108.0",
+         "held" : [],
+         "ms" : 900,
+         "not_fully_installed" : [],
+         "origins" : {
+            "checked_packages" : 612,
+            "foreign" : [],
+            "sources" : [
+               "https://apt.example.com/ unstable/main amd64 Packages"
+            ]
+         },
+         "security_updates" : {
+            "checked" : "2026-12-26T04:00:00Z",
+            "count" : 0,
+            "packages" : []
+         },
+         "set_sha256" : "aaaa53",
+         "verify" : {
+            "changed" : [],
+            "changed_count" : 0,
+            "missing_files" : [],
+            "packages" : [
+               "bash",
+               "coreutils",
+               "hearthd",
+               "openssh-server",
+               "sudo"
+            ]
+         }
+      },
+      "persistence" : {
+         "at" : "2026-12-26T05:00:00Z",
+         "at_jobs" : 0,
+         "cron" : {
+            "files" : [
+               {
+                  "group" : "root",
+                  "mode" : "0644",
+                  "mtime" : 1797000000,
+                  "owner" : "root",
+                  "package" : "cron",
+                  "path" : "/etc/crontab",
+                  "sha256" : "c1",
+                  "size" : 1000
+               }
+            ],
+            "foreign" : [],
+            "user_crontabs" : []
+         },
+         "environment" : {
+            "group" : "root",
+            "mode" : "0644",
+            "mtime" : 1797000000,
+            "owner" : "root",
+            "sha256" : "e1",
+            "size" : 100
+         },
+         "kernel_modules" : {
+            "count" : 40,
+            "set_sha256" : "m1"
+         },
+         "ld_so_preload" : {
+            "present" : false
+         },
+         "ms" : 300,
+         "profile_d" : {
+            "files" : 6,
+            "foreign" : []
+         },
+         "rc_local" : {
+            "present" : false
+         },
+         "timers" : {
+            "active" : [
+               "apt-daily.timer",
+               "apt-daily-upgrade.timer",
+               "hearth-fleet-requests.timer",
+               "logrotate.timer"
+            ]
+         },
+         "transient" : {
+            "count" : 1,
+            "hearth" : 1,
+            "other" : []
+         },
+         "units" : {
+            "files" : 410,
+            "foreign" : [],
+            "foreign_count" : 0,
+            "hearth" : 30,
+            "owned" : 380
+         }
+      },
+      "users" : {
+         "at" : "2026-12-26T05:00:00Z",
+         "authorized_keys" : [
+            {
+               "keys" : [
+                  {
+                     "bits" : 256,
+                     "comment" : "me@workstation",
+                     "fingerprint" : "SHA256:OPERATORKEYFINGERPRINT000000000000000000000",
+                     "type" : "ED25519"
+                  }
+               ],
+               "mode" : "0600",
+               "owner" : "me",
+               "path" : "/home/me/.ssh/authorized_keys",
+               "size" : 100,
+               "user" : "me"
+            }
+         ],
+         "count" : 24,
+         "key_count" : 1,
+         "ms" : 40,
+         "password_empty" : [],
+         "password_locked_count" : 23,
+         "password_set" : [
+            "me"
+         ],
+         "sshd" : {
+            "allowtcpforwarding" : "yes",
+            "kbdinteractiveauthentication" : "no",
+            "passwordauthentication" : "no",
+            "permitemptypasswords" : "no",
+            "permitrootlogin" : "without-password",
+            "port" : "22",
+            "pubkeyauthentication" : "yes",
+            "x11forwarding" : "no"
+         },
+         "sshd_config" : {
+            "group" : "root",
+            "mode" : "0644",
+            "mtime" : 1797000000,
+            "owner" : "root",
+            "sha256" : "sc1",
+            "size" : 3000
+         },
+         "sudo_members" : {
+            "sudo" : [
+               "me"
+            ]
+         },
+         "sudoers" : [
+            {
+               "group" : "root",
+               "mode" : "0440",
+               "mtime" : 1797000000,
+               "owner" : "root",
+               "path" : "/etc/sudoers",
+               "sha256" : "s1",
+               "size" : 1800
+            },
+            {
+               "group" : "root",
+               "mode" : "0440",
+               "mtime" : 1797000000,
+               "owner" : "root",
+               "path" : "/etc/sudoers.d/90-cloud-init-users",
+               "sha256" : "s2",
+               "size" : 60
+            }
+         ],
+         "uid0" : [
+            "root"
+         ],
+         "with_shell" : [
+            {
+               "home" : "/root",
+               "name" : "root",
+               "shell" : "/bin/bash",
+               "uid" : 0
+            },
+            {
+               "home" : "/home/me",
+               "name" : "me",
+               "shell" : "/bin/bash",
+               "uid" : 1000
+            }
+         ]
+      }
+   },
+   "took_ms" : 4200
+}

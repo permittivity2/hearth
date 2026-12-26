@@ -1,0 +1,2 @@
+nc: connect to 198.51.100.4 port 995 (tcp) failed: Connection timed out
+exit=1

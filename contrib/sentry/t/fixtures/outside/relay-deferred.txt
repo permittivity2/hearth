@@ -1,0 +1,6 @@
+220 mail.example.com ESMTP Postfix
+250-mail.example.com
+250 STARTTLS
+250 2.1.0 Ok
+450 4.7.1 <probe@example.net>: Recipient address rejected: try again later
+221 2.0.0 Bye

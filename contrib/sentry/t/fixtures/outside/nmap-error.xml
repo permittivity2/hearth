@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap" args="nmap -Pn -oX - 198.51.100.4" start="1798279162" version="7.95">
+<runstats><finished time="1798279162" timestr="Sat Dec 26 03:59:22 2026" summary="Nmap done; 0 IP addresses (0 hosts up) scanned in 0.00 seconds" elapsed="0.00" exit="error" errormsg="Failed to resolve"/><hosts up="0" down="0" total="0"/></runstats>
+</nmaprun>

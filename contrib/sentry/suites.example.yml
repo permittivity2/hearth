@@ -1,0 +1,49 @@
+# The Hearth sentry's configuration -- copy to ~/claude/hearth/sentry/suites.yml (0600) and fill in your suites.
+# Nothing secret belongs here: secrets live one level away in sentry-secrets/ (0700): `env` with
+# CLAUDE_CODE_OAUTH_TOKEN for the analyst, and the dedicated account's hearth-cli profile for the mail.
+---
+sentry_dir: /home/me/claude/hearth/sentry            # runs/, latest/, allowlist.yml, state.json (default: this file's directory)
+secrets_dir: /home/me/claude/hearth/sentry-secrets   # env + hearth-cli/ (never inside the analyst's working directory)
+tracker_security_dir: /home/me/claude/hearth/tracker/security   # a copy of every report lands here as <date>.md
+
+mail_to: operator@example.com
+mail_from_profile: example.com         # the hearth-cli profile (its base domain) the mail goes out as
+offsite: offsite                       # ssh alias of a clean-internet box with nmap, openssl, curl, dig
+jumper: jumper                         # ssh alias of a box that may speak to port 25 (the relay dialogue)
+
+analyst:
+  enabled: false                       # off: run.sh collects, diffs and mails the diff itself; on: claude -p reviews the run
+budgets:   { nightly: 2, weekly: 12, wake: 4, baseline: 12 }   # USD caps per analysis (claude --max-budget-usd)
+models:    { nightly: sonnet, weekly: opus, wake: sonnet, baseline: opus }
+max_turns: { nightly: 40, weekly: 80, wake: 40, baseline: 80 }
+wake_alerts: [ApiTokenRefusals, ApiSignInThrottles, FleetNodeUnreachable, HearthDoctorUnhealthy, HostDown, PublicVhostDown]
+wake_cooldown_hours: 6                 # an alert wakes the analyst at most this often
+urgent_dedupe_hours: 6                 # the same urgent findings mail once in this window
+
+suites:
+  example.com:
+    enabled: true
+    base_domain: example.com
+    transport: fleet                   # fleet: `sudo hearth --json fleet security` on the master; ssh-each: each node itself
+    master: me@192.0.2.97              # ssh targets exactly as ssh takes them; nothing else ever names a host
+    metrics_node: me@192.0.2.95        # where Prometheus and `hearth metrics alerts` live
+    identity_node: me@192.0.2.95       # `hearth account audit|list`
+    dns_node: me@192.0.2.74            # `hearth dns zones`
+    badips_node: me@192.0.2.61         # a block-role bad-ips node (an edge)
+    edges: [198.51.100.4, 198.51.100.5]          # the public addresses the outside-in probes may touch
+    expected_public_tcp: [25, 53, 80, 143, 443, 587, 993]
+    expected_public_udp: [53]
+    filtered_expected: [22, 8470, 9100, 9113]    # must never answer from the internet
+    extra_probe_ports: [465, 110, 995]           # probed and recorded; the first scan settles the expectation
+    sites: [login, account, api, mail, webmail, drive, notes, calendar, contacts, search, metrics, www]
+    probe_apex: true                   # https://example.com/ too
+    zones: [example.com]               # zones whose MX/SPF/DMARC are read from outside (named here, never from a collection)
+    dkim_selectors: []                 # DKIM selectors to read (<selector>._domainkey.<zone>); empty = skipped
+    nodes_expected: 33
+  sandbox:
+    enabled: false                     # proofs: collect.pl --suite sandbox --transport ssh-each --no-outside
+    base_domain: example.net
+    transport: ssh-each
+    nodes: [me@192.0.2.51, me@192.0.2.52, me@192.0.2.53]
+    edges: []
+    nodes_expected: 3

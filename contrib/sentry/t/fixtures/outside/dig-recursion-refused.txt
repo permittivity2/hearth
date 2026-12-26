@@ -1,0 +1,12 @@
+
+; <<>> DiG 9.20.30 <<>> @198.51.100.4 www.example.net A +time=5 +tries=1
+; (1 server found)
+;; global options: +cmd
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 23456
+;; flags: qr rd; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1
+
+;; QUESTION SECTION:
+;www.example.net.		IN	A
+
+;; Query time: 18 msec

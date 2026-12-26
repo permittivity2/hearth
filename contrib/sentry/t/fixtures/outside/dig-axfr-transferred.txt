@@ -1,0 +1,9 @@
+
+; <<>> DiG 9.20.30 <<>> @198.51.100.4 example.com AXFR
+;; global options: +cmd
+example.com.		3600	IN	SOA	ns1.example.com. hostmaster.example.com. 2026122601 10800 3600 604800 3600
+example.com.		3600	IN	NS	ns1.example.com.
+example.com.		3600	IN	MX	10 mail.example.com.
+login.example.com.	300	IN	A	198.51.100.4
+example.com.		3600	IN	SOA	ns1.example.com. hostmaster.example.com. 2026122601 10800 3600 604800 3600
+;; Query time: 20 msec

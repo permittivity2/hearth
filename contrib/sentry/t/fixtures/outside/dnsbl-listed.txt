@@ -1,0 +1,10 @@
+
+; <<>> DiG 9.20.30 <<>> 4.100.51.198.bl.spamcop.net A +time=5 +tries=1
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 2
+;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
+
+;; ANSWER SECTION:
+4.100.51.198.bl.spamcop.net. 2100 IN	A	127.0.0.2
+
+;; Query time: 30 msec

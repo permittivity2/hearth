@@ -1,0 +1,11 @@
+[Unit]
+Description=Hearth sentry: the nightly collection of every enabled suite, the diff, the analyst on changes (Sundays in full)
+Documentation=file://%h/gits/hearth/contrib/sentry/README.md
+
+[Service]
+Type=oneshot
+TimeoutStartSec=45min
+EnvironmentFile=%h/claude/hearth/sentry-secrets/env
+Environment=SENTRY_CONFIG=%h/claude/hearth/sentry/suites.yml
+ExecStart=%h/gits/hearth/contrib/sentry/run.sh nightly
+Nice=10

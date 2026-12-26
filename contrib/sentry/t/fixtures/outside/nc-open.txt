@@ -1,0 +1,2 @@
+Connection to 198.51.100.4 465 port [tcp/urd] succeeded!
+exit=0
