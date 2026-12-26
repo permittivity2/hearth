@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth sentry: hourly tick
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,4 @@
+subject=CN = login.example.com
+issuer=C = US, O = Let's Encrypt, CN = R12
+notAfter=Mar 22 00:00:00 2027 GMT
+sha256 Fingerprint=AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89

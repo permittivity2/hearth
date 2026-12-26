@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth sentry: nightly at 05:00
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

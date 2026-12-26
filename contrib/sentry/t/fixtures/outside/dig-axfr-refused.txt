@@ -1,0 +1,5 @@
+
+; <<>> DiG 9.20.30 <<>> @198.51.100.4 example.com AXFR +time=10 +tries=1
+; (1 server found)
+;; global options: +cmd
+; Transfer failed.

@@ -1,0 +1,6 @@
+220 open.example.org ESMTP
+250-open.example.org
+250 SIZE 10240000
+250 2.1.0 Ok
+250 2.1.5 Ok
+221 2.0.0 Bye

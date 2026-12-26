@@ -1,0 +1,5 @@
+HTTP/1.1 200 OK
+Server: Apache
+Date: Sat, 26 Dec 2026 10:00:00 GMT
+Content-Type: text/html
+

@@ -1,0 +1,10 @@
+
+; <<>> DiG 9.20.30 <<>> @198.51.100.4 example.com DNSKEY +time=5 +tries=1
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 34567
+;; flags: qr aa rd; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1
+
+;; AUTHORITY SECTION:
+example.com.		3600	IN	SOA	ns1.example.com. hostmaster.example.com. 2026122601 10800 3600 604800 3600
+
+;; Query time: 17 msec

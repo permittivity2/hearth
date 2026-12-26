@@ -1,0 +1,57 @@
+CONNECTED(00000003)
+depth=2 C = US, O = Internet Security Research Group, CN = ISRG Root X1
+verify return:1
+depth=1 C = US, O = Let's Encrypt, CN = R12
+verify return:1
+depth=0 CN = login.example.com
+verify return:1
+---
+Certificate chain
+ 0 s:CN = login.example.com
+   i:C = US, O = Let's Encrypt, CN = R12
+   a:PKEY: id-ecPublicKey, 256 (bit); sigalg: RSA-SHA256
+   v:NotBefore: Dec 22 00:00:00 2026 GMT; NotAfter: Mar 22 00:00:00 2027 GMT
+ 1 s:C = US, O = Let's Encrypt, CN = R12
+   i:C = US, O = Internet Security Research Group, CN = ISRG Root X1
+---
+Server certificate
+subject=CN = login.example.com
+issuer=C = US, O = Let's Encrypt, CN = R12
+---
+No client certificate CA names sent
+Peer signing digest: SHA256
+Peer signature type: ECDSA
+Server Temp Key: X25519, 253 bits
+---
+SSL handshake has read 2764 bytes and written 392 bytes
+Verification: OK
+---
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Server public key is 256 bit
+This TLS version forbids renegotiation.
+Compression: NONE
+Expansion: NONE
+No ALPN negotiated
+Early data was not sent
+Verify return code: 0 (ok)
+---
+---
+Post-Handshake New Session Ticket arrived:
+SSL-Session:
+    Protocol  : TLSv1.3
+    Cipher    : TLS_AES_256_GCM_SHA384
+    Session-ID: 1A2B
+    Session-ID-ctx: 
+    Resumption PSK: 00
+    PSK identity: None
+    PSK identity hint: None
+    SRP username: None
+    TLS session ticket lifetime hint: 300 (seconds)
+    Start Time: 1798279200
+    Timeout   : 7200 (sec)
+    Verify return code: 0 (ok)
+    Extended master secret: no
+    Max Early Data: 0
+---
+read R BLOCK
+DONE

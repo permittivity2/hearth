@@ -1,0 +1,10 @@
+HTTP/2 302 
+server: nginx
+date: Sat, 26 Dec 2026 10:00:00 GMT
+content-type: text/html; charset=UTF-8
+location: https://login.example.com/?next=%2F
+x-content-type-options: nosniff
+x-frame-options: SAMEORIGIN
+referrer-policy: strict-origin-when-cross-origin
+strict-transport-security: max-age=15552000
+

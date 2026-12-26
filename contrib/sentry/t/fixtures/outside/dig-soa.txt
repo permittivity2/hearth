@@ -1,0 +1,20 @@
+
+; <<>> DiG 9.20.30 <<>> @198.51.100.4 example.com SOA +time=5 +tries=1 +norecurse
+; (1 server found)
+;; global options: +cmd
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 12345
+;; flags: qr aa; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+;; QUESTION SECTION:
+;example.com.			IN	SOA
+
+;; ANSWER SECTION:
+example.com.		3600	IN	SOA	ns1.example.com. hostmaster.example.com. 2026122601 10800 3600 604800 3600
+
+;; Query time: 19 msec
+;; SERVER: 198.51.100.4#53(198.51.100.4) (UDP)
+;; WHEN: Sat Dec 26 10:00:00 UTC 2026
+;; MSG SIZE  rcvd: 90

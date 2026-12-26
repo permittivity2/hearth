@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap" args="nmap -Pn -T3 -oX - -p 22,25,53,80,110,143,443,465,587,993,995,8470,9100,9113 198.51.100.4" start="1798279162" version="7.95">
+<host starttime="1798279162" endtime="1798279200"><status state="up" reason="user-set" reason_ttl="0"/>
+<address addr="198.51.100.4" addrtype="ipv4"/>
+<ports><extraports state="filtered" count="6"><extrareasons reason="no-responses" count="6"/></extraports>
+<port protocol="tcp" portid="25"><state state="open" reason="syn-ack" reason_ttl="52"/><service name="smtp" method="table" conf="3"/></port>
+<port protocol="tcp" portid="53"><state state="open" reason="syn-ack" reason_ttl="52"/><service name="domain" method="table" conf="3"/></port>
+<port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="52"/><service name="http" method="table" conf="3"/></port>
+<port protocol="tcp" portid="143"><state state="open" reason="syn-ack" reason_ttl="52"/><service name="imap" method="table" conf="3"/></port>
+<port protocol="tcp" portid="443"><state state="open" reason="syn-ack" reason_ttl="52"/><service name="https" method="table" conf="3"/></port>
+<port protocol="tcp" portid="587"><state state="open" reason="syn-ack" reason_ttl="52"/><service name="submission" method="table" conf="3"/></port>
+<port protocol="tcp" portid="993"><state state="open" reason="syn-ack" reason_ttl="52"/><service name="imaps" method="table" conf="3"/></port>
+<port protocol="tcp" portid="4444"><state state="open" reason="syn-ack" reason_ttl="52"/><service name="krb524" method="table" conf="3"/></port>
+</ports>
+<times srtt="21000" rttvar="3000" to="100000"/>
+</host>
+<runstats><finished time="1798279200" timestr="Sat Dec 26 04:00:00 2026" summary="Nmap done at Sat Dec 26 04:00:00 2026; 1 IP address (1 host up) scanned in 38.00 seconds" elapsed="38.00" exit="success"/><hosts up="1" down="0" total="1"/></runstats>
+</nmaprun>

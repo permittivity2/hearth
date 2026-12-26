@@ -1,0 +1,13 @@
+CONNECTED(00000003)
+---
+Certificate chain
+ 0 s:CN = old.example.com
+   i:CN = old.example.com
+---
+New, TLSv1.0, Cipher is ECDHE-RSA-AES256-SHA
+Verify return code: 18 (self-signed certificate)
+SSL-Session:
+    Protocol  : TLSv1.1
+    Cipher    : ECDHE-RSA-AES256-SHA
+    Verify return code: 18 (self-signed certificate)
+---

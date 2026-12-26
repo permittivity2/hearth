@@ -1,0 +1,10 @@
+
+; <<>> DiG 9.20.30 <<>> 4.100.51.198.zen.spamhaus.org A +time=5 +tries=1
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 3
+;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
+
+;; ANSWER SECTION:
+4.100.51.198.zen.spamhaus.org. 60 IN	A	127.255.255.254
+
+;; Query time: 30 msec

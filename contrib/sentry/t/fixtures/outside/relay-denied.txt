@@ -1,0 +1,11 @@
+220 mail.example.com ESMTP Postfix
+250-mail.example.com
+250-PIPELINING
+250-SIZE 52428800
+250-STARTTLS
+250-ENHANCEDSTATUSCODES
+250-8BITMIME
+250 CHUNKING
+250 2.1.0 Ok
+554 5.7.1 <probe@example.net>: Relay access denied
+221 2.0.0 Bye
