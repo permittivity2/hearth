@@ -173,6 +173,7 @@ sub cached ($self, $name, $code) {
     my $data = $code->();
     $self->_cache->{entries}{$name} = { at => $now, data => $data };
     $self->{cache_dirty} = 1;
+    $self->save_cache;      # at once, part by part: a run killed by the listener's clock still leaves what it computed for the next
     return { %$data, cached => JSON::PP::false, checked => iso($now), age_seconds => 0 };
 }
 sub save_cache ($self) {

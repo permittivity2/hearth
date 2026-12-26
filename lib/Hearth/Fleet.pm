@@ -382,7 +382,8 @@ sub doctor ($self, @nodes) {
 sub security ($self, @nodes) {
     @nodes = $self->nodes unless @nodes;
     die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet security <node>...)\n" unless @nodes;
-    local $self->{parallel} = $self->{parallel} // 1;      # ten at a time unless the caller said otherwise (the tests: in-process)
+    local $self->{parallel} = $self->{parallel} // 1;      # in parallel unless the caller said otherwise (the tests: in-process)
+    local $self->{batch} = $self->{batch} // 4;            # four at a time, not ten: a cold run's finds and dpkg -V on ten nodes of one shared storage at once stalled them past the clock
     return $self->ask_all('security', @nodes);
 }
 # `hearth fleet security [--json] [<node>...]`: one line of counts per node (Hearth::Security::counts), or every document;
@@ -816,7 +817,8 @@ sub ask_all ($self, $what, @nodes) {
     my $par = $self->{parallel} // 1;
     return map { $self->ask($_, $what) } @nodes unless $par && @nodes > 1;
     my @out;
-    while (my @batch = splice @nodes, 0, PARALLEL) {
+    my $size = (($self->{batch} // '') =~ /^\d+$/ && $self->{batch} > 0) ? $self->{batch} : PARALLEL;   # security asks four at a time
+    while (my @batch = splice @nodes, 0, $size) {
         my @kids;
         for my $node (@batch) {
             pipe(my $r, my $w) or die "pipe: $!\n";

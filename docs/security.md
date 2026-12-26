@@ -150,9 +150,9 @@ and `age_seconds` so the reader knows. `--fresh` ignores the cache. Cold, a node
 `GET /security` on the fleet listener (docs/fleet.md) runs `hearth --json security facts` -- exactly that
 argv, never anything a master sends -- as a transient unit **outside the listener's sandbox**
 (`hearth-fleet.service` has `ProtectHome=yes`: a child of the listener would see no `authorized_keys` file at
-all), under a 120 s clock, and keeps the document 60 s for every asker whatever `features.fleet.cache_seconds`
+all), under a 300 s clock, and keeps the document 60 s for every asker whatever `features.fleet.cache_seconds`
 says. The audit line is the usual one: `key=hearth-ops41 from=203.0.113.41 GET /security ok exit=0 4200ms`.
-`hearth fleet security` asks every node in `fleet.nodes` ten at a time (a cold node may take two minutes; 33
+`hearth fleet security` asks every node in `fleet.nodes` four at a time (a cold node may take minutes under load; 33
 one after the other would be an hour), prints one line of counts per node, and exits 1 when a node did not
 answer. The MCP server offers both as read tools (`hearth_security_facts`, `hearth_fleet_security`).
 

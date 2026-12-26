@@ -28,7 +28,7 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
 #                          a job ending here or a `hearth apply` run here (the stamp /run/hearth/applied) empties it)
 #   GET  /security         signed: `hearth --json security facts` (Hearth::Security, docs/security.md) run OUTSIDE this unit's
 #                          sandbox -- through run_verb, as a transient unit, the way a remote verb is: ProtectHome=yes would hide
-#                          every authorized_keys file from a child of this process -- under a 120 s clock; the document is kept
+#                          every authorized_keys file from a child of this process -- under a 300 s clock; the document is kept
 #                          60 s whatever cache_seconds says (a cold run takes a node tens of seconds); the audit line as the verbs'
 #   POST /verb             signed, { argv: [...], timeout }: `hearth <argv...>` run here as root, no stdin, answered whole as
 #                          { rc, out, err } -- a verb of a feature this node runs, for a node that does not (docs/fleet.md "One
@@ -71,7 +71,7 @@ use constant VERB_TIMEOUT_MAX => 600;
 # secrets, import and enable/disable/forget change what this node is (or read stdin), mcp and help are interactive
 use constant VERB_REFUSED => qw(enable disable forget apply import export mcp fleet help);
 use constant SECURITY_ARGV    => qw(--json security facts);   # GET /security runs exactly this, and nothing a master sends
-use constant SECURITY_TIMEOUT => 120;    # seconds hearth security facts may take (cold: dpkg -V and two finds)
+use constant SECURITY_TIMEOUT => 300;    # seconds hearth security facts may take (cold: dpkg -V and two finds; 15 s on a quiet node, minutes under load on shared storage)
 use constant SECURITY_CACHE   => 60;     # seconds its document is served to every asker
 
 has hearth_bin => sub { $ENV{HEARTH_BIN} // '/usr/bin/hearth' };

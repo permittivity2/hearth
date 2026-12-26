@@ -48,7 +48,7 @@ use Hearth::Util qw(slurp spew_atomic errmsg cert_covers);
 # cache (docs/fleet.md) carries its age: ask() returns it as `age` (seconds; 0 when fresh).
 
 use constant PORT => 8470;
-use constant SECURITY_WAIT => 150;         # seconds a node may take over GET /security (hearth security facts runs up to 120 s cold)
+use constant SECURITY_WAIT => 330;         # seconds a node may take over GET /security (hearth security facts runs up to 300 s cold)
 use constant SECURITY_BODY => 16_000_000;  # bytes of a security document taken
 
 sub new ($class, %o) {
