@@ -1,3 +1,47 @@
+hearthd (0.108.0) unstable; urgency=medium
+
+  [ security ]
+  * hearth security facts [--json] [--section a,b] [--fresh]: one document
+    of what a security review needs from this node, by construction
+    without a secret in it -- hashes, key fingerprints, modes, owners,
+    counts, never a file's contents. Sections: os (release, kernel,
+    reboot-required, unattended-upgrades), packages (the set's hash,
+    held, pending security updates, packages from outside the suite's
+    sources, dpkg -V over the security set), users (shells, uid 0,
+    sudoers hashed, sudo members, every authorized_keys as fingerprints,
+    sshd settings), persistence (units and timers no package and not
+    Hearth owns, cron, rc.local, ld.so.preload, profile.d, the module
+    set), network (every listening socket with its process, package and
+    whether the firewall, a manifest or a loopback daemon expects it;
+    established connections to addresses outside the suite; the nft
+    ruleset's hash and drift; hosts, resolv, routes), files (setuid
+    binaries vs dpkg, world-writable files, the modes under /etc/hearth,
+    executables in temp dirs, files changed under /etc since the last
+    apply), access (ssh accepted and failed by source, sudo use, the
+    fleet listener's askers and refusals, MCP calls, the daemons' failed
+    sign-ins and refused tokens, all over 24 hours) and app (where the
+    feature runs: the identity audit's counts, admins and their second
+    factor, tokens, OAuth clients; bad-ips; the mail queue, auth
+    failures, relay refusals, top senders; the web sites' status classes
+    and top clients; the dns zones' hashes). The slow parts are cached a
+    day in /var/lib/hearth/security-cache.json (--fresh ignores it): a
+    warm run takes a second, a cold one half a minute. Works without
+    root with missing[] saying what it could not read. docs/security.md.
+
+  [ fleet ]
+  * GET /security on the fleet listener, run outside the unit's sandbox
+    so it sees authorized_keys, cached a minute, audited like the rest;
+    hearth fleet security [--json] [<node>...] collects every node ten
+    at a time (one line of counts per node, exit 1 when a node did not
+    answer); hearth fleet ask <node> security; the MCP tools
+    hearth_security_facts and hearth_fleet_security (reads).
+
+  [ identity ]
+  * The audit store takes a since filter and answers event, role and
+    token counts (the facts' app section).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 26 Dec 2026 04:33:34 -0600
+
 hearthd (0.107.1) unstable; urgency=medium
 
   [ mail ]
