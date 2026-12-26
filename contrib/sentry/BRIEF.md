@@ -75,6 +75,10 @@ Each suite's directory in this run holds:
 - A connection from a mail node to one of the suite's own public addresses on 443 (Dovecot's XOAUTH2 check asking
   `login.<base_domain>`, which resolves to the edges' public addresses; the gateway hairpins it) is inside the suite,
   allowlisted; `suite.json` lists the public addresses.
+- Where `features.drive.encrypt` is on (mailmasker.dev since 2026-12-26), `/etc/hearth/secrets/drive.key` exists on every
+  drive and webdav node, mode 0640 root:hearth-drive, the same key on all (a hash prefix may be compared across nodes);
+  `config.d/drive-encrypt.yml` appears with it. A differing key between two nodes of one suite, or a mode other than
+  0640, is a finding; the file's appearance is not.
 - `/etc/hearth/metrics/postgres-exporter.env` is mode 644 on the db nodes by design: it holds a socket DSN with no
   password (the exporter's own user reads it). sshd's `X11Forwarding yes` and `AllowTcpForwarding yes` are Ubuntu's
   defaults: hygiene at most, worth a line in the weekly, not every night.
