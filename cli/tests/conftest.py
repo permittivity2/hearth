@@ -17,6 +17,7 @@ to every prompt (a password, a code), in order."""
 
 import base64
 import collections
+import hashlib
 import json
 import mimetypes
 import re
@@ -177,6 +178,9 @@ class FakeApi:
         self.folders = collections.defaultdict(lambda: {"Photos", "Documents"})
         self.trash = collections.defaultdict(list)
         self.uploads = []
+        self.chunked = {}     # the uploads in parts under way: upload_id -> {email, dir, name, size, sha256, part_size, parts, data}
+        self.part_size = 32 * 1048576
+        self.nu = 0
         self.notes = collections.defaultdict(list)
         self.sent = []
         # contacts-merge: who agreed to the contacts' AI notice, what was merged and marked
@@ -316,6 +320,8 @@ class Handler(BaseHTTPRequestHandler):
                 api.log.append((method, path, dict(self.headers), {"error": str(e)}, query))
                 return self.answer(400, {"error": f"the multipart body will not do: {e}"})
             body = {"fields": fields, "files": files}
+        elif ctype.startswith("application/octet-stream"):
+            body = raw      # a part of an upload in parts: the bytes themselves
         else:
             body = json.loads(raw) if raw else {}
         api.log.append((method, path, dict(self.headers), body, query))
@@ -604,6 +610,52 @@ class Handler(BaseHTTPRequestHandler):
             name = rel.rsplit("/", 1)[-1]
             # a file called noname.* is answered with no Content-Disposition: the client names it by the path asked for
             return self.answer_bytes(files[rel], None if name.startswith("noname.") else name, mimetypes.guess_type(name)[0] or "application/octet-stream")
+        if method == "POST" and path == "/api/v1/drive/uploads":
+            # an upload in parts: start names the folder (parent_id 12 is Photos here, or a path), the name, the size, the sha
+            d = "Photos" if body.get("parent_id") == 12 else (body.get("path") or "").strip("/")
+            if d and d not in folders:
+                return self.answer(404, {"error": "no such folder"})
+            api.nu += 1
+            uid = f"up{api.nu:02d}" + "u" * 20
+            size = int(body["size"])
+            api.chunked[uid] = {"email": email, "dir": d, "name": body["name"], "size": size, "sha256": body.get("sha256"), "part_size": api.part_size, "parts": -(-size // api.part_size), "data": {}}
+            u = api.chunked[uid]
+            return self.answer(201, {"upload_id": uid, "part_size": u["part_size"], "parts": u["parts"], "expires": "2026-12-27T10:00:00Z", "name": u["name"], "size": size, "parent_id": 12, "path": f"{d}/{u['name']}" if d else u["name"]})
+        m = re.fullmatch(r"/api/v1/drive/uploads/([A-Za-z0-9]{24})(?:/(\d+)|/(finish))?", path)
+        if m:
+            uid, u = m.group(1), api.chunked.get(m.group(1))
+            if not u or u["email"] != email:
+                return self.answer(404, {"error": "no such upload"})
+
+            def status():
+                have = sorted(u["data"])
+                return {"upload_id": uid, "part_size": u["part_size"], "parts": u["parts"], "size": u["size"], "name": u["name"], "parent_id": 12, "expires": "2026-12-27T10:00:00Z",
+                        "received": have, "missing": [n for n in range(1, u["parts"] + 1) if n not in have]}
+            if method == "PUT" and m.group(2):
+                n = int(m.group(2))
+                if not 1 <= n <= u["parts"]:
+                    return self.answer(400, {"error": f"no part {n}: the upload has {u['parts']}"})
+                want = u["part_size"] if n < u["parts"] else u["size"] - (u["parts"] - 1) * u["part_size"]
+                if not isinstance(body, bytes) or len(body) != want:
+                    return self.answer(400, {"error": f"part {n} is {want} bytes, got {len(body) if isinstance(body, bytes) else 0}"})
+                u["data"][n] = body
+                return self.answer(200, status())
+            if method == "POST" and m.group(3):
+                missing = status()["missing"]
+                if missing:
+                    return self.answer(409, {"error": "missing parts: " + ", ".join(map(str, missing)) + f" (of {u['parts']})"})
+                data = b"".join(u["data"][n] for n in range(1, u["parts"] + 1))
+                if u["sha256"] and hashlib.sha256(data).hexdigest() != u["sha256"]:
+                    return self.answer(409, {"error": "the bytes do not match the sha256 given"})
+                rel = f"{u['dir']}/{u['name']}" if u["dir"] else u["name"]
+                files[rel] = data
+                del api.chunked[uid]
+                return self.answer(200, {"ok": True, "upload_id": uid, "id": 61, "parent_id": 12, "name": u["name"], "path": rel, "rel": rel, "kind": None, "size": len(data), "is_dir": False,
+                                         "modified": "2026-12-26T10:12:44Z", "created": "2026-12-26T10:12:44Z", "sha256": hashlib.sha256(data).hexdigest()})
+            if method == "DELETE" and not m.group(2) and not m.group(3):
+                del api.chunked[uid]
+                return self.answer(200, {"ok": True, "upload_id": uid})
+            return self.answer(404, {"error": "no such ability"})
         if method == "POST" and path == "/api/v1/drive/upload":
             fields, ups = body.get("fields") or [], body.get("files") or []
             form = {}
@@ -745,6 +797,21 @@ class Handler(BaseHTTPRequestHandler):
             if query.get("q"):
                 rows = [r for r in rows if query["q"].lower() in r["subject"].lower()]
             return self.answer(200, {"items": rows[:int(query.get("limit") or 50)], "total": len(rows), "mailbox": query.get("mailbox") or "INBOX"})
+        if method == "GET" and path == "/api/v1/mail/changes":
+            # the poll: the first call establishes the cursor (uidnext of the fake INBOX), a later one answers what came above it
+            since = query.get("since")
+            uidnext = max(api.mail) + 1
+            cursor = base64.urlsafe_b64encode(json.dumps({"INBOX": f"1700000000:{uidnext}"}, separators=(",", ":")).encode()).decode().rstrip("=")
+            changed = []
+            if since:
+                try:
+                    had = json.loads(base64.urlsafe_b64decode(since + "=" * (-len(since) % 4)))["INBOX"].split(":")[1]
+                except (ValueError, KeyError, IndexError):
+                    return self.answer(400, {"error": "since is not a cursor this API made"})
+                changed = [{"uid": m["uid"], "seen": "\\Seen" in m["flags"], "flags": {"seen": "\\Seen" in m["flags"], "flagged": False, "answered": False, "draft": False}, "date": m["date"], "from": m["from"], "subject": m["subject"], "size": m["size"], "has_attachments": m["has_attachments"]}
+                           for m in sorted(api.mail.values(), key=lambda m: m["uid"]) if m["uid"] >= int(had)]
+            boxes = [b for b in (query.get("mailboxes") or "INBOX").split(",")]
+            return self.answer(200, {"cursor": cursor, "mailboxes": [{"name": b, "total": len(api.mail) if b == "INBOX" else 0, "unseen": 1 if b == "INBOX" else 0, "uidvalidity": 1700000000, "uidnext": uidnext if b == "INBOX" else 1, "more": False, "changed": changed if b == "INBOX" else []} for b in boxes]})
         if method == "GET" and path == "/api/v1/mail/usage":
             return self.answer(200, {"used_mb": 12, "limit_mb": 1048576, "messages": len(api.mail), "percent": 0})
         if method == "POST" and path == "/api/v1/mail/send":

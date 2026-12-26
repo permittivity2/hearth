@@ -456,11 +456,11 @@ my ($sub_row) = grep { $_->{name} eq 'Sub' } @{ $S->children($ANN, trashed => 1)
 $dbh->do("UPDATE drive.items SET deleted_at = now() - interval '31 days' WHERE item_id = ?", undef, $sub_row->{item_id});
 $dbh->do("UPDATE drive.shares SET expires_at = now() - interval '10 seconds' WHERE token = ?", undef, $rs->{token});
 is_deeply [ map { $_->{name} } @{ $S->children($ANN, trashed => 1) } ], [ 'readme.txt', 'Sub' ], 'newest first';
-$cli->{opt}{'dry-run'} = 1; ($rc, $out, $x) = run_verb($m, 'purge'); is $out, "would drop 1 item (0.0 MB) from the trash of 1 account (older than 30 days), and 1 expired link\n", 'dry run' or diag $x; ok $S->item($sub_row->{item_id}) && -e $deep_blob; delete $cli->{opt}{'dry-run'};
-($rc, $out, $x) = run_verb($m, 'purge'); is $out, "dropped 1 item (0.0 MB) from the trash of 1 account (older than 30 days), and 1 expired link\n", 'purged' or diag $x;
+$cli->{opt}{'dry-run'} = 1; ($rc, $out, $x) = run_verb($m, 'purge'); is $out, "would drop 1 item (0.0 MB) from the trash of 1 account (older than 30 days), 1 expired link, and 0 unfinished uploads older than a day\n", 'dry run' or diag $x; ok $S->item($sub_row->{item_id}) && -e $deep_blob; delete $cli->{opt}{'dry-run'};
+($rc, $out, $x) = run_verb($m, 'purge'); is $out, "dropped 1 item (0.0 MB) from the trash of 1 account (older than 30 days), 1 expired link, and 0 unfinished uploads older than a day\n", 'purged' or diag $x;
 ok !$S->item($sub_row->{item_id}) && !-e $deep_blob, 'the old one went, rows and blob'; is_deeply [ trash_names($ANN) ], ['readme.txt'], 'the fresh one stays'; ok !link_row($rs->{token}), 'the expired link is gone'; ok link_row($dt), 'the live one stays';
 is_deeply [ $S->usage($ANN) ], [ 13, 2 ], 'deep.txt came off the sum';
-($rc, $out) = run_verb(mod(fcfg => { trash_days => 0 }), 'purge'); is $out, "dropped 1 item (0.0 MB) from the trash of 1 account (older than 0 days), and 0 expired links\n", 'trash_days 0: everything';
+($rc, $out) = run_verb(mod(fcfg => { trash_days => 0 }), 'purge'); is $out, "dropped 1 item (0.0 MB) from the trash of 1 account (older than 0 days), 0 expired links, and 0 unfinished uploads older than a day\n", 'trash_days 0: everything';
 is_deeply [ trash_names($ANN) ], [], 'empty'; is_deeply [ $S->usage($ANN) ], [ 6, 1 ];
 # deprovision hooks
 is_deeply [ $m->account_objects('Bob@home.test') ], [ { what => 'files', path => "$root/$BOB", detail => "$root/$BOB (2 files, 0.0 MB)" } ], 'account_objects: the rows say what it holds';

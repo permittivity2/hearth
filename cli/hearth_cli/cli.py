@@ -41,13 +41,16 @@ import time
 import argcomplete
 
 from . import __version__, abilities, render, store
-from .client import ApiError, Bytes, Client, MultipartBody, NeedsSecondFactor, Session, NotSignedIn
+from .client import ApiError, Bytes, Client, MultipartBody, NeedsSecondFactor, RawBody, Session, NotSignedIn
 
 PROG = "hearth-cli"
 SLEEP = time.sleep   # the wait between polls for a mailed code's approval (a test hands in its own)
 # an upload is sent in requests of at most this many bytes of files (the API takes bodies of 64 MB): a folder of
 # any size goes up in several, one file bigger than this goes alone and the server says if it is too big
 UPLOAD_BATCH_BYTES = 48 * 1024 * 1024
+# a file over this goes up in parts (drive-upload-start, -part, -finish: the API's door for a file over its request cap),
+# the server saying the part size; --chunked sends every file that way
+CHUNKED_OVER_BYTES = 60 * 1024 * 1024
 
 
 # ---- prompts ----------------------------------------------------------------------------------------------------------
@@ -640,6 +643,17 @@ def run_upload(cmd, args, ctx):
             raise ApiError(1, f"{local}: no such file or folder")
     if not files and not folders:
         raise ApiError(1, "nothing to upload")
+    # a file over CHUNKED_OVER_BYTES (every file with --chunked) goes up in parts, after the batches -- which make the folders a
+    # tree puts it in (its folder is named as an empty one to make); a suite whose API has no upload in parts sends it whole
+    chunked_doors = upload_doors(ctx)
+    want_chunked = bool(getattr(args, "x_chunked", False))
+    if want_chunked and not chunked_doors:
+        raise ApiError(1, "this suite's API has no upload in parts (drive-upload-start is not in its index): hearthd before it; drop --chunked")
+    big = [(full, name) for full, name in files if chunked_doors and (want_chunked or os.stat(full).st_size > CHUNKED_OVER_BYTES)]
+    files = [f for f in files if f not in big]
+    for full, name in big:
+        if "/" in name and name.rsplit("/", 1)[0] not in folders:
+            folders.append(name.rsplit("/", 1)[0])
     if tree:
         fields.append(("tree", "1"))
     batches, batch, size = [], [], 0
@@ -650,8 +664,9 @@ def run_upload(cmd, args, ctx):
             batch, size = [], 0
         batch.append((full, name))
         size += n
-    batches.append(batch)
-    total = {"ok": True, "uploaded": 0, "folders": 0, "skipped": [], "bytes": sum(os.stat(f).st_size for f, _ in files), "requests": len(batches)}
+    if batch or folders or not big:
+        batches.append(batch)
+    total = {"ok": True, "uploaded": 0, "folders": 0, "skipped": [], "bytes": sum(os.stat(f).st_size for f, _ in files + big), "requests": len(batches)}
     for i, batch in enumerate(batches):
         body = MultipartBody(fields + ([("folder", f) for f in folders] if i == 0 else []), [("file", full, name) for full, name in batch])
         _, data, _ = ctx.session().call(cmd.ability["method"], cmd.ability["path"], who=cmd.ability.get("who") or "signed-in", data=body)
@@ -661,14 +676,81 @@ def run_upload(cmd, args, ctx):
             total["skipped"] += list(data.get("skipped") or [])
             if data.get("ok") is False:
                 total["ok"] = False
+    here = dict(fields)
+    base = here.get("dir") or ""
+    if here.get("id") and any("/" in name for _, name in big):
+        _, folder, _ = ctx.session().call("GET", "/api/v1/drive/item", params={"id": here["id"]})    # the folder's path, for a file under a sub-folder of it
+        base = folder.get("path") or ""
+    for full, name in big:
+        sub, _, leaf = name.rpartition("/")
+        where = {"parent_id": int(here["id"])} if here.get("id") and not sub else {"path": "/".join(p for p in (base, sub) if p)}
+        row = chunked_put(ctx, chunked_doors, full, leaf, where, say=None if ctx.json else (lambda line: print(line, file=sys.stderr)))
+        total["uploaded"] += 1
+        total["requests"] += 2 + int(row.get("_parts") or 0)
+        total.setdefault("chunked", []).append({k: v for k, v in row.items() if not k.startswith("_")})
     into = dict(fields).get("dir") or "/"
     words = f"uploaded {total['uploaded']} file{'s' if total['uploaded'] != 1 else ''} ({render.human_size(total['bytes'])}) to {into}"
     if total["folders"]:
         words += f", {total['folders']} folder{'s' if total['folders'] != 1 else ''} made"
+    if total.get("chunked"):
+        words += f"; {len(total['chunked'])} in parts"
     if total["skipped"]:
         words += "; skipped: " + ", ".join(str(s) for s in total["skipped"])
     ctx.say(words, total)
     return 0 if total["ok"] and not total["skipped"] else 1
+
+
+def upload_doors(ctx):
+    """The upload-in-parts abilities as this account's index has them -- {start, part, finish, cancel: path} -- or None on a
+    suite whose API lacks them (a hearthd before it)."""
+    paths = {a["id"]: a["path"] for a in (ctx.index or {}).get("abilities") or [] if a.get("id", "").startswith("drive-upload-")}
+    doors = {k: paths.get(f"drive-upload-{k}") for k in ("start", "part", "finish", "cancel")}
+    return doors if all(doors.values()) else None
+
+
+def chunked_put(ctx, doors, local, name, where, say=None):
+    """One file up in parts: drive-upload-start with the folder (`where`: {"parent_id": n} or {"path": "..."}), the name, the
+    size and the file's SHA-256; then every part as a raw PUT of part_size bytes (a part the connection dropped is sent once
+    more; the answer's `missing` list is what still has to go), then drive-upload-finish, which checks the size and the hash
+    and answers the file's row. say(line) tells the progress (standard error). A part that will not go up leaves the upload
+    on the server for a day, its id in the error, and raises."""
+    import hashlib
+    size = os.stat(local).st_size
+    sha = hashlib.sha256()
+    with open(local, "rb") as f:
+        for block in iter(lambda: f.read(1048576), b""):
+            sha.update(block)
+    session = ctx.session()
+    _, start, _ = session.call("POST", doors["start"], json={**where, "name": name, "size": size, "sha256": sha.hexdigest()})
+    uid, part_size, parts = start["upload_id"], int(start["part_size"]), int(start["parts"])
+    if say:
+        say(f"{name}: {render.human_size(size)} in {parts} part{'s' if parts != 1 else ''} of {render.human_size(part_size)} (upload {uid})")
+    missing = list(range(1, parts + 1))
+    sent_bytes = 0
+    while missing:
+        n = missing.pop(0)
+        offset = (n - 1) * part_size
+        body = RawBody(local, offset, min(part_size, size - offset))
+        path = doors["part"].replace("{upload_id}", uid).replace("{n}", str(n))
+        try:
+            _, ans, _ = session.call("PUT", path, data=body)
+        except ApiError as e:
+            if e.status != 0:
+                raise ApiError(e.status, f"{name}: part {n} of {parts} was refused: {e.message} (the upload {uid} keeps its parts for a day)", e.body, e.headers) from e
+            try:
+                _, ans, _ = session.call("PUT", path, data=body)    # the connection broke: once more
+            except ApiError as e2:
+                raise ApiError(e2.status, f"{name}: part {n} of {parts} did not go up: {e2.message} (the upload {uid} keeps its parts for a day)", e2.body, e2.headers) from e2
+        sent_bytes += len(body)
+        if say:
+            say(f"  {name}: part {n}/{parts} sent ({render.human_size(sent_bytes)} of {render.human_size(size)})")
+        still = [int(m) for m in (ans.get("missing") or []) if int(m) not in missing and int(m) != n]
+        missing = sorted(set(missing) | set(still))
+    _, row, _ = session.call("POST", doors["finish"].replace("{upload_id}", uid))
+    if say:
+        say(f"  {name}: finished as id {row.get('id')} ({render.human_size(int(row.get('size') or 0))}, sha256 {str(row.get('sha256') or '')[:12]}...)")
+    row["_parts"] = parts
+    return row
 
 
 # BEGIN calendar import

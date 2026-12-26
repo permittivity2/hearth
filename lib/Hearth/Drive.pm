@@ -43,6 +43,7 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text bool DEF
 #       page_rows: 200                   # the rows of a folder on one page (a pager and Previous/Next beyond; the quick view still steps through the whole folder)
 #       quota: 1T                        # everyone's folder limit (10G, 500M, 1T; 0 = unlimited; a terabyte unless set); drive.quotas overrides per account
 #       trash_days: 30                   # what was deleted is dropped from the trash after this many days
+#       upload_part_mb: 32               # a part of an upload in parts (the API's drive-upload-start: a file too big for one request)
 #       storage: auto                    # local | shared | auto: is the root on storage other nodes share (docs/drive.md,
 #                                        # "Several drive nodes"; Hearth::Storage) -- auto looks at what is mounted there
 #
@@ -51,7 +52,7 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text bool DEF
 #   hearth drive quota <email> [<size>|default]   one account's limit and use
 #   hearth drive shares [<email>] [--json]   every public link;  hearth drive unshare <token>  take one back
 #   hearth drive grants [<email>] [--json]   what is shared with whom;  hearth drive ungrant <id>  take one back
-#   hearth drive purge                 drop what has sat in the trash longer than trash_days, and expired links (the timer)
+#   hearth drive purge                 drop what has sat in the trash longer than trash_days, expired links, and uploads in parts left unfinished for a day (the timer)
 #   hearth drive index [--account <email>] [--full] [--status] [--json]   read what the files say about themselves (camera, date, people,
 #                                      tags, a document's title ...) into drive.metadata, for every file row the extractor has not
 #                                      reached yet (the nightly timer; docs/drive.md, "Metadata and the index")
@@ -100,7 +101,7 @@ sub verbs ($self) {
         { name => 'grants', args => '[<email>] [--json]', summary => 'what is shared with whom: whose, what, with which address, since when', code => 'cmd_grants', root => 1, read => 1 },
         { name => 'ungrant', args => '<id>', summary => 'take back what was shared with a person', code => 'cmd_ungrant', root => 1 },
         { name => 'index', args => '[--account <email>] [--full] [--status] [--json]', summary => 'read what the files say about themselves into the index, for every file the extractor has not reached (what the nightly timer runs); --status shows it', code => 'cmd_index', root => 1 },
-        { name => 'purge', summary => 'drop what has sat in the trash longer than trash_days, and expired links (what the timer runs)', code => 'cmd_purge', root => 1 },
+        { name => 'purge', summary => 'drop what has sat in the trash longer than trash_days, expired links, and uploads in parts left unfinished for a day (what the timer runs)', code => 'cmd_purge', root => 1 },
         { name => 'import', args => '<email> <dir> [--into <subfolder>] [--replace] [--dry-run]', summary => 'copy a directory tree into the account\'s drive: paths and mtimes kept; what is there already is left alone', code => 'cmd_import', root => 1 },
         { name => 'convert', args => '[--account <email>] [--dry-run]', summary => 'move a folder still in the old tree layout (a suite upgraded from 0.98) to blobs-v1: the bytes under ids on the disk, the names in the database; one node at a time, resumable', code => 'cmd_convert', root => 1 },
         { name => 'maintenance', args => '<on|off|status>', summary => 'while on, the page, WebDAV and the API answer 503 "Drive is being upgraded, back in a few minutes" (for the conversion)', code => 'cmd_maintenance', root => 1 },
@@ -277,6 +278,7 @@ sub check ($self) {
     my $r = $self->SUPER::check;
     push @{ $r->{problems} }, "root must be an absolute path (got '" . $self->root . "')" unless $self->root =~ m{^/};
     push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(max_file_mb max_zip_mb trash_days);
+    push @{ $r->{problems} }, 'features.drive.upload_part_mb must be a whole number of megabytes, 1 or more' if defined $self->fcfg->{upload_part_mb} && (ref $self->fcfg->{upload_part_mb} || $self->fcfg->{upload_part_mb} !~ /^[1-9]\d*$/);
     push @{ $r->{problems} }, "page_rows must be a whole number of 1 or more (the rows of a folder on one page; got '$self->fcfg->{page_rows}')" if defined $self->fcfg->{page_rows} && $self->fcfg->{page_rows} !~ /^[1-9]\d*$/;
     my $q = $self->fcfg->{quota};
     push @{ $r->{problems} }, "quota must be like 10G, 500M, 1T or 0 (got '$q')" if defined $q && $q !~ /^(0|unlimited|none)$/i && !defined parse_size($q);
@@ -595,8 +597,12 @@ sub cmd_purge ($self, @args) {
         }
     }
     my $links = $table_ok ? ($self->dry_run ? scalar grep { $_->{expired} } @{ $self->store->all_shares } : $self->store->drop_expired_shares) : 0;
-    $self->say(sprintf('%s %d item%s (%.1f MB) from the trash of %d account%s (older than %d day%s), and %d expired link%s', $self->dry_run ? 'would drop' : 'dropped',
-                       $items, $items == 1 ? '' : 's', $bytes / 1048576, $folders, $folders == 1 ? '' : 's', $days, $days == 1 ? '' : 's', $links, $links == 1 ? '' : 's'));
+    # the uploads in parts nobody finished (Hearth::Drive::Store "uploads in parts"): a day old, they go -- as the owner of every folder
+    my $sw = $self->dry_run ? { ok => 1, uploads => 0 } : eval { $self->_as_owner(sub ($dbh) { return { ok => 1, uploads => Hearth::Drive::Store->new(root => $self->root)->sweep_uploads } }, nodb => 1) } // { ok => 0, error => errmsg($@) };
+    $self->say_err('the sweep of unfinished uploads failed: ' . ($sw->{error} // 'unknown')) unless $sw->{ok};
+    my $uploads = $sw->{uploads} // 0;
+    $self->say(sprintf('%s %d item%s (%.1f MB) from the trash of %d account%s (older than %d day%s), %d expired link%s, and %d unfinished upload%s older than a day', $self->dry_run ? 'would drop' : 'dropped',
+                       $items, $items == 1 ? '' : 's', $bytes / 1048576, $folders, $folders == 1 ? '' : 's', $days, $days == 1 ? '' : 's', $links, $links == 1 ? '' : 's', $uploads, $uploads == 1 ? '' : 's'));
     return 0;
 }
 

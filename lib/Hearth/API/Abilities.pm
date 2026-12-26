@@ -386,6 +386,18 @@ my @MAIL = (
                    'A folder that does not exist answers 404.' ],
     },
     {
+        id => 'mail-changes', title => 'What came since', method => 'GET', path => '/mail/changes', who => 'signed-in', scope => 'read',
+        summary => 'One call for a poll: every mailbox\'s counts and the messages that arrived since the cursor of your last call.',
+        description => 'Made for a phone that asks every few minutes. The first call, without `since`, answers every mailbox (the subscribed ones; or the ones `mailboxes` names) with its `total`, `unseen`, `uidvalidity` and `uidnext`, an empty `changed` list, and a `cursor`. '
+                     . 'Send that cursor back as `since` and each mailbox answers in `changed` the messages with a UID from the cursor\'s `uidnext` up -- the ones that arrived meanwhile -- oldest first, 200 at a time (`more` says there are further ones; the new cursor then stands after the last one reported, so the next call goes on from there), each with `uid`, `seen`, `flags`, `date`, `from`, `subject`, `size` and `has_attachments`; and a new cursor. '
+                     . 'The cursor is this API\'s own (per mailbox `uidvalidity:uidnext`, compact JSON, base64url): keep it, send it back, read nothing into it. A mailbox whose `uidvalidity` changed (the server rebuilt it) is reported whole again. A message read, flagged or deleted does not show here: `changed` is what arrived; the counts say the rest.',
+        params => [ { name => 'since', in => 'query', about => 'The cursor of an earlier answer; left out, the call establishes one and reports no messages.', example => 'eyJJTkJPWCI6IjE3MDAwMDAwMDA6NDEyMSJ9' },
+                    { name => 'mailboxes', in => 'query', about => 'The folders to ask about, separated by commas; every subscribed one when left out.', example => 'INBOX,Archive' } ],
+        response => '{"cursor": "eyJJTkJPWCI6IjE3MDAwMDAwMDA6NDEyMyJ9", "mailboxes": [{"name": "INBOX", "total": 122, "unseen": 4, "uidvalidity": 1700000000, "uidnext": 4123, "more": false, "changed": [{"uid": 4121, "seen": false, "flags": {"seen": false, "flagged": false, "answered": false, "draft": false}, "date": "2026-12-26T09:12:00Z", "from": "Ann <ann@example.com>", "subject": "The plan", "size": 4812, "has_attachments": true}, {"uid": 4122, "seen": false, "flags": {"seen": false, "flagged": false, "answered": false, "draft": false}, "date": "2026-12-26T09:40:12Z", "from": "shop@example.com", "subject": "Your order", "size": 2210, "has_attachments": false}]}]}',
+        notes => [ 'A `since` that is not a cursor this API made answers 400; a folder named in `mailboxes` that is not there 404.',
+                   'One IMAP session per call, as the person (as mail-list); the counts come from STATUS and cost no listing.' ],
+    },
+    {
         id => 'mail-read', title => 'Read a message', method => 'GET', path => '/mail/messages/:uid', who => 'signed-in', scope => 'read',
         summary => 'One message: the headers, its text, and the list of its attachments.',
         description => 'The text is the message\'s text/plain part; a message with only HTML is given with the tags stripped (`text_from` says which: plain, html or none). Attachments are listed with an index, name, type and size -- the bytes come from mail-attachment. Reading leaves the message as it was: it is not marked read (mail-flag does that).',
@@ -541,6 +553,50 @@ my @DRIVE = (
         perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->post('\$b/api/v1/drive/upload' => {Authorization => \"Bearer \$ENV{TOKEN}\"} => form => {dir => 'Photos', file => {file => 'a.jpg'}})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
         response => '{"ok": true, "uploaded": 2, "folders": 0, "skipped": [], "notice": "2 files uploaded.", "items": [{"id": 57, "path": "Photos/a.jpg", "name": "a.jpg", "size": 123456}, {"id": 59, "path": "Photos/b.jpg", "name": "b.jpg", "size": 234567}]}',
         notes => [ 'A body that is not multipart answers 400; a folder that is not there 404.', '`items` is the id, path, name and size of each file that went in.' ],
+    },
+    # an upload in parts, for a file over the request cap (docs/drive.md "Large files"): start, the parts, finish -- or cancel
+    {
+        id => 'drive-upload-start', title => 'Start an upload in parts', method => 'POST', path => '/drive/uploads', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'Begin a file too big for one request: say where it goes, its name and size, and get an upload id and the part size.',
+        description => 'The API takes 64 MB in one request; a bigger file comes in parts. Start here with the folder (`parent_id`, or `path`), the file\'s name and its size in bytes -- and its SHA-256 when you have it, which finish then checks -- '
+                     . 'and get `upload_id`, `part_size` (32 MB unless the suite set another) and `parts`, how many to send. Then PUT every part with drive-upload-part and call drive-upload-finish. The parts are kept a day (`expires`); an upload not finished by then is dropped. '
+                     . 'A file of that name in the folder is replaced at the finish (it keeps its id); a folder of that name answers 409. ' . $RELAYED,
+        params => [ { name => 'parent_id', in => 'body', about => 'The folder\'s id (this or path); from drive-list or drive-tree.', example => 12 },
+                    { name => 'path', in => 'body', about => 'The folder by its path instead; empty for the top.', example => 'Videos' },
+                    { name => 'name', in => 'body', required => 1, about => 'The file\'s name.', example => 'holiday.mp4' },
+                    { name => 'size', in => 'body', required => 1, about => 'Its length in bytes.', example => 104857600 },
+                    { name => 'sha256', in => 'body', about => 'Its SHA-256, 64 hexadecimal characters; checked at the finish when given.', example => '...' } ],
+        response => '{"upload_id": "m3Kq8vZ2pL0xR7tWb4Yn6Qa1", "part_size": 33554432, "parts": 4, "expires": "2026-12-27T10:00:00Z", "name": "holiday.mp4", "size": 104857600, "parent_id": 12, "path": "Videos/holiday.mp4"}',
+        notes => [ 'A file bigger than the drive allows (features.drive.max_file_mb), or one that would take you over your quota, answers 413 with a sentence; a folder that is not there 404.',
+                   'hearth-cli does all of this by itself: `drive put` sends a file over 60 MB in parts (`--chunked` makes it do so for any file).' ],
+    },
+    {
+        id => 'drive-upload-part', title => 'Send one part of an upload', method => 'PUT', path => '/drive/uploads/:upload_id/:n', who => 'signed-in', scope => 'write',
+        mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
+        summary => 'The raw bytes of part n of an upload started with drive-upload-start; the answer says which parts are there and which are missing.',
+        description => 'The body is the part itself (`Content-Type: application/octet-stream`), `part_size` bytes for every part but the last, which is what is left; `n` counts from 1. Parts may come in any order, and one sent twice is the same part -- so a client that lost a connection sends the missing ones again and nothing else. ' . $RELAYED,
+        params => [ { name => 'upload_id', in => 'path', required => 1, about => 'The upload\'s id from drive-upload-start.', example => 'm3Kq8vZ2pL0xR7tWb4Yn6Qa1' },
+                    { name => 'n', in => 'path', required => 1, about => 'Which part, 1 for the first.', example => '1' } ],
+        body_type => 'application/octet-stream', body => 'the bytes of part n',
+        curl => "curl -s -X PUT '\$b/api/v1/drive/uploads/m3Kq8vZ2pL0xR7tWb4Yn6Qa1/1' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -H 'Content-Type: application/octet-stream' --data-binary \@part-1     # part-1: bytes 0 .. part_size-1 of the file (split -b 33554432 holiday.mp4 part-)",
+        perl => "use Mojo::UserAgent;\nuse Mojo::Asset::File;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$tx  = \$ua->build_tx(PUT => '\$b/api/v1/drive/uploads/m3Kq8vZ2pL0xR7tWb4Yn6Qa1/1' => {Authorization => \"Bearer \$ENV{TOKEN}\", 'Content-Type' => 'application/octet-stream'});\n\$tx->req->content->asset(Mojo::Asset::File->new(path => 'part-1'));   # streamed from disk\nmy \$res = \$ua->start(\$tx)->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
+        response => '{"upload_id": "m3Kq8vZ2pL0xR7tWb4Yn6Qa1", "part_size": 33554432, "parts": 4, "size": 104857600, "name": "holiday.mp4", "parent_id": 12, "expires": "2026-12-27T10:00:00Z", "received": [1, 2], "missing": [3, 4]}',
+        notes => [ 'A part of the wrong length answers 400 (`part 2 is 33554432 bytes, got 100`); a part number the upload does not have 400; an upload that is not yours, or gone, 404; one older than a day 410.' ],
+    },
+    {
+        id => 'drive-upload-finish', title => 'Finish an upload in parts', method => 'POST', path => '/drive/uploads/:upload_id/finish', who => 'signed-in', scope => 'write',
+        summary => 'Every part is there: the file is made from them, checked, and answered as drive-upload answers a file.',
+        description => 'The parts are put together into the file -- its size checked against what start was told, and its SHA-256 against `sha256` when one was given -- and the file takes its place in the folder as one request\'s upload would: the same row, the same facts read into the index. The answer is the file\'s row (`id`, `parent_id`, `name`, `path`, `kind`, `size`, `modified`, `created`) with its `sha256`. The parts are gone afterwards. ' . $RELAYED,
+        params => [ { name => 'upload_id', in => 'path', required => 1, about => 'The upload\'s id from drive-upload-start.', example => 'm3Kq8vZ2pL0xR7tWb4Yn6Qa1' } ],
+        response => '{"ok": true, "upload_id": "m3Kq8vZ2pL0xR7tWb4Yn6Qa1", "id": 61, "parent_id": 12, "name": "holiday.mp4", "path": "Videos/holiday.mp4", "rel": "Videos/holiday.mp4", "kind": "video", "size": 104857600, "is_dir": false, "modified": "2026-12-26T10:12:44Z", "created": "2026-12-26T10:12:44Z", "sha256": "..."}',
+        notes => [ 'Parts still missing answer 409 naming them (`missing parts: 3, 4 (of 4)`): send those and finish again. Bytes that do not match the sha256 given answer 409 too, and the upload stays for another try. The folder gone meanwhile answers 404; an upload that is not yours 404; one older than a day 410.' ],
+    },
+    {
+        id => 'drive-upload-cancel', title => 'Cancel an upload in parts', method => 'DELETE', path => '/drive/uploads/:upload_id', who => 'signed-in', scope => 'write',
+        summary => 'The parts sent so far are dropped now (an upload left alone is dropped after a day anyway).',
+        params => [ { name => 'upload_id', in => 'path', required => 1, about => 'The upload\'s id from drive-upload-start.', example => 'm3Kq8vZ2pL0xR7tWb4Yn6Qa1' } ],
+        response => '{"ok": true, "upload_id": "m3Kq8vZ2pL0xR7tWb4Yn6Qa1"}',
+        notes => [ 'An upload that is not yours, or gone already, answers 404.' ],
     },
     {
         id => 'drive-mkdir', title => 'Make a folder', method => 'POST', path => '/drive/mkdir', who => 'signed-in', scope => 'write',

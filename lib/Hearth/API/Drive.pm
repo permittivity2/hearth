@@ -16,6 +16,10 @@ use Hearth::API::Abilities ();
 #   GET    /api/v1/drive/find?q=                 drive-find        -> GET  /api/find        names and facts under the folder
 #   GET    /api/v1/drive/file?path=|id=          drive-download    -> GET  /d/<path> | /i/<id>   the bytes, Content-Type and Content-Disposition the app's
 #   POST   /api/v1/drive/upload                  drive-upload      -> POST /upload          multipart as it came: dir (or id), file (one or more), tree
+#   POST   /api/v1/drive/uploads {parent_id|path, name, size, sha256}   drive-upload-start  -> POST /uploads   201 { upload_id, part_size, parts, expires, ... }
+#   PUT    /api/v1/drive/uploads/<upload_id>/<n>  the bytes      drive-upload-part   -> PUT  /uploads/<id>/<n>   { upload_id, received, missing }
+#   POST   /api/v1/drive/uploads/<upload_id>/finish              drive-upload-finish -> POST /uploads/<id>/finish   the file's row (id, name, size, modified ...)
+#   DELETE /api/v1/drive/uploads/<upload_id>                     drive-upload-cancel -> DELETE /uploads/<id>
 #   POST   /api/v1/drive/mkdir {dir|id, name}    drive-mkdir       -> POST /mkdir           { ok, path, id, notice }
 #   POST   /api/v1/drive/rename {path, name}     drive-rename      -> POST /rename          { ok, path, notice }
 #   POST   /api/v1/drive/move {paths, to}        drive-move        -> POST /move            { ok, done, failed, notice }
@@ -77,6 +81,27 @@ sub drive_upload ($c) {
     return $c->api_error(400, 'the body is multipart/form-data: dir, one or more file parts, tree') unless $c->req->content->is_multipart;
     return relay($c, path => '/upload', method => 'POST', body => 1);
 }
+# an upload in parts (docs/api.md "Drive", docs/drive.md "Large files"): start names the folder (parent_id, or path) and the file, the
+# parts are PUT as raw bodies the relay streams through, finish makes the file
+sub upload_id ($c) { my $u = $c->param('upload_id') // ''; return $u if $u =~ /^[A-Za-z0-9]{24}$/; $c->api_error(404, 'no such upload'); return undef }
+sub drive_upload_start ($c) {
+    my $b = body($c);
+    my %f = (name => str($b, 'name'), size => str($b, 'size'));
+    $f{sha256} = str($b, 'sha256') if length str($b, 'sha256');
+    if (str($b, 'parent_id') =~ /^\d+$/) { $f{id} = str($b, 'parent_id') }
+    elsif (str($b, 'id') =~ /^\d+$/) { $f{id} = str($b, 'id') }
+    else { $f{dir} = length str($b, 'path') ? str($b, 'path') : str($b, 'dir') }
+    return relay($c, path => '/uploads', method => 'POST', form => \%f);
+}
+sub drive_upload_part ($c) {
+    my $u = upload_id($c) // return;
+    my $n = $c->param('n') // '';
+    return $c->api_error(400, 'the part number is a whole number from 1') unless $n =~ /^[1-9]\d{0,5}$/;
+    return $c->api_error(400, 'the body is the raw bytes of the part (Content-Type application/octet-stream), not a form') if $c->req->content->is_multipart;
+    return relay($c, path => "/uploads/$u/$n", method => 'PUT', body => 1);
+}
+sub drive_upload_finish ($c) { my $u = upload_id($c) // return; return relay($c, path => "/uploads/$u/finish", method => 'POST', form => {}) }
+sub drive_upload_cancel ($c) { my $u = upload_id($c) // return; return relay($c, path => "/uploads/$u", method => 'DELETE') }
 sub drive_mkdir ($c) { my $b = body($c); return relay($c, path => '/mkdir', method => 'POST', form => { dir => str($b, 'dir'), (str($b, 'id') =~ /^\d+$/ ? (id => str($b, 'id')) : ()), name => str($b, 'name') }) }
 sub drive_rename ($c) {
     my $b = body($c);

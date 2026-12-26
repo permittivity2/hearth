@@ -38,6 +38,8 @@ my %NAMES = (
     'block-link' => [qw(footer show)], 'set-block-link' => [qw(footer set)],
     'drive-list' => [qw(drive ls)], 'drive-tree' => [qw(drive tree)], 'drive-item' => [qw(drive show)], 'drive-find' => [qw(drive find)],
     'drive-download' => [qw(drive get)], 'drive-upload' => [qw(drive put)], 'drive-mkdir' => [qw(drive mkdir)], 'drive-move' => [qw(drive mv)],
+    # an upload in parts: `drive put` does it by itself for a big file (--chunked for any), so the four are no commands of their own
+    'drive-upload-start' => undef, 'drive-upload-part' => undef, 'drive-upload-finish' => undef, 'drive-upload-cancel' => undef,
     'drive-rename' => [qw(drive rename)], 'drive-delete' => [qw(drive rm)], 'drive-trash' => [qw(drive trash)], 'drive-restore' => [qw(drive restore)],
     'drive-destroy' => [qw(drive destroy)], 'drive-empty-trash' => [qw(drive empty-trash)], 'drive-shares' => [qw(drive shares)],
     'drive-share' => [qw(drive share)], 'drive-unshare' => [qw(drive unshare)], 'drive-grant' => [qw(drive grant)],
@@ -62,7 +64,7 @@ my %NAMES = (
     'contacts-merge-all' => undef, 'contacts-ai-consent' => undef, 'contacts-ai-agree' => undef, 'contacts-ai-withdraw' => undef,
     # ---- end contacts-merge ----
     'search' => [qw(search)],
-    'mailboxes' => [qw(mail boxes)], 'mail-list' => [qw(mail ls)], 'mail-read' => [qw(mail read)], 'mail-attachment' => [qw(mail attachment)],
+    'mailboxes' => [qw(mail boxes)], 'mail-list' => [qw(mail ls)], 'mail-changes' => [qw(mail changes)], 'mail-read' => [qw(mail read)], 'mail-attachment' => [qw(mail attachment)],
     'mail-send' => [qw(mail send)], 'mail-move' => [qw(mail mv)], 'mail-flag' => [qw(mail flag)], 'mail-delete' => [qw(mail rm)], 'mail-usage' => [qw(mail usage)],
     'list-accounts' => [qw(admin accounts list)], 'show-account' => [qw(admin accounts show)], 'invite' => [qw(admin accounts invite)],
     'set-status' => [qw(admin accounts status)], 'set-password' => [qw(admin accounts password)],
@@ -103,12 +105,17 @@ my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import);
 # FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)
 my %FLAGS = map { $_ => 1 } ('calendar-import replace');
 # EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
-my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ]);
+my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],
+             'drive-upload' => [ [ chunked => 'send every file in parts of part_size (drive-upload-start, -part, -finish); a file over 60 MB goes that way by itself' ] ]);
 # END calendar import
 my %METHOD_WORD = (GET => 'show', POST => 'add', PUT => 'set', PATCH => 'set', DELETE => 'remove');
 # the built-ins, for the abilities words() leaves out
 my %BUILTIN = (
     'sign-in' => 'hearth-cli login you@example.com', 'sign-out' => 'hearth-cli logout', 'check-token' => 'hearth-cli whoami',
+    'drive-upload-start' => 'hearth-cli drive put holiday.mp4 --dir Videos   # a file over 60 MB goes up in parts by itself; --chunked makes any file go that way',
+    'drive-upload-part' => '(no command: hearth-cli drive put sends the parts by itself, with the progress on standard error)',
+    'drive-upload-finish' => '(no command: hearth-cli drive put finishes the upload by itself once every part is up)',
+    'drive-upload-cancel' => '(no command: a part hearth-cli could not send leaves the upload for a day, its id on standard error; the server drops it then)',
     'refresh-token' => '(no command: hearth-cli refreshes the token by itself when a call answers 401)',
     'admin-token' => '(no command: hearth-cli asks for the authenticator code by itself when an admin command needs the token; `hearth-cli admin status` says how long it has left)',
     'second-factor' => 'hearth-cli 2fa status', 'enrol-totp' => 'hearth-cli 2fa enrol', 'confirm-totp' => 'hearth-cli 2fa confirm', 'remove-totp' => 'hearth-cli 2fa disable',

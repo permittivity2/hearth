@@ -6,6 +6,7 @@ use Hearth::Mail::Client ();
 use Hearth::Util qw(valid_ipv4 bool errmsg);
 use JSON::PP ();
 use Encode ();
+use MIME::Base64 ();
 use Mojo::Util ();
 
 # The mailbox through the API (docs/api.md, "Mail"): not a relay to another daemon but the mail servers themselves,
@@ -21,6 +22,7 @@ use Mojo::Util ();
 #
 #   GET    /api/v1/mail/mailboxes                      mailboxes        the folders with counts and roles (inbox, sent, trash ...)
 #   GET    /api/v1/mail/messages?mailbox=&limit=&before=&q=   mail-list   the headers, newest first by UID; q = the server's search
+#   GET    /api/v1/mail/changes?since=&mailboxes=      mail-changes     what came since a cursor of an earlier answer, per mailbox, with the counts (a phone's poll)
 #   GET    /api/v1/mail/messages/:uid?mailbox=         mail-read        headers, the text (plain, else html stripped), the attachments' list
 #   GET    /api/v1/mail/messages/:uid/attachments/:n   mail-attachment  the bytes, with their type and name
 #   POST   /api/v1/mail/send                           mail-send        {to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments: [{drive_id}]} -> 202; from must
@@ -213,6 +215,66 @@ sub mail_list ($c) {
         my @page = @$uids > $limit ? @{$uids}[0 .. $limit - 1] : @$uids;
         my @items = map { list_item($_) } $imap->summaries(@page);
         return { json => { mailbox => Hearth::Mail::Client::utf7_decode($folder), items => \@items, total => $total + 0, next => (@$uids > $limit ? $page[-1] + 0 : undef) } };
+    });
+}
+
+# ---- what changed since: one call for a phone's poll (docs/api.md "Mail") --------------------------------------------------------
+# The cursor is this API's own: per mailbox "uidvalidity:uidnext" as the server said them, in compact JSON, base64url -- a client
+# keeps it and sends it back as `since`. A call without one establishes it and reports nothing; with one, every mailbox whose
+# uidnext moved on answers the messages from the cursor's uidnext up (oldest first, CHANGES_CAP at a time: `more` says there are
+# further ones and the cursor then stands at the last one reported, so the next call goes on from there), and a mailbox whose
+# uidvalidity is not the cursor's is reported whole again, the same way.
+use constant CHANGES_CAP => 200;
+sub cursor_encode ($h) { return MIME::Base64::encode_base64url(JSON::PP->new->canonical->encode($h)) }
+# the hash back, or undef for anything this API did not make
+sub cursor_decode ($s) {
+    return {} unless defined $s && length $s;
+    return undef if $s =~ /[^A-Za-z0-9_=+\/-]/;
+    (my $t = $s) =~ tr{+/}{-_}; $t =~ s/=+$//;
+    my $raw = eval { MIME::Base64::decode_base64url($t) } // return undef;
+    my $h = eval { JSON::PP->new->decode($raw) };
+    return undef unless ref $h eq 'HASH';
+    for (values %$h) { return undef unless defined && !ref && /^\d+:\d+$/ }
+    return $h;
+}
+# one changed message, as the app shows a row: uid, seen, the flags, date, from, subject
+sub change_item ($s) { my $i = list_item($s); return { uid => $i->{uid}, seen => $i->{flags}{seen}, flags => $i->{flags}, date => $i->{date}, from => $i->{from}, subject => $i->{subject}, size => $i->{size}, has_attachments => $i->{has_attachments} } }
+sub mail_changes ($c) {
+    my $since = cursor_decode(scalar $c->param('since'));
+    return $c->api_error(400, 'since is not a cursor this API made: send back the cursor of an earlier answer, or leave it out to start') unless $since;
+    my $named = $c->param('mailboxes');
+    my @named = defined $named ? grep { length } map { s/^\s+|\s+$//gr } split /,/, $named : ();
+    for (@named) { return $c->api_error(400, 'a folder name has no control characters and at most 255 characters') if /[\x00-\x1f\x7f]/ || length > 255 }
+    return with_mailbox($c, sub ($imap) {
+        my @boxes;
+        if (@named) { @boxes = map { { name => $_, raw => Hearth::Mail::Client::utf7_encode($_) } } @named }
+        else {
+            # every subscribed mailbox (what a mail client shows); a server that keeps no subscriptions: every mailbox
+            my $subs = eval { $imap->subscribed } // [];
+            my %sub = map { $_ => 1 } @$subs;
+            @boxes = grep { !%sub || $sub{ $_->{raw} } } $imap->mailboxes;
+        }
+        my (%next, @out);
+        for my $b (@boxes) {
+            my $st = $imap->status($b->{raw});     # dies "no mailbox named" for a folder the caller named that is not there
+            my ($uv, $un) = @$st{qw(uidvalidity uidnext)};
+            my (@changed, $more);
+            if (defined(my $had = $since->{ $b->{name} })) {
+                my ($cv, $cn) = split /:/, $had;
+                my $from = $cv == $uv ? $cn : 1;        # another uidvalidity: the mailbox whole again
+                if ($cv != $uv || $un > $cn) {
+                    $imap->open($b->{raw});
+                    my $uids = $imap->uids_from($from, limit => CHANGES_CAP + 1);
+                    $more = @$uids > CHANGES_CAP ? 1 : 0;
+                    splice @$uids, CHANGES_CAP if $more;
+                    @changed = map { change_item($_) } $imap->summaries(@$uids);
+                    $un = $uids->[-1] + 1 if $more;     # the cursor stands at the last one reported
+                }
+            }
+            $next{ $b->{name} } = "$uv:$un";
+            push @out, { name => $b->{name}, total => $st->{messages}, unseen => $st->{unseen}, uidvalidity => $uv, uidnext => $st->{uidnext}, changed => \@changed, more => jbool($more) };
+        }
+        return { json => { cursor => cursor_encode(\%next), mailboxes => \@out } };
     });
 }
 

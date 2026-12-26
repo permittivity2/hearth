@@ -670,6 +670,29 @@
       "who" : "signed-in"
     },
     {
+      "id" : "mail-changes",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The cursor of an earlier answer; left out, the call establishes one and reports no messages.",
+          "in" : "query",
+          "name" : "since",
+          "required" : false
+        },
+        {
+          "about" : "The folders to ask about, separated by commas; every subscribed one when left out.",
+          "in" : "query",
+          "name" : "mailboxes",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/changes",
+      "scope" : "read",
+      "summary" : "One call for a poll: every mailbox's counts and the messages that arrived since the cursor of your last call.",
+      "title" : "What came since",
+      "who" : "signed-in"
+    },
+    {
       "id" : "mail-read",
       "method" : "GET",
       "params" : [
@@ -1093,6 +1116,104 @@
       "scope" : "write",
       "summary" : "One or more files into a folder, as multipart/form-data.",
       "title" : "Upload files",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-upload-start",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The folder's id (this or path); from drive-list or drive-tree.",
+          "in" : "body",
+          "name" : "parent_id",
+          "required" : false
+        },
+        {
+          "about" : "The folder by its path instead; empty for the top.",
+          "in" : "body",
+          "name" : "path",
+          "required" : false
+        },
+        {
+          "about" : "The file's name.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        },
+        {
+          "about" : "Its length in bytes.",
+          "in" : "body",
+          "name" : "size",
+          "required" : true
+        },
+        {
+          "about" : "Its SHA-256, 64 hexadecimal characters; checked at the finish when given.",
+          "in" : "body",
+          "name" : "sha256",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/drive/uploads",
+      "scope" : "write",
+      "summary" : "Begin a file too big for one request: say where it goes, its name and size, and get an upload id and the part size.",
+      "title" : "Start an upload in parts",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-upload-part",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The upload's id from drive-upload-start.",
+          "in" : "path",
+          "name" : "upload_id",
+          "required" : true
+        },
+        {
+          "about" : "Which part, 1 for the first.",
+          "in" : "path",
+          "name" : "n",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/uploads/{upload_id}/{n}",
+      "scope" : "write",
+      "summary" : "The raw bytes of part n of an upload started with drive-upload-start; the answer says which parts are there and which are missing.",
+      "title" : "Send one part of an upload",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-upload-finish",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The upload's id from drive-upload-start.",
+          "in" : "path",
+          "name" : "upload_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/uploads/{upload_id}/finish",
+      "scope" : "write",
+      "summary" : "Every part is there: the file is made from them, checked, and answered as drive-upload answers a file.",
+      "title" : "Finish an upload in parts",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-upload-cancel",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The upload's id from drive-upload-start.",
+          "in" : "path",
+          "name" : "upload_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/uploads/{upload_id}",
+      "scope" : "write",
+      "summary" : "The parts sent so far are dropped now (an upload left alone is dropped after a day anyway).",
+      "title" : "Cancel an upload in parts",
       "who" : "signed-in"
     },
     {

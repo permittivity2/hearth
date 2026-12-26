@@ -53,6 +53,8 @@ NAMES = {
     # the drive: files and folders, the trash, shares by link and with a person
     "drive-list": ("drive", "ls"), "drive-tree": ("drive", "tree"), "drive-item": ("drive", "show"), "drive-find": ("drive", "find"),
     "drive-download": ("drive", "get"), "drive-upload": ("drive", "put"), "drive-mkdir": ("drive", "mkdir"), "drive-move": ("drive", "mv"),
+    # an upload in parts: `drive put` does it by itself for a big file (--chunked for any), so the four are no commands of their own
+    "drive-upload-start": None, "drive-upload-part": None, "drive-upload-finish": None, "drive-upload-cancel": None,
     "drive-rename": ("drive", "rename"), "drive-delete": ("drive", "rm"), "drive-trash": ("drive", "trash"), "drive-restore": ("drive", "restore"),
     "drive-destroy": ("drive", "destroy"), "drive-empty-trash": ("drive", "empty-trash"), "drive-shares": ("drive", "shares"),
     "drive-share": ("drive", "share"), "drive-unshare": ("drive", "unshare"), "drive-grant": ("drive", "grant"),
@@ -82,7 +84,7 @@ NAMES = {
     # the search: one command at the top of the tree
     "search": ("search",),
     # mail, as the person: IMAP and SMTP behind the API
-    "mailboxes": ("mail", "boxes"), "mail-list": ("mail", "ls"), "mail-read": ("mail", "read"), "mail-attachment": ("mail", "attachment"),
+    "mailboxes": ("mail", "boxes"), "mail-list": ("mail", "ls"), "mail-changes": ("mail", "changes"), "mail-read": ("mail", "read"), "mail-attachment": ("mail", "attachment"),
     "mail-send": ("mail", "send"), "mail-move": ("mail", "mv"), "mail-flag": ("mail", "flag"), "mail-delete": ("mail", "rm"), "mail-usage": ("mail", "usage"),
     # the administrator's
     "list-accounts": ("admin", "accounts", "list"), "show-account": ("admin", "accounts", "show"), "invite": ("admin", "accounts", "invite"),
@@ -112,7 +114,7 @@ GROUP_HELP = {
     ("invitation",): "an invitation or reset link",
     ("drive",): "your drive: list, get and put files, folders, the trash, shares by link or with a person, a zip of several",
     ("notes",): "your notes: list, new, show, edit, trash and restore, versions, notebooks, an export",
-    ("mail",): "your mail, as you: mailboxes, messages, one message and its attachments, send, move, flag, trash, usage",
+    ("mail",): "your mail, as you: mailboxes, messages, what came since (a poll), one message and its attachments, send, move, flag, trash, usage",
     ("cal",): "your calendar: the calendars, the events of a range of days, one event, new, edit, rm (a series or one occurrence), the settings, the AI's suggestions, an import of an .ics or a zip of them",
     ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import; Merge & fix (dups, merge, merge-all, not-dups, merge-suggest, ai-consent)",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
@@ -157,7 +159,8 @@ MULTIPART = {"drive-upload", "calendar-import"}
 # a body field that is a switch on the command line: `--replace` with no value sends true; left out, nothing is sent
 FLAGS = {("calendar-import", "replace")}
 # options of hearth-cli's own on a command, no field of the record's: (name, help); `--wait` polls calendar-import-status until done
-EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")]}
+EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],
+                 "drive-upload": [("chunked", "send every file in parts of part_size through drive-upload-start, -part and -finish (a file over 60 MB goes that way by itself)")]}
 # a multipart command that takes ONE local file as the part `file` (drive-upload takes many, and folders): the abilities named here
 ONE_FILE = {"calendar-import"}
 # END calendar import

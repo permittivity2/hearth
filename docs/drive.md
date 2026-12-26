@@ -37,6 +37,7 @@ features:
     page_rows: 200                   # the rows of a folder on one page ("Large folders")
     quota: 1T                        # everyone's folder limit: 10G, 500M, 1T (the default), 0 = unlimited
     trash_days: 30                   # what the page deleted is dropped from the trash after this many days
+    upload_part_mb: 32               # a part of an upload in parts (the API's drive-upload-start; "Large files")
     storage: auto                    # local | shared | auto: is the root on storage other nodes share ("Several drive nodes")
 ```
 
@@ -170,6 +171,24 @@ over 800 KB, and grew with the folder) and the scripts are there at once.
   of a paged folder offers *Download all* and *Trash all* as plain submit buttons.
 - **Light rows**: a row's Shared column and its menu are one link each; the one popup of each kind that the page
   has is moved into the row you click and filled then.
+
+## Large files
+
+The page and WebDAV take a file of any size up to `features.drive.max_file_mb` in one request (the drive site allows
+bodies of that size); the API's site takes 64 MB in one request, so a phone or a script sends a bigger file **in parts**
+(`docs/api.md`, "Drive": `drive-upload-start`, `drive-upload-part`, `drive-upload-finish`, `drive-upload-cancel`;
+hearth-cli's `drive put` does it by itself for a file over 60 MB). The daemon's routes behind them: `POST /uploads` with
+the folder (`dir` or `id`), the file's `name`, its `size` and, when the client knows it, its `sha256` answers 201 with an
+`upload_id`, the `part_size` (`features.drive.upload_part_mb`, 32 by default) and how many `parts`; `PUT
+/uploads/<upload_id>/<n>` takes the raw bytes of part n -- `part_size` bytes for every part but the last, in any order, a
+part sent twice being the same part -- and answers which parts are there and which are missing; `POST
+/uploads/<upload_id>/finish` puts the parts together into the file through the same path one upload takes (a row made by
+`new_file` with replace, the bytes committed from `tmp/`, the facts read into the index), checking the size and the
+SHA-256 on the way (409 names the missing parts, or says the bytes do not match; the upload stays for another try); `DELETE
+/uploads/<upload_id>` drops the parts. The parts live in the account's folder under `tmp/uploads/<upload_id>/`
+(`manifest.json` and `<n>.part`, the daemon's alone, 0700/0600) for a day: an upload nobody finished by then is dropped by
+the daemon's hourly sweep and by `hearth drive purge`. The quota and `max_file_mb` are checked at the start and again at
+the finish. The finished file's row carries its `sha256`.
 
 ## Finding by name (for the search page)
 
@@ -624,7 +643,7 @@ hearth drive shares [<email>] [--json]        every public link
 hearth drive unshare <token>                  take a public link back
 hearth drive grants [<email>] [--json]        what is shared with whom
 hearth drive ungrant <id>                     take back what was shared with a person
-hearth drive purge                            drop what has sat in the trash longer than trash_days, and expired links (the timer)
+hearth drive purge                            drop what has sat in the trash longer than trash_days, expired links, and uploads in parts left unfinished for a day (the timer)
 hearth drive index [--account <email>] [--full] [--status] [--json]   the sweep (above): the extractor over the rows it has not reached; --status: what is read, per account
 hearth drive import <email> <dir> [--into <subfolder>] [--replace]   copy a directory tree into the drive, as rows and blobs (above)
 hearth drive convert [--account <email>] [--dry-run]   a folder still in the old tree layout (a suite upgraded from 0.98) -> blobs-v1, once
@@ -649,7 +668,8 @@ the same block), `/dav/` proxied to the webdav daemon when that feature is on th
 when it is not, and the public `/s/` location (`auth_request off`, the identity headers emptied); the root
 `hearth-drive:www-data 2750`; a drop-in `hearth-drive.service.d/hearth-root.conf` for a root that is not the default;
 and the schema `drive` (quotas, shares, grants, the file index, the settings, the tree and the locks). An account's
-folder is made by the daemon on its first use: `.hearth-layout`, `blobs/`, `tmp/`, `lost/`. The nginx snippet
+folder is made by the daemon on its first use: `.hearth-layout`, `blobs/`, `tmp/` (with `uploads/` for the parts of an upload
+under way, "Large files"), `lost/`. The nginx snippet
 `/etc/nginx/conf.d/hearth-drive.conf` that 0.98 and before wrote for nginx's dav module is removed on apply (nginx
 reloaded once). Units: `hearth-drive.service`, `hearth-drive-purge.timer`, `hearth-drive-index.timer`. Packages:
 `libmojolicious-perl`, `libimage-exiftool-perl`, `libarchive-zip-perl`.

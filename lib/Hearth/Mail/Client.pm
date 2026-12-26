@@ -17,6 +17,9 @@ use Time::Local qw(timegm);
 #   $m->folders;                        # ({ name => raw (modified UTF-7) name, attrs => [lowercased flags] }, ...)
 #   $m->mailboxes;                      # ({ name => decoded name, raw, role => inbox|sent|drafts|trash|junk|archive|undef, messages, unseen }, ...)
 #   $m->has_sort;                       # the server sorts (SORT capability)
+#   $m->status($folder);                # STATUS without selecting: { messages, unseen, uidvalidity, uidnext }, dies "no mailbox named ..."
+#   $m->uids_from($uid, limit => n);    # the open folder's UIDs from $uid up, oldest first (a client's "what came since")
+#   $m->subscribed;                     # the subscribed folders' raw names (LSUB); [] when the server keeps none
 #   $m->open($folder);                  # read-only (EXAMINE); the number of messages in it, dies "no mailbox named ..."
 #   $m->select($folder);                # read-write (SELECT); the same answer
 #   $m->find($criteria, sort => 1);     # UIDs, newest first; $criteria is the IMAP search string (Hearth::Search::Sources::mail_criteria)
@@ -109,6 +112,33 @@ sub mailboxes ($self) {
     }
     return sort { ($RANK{ $a->{role} // '' } // 9) <=> ($RANK{ $b->{role} // '' } // 9) || lc $a->{name} cmp lc $b->{name} } @out;
 }
+
+# STATUS of a folder without selecting it: { messages, unseen, uidvalidity, uidnext } -- what a client polling for changes
+# keeps (uidvalidity: the folder's identity, uidnext: the next UID it will give); dies "no mailbox named ..." for a folder that
+# is not there
+sub status ($self, $folder) {
+    my $c = $self->_client;
+    my @st = $c->status($folder, qw(MESSAGES UNSEEN UIDVALIDITY UIDNEXT));
+    $self->_fail("no mailbox named " . utf7_decode($folder)) unless @st;
+    my $line = join ' ', @st;
+    my %r = (messages => 0, unseen => 0, uidvalidity => 0, uidnext => 0);
+    $r{messages} = $1 + 0 if $line =~ /\bMESSAGES (\d+)/; $r{unseen} = $1 + 0 if $line =~ /\bUNSEEN (\d+)/;
+    $r{uidvalidity} = $1 + 0 if $line =~ /\bUIDVALIDITY (\d+)/; $r{uidnext} = $1 + 0 if $line =~ /\bUIDNEXT (\d+)/;
+    return \%r;
+}
+# the open folder's UIDs from $uid up, oldest first (UID n:* -- the server answers the last message too when nothing is at or
+# above n, so the answer is filtered); limit => the most to answer
+sub uids_from ($self, $uid, %o) {
+    my $c = $self->_client;
+    $uid = 1 unless defined $uid && $uid =~ /^\d+$/ && $uid >= 1;
+    my @uids = $c->search("UID $uid:*");
+    $self->_fail('the mail server did not answer') if !@uids && defined $c->LastError && $c->LastError =~ /\b(?:NO|BAD)\b/;
+    @uids = sort { $a <=> $b } grep { /^\d+$/ && $_ >= $uid } @uids;
+    splice @uids, $o{limit} if defined $o{limit} && @uids > $o{limit};
+    return \@uids;
+}
+# the names of the subscribed folders (LSUB), raw; an empty list when the server keeps no subscriptions
+sub subscribed ($self) { my $c = $self->_client; my $l = $c->subscribed; return [ grep { defined && length } @{ ref $l eq 'ARRAY' ? $l : [] } ] }
 
 sub _open ($self, $folder, $write) {
     my $c = $self->_client;
