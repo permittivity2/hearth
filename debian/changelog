@@ -1,3 +1,23 @@
+hearthd (0.102.1) unstable; urgency=medium
+
+  [ login ]
+  * hearth login apps [--json] lists the apps and AI clients registered
+    with the login (OAuth 2.1): client id, name, public or confidential,
+    accounts connected, live tokens, registered, last used, redirects --
+    what the admin page's Apps list and the API's admin/oauth-clients
+    show. hearth login app remove <client_id> removes one with every
+    consent and token of its (audited app.removed, via cli); a client a
+    feature registered for itself (webmail, search) is refused. The
+    terminal's door to what the page and the API already had, for an
+    operator without an admin sign-in at hand.
+
+  [ docs ]
+  * docs/mcp.md: the account's server's protocol revisions, the 401 with
+    resource_metadata that starts the OAuth flow, the abilities without a
+    tool, its resources, and the MCP tab on every reference page.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 18:20:48 -0600
+
 hearthd (0.102.0) unstable; urgency=medium
 
   [ api ]
