@@ -25,10 +25,12 @@ done
 mkdir -p "$SENTRY_DIR/runs" "$SENTRY_DIR/latest"; chmod 0700 "$SENTRY_DIR/runs" "$SENTRY_DIR/latest"
 [ -f "$SENTRY_DIR/allowlist.yml" ] && ok "allowlist.yml" || bad "$SENTRY_DIR/allowlist.yml missing (an empty list: printf -- '---\\n[]\\n')"
 ENV="$SECRETS/env"
-if [ ! -f "$ENV" ]; then bad "$ENV missing (CLAUDE_CODE_OAUTH_TOKEN=... from 'claude setup-token')"
+ANALYST_ON=$(cfg analyst.enabled)
+if [ ! -f "$ENV" ]; then bad "$ENV missing (0600; holds CLAUDE_CODE_OAUTH_TOKEN=... from 'claude setup-token' once the analyst is on)"
 elif [ "$(mode_of "$ENV")" != 600 ]; then bad "$ENV is mode $(mode_of "$ENV"), not 0600"
-elif ! grep -qE '^CLAUDE_CODE_OAUTH_TOKEN=.+' "$ENV"; then bad "$ENV has no CLAUDE_CODE_OAUTH_TOKEN= line"
-else ok "$ENV 0600 with a token"; fi
+elif grep -qE '^CLAUDE_CODE_OAUTH_TOKEN=.+' "$ENV"; then ok "$ENV 0600 with a token"
+elif [ "$ANALYST_ON" = 1 ] || [ "$ANALYST_ON" = true ]; then bad "$ENV has no CLAUDE_CODE_OAUTH_TOKEN= line and analyst.enabled is true"
+else ok "$ENV 0600 without a token (the analyst is off: the diffs are mailed, no Claude run)"; fi
 TOK="$SECRETS/hearth-cli/tokens/$PROFILE.json"
 if [ ! -f "$TOK" ]; then bad "$TOK missing (HEARTH_CLI_CONFIG=$SECRETS/hearth-cli hearth-cli login as the dedicated account, then a personal write token)"
 elif [ "$(mode_of "$TOK")" != 600 ]; then bad "$TOK is mode $(mode_of "$TOK"), not 0600"
