@@ -119,8 +119,9 @@ sub mailboxes ($self) {
 sub status ($self, $folder) {
     my $c = $self->_client;
     my @st = $c->status($folder, qw(MESSAGES UNSEEN UIDVALIDITY UIDNEXT));
-    $self->_fail("no mailbox named " . utf7_decode($folder)) unless @st;
-    my $line = join ' ', @st;
+    # the untagged STATUS line carries the numbers; a folder that is not there answers a tagged NO alone (Mail::IMAPClient hands every line back)
+    my ($line) = grep { /^\* STATUS / } @st;
+    $self->_fail("no mailbox named " . utf7_decode($folder)) unless defined $line;
     my %r = (messages => 0, unseen => 0, uidvalidity => 0, uidnext => 0);
     $r{messages} = $1 + 0 if $line =~ /\bMESSAGES (\d+)/; $r{unseen} = $1 + 0 if $line =~ /\bUNSEEN (\d+)/;
     $r{uidvalidity} = $1 + 0 if $line =~ /\bUIDVALIDITY (\d+)/; $r{uidnext} = $1 + 0 if $line =~ /\bUIDNEXT (\d+)/;
