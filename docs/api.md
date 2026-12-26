@@ -338,7 +338,11 @@ relay streams a part's body through as it does an upload's. The drive app answer
 
 **Ids.** Every item the drive abilities answer carries `id`, `parent_id`, `is_dir`, `kind`, `size`, `modified` and
 `created` (ISO 8601, UTC): the row's own id (`docs/drive.md` "The layout on disk"), which a rename or a move never
-changes. `drive-list`, `drive-tree`, `drive-item`, `drive-download`, `drive-rename`,
+changes. A link is one row wherever it is answered (`drive-shares`, and the `links` of `drive-share`, `drive-grant`,
+`drive-unshare`, `drive-revoke-grant`): `token`, `url`, `path`, `id`, `kind`, `expires_at` (ISO 8601 UTC, null for a
+link that never expires), `expires` in words, `expired`, `downloads`, `since`, `created_at` -- so a client that makes a
+link sees the ones the item had already, with their expiry, in the same answer; a grant likewise (`grant_id`, `address`,
+`path`, `id`, `kind`, `since`, `created_at`). `drive-list`, `drive-tree`, `drive-item`, `drive-download`, `drive-rename`,
 `drive-delete`, `drive-share` and `drive-grant` take `id` beside `path` (for `drive-list` and `drive-tree` the folder's;
 `drive-upload` and `drive-mkdir` take it beside `dir`), `drive-move` and `drive-zip` `ids` beside
 `paths`, `drive-restore` and `drive-destroy` `id` beside the trash name (two items of one name may sit in the
@@ -358,7 +362,9 @@ that way), the progress on standard error; the four upload-in-parts abilities ar
 /notes {title, body, format, notebook, folder, pinned}` (201), `GET /notes/export` (every note as one JSON
 download), `GET /notes/{id}`, `PUT /notes/{id} {title, body, revision, ...}` (409 with the current note when the
 revision is stale), `DELETE /notes/{id}` (to the trash), `POST /notes/{id}/restore`, `GET /notes/{id}/versions`,
-`GET /notebooks` -- the app's `/api/notes` family as it is, the JSON bodies passed through.
+`GET /notebooks` -- the app's `/api/notes` family as it is, the JSON bodies passed through. The stamps (`created_at`,
+`updated_at`, a trashed note's `deleted_at`, a version's `saved_at`) are ISO 8601 UTC (`2026-12-20T10:00:00Z`), as every
+other family's.
 
 **Calendar** (`Hearth::API::Calendar`; the app's JSON family in `docs/calendar.md`, "The JSON routes"): the calendar
 app does everything over CalDAV as the account, exactly as its pages do, so a phone, the page and a call never
@@ -471,7 +477,8 @@ What a client sees:
   session per call, as the person. hearth-cli: `mail changes [--since <cursor>] [--mailboxes a,b]`.
 - `GET /mail/messages/{uid}?mailbox=` -- one message: the headers, `text` (the text/plain part, else the
   text/html one with its tags stripped; `text_from` says which), and the attachments listed with an index,
-  name, type and size. Reading does not mark the message read.
+  name, type and size. Reading does not mark the message read unless `seen=1` says so (one call instead of a read and
+  a `mail-flag`; a write token, since marking is a write).
 - `GET /mail/messages/{uid}/attachments/{n}?mailbox=` -- **the bytes**, not JSON: the attachment's own
   `Content-Type` and a `Content-Disposition` naming it (`curl -OJ`, or `hearth-cli mail attachment -o`).
 - `POST /mail/send` `{to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments?: [{drive_id}]}` -- plain

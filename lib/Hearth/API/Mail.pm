@@ -23,7 +23,7 @@ use Mojo::Util ();
 #   GET    /api/v1/mail/mailboxes                      mailboxes        the folders with counts and roles (inbox, sent, trash ...)
 #   GET    /api/v1/mail/messages?mailbox=&limit=&before=&q=   mail-list   the headers, newest first by UID; q = the server's search
 #   GET    /api/v1/mail/changes?since=&mailboxes=      mail-changes     what came since a cursor of an earlier answer, per mailbox, with the counts (a phone's poll)
-#   GET    /api/v1/mail/messages/:uid?mailbox=         mail-read        headers, the text (plain, else html stripped), the attachments' list
+#   GET    /api/v1/mail/messages/:uid?mailbox=&seen=1  mail-read        headers, the text (plain, else html stripped), the attachments' list; seen=1 marks it read too
 #   GET    /api/v1/mail/messages/:uid/attachments/:n   mail-attachment  the bytes, with their type and name
 #   POST   /api/v1/mail/send                           mail-send        {to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments: [{drive_id}]} -> 202; from must
 #                                                                       be the account's (Hearth::Identity::Store::address_kind: the rule Postfix enforces); or
@@ -279,14 +279,18 @@ sub mail_changes ($c) {
 }
 
 sub mail_read ($c) {
+    # seen=1: the message is marked read in the same call (what opening it in a mail client does) -- a write, so a read token may not
+    my $mark = bool($c->param('seen') // 0);
+    return $c->api_error(403, 'this token may only read: seen=1 marks the message read, which takes a write token') if $mark && Hearth::API::App::scope_rank($c->api_current->{scope} // 'write') < Hearth::API::App::scope_rank('write');
     return with_mailbox($c, sub ($imap) {
         my $folder = folder_param($c);
         my $uid = uid_param($c);
-        $imap->open($folder);
+        $mark ? $imap->select($folder) : $imap->open($folder);
         my $raw = $imap->message($uid);
         my $m = Hearth::Mail::Client::parse_message($raw);
         my ($from_addr) = Hearth::Mail::Client::addresses_of($m->{from});
         my $flags = $imap->flags($uid);
+        if ($mark && !grep { lc($_) eq '\\seen' } @{ $flags // [] }) { $imap->set_flags($uid, add => ['\\Seen']); $flags = $imap->flags($uid) }
         return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), from => $m->{from}, from_address => $from_addr, to => $m->{to}, cc => $m->{cc}, reply_to => $m->{reply_to},
                            subject => $m->{subject}, date => iso($m->{date_epoch}), message_id => $m->{message_id}, in_reply_to => $m->{in_reply_to}, flags => flag_set($flags),
                            size => $m->{size}, text => $m->{text}, text_from => $m->{text_from}, attachments => $m->{attachments} } };

@@ -285,13 +285,17 @@ SQL
 }
 
 # a row as the app's JSON and the export's: numbers as numbers, pinned a boolean, notebook and
-# folder null when none
+# folder null when none, the stamps ISO 8601 UTC (2026-12-20T10:00:00Z: what every other family of the API says, and what
+# `hearth notes import` takes back)
 sub as_json ($n) {
     return { note_id => $n->{note_id} + 0, title => $n->{title}, format => _fmt($n->{format}), notebook => _nb($n->{notebook}), folder => _nb($n->{folder}),
              pinned => ($n->{pinned} ? JSON::PP::true : JSON::PP::false), revision => $n->{revision} + 0,
-             created_at => "$n->{created_at}", updated_at => "$n->{updated_at}", (defined $n->{deleted_at} ? (deleted_at => "$n->{deleted_at}") : ()),
+             created_at => stamp_iso($n->{created_at}), updated_at => stamp_iso($n->{updated_at}), (defined $n->{deleted_at} ? (deleted_at => stamp_iso($n->{deleted_at})) : ()),
              (exists $n->{preview} ? (preview => $n->{preview}, size => $n->{size} + 0) : (body => $n->{body})) };
 }
+
+# a timestamptz as the database spells it ('2026-12-20 10:00:00+00') -> ISO 8601 UTC; a stamp that is not one is given as it is
+sub stamp_iso ($t) { return undef unless defined $t; return Hearth::Util::iso_time("$t") // "$t" }
 
 # every note of the account, trash included, oldest first -- an export
 sub all_of ($self, $acct) {

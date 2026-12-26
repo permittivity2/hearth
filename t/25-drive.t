@@ -238,7 +238,7 @@ $ann->get_ok('/share?path=Pub')->status_is(200)
     ->content_like(qr{<form method="post" action="/share" class="share__add"><input type="hidden" name="id" value="\Q$pid\E"><input type="hidden" name="back" value=""><select class="form-select" name="expires"}, 'and Add a link')
     ->content_like(qr{<form method="post" action="/grant" class="share__grant"><input type="hidden" name="id" value="\Q$pid\E"><input type="hidden" name="back" value=""><input class="form-input" type="email" name="email"}, 'and a box to share with a person');
 $ann->get_ok('/share?path=Pub')->text_is('h1' => 'Pub'); $ann->get_ok('/share?path=nope')->status_is(404); $ann->get_ok('/share?path=../2')->status_is(400); $ann->get_ok('/share')->status_is(400);
-$ann->get_ok('/share?path=notes.txt' => \%j)->status_is(200)->json_is('/summary' => '1 link')->json_is('/links/0/token' => $ft)->json_is('/people' => [])->json_is('/id' => ann('notes.txt')->{item_id});
+$ann->get_ok('/share?path=notes.txt' => \%j)->status_is(200)->json_is('/summary' => '1 link')->json_is('/links/0/token' => $ft)->json_is('/people' => [])->json_is('/id' => ann('notes.txt')->{item_id})->json_like('/links/0/expires_at' => qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/)->json_is('/links/0/path' => 'notes.txt')->json_is('/links/0/kind' => 'file');
 $ann->post_ok('/share' => \%origin => form => { path => 'Pub', expires => 0 })->status_is(302);
 my $ds = link_of($ANN, 'Pub'); my $dt = $ds->{token}; is $ds->{kind}, 'folder'; ok !defined link_row($dt)->{expires_at}, 'never expires';
 $ann->get_ok('/shares')->content_like(qr/with no expiry\. Copy it below/)->content_like(qr{never expires}); $ann->get_ok('/')->content_like(qr{<a class="share__sum is-shared" href="/share\?id=\Q$pid\E" title="1 link">1 link</a>});

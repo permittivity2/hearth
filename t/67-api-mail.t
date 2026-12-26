@@ -324,6 +324,14 @@ $t->get_ok('/api/v1/mail/messages?mailbox=' . ('x' x 300) => $R)->status_is(400)
 $t->get_ok('/api/v1/mail/messages/2' => $R)->status_is(200)->json_is('/uid', 2)->json_is('/mailbox', 'INBOX')->json_is('/subject', 'Lunch?')->json_is('/from_address', 'bob@example.com')
   ->json_is('/text', "Noon?\n")->json_is('/text_from', 'plain')->json_is('/attachments', [])->json_is('/message_id', '<l1@example.com>')->json_is('/date', '2026-12-24T09:40:12Z')->json_is('/flags/seen', JSON::PP::false);
 is_deeply $mail->{folders}{INBOX}{messages}{2}{flags}, [], 'reading did not mark it read';
+# seen=1: marked read in the same call (a write: a read token may not), the flags answered as they are afterwards
+$t->get_ok('/api/v1/mail/messages/2?seen=1' => $R)->status_is(403)->json_is('/error', 'this token may only read: seen=1 marks the message read, which takes a write token');
+is_deeply $mail->{folders}{INBOX}{messages}{2}{flags}, [], 'and nothing was marked';
+$t->get_ok('/api/v1/mail/messages/2?seen=1' => $W)->status_is(200)->json_is('/uid', 2)->json_is('/text', "Noon?\n")->json_is('/flags/seen', JSON::PP::true, 'seen=1 with a write token: read, and marked');
+is_deeply $mail->{folders}{INBOX}{messages}{2}{flags}, ['\Seen'], 'the flag on the server'; ok((grep { /^select INBOX$/ } @{ $mail->{log} }[-3 .. -1]), 'the folder opened for writing');
+$t->get_ok('/api/v1/mail/messages/2?seen=1' => $W)->status_is(200)->json_is('/flags/seen', JSON::PP::true, 'again: already read, nothing to do');
+$t->get_ok('/api/v1/mail/messages/2?seen=0' => $W)->status_is(200); is_deeply $mail->{folders}{INBOX}{messages}{2}{flags}, ['\Seen'], 'seen=0 marks nothing (it is not an unmark)';
+$mail->{folders}{INBOX}{messages}{2}{flags} = [];
 $t->get_ok('/api/v1/mail/messages/3' => $R)->status_is(200)->json_is('/text', 'See the menu.')->json_is('/attachments/0/name', 'menu.pdf')->json_is('/attachments/1/type', 'image/png');
 $t->get_ok('/api/v1/mail/messages/3/attachments/1' => $R)->status_is(200)->content_type_is('application/pdf')->header_is('Content-Disposition', 'attachment; filename="menu.pdf"')->content_is("%PDF-1.4\n");
 $t->get_ok('/api/v1/mail/messages/3/attachments/3' => $R)->status_is(404)->json_like('/error', qr/no attachment 3 \(it has 2\)/);

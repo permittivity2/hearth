@@ -707,6 +707,12 @@
           "in" : "query",
           "name" : "mailbox",
           "required" : false
+        },
+        {
+          "about" : "1: mark the message read in the same call (a write token).",
+          "in" : "query",
+          "name" : "seen",
+          "required" : false
         }
       ],
       "path" : "/api/v1/mail/messages/{uid}",

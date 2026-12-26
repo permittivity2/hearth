@@ -400,11 +400,12 @@ my @MAIL = (
     {
         id => 'mail-read', title => 'Read a message', method => 'GET', path => '/mail/messages/:uid', who => 'signed-in', scope => 'read',
         summary => 'One message: the headers, its text, and the list of its attachments.',
-        description => 'The text is the message\'s text/plain part; a message with only HTML is given with the tags stripped (`text_from` says which: plain, html or none). Attachments are listed with an index, name, type and size -- the bytes come from mail-attachment. Reading leaves the message as it was: it is not marked read (mail-flag does that).',
+        description => 'The text is the message\'s text/plain part; a message with only HTML is given with the tags stripped (`text_from` says which: plain, html or none). Attachments are listed with an index, name, type and size -- the bytes come from mail-attachment. Reading leaves the message as it was: it is not marked read unless `seen=1` says so (what opening it in a mail client does; mail-flag does it on its own too), and the flags answered are the ones afterwards.',
         params => [ { name => 'uid', in => 'path', required => 1, about => 'The message\'s UID in the folder.', example => '4120' },
-                    { name => 'mailbox', in => 'query', about => 'The folder; INBOX when left out.', example => 'INBOX' } ],
+                    { name => 'mailbox', in => 'query', about => 'The folder; INBOX when left out.', example => 'INBOX' },
+                    { name => 'seen', in => 'query', about => '1: mark the message read in the same call (a write token).', example => '1' } ],
         response => '{"uid": 4120, "mailbox": "INBOX", "from": "Ann <ann@example.com>", "from_address": "ann@example.com", "to": "you@example.com", "cc": null, "reply_to": null, "subject": "Lunch on Friday?", "date": "2026-12-24T10:40:12Z", "message_id": "<a1b2c3@example.com>", "in_reply_to": null, "flags": {"seen": true, "flagged": false, "answered": false, "draft": false}, "size": 4812, "text": "Are you free at noon?\n", "text_from": "plain", "attachments": [{"index": 1, "name": "menu.pdf", "type": "application/pdf", "size": 20480}]}',
-        notes => [ 'A message that is not in the folder answers 404.' ],
+        notes => [ 'A message that is not in the folder answers 404.', '`seen=1` with a read token answers 403: marking is a write.' ],
     },
     {
         id => 'mail-attachment', title => 'Download an attachment', method => 'GET', path => '/mail/messages/:uid/attachments/:n', who => 'signed-in', scope => 'read',
@@ -661,14 +662,15 @@ my @DRIVE = (
         id => 'drive-shares', title => 'List what I share', method => 'GET', path => '/drive/shares', who => 'signed-in', scope => 'read',
         summary => 'Every public link you made and every person you shared with.',
         description => '`path` is the item\'s path as it stands now (a share names its row and follows a rename or a move; `id` is that row).',
-        response => '{"links": [{"token": "...", "url": "https://drive.example.com/s/...", "path": "Photos", "id": 12, "kind": "folder", "expires": "expires 2026-12-27 10:00", "expired": false, "downloads": 0, "since": "2026-12-20 10:00"}], "people": [{"grant_id": 3, "path": "Photos", "id": 12, "kind": "folder", "address": "ann@example.com", "since": "2026-12-20 10:00"}]}',
+        response => '{"links": [{"token": "...", "url": "https://drive.example.com/s/...", "path": "Photos", "id": 12, "kind": "folder", "expires": "expires 2026-12-27 10:00", "expires_at": "2026-12-27T10:00:00Z", "expired": false, "downloads": 0, "since": "2026-12-20 10:00", "created_at": "2026-12-20T10:00:00Z"}], "people": [{"grant_id": 3, "path": "Photos", "id": 12, "kind": "folder", "address": "ann@example.com", "since": "2026-12-20 10:00", "created_at": "2026-12-20T10:00:00Z"}]}',
+        notes => [ 'A link\'s `expires_at` is ISO 8601 UTC, or null for one that never expires; `expires` says the same in words. drive-share, drive-grant, drive-unshare and drive-revoke-grant answer the item\'s own `links` and `people` as the same rows.' ],
     },
     {
         id => 'drive-share', title => 'Share by link', method => 'POST', path => '/drive/shares', who => 'signed-in', scope => 'write',
         summary => 'A public link to a file or folder: anyone holding it reads, nobody signs in.',
-        description => 'The link is `https://drive.<base_domain>/s/<token>`; what is under a shared folder is addressed by its id (`/s/<token>/<id>`), so a rename or a move changes no address. ' . $BY_ID,
+        description => 'The link is `https://drive.<base_domain>/s/<token>`; what is under a shared folder is addressed by its id (`/s/<token>/<id>`), so a rename or a move changes no address. The answer carries the new link (`token`, `url`) and, in `links`, every live link of the item as drive-shares lists them -- `token`, `url`, `expires_at` (ISO 8601 UTC, null for never), `expires` in words, `downloads`, `path`, `id`, `kind`, `since` -- so a client sees what the item already had without a second call; `people` the same for the accounts it is shared with. ' . $BY_ID,
         params => [ { name => 'path', in => 'body', about => 'The file or folder (this or id).', example => 'Photos' }, { name => 'id', in => 'body', about => 'The item\'s id instead of its path.', example => '12' }, { name => 'expires_days', in => 'body', about => '1, 7 (the default), 30, or 0 for a link that never expires.', example => 7 } ],
-        response => '{"ok": true, "id": 12, "token": "...", "url": "https://drive.example.com/s/...", "summary": "1 link", "notice": "Link made for Photos, good for 7 days.", "people": [], "links": [{"token": "...", "url": "https://drive.example.com/s/...", "expires": "expires 2026-12-27 10:00", "downloads": 0}]}',
+        response => '{"ok": true, "id": 12, "token": "...", "url": "https://drive.example.com/s/...", "summary": "1 link", "notice": "Link made for Photos, good for 7 days.", "people": [], "links": [{"token": "...", "url": "https://drive.example.com/s/...", "path": "Photos", "id": 12, "kind": "folder", "expires": "expires 2026-12-27 10:00", "expires_at": "2026-12-27T10:00:00Z", "expired": false, "downloads": 0, "since": "2026-12-20 10:00", "created_at": "2026-12-20T10:00:00Z"}]}',
         notes => [ 'An expiry other than 0, 1, 7 or 30 answers 400.' ],
     },
     {
@@ -683,7 +685,7 @@ my @DRIVE = (
         summary => 'A file or folder shared read-only with another account of the suite, by one of its addresses.',
         description => 'The address names an account (its own, or an alias of its): the item shows under their Shared with me, served from your folder. An unknown address, a paused alias or an account that is not active all get the same `ok` false and `notice` "No account with that address.", so nothing about anyone is given away. ' . $BY_ID,
         params => [ { name => 'path', in => 'body', about => 'The file or folder (this or id).', example => 'Photos' }, { name => 'id', in => 'body', about => 'The item\'s id instead of its path.', example => '12' }, { name => 'email', in => 'body', required => 1, about => 'An address of the account to share with.', example => 'ann@example.com' } ],
-        response => '{"ok": true, "id": 12, "summary": "ann@example.com", "notice": "Photos is now shared with ann@example.com.", "people": [{"grant_id": 3, "address": "ann@example.com", "since": "2026-12-20 10:00"}], "links": []}',
+        response => '{"ok": true, "id": 12, "summary": "ann@example.com", "notice": "Photos is now shared with ann@example.com.", "people": [{"grant_id": 3, "path": "Photos", "id": 12, "kind": "folder", "address": "ann@example.com", "since": "2026-12-20 10:00", "created_at": "2026-12-20T10:00:00Z"}], "links": []}',
     },
     {
         id => 'drive-revoke-grant', title => 'Stop sharing with a person', method => 'DELETE', path => '/drive/grants/:grant_id', who => 'signed-in', scope => 'write',
@@ -714,10 +716,10 @@ my @NOTES = (
     {
         id => 'notes-list', title => 'List my notes', method => 'GET', path => '/notes', who => 'signed-in', scope => 'read',
         summary => 'Your notes, newest change first, with a preview each; by words, notebook, folder, pinned, or the trash.',
-        description => 'The notes app\'s own list (notes.<base_domain>/api/notes), relayed as it is: every note with its title, format, notebook and folder, pinned, revision, stamps, a preview and its size -- the body comes with notes-get. `q` searches title and body; `notebook` one notebook (`folder` one folder of it and what is under it); `pinned=1` the pinned ones; `trash=1` what is in the trash.',
+        description => 'The notes app\'s own list (notes.<base_domain>/api/notes), relayed as it is: every note with its title, format, notebook and folder, pinned, revision, its stamps (`created_at`, `updated_at`: ISO 8601 UTC, as every other family says a time), a preview and its size -- the body comes with notes-get. `q` searches title and body; `notebook` one notebook (`folder` one folder of it and what is under it); `pinned=1` the pinned ones; `trash=1` what is in the trash.',
         params => [ { name => 'q', in => 'query', about => 'Words to search for.', example => 'taxes' }, { name => 'notebook', in => 'query', about => 'One notebook.', example => 'Work' },
                     { name => 'folder', in => 'query', about => 'One folder of it.', example => 'Taxes/2025' }, { name => 'pinned', in => 'query', about => '1: the pinned notes.', example => '1' }, { name => 'trash', in => 'query', about => '1: the trash.', example => '1' } ],
-        response => '{"notes": [{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 09:30:00+00", "preview": "The first lines of the note", "size": 1234}]}',
+        response => '{"notes": [{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T09:30:00Z", "preview": "The first lines of the note", "size": 1234}]}',
         notes => [ 'Every notes ability answers 503 `{"error": "no node runs notes in this suite"}` when the suite has no notes node, and 502 when none of them can be reached.' ],
     },
     {
@@ -727,7 +729,7 @@ my @NOTES = (
         params => [ { name => 'title', in => 'body', about => 'The title (the first line of the body stands in when empty).', example => 'Plans' }, { name => 'body', in => 'body', about => 'The text, in the note\'s format.', example => 'Call the bank.' },
                     { name => 'format', in => 'body', about => 'markdown, text, html or wiki.', example => 'markdown' }, { name => 'notebook', in => 'body', about => 'The notebook, if any.', example => 'Work' },
                     { name => 'folder', in => 'body', about => 'A folder of the notebook (Taxes/2025).', example => '' }, { name => 'pinned', in => 'body', about => 'true to pin it.', example => 'false' } ],
-        response => '{"note_id": 13, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 1, "created_at": "2026-12-21 10:00:00+00", "updated_at": "2026-12-21 10:00:00+00", "body": "Call the bank."}',
+        response => '{"note_id": 13, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 1, "created_at": "2026-12-21T10:00:00Z", "updated_at": "2026-12-21T10:00:00Z", "body": "Call the bank."}',
         notes => [ 'What will not do answers 400 with the app\'s sentence, `{"error": "The title is too long (200 characters at most)."}` say.' ],
     },
     {
@@ -735,13 +737,13 @@ my @NOTES = (
         mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'Every note, the trash included, as one JSON array to keep or take elsewhere.',
         description => 'The answer is a download (`Content-Disposition: attachment; filename="notes-<date>.json"`): a JSON array of every note with its body.',
-        response => '[{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 09:30:00+00", "body": "..."}]',
+        response => '[{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T09:30:00Z", "body": "..."}]',
     },
     {
         id => 'notes-get', title => 'Show a note', method => 'GET', path => '/notes/:id', who => 'signed-in', scope => 'read',
         summary => 'One note with its body and its revision (what notes-update needs).',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' } ],
-        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 09:30:00+00", "body": "Call the bank.\nThen the plumber."}',
+        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T09:30:00Z", "body": "Call the bank.\nThen the plumber."}',
         notes => [ 'A note that is not yours, or does not exist, answers 404 `{"error": "no such note"}`.' ],
     },
     {
@@ -752,7 +754,7 @@ my @NOTES = (
                     { name => 'body', in => 'body', about => 'The text.', example => 'Call the bank. Done.' }, { name => 'revision', in => 'body', required => 1, about => 'The revision you read.', example => 3 },
                     { name => 'format', in => 'body', about => 'markdown, text, html or wiki.', example => 'markdown' }, { name => 'notebook', in => 'body', about => 'The notebook.', example => 'Work' },
                     { name => 'folder', in => 'body', about => 'A folder of it.', example => '' }, { name => 'pinned', in => 'body', about => 'true or false.', example => 'true' } ],
-        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": true, "revision": 4, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 11:00:00+00", "body": "Call the bank. Done."}',
+        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": true, "revision": 4, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T11:00:00Z", "body": "Call the bank. Done."}',
         notes => [ 'A stale revision: 409 `{"error": "stale revision", "current": {...}}`; a note in the trash: 409 `{"error": "the note is in the trash"}`; no revision: 400.' ],
     },
     {
@@ -765,14 +767,14 @@ my @NOTES = (
         id => 'notes-restore', title => 'Restore a note', method => 'POST', path => '/notes/:id/restore', who => 'signed-in', scope => 'write',
         summary => 'A note comes back from the trash.',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' } ],
-        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 4, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 11:00:00+00", "body": "Call the bank. Done."}',
+        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 4, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T11:00:00Z", "body": "Call the bank. Done."}',
         notes => [ 'A note that is not in the trash answers 409 `{"error": "the note is not in the trash"}`.' ],
     },
     {
         id => 'notes-versions', title => 'List a note\'s versions', method => 'GET', path => '/notes/:id/versions', who => 'signed-in', scope => 'read',
         summary => 'The earlier texts of a note, newest first: the last features.notes.versions_kept (20) saves.',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' } ],
-        response => '{"versions": [{"version_id": 40, "revision": 3, "title": "Plans", "format": "markdown", "size": 1200, "saved_at": "2026-12-21 09:30:00+00"}]}',
+        response => '{"versions": [{"version_id": 40, "revision": 3, "title": "Plans", "format": "markdown", "size": 1200, "saved_at": "2026-12-21T09:30:00Z"}]}',
         notes => [ 'A version is read and restored on the notes page (notes.<base_domain>/n/<id>/versions), with the same token.' ],
     },
     {

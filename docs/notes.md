@@ -210,6 +210,7 @@ to the login instead).
 ```
 GET    /api/notes[?q=words][&notebook=name[&folder=path]][&pinned=1][&trash=1]
                                          {"notes":[{note_id,title,format,notebook,folder,preview,size,pinned,revision,created_at,updated_at}]}
+                                         (the stamps ISO 8601 UTC, 2026-12-20T10:00:00Z -- here, on a note, a version's saved_at and in the export)
 POST   /api/notes                        {"title":"...","body":"...","format":"markdown","notebook":"Work","folder":"Taxes","pinned":false} -> 201 and the note
 GET    /api/notes/<id>                   the note with its body (the source)
 PUT    /api/notes/<id>                   {"title","body","revision"[,"format","notebook","folder","pinned"]}; 409 {"error":"stale revision","current":{...}}

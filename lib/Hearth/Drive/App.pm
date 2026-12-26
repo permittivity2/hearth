@@ -1103,14 +1103,25 @@ sub trash_empty ($c) {
 
 # ---- sharing: by link, and with a person; a share or a grant names its row -----------------------------------------------------
 sub share_url ($c, $token) { my $u = $c->req->url->to_abs; return ($u->scheme // 'https') . '://' . $u->host . "/s/$token" }
-# what an item is shared as, for the row's panel: { ok, people => [ { grant_id, address, since } ],
-# links => [ { token, url, expires, downloads } ], summary, notice }; ok => 0 when the action changed nothing
+# what an item is shared as, for the row's panel and the API: { ok, people => [ person_json ], links => [ link_json ], summary,
+# notice }; ok => 0 when the action changed nothing
+# a link and a grant as one JSON row each -- the same rows wherever they are answered (the item's panel, /shares, the API's
+# drive-share and drive-shares): the token and the address, the item's current path and id, when it expires (ISO 8601 UTC, null
+# for never; `expires` the words the page shows), since when
+sub link_json ($c, $l) {
+    return { token => $l->{token}, url => ($l->{url} // $c->share_url($l->{token})), path => $l->{rel}, id => (defined $l->{item_id} ? $l->{item_id} + 0 : undef), kind => $l->{kind},
+             expires => Hearth::Drive::App::link_expiry($l), expires_at => (defined $l->{expires_at} ? iso_time($l->{expires_at}) : undef), expired => ($l->{expired} ? \1 : \0),
+             downloads => ($l->{downloads} // 0) + 0, since => Hearth::App::stamp($l->{created_at}), created_at => iso_time($l->{created_at}) };
+}
+sub person_json ($g) {
+    return { grant_id => $g->{grant_id} + 0, path => $g->{rel}, id => (defined $g->{item_id} ? $g->{item_id} + 0 : undef), kind => $g->{kind}, address => $g->{address},
+             since => Hearth::App::stamp($g->{created_at}), created_at => iso_time($g->{created_at}) };
+}
 sub share_payload ($c, $rel, $notice = undef, $ok = 1, $links = undef, $people = undef) {
     $links //= $c->links_by_rel->{$rel} // [];
     $people //= $c->people_by_rel->{$rel} // [];
     return { ok => ($ok ? \1 : \0), summary => Hearth::Drive::App::share_summary($links, $people), (defined $notice ? (notice => $notice) : ()),
-             people => [ map { { grant_id => $_->{grant_id} + 0, address => $_->{address}, since => Hearth::App::stamp($_->{created_at}) } } @$people ],
-             links => [ map { { token => $_->{token}, url => $_->{url}, expires => Hearth::Drive::App::link_expiry($_), downloads => $_->{downloads} + 0 } } @$links ] };
+             people => [ map { person_json($_) } @$people ], links => [ map { $c->link_json($_) } @$links ] };
 }
 # an address as a person: the active account it belongs to (its own address, or an alias of its that is
 # not paused), with the address as given (trimmed, lower-cased) -- or undef, and nothing about why
@@ -1169,8 +1180,7 @@ sub shares ($c) {
     my @people = $c->app->schema_ok ? @{ store($c)->grants_of(me($c)) } : ();
     if ($c->wants_json) {
         $c->res->headers->cache_control('no-store');
-        return $c->render(json => { links => [ map { { token => $_->{token}, url => $_->{url}, path => $_->{rel}, id => (defined $_->{item_id} ? $_->{item_id} + 0 : undef), kind => $_->{kind}, expires => Hearth::Drive::App::link_expiry($_), expired => ($_->{expired} ? \1 : \0), downloads => $_->{downloads} + 0, since => Hearth::App::stamp($_->{created_at}) } } @links ],
-                                   people => [ map { { grant_id => $_->{grant_id} + 0, path => $_->{rel}, id => (defined $_->{item_id} ? $_->{item_id} + 0 : undef), kind => $_->{kind}, address => $_->{address}, since => Hearth::App::stamp($_->{created_at}) } } @people ] });
+        return $c->render(json => { links => [ map { $c->link_json($_) } @links ], people => [ map { person_json($_) } @people ] });
     }
     frame($c, undef);
     $c->stash(links => \@links, people => \@people, new => $c->flash('new'), name => 'Sharing');
