@@ -60,7 +60,9 @@ tool does exactly what the command does, no second implementation.
 `account_show`, `account_audit`, and certificates' are `cert_status`, `cert_ca`. A verb whose arguments fix a word gets it in the name: `mail_dkim_rotate`
 (`hearth mail dkim rotate`), `account_alias_list`, `registrar_glue_set`, `badips_exempt_add`. The top-level
 commands are `hearth_status`, `hearth_doctor`, `hearth_features`, `hearth_config`, `hearth_version`,
-`hearth_logs`, and `hearth_fleet_status` / `hearth_fleet_doctor` when `fleet.nodes` is set.
+`hearth_logs`, `hearth_security_facts` (the node's security facts, docs/security.md -- hashes, fingerprints and
+counts, never a secret), and `hearth_fleet_status` / `hearth_fleet_doctor` / `hearth_fleet_security` when
+`fleet.nodes` is set.
 
 **Parameters.** The verb's argument string becomes the tool's input schema: `<email>` a required string,
 `[<email>]` an optional one, `<node>...` a list, `[--into <subfolder>]` an optional string option, `[--replace]`

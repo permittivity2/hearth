@@ -38,6 +38,8 @@ use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 #                                 hearth-fleet-refresh.timer runs every minute on a master: it keeps the overview
 #                                 in the suite's database (fleet.overview) and in a file here, for the admin page
 #                                 of every login node; a node that asks no nodes reads what the masters kept
+#   security                      every node's `hearth --json security facts` (Hearth::Security, docs/security.md) through
+#                                 its listener, ten at a time: the counts per node, or every document with --json
 #   nodes|ask|run|job             one node: its listener, a verb, a job
 #   exec                          any other verb on one node, through its listener (POST /verb); the same path a
 #                                 `hearth <feature> <verb>` takes by itself on a node where <feature> is not enabled
@@ -66,6 +68,7 @@ sub verbs ($self) {
     return (
         { name => 'status', args => '[<node>...]', summary => 'every node in fleet.nodes through its listener: version, enabled set, state, in one table', read => 1 },
         { name => 'doctor', args => '[<node>...]', summary => 'hearth doctor on every node, through its listener', read => 1 },
+        { name => 'security', args => '[--json] [<node>...]', summary => 'every node\'s `hearth security facts` through its listener, ten nodes at a time: one line of counts per node (unexpected listeners, foreign units, unowned setuid, world-writable, uid 0, keys ...); --json every node\'s document as { node, ok, facts | error }; exit 1 when a node did not answer', root => 1, read => 1 },
         { name => 'overview', args => '[--json] [--cached|--write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: what the masters last kept -- the suite\'s database, else the file here; --write: ask and keep it, what hearth-fleet-refresh.timer runs)', read => 1 },
         { name => 'upgrade', args => '[--serial] [--parallel <n>] [--canary <node>] [<node>...]', summary => 'the hearthd upgrade on every node as a job: a canary first, then waves of one node per pool at once, the masters after, this node last (a node that cannot be reached is skipped; stops at a failed upgrade; --serial: one after the other in fleet.nodes order)', root => 1 },
         { name => 'apply', args => '[--serial] [--parallel <n>] [--canary <node>] [<node>...]', summary => 'hearth apply on every node as a job, in the same waves (--serial: one after the other)', root => 1 },
@@ -74,7 +77,7 @@ sub verbs ($self) {
         { name => 'allow', args => '[--json]', summary => 'the masters this node answers to, and when each last asked', read => 1 },
         { name => 'deny', args => '<label|key>', summary => 'stop answering a master', root => 1 },
         { name => 'nodes', args => '[--json]', summary => 'every node in fleet.nodes, and every other node asked from here: is its listener answering, its certificate name, hearthd version, last contact', root => 1, read => 1 },
-        { name => 'ask', args => '<node> status|doctor|features', summary => 'the node\'s `hearth --json <verb>` through its listener; the exit code is the node\'s', root => 1, read => 1 },
+        { name => 'ask', args => '<node> status|doctor|features|security', summary => 'the node\'s `hearth --json <verb>` through its listener; the exit code is the node\'s', root => 1, read => 1 },
         { name => 'run', args => '<node> apply|upgrade [--no-wait]', summary => 'start hearth apply or the hearthd upgrade on the node as a job and follow it to the end', root => 1 },
         { name => 'job', args => '<node> <id>', summary => 'a job\'s state and log', root => 1, read => 1 },
         { name => 'exec', args => '<node> <verb> [<arg>...]', summary => 'run `hearth <verb> <arg>...` on that node through its listener (root there, no stdin; its output and exit code come back as they were); what a feature\'s verb does by itself when the feature is not enabled here', root => 1 },
@@ -372,6 +375,39 @@ sub doctor ($self, @nodes) {
     @nodes = $self->nodes unless @nodes;
     die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet doctor <node>...)\n" unless @nodes;
     return map { $self->ask($_, 'doctor') } @nodes;
+}
+# every node's `hearth --json security facts` (GET /security on its listener; docs/security.md), PARALLEL nodes at a time --
+# a cold node takes up to two minutes, and 33 one after the other would be an hour. One answer per node, in the order given:
+# { node, exit, age, %document } or { node, error }
+sub security ($self, @nodes) {
+    @nodes = $self->nodes unless @nodes;
+    die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet security <node>...)\n" unless @nodes;
+    local $self->{parallel} = $self->{parallel} // 1;      # ten at a time unless the caller said otherwise (the tests: in-process)
+    return $self->ask_all('security', @nodes);
+}
+# `hearth fleet security [--json] [<node>...]`: one line of counts per node (Hearth::Security::counts), or every document;
+# exit 1 when a node did not answer
+sub cmd_security ($self, @args) {
+    my $o = $self->getopts(\@args, 'json');
+    $self->{cli}->need_root('fleet security');
+    my @nodes = map { $self->resolve_node($_) } @args;
+    require Hearth::Security;
+    my @a = $self->security(@nodes);
+    my $bad = grep { $_->{error} } @a;
+    if ($self->opt('json') || $o->{json}) {
+        $self->json([ map { my $a = $_; $a->{error} ? { node => $a->{node}, ok => JSON::PP::false, error => $a->{error} }
+                                                   : { node => $a->{node}, hostname => $a->{hostname}, ok => JSON::PP::true, (defined $a->{age} ? (age => $a->{age}) : ()), facts => (eval { JSON::PP->new->decode($a->{text}) } // { map { $_ => $a->{$_} } grep { !/^(?:node|exit|text|age)$/ } keys %$a }) } } @a ]);
+        return $bad ? 1 : 0;
+    }
+    for my $a (@a) {
+        my $name = ($a->{hostname} // Hearth::Fleet::Client::host_of($a->{node})) . ($a->{hostname} ? ' (' . Hearth::Fleet::Client::host_of($a->{node}) . ')' : '');
+        if ($a->{error}) { $self->say("$name: UNREACHABLE: $a->{error}"); next }
+        my $c = Hearth::Security::counts($a);
+        $self->say("$name: " . Hearth::Security::counts_line($c) . sprintf('  (%s ms%s)', $a->{took_ms} // '?', ($a->{age} ? ", the node's answer of $a->{age} s ago" : '')));
+        $self->say("  missing: $_->{section}: $_->{why}") for @{ $a->{missing} // [] };
+    }
+    $self->say($bad ? "$bad of " . scalar(@a) . ' node' . (@a == 1 ? '' : 's') . ' did not answer' : scalar(@a) . ' node' . (@a == 1 ? '' : 's') . ' answered');
+    return $bad ? 1 : 0;
 }
 
 # ---- the overview: both answers of every node, in one pass ----------------------------------------
@@ -709,7 +745,7 @@ sub cmd_nodes ($self, @args) {
 sub cmd_ask ($self, @args) {
     $self->getopts(\@args);
     my ($node, $what) = @args;
-    die "usage: hearth fleet ask <node> status|doctor|features\n" unless @args == 2 && $what =~ /^(status|doctor|features)$/;
+    die "usage: hearth fleet ask <node> status|doctor|features|security\n" unless @args == 2 && $what =~ /^(status|doctor|features|security)$/;
     $self->{cli}->need_root('fleet ask');
     $node = $self->resolve_node($node);
     my $a = $self->client->ask($node, $what);

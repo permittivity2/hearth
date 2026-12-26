@@ -15,7 +15,7 @@ use Hearth::Util qw(slurp spew_atomic errmsg cert_covers);
 # monitor -- use to reach a node's listener (Hearth::Fleet::App) at https://<node>:8470.
 #
 #   my $c = Hearth::Fleet::Client->for_cli($cli);          # the master key, the fleet's CA, base_domain, the pins
-#   my $a = $c->ask($node, 'status');                      # { node, exit, %json } or { node, error }
+#   my $a = $c->ask($node, 'status');                      # { node, exit, %json } or { node, error }; 'security' waits longer for a bigger answer
 #   my $j = $c->start_job($node, 'apply');                 # { node, job, what } or { node, error }
 #   my $s = $c->job($node, $j->{job});                     # { node, job, state, rc, log, ... } or { node, error }
 #   my $r = $c->run($node, 'apply', on_log => sub ($text) { print $text });   # start, follow, { node, job, state, rc, log }
@@ -48,6 +48,8 @@ use Hearth::Util qw(slurp spew_atomic errmsg cert_covers);
 # cache (docs/fleet.md) carries its age: ask() returns it as `age` (seconds; 0 when fresh).
 
 use constant PORT => 8470;
+use constant SECURITY_WAIT => 150;         # seconds a node may take over GET /security (hearth security facts runs up to 120 s cold)
+use constant SECURITY_BODY => 16_000_000;  # bytes of a security document taken
 
 sub new ($class, %o) {
     return bless {
@@ -290,7 +292,12 @@ sub _dechunk ($s) {
 
 # `hearth --json <what>` on the node, as Hearth::Fleet::ask answers: { node, exit, %json }, or { node, error }
 sub ask ($self, $node, $what) {
-    die "ask: $what is not one of status, doctor, features\n" unless $what =~ /^(status|doctor|features)$/;
+    die "ask: $what is not one of status, doctor, features, security\n" unless $what =~ /^(status|doctor|features|security)$/;
+    # the security facts take a node up to two minutes cold and come back as a few hundred KB: wait for them, and take a big answer
+    my $long = $what eq 'security' ? 1 : 0;
+    local $self->{read_wait}     = $long ? SECURITY_WAIT : $self->{read_wait};
+    local $self->{read_deadline} = $long ? SECURITY_WAIT : $self->{read_deadline};
+    local $self->{max_body}      = $long ? SECURITY_BODY : $self->{max_body};
     my $r = $self->request($node, 'GET', "/$what");
     return { node => $node, error => $r->{error} } if $r->{error};
     return { node => $node, error => host_of($node) . " answered HTTP $r->{status}: " . ((ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef) // $r->{reason}) } unless $r->{status} == 200 && defined $r->{json};

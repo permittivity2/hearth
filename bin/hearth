@@ -28,7 +28,9 @@ B<hearth> [I<options>] I<command> [I<feature>]
   hearth logs [<feature>] [-f] [--lines N] [--since=<when>]
   hearth doctor
   hearth fleet status|doctor|upgrade|apply [<node>...]
+  hearth fleet security [--json] [<node>...]
   hearth fleet key | allow | deny | nodes | ask | run | job | trust | forget
+  hearth security facts [--json] [--section <a,b>] [--fresh]
   hearth export | hearth import
   hearth mcp [--list [--all]]
   hearth version | help
@@ -163,7 +165,18 @@ C<features.edge.nodes>), over its fleet listener: answering or not, the
 certificate name pinned for it (and whether by hand), its hearthd version, the
 last contact.
 
-=item B<fleet ask> I<node> B<status>|B<doctor>|B<features>
+=item B<fleet security> [B<--json>] [I<node>...]
+
+Every node's C<hearth security facts> (below) through its listener (C<GET /security>),
+ten nodes at a time: one line of counts per node -- unexpected listeners, outbound
+connections outside the suite, foreign units and cron files, unowned setuid binaries,
+world-writable files, uid 0 accounts, authorized keys, files dpkg -V finds changed,
+packages from no apt source, refused sign-ins, tokens and asks, what could not be read.
+B<--json> prints every node's whole document as C<{ node, ok, facts }> (or
+C<{ node, ok: false, error }>). Exit 1 when a node did not answer. A node keeps its
+document 60 seconds, so masters asking together cost one run.
+
+=item B<fleet ask> I<node> B<status>|B<doctor>|B<features>|B<security>
 
 The node's C<hearth --json E<lt>verbE<gt>> through its listener, signed with this
 node's master key, printed as the node printed it; the exit code is the node's.
@@ -182,6 +195,35 @@ base_domain, so the first-contact rule would refuse it. Its certificate must
 still verify here (Let's Encrypt, or that suite's CA imported). B<forget>
 clears the certificate name pinned for a node -- one that was rebuilt, or one
 trusted by hand.
+
+=item B<security facts> [B<--json>] [B<--section> I<a,b>] [B<--fresh>]
+
+The security facts of this node as one JSON document, for a review that runs
+somewhere else (the Hearth sentry; F</usr/share/doc/hearthd/security.md>): eight
+sections, each with the moment it was read -- B<os> (release, kernel, uptime,
+reboot-required, the last unattended-upgrades run), B<packages> (the set hashed,
+held packages, security updates waiting, packages no apt source offers, C<dpkg -V>
+over a security set and the enabled features' packages), B<users> (accounts with a
+shell, uid 0, who has a password, the sudo groups, sudoers hashed, every
+authorized_keys file with its keys' fingerprints, sshd's effective settings),
+B<persistence> (unit files and drop-ins no package owns and Hearth did not write,
+cron, user crontabs, at, rc.local, ld.so.preload, profile.d, the kernel module set),
+B<network> (listening sockets with process and package and whether each is expected
+from the firewall's ports and the enabled features' manifests, established connections
+outside the suite's planes, the nft ruleset hashed with its foreign tables, hosts and
+resolv hashes, routes, interfaces), B<files> (setuid/setgid binaries with the unowned
+ones hashed, world-writable files under the system trees, the modes under
+F</etc/hearth> by name, executables in temp directories, files under F</etc> newer
+than the last apply), B<access> (the last day's journal: ssh, last, sudo, the fleet
+listener's asks and refusals, the MCP server's calls, the login/API/webdav daemons'
+refused sign-ins and tokens, by source) and B<app> (where the feature runs here:
+identity, badips, mail, web, dns). A C<missing> list names what could not be read and
+why (not root, a tool absent, a database away). Never a secret: files are hashed,
+keys fingerprinted, everything else a count or a name; no file content is copied.
+The slow parts (C<dpkg -V>, the finds, the apt origin pass) are kept 20 hours in
+F</var/lib/hearth/security-cache.json>; B<--fresh> ignores that. Without B<--json>,
+one line of counts per section. Root reads everything; a plain user gets what it can,
+with the rest under C<missing>.
 
 =item B<export>
 

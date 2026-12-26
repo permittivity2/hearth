@@ -76,7 +76,7 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
 {
     no warnings 'redefine';
     my $orig = \&Hearth::Fleet::new;
-    *Hearth::Fleet::new = sub ($class, %o) { $orig->($class, %o, client => $fake, sleep => sub { }) };
+    *Hearth::Fleet::new = sub ($class, %o) { $orig->($class, %o, client => $fake, sleep => sub { }, parallel => 0) };   # parallel 0: the asks in this process, so the fake sees them
 }
 my ($rc, $out, $err) = run('fleet');
 is $rc, 1, 'fleet status exits 1 when a node is not ok' or diag $err;
@@ -93,10 +93,41 @@ is $rc, 1, 'fleet doctor exits 1'; like $out, qr/^node5: healthy$/m, 'healthy no
 like $out, qr/^10\.0\.0\.7: UNREACHABLE: 10\.0\.0\.7 refused: unknown key -- on 10\.0\.0\.7: hearth fleet allow/m, 'a refusal: the listener\'s reason and what to do';
 ($rc, $out, $err) = run('--json', 'fleet', 'doctor', '10.0.0.5');
 like $out, qr/"healthy" : true/, 'json passthrough';
+# fleet security: every node's facts through the client (ask ... security), one line of counts per node, exit 1 when one did not answer
+{
+    my $facts5 = { hostname => 'node5', hearthd => '0.108.0', took_ms => 4321, missing => [ { section => 'app.dns', why => 'needs root' } ],
+                   sections => { network => { unexpected => [ { port => 4444 } ], outbound => { outside => [ { peer => '1.1.1.1' } ] }, nft => { foreign_tables => [] } }, persistence => { units => { foreign_count => 2 }, cron => { foreign => [] } },
+                                 files => { setuid => { unowned => [ {} ] }, world_writable => { count => 1 }, hearth_etc => { loose_modes => [] } }, users => { uid0 => ['root'], key_count => 3, password_empty => [] },
+                                 packages => { verify => { changed => [ {}, {} ] }, origins => { foreign => [] }, security_updates => { count => 1 } }, access => { ssh => { failed => { total => 7 }, accepted => { total => 2 } }, daemons => { signin_failed => { total => 0 }, token_refused => { total => 0 } }, fleet => { refused => [] } }, os => {}, app => {} } };
+    my $facts6 = { hostname => 'node6', hearthd => '0.108.0', took_ms => 900, missing => [], sections => { users => { uid0 => ['root'] } } };
+    $fake->{answers} = { '10.0.0.5' => { security => { json => $facts5 } }, '10.0.0.6' => { security => { json => $facts6 } }, '10.0.0.7' => { error => $NO_LISTENER } };
+    my $n = scalar @{ $fake->{calls} };
+    ($rc, $out, $err) = run('fleet', 'security');
+    is $rc, 1, 'fleet security exits 1 when a node did not answer' or diag $err;
+    like $out, qr/^node5 \(10\.0\.0\.5\): listeners unexpected 1 · outbound outside 1 · foreign units 2 · foreign cron 0 · unowned setuid 1 · world-writable 1 · uid0 1 \(root\) · keys 3 · changed by dpkg -V 2 · foreign packages 0 · updates waiting 1 · ssh failed 7 · sign-ins failed 0 · tokens refused 0 · asks refused 0 · missing 1  \(4321 ms\)$/m, 'one line of counts per node' or diag $out;
+    like $out, qr/^  missing: app\.dns: needs root$/m, 'what the node could not read, under it';
+    like $out, qr/^node6 \(10\.0\.0\.6\): listeners unexpected 0 · .* · uid0 1 \(root\) · keys 0 .*\(900 ms\)$/m, 'a thin document still has a line';
+    like $out, qr/^10\.0\.0\.7: UNREACHABLE: \Q$NO_LISTENER\E$/m, 'the unreachable node';
+    like $out, qr/^1 of 3 nodes did not answer$/m, 'the summary';
+    is_deeply [ map { "@$_" } @{ $fake->{calls} }[ $n .. $#{ $fake->{calls} } ] ], [ 'ask 10.0.0.5 security', 'ask ops@10.0.0.6 security', 'ask 10.0.0.7 security' ], 'every node asked for security through the client';
+    ($rc, $out, $err) = run('--json', 'fleet', 'security', '10.0.0.5', '10.0.0.7');
+    is $rc, 1; my $j = JSON::PP->new->decode($out);
+    is scalar @$j, 2, '--json: one element per node'; ok $j->[0]{ok}, 'ok'; is $j->[0]{node}, '10.0.0.5'; is $j->[0]{hostname}, 'node5'; is $j->[0]{facts}{hostname}, 'node5', 'the document under facts'; is $j->[0]{facts}{sections}{network}{unexpected}[0]{port}, 4444;
+    ok !$j->[1]{ok}; is $j->[1]{error}, $NO_LISTENER, 'the error of a node that did not answer';
+    ($rc, $out, $err) = run('fleet', 'security', '10.0.0.5');
+    is $rc, 0, 'one node that answered: exit 0'; like $out, qr/^1 node answered$/m;
+    ($rc, $out, $err) = run('fleet', 'security', '--bogus');
+    is $rc, 2, 'an unknown option is a usage error';
+    ($rc, $out, $err) = run('fleet', 'ask', '10.0.0.5', 'security');
+    is $rc, 0, 'fleet ask <node> security' or diag $err; like $out, qr/"hostname":"node5"/, 'prints the node\'s JSON as it printed it';
+    $fake->{answers} = { '10.0.0.5' => { doctor => { json => { hostname => 'node5', healthy => JSON::PP::true, problems => [], ok => [] } } },
+                         '10.0.0.6' => { doctor => { exit => 1, json => { hostname => 'node6', healthy => JSON::PP::false, problems => ['mail: postfix.service inactive'], ok => [] } } },
+                         '10.0.0.7' => { error => '10.0.0.7 refused: unknown key -- on 10.0.0.7: hearth fleet allow "<this node\'s line>" --from <this node\'s address>' } };
+}
 ($rc, $out, $err) = run('fleet', 'nonsense');
 is $rc, 2, 'usage error';
 ($rc, $out, $err) = run('fleet', 'help');
-is $rc, 0, 'fleet help'; like $out, qr/^  ask <node> status\|doctor\|features/m, 'lists the verbs'; like $out, qr/^  trust <node> <certificate name>/m, 'trust among them'; unlike $out, qr/ssh/, 'nothing about ssh';
+is $rc, 0, 'fleet help'; like $out, qr/^  ask <node> status\|doctor\|features\|security/m, 'lists the verbs'; like $out, qr/^  security \[--json\] \[<node>\.\.\.\]/m, 'security among them'; like $out, qr/^  trust <node> <certificate name>/m, 'trust among them'; unlike $out, qr/ssh/, 'nothing about ssh';
 spew_atomic("$d/hearth.conf", "base_domain: home.test\n");
 ($rc, $out, $err) = run('fleet');
 is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';

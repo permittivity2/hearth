@@ -150,7 +150,8 @@ is scalar @batch, 1, 'a batch is answered as one line'; is_deeply [ map { $_->{i
 $r = ask($mcp, 'tools/list');
 my %tool = map { $_->{name} => $_ } @{ $r->{result}{tools} };
 my @names = map { $_->{name} } @{ $r->{result}{tools} };
-is_deeply [ grep { /^hearth_/ } @names ], [qw(hearth_status hearth_doctor hearth_features hearth_config hearth_version hearth_logs hearth_fleet_ask hearth_fleet_allow)], 'the top-level reads, in a stable order; without fleet.nodes only the fleet reads that need no node list (ask a node, who may ask here)' or diag explain \@names;
+is_deeply [ grep { /^hearth_/ } @names ], [qw(hearth_status hearth_doctor hearth_features hearth_config hearth_version hearth_logs hearth_security_facts hearth_fleet_ask hearth_fleet_allow)], 'the top-level reads, in a stable order; without fleet.nodes only the fleet reads that need no node list (ask a node, who may ask here)' or diag explain \@names;
+is_deeply [ sort keys %{ $tool{hearth_security_facts}{inputSchema}{properties} } ], [qw(fresh section)], 'hearth security facts: --section <a,b> and --fresh as parameters, --json the tool\'s own'; like $tool{hearth_security_facts}{description}, qr/^the security facts of this node.*\nRuns: hearth security facts \[--json\] \[--section <a,b>\] \[--fresh\]\nRead-only\.\nReturns the verb's JSON/s, 'its description';
 is_deeply [ grep { /^demo_/ } @names ], [qw(demo_hello demo_shares demo_nodes demo_ns demo_exempt demo_fail demo_leak)], 'the module\'s read verbs, as declared; writes and the stdin reader held back' or diag explain \@names;
 ok !grep({ /^offc_/ } @names), 'a feature that is not enabled has no tools';
 ok !exists $tool{demo_quota} && !exists $tool{hearth_enable}, 'writes are not offered by default';
@@ -282,6 +283,7 @@ is $r->{result}{content}[0]{text}, "argv: a\@home.test /tmp/x --into=In --replac
 set_conf("fleet:\n  nodes: [203.0.113.9]\n");
 $r = ask($mcp, 'tools/list');
 ok((grep { $_->{name} eq 'hearth_fleet_status' } @{ $r->{result}{tools} }) && (grep { $_->{name} eq 'hearth_fleet_doctor' } @{ $r->{result}{tools} }), 'fleet.nodes set: the fleet reads appear');
+ok((grep { $_->{name} eq 'hearth_fleet_security' && $_->{annotations}{readOnlyHint} } @{ $r->{result}{tools} }), 'hearth_fleet_security among them, a read');
 set_conf('');
 
 # ---- resources

@@ -17,6 +17,7 @@ sudo hearth fleet upgrade                      # the hearthd upgrade on every no
 sudo hearth fleet apply                        # hearth apply on every node
 sudo hearth fleet nodes                        # every node: listener, certificate name, version, last contact
 sudo hearth fleet ask 203.0.113.10 status      # one node's hearth status --json, as it printed it
+sudo hearth fleet security                     # every node's security facts, one line of counts each (docs/security.md)
 sudo hearth fleet run 203.0.113.10 apply       # hearth apply on one node, as a job, followed to the end
 sudo hearth fleet dns-challenge 203.0.113.9 set www.example.com <value>   # a DNS-01 proof on the dns node (see "DNS-01 through the listener")
 ```
@@ -82,6 +83,7 @@ never a shell):
 |---|---|---|
 | `GET /healthz` | no | `{ ok, hearthd, node }` -- is a listener there, and whose |
 | `GET /status`, `/doctor`, `/features` | yes | `/usr/bin/hearth --json <verb>`, the JSON as hearth printed it; hearth's exit code in `X-Hearth-Exit` (1 is still JSON: something is wrong on the box) |
+| `GET /security` | yes | `hearth --json security facts` (docs/security.md): the node's security facts as one document -- exactly that argv, never anything the master sends -- run as a **transient unit outside this listener's sandbox** (the unit has `ProtectHome=yes`: a child of the listener would see no `authorized_keys` file), under a 120 s clock; the document is kept **60 s** for every asker whatever `cache_seconds` says (a cold run takes a node tens of seconds), `X-Hearth-Age` as for the verbs; the audit line as the verbs' (`GET /security ok exit=0 4200ms`) |
 | `POST /verb` | yes | body `{ "argv": ["mail","quota","x@example.com","5G"], "timeout": 60 }`: `hearth <argv...>` run here as root, no stdin, answered whole as `{ rc, out, err }` -- the verb of a feature this node runs, for a node that does not ("One hearth" below). **403** `{ error }` for a first word of `enable disable forget apply import export mcp fleet help` or any word that starts with `-`, and for an argv that is not a non-empty list of non-empty strings; **400** for a timeout that is not a whole number of seconds. rc 124 and `err: "timed out after N s"` when the clock ran out |
 | `POST /jobs/apply`, `POST /jobs/upgrade` | yes | starts `hearth apply`, or the apt upgrade of hearthd followed by a full `hearth apply` (the postinst applies without installing packages, so a feature whose package list grew gets them here), as a **transient systemd unit** `hearth-job-<id>` and answers `{ job }` at once (202); 409 while one runs |
 | `GET /jobs/<id>` | yes | `{ job, what, state: running\|done\|failed, rc, started, finished, log }` |
@@ -133,6 +135,12 @@ when it changes on disk, so `hearth fleet allow` and `deny` take effect at once,
 ```
 hearth fleet status [<node>...]        every node in fleet.nodes: version, enabled set, state, in one table (exit 1 if one is not ok)
 hearth fleet doctor [<node>...]        hearth doctor on every node; an unreachable node is not ok
+hearth fleet security [--json] [<node>...]   every node's `hearth security facts` (docs/security.md) through its listener, ten nodes at a
+                                       time: one line of counts per node (unexpected listeners, outbound connections outside the suite,
+                                       foreign units and cron files, unowned setuid binaries, world-writable files, uid 0 accounts,
+                                       authorized keys, files dpkg -V finds changed, refused sign-ins, tokens and asks, what could not
+                                       be read); --json every node's document as { node, hostname, ok, age, facts } or { node, ok: false,
+                                       error }; exit 1 when a node did not answer
 hearth fleet overview [--json] [--cached | --write]   the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (see "The fleet screen")
 hearth fleet upgrade [--serial] [--parallel <n>] [--canary <node>] [<node>...]
                                        the hearthd upgrade on every node as a job: one node first (the canary), then waves of
@@ -156,7 +164,7 @@ hearth fleet allow                     the masters this node answers to, and whe
 hearth fleet deny <label|key>          stop answering a master
 hearth fleet nodes                     every node in fleet.nodes, and every other node asked from here (an edge's features.edge.nodes):
                                        listener answering?, its certificate name (by hand?), hearthd, last contact
-hearth fleet ask <node> status|doctor|features   the node's hearth --json <verb>, printed as it printed it; exit code the node's
+hearth fleet ask <node> status|doctor|features|security   the node's hearth --json <verb>, printed as it printed it; exit code the node's
 hearth fleet run <node> apply|upgrade [--no-wait]  start the job and follow its log to the end; exit code the job's
 hearth fleet exec <node> <verb> [<arg>...]   run `hearth <verb> <arg>...` on that node through its listener (POST /verb, "One hearth");
                                        its output and exit code are printed and returned as they were, whatever is enabled here

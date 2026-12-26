@@ -52,6 +52,7 @@ my $runner = sub (@cmd) {
         my @argv = @cmd[ $i + 1 .. $#cmd ];
         $main::verb_inside = (grep { $_ eq 'HEARTH_FLEET_INSIDE=1' } @cmd) ? 1 : 0;
         return (0, "quota set to 5G\n", "a warning\n") if "@argv" eq 'mail quota x@example.com 5G';
+        return (0, qq({"hearthd":"$Hearth::VERSION","hostname":"node1","sections":{"os":{"kernel":"6.8"}},"missing":[]}\n), '') if "@argv" eq '--json security facts';   # GET /security
         return (124, '', '') if $argv[0] eq 'sleepy';
         if ($argv[0] eq 'cut') { $opt->{truncated} = 1; return (0, 'x' x 10, '') }
         return (3, '', "boom: @argv\n") if $argv[0] eq 'bad';
@@ -505,6 +506,51 @@ finish_job($live);
     $app->cache_seconds(0);
 }
 
+# ---- GET /security: hearth --json security facts through run_verb (systemd-run --wait: OUTSIDE the listener's sandbox, where the
+# authorized_keys files are visible -- a child of this ProtectHome=yes process would see none), a fixed argv, kept 60 s whatever
+# cache_seconds says (0 here), the audit line as the verbs' -----------------------------------------------------------------------
+{
+    @main::verb_runs = (); @cmds = (); @audit = ();
+    $app->applied_stamp("$d/applied-sec"); $app->forget_cached;
+    $t->get_ok('/security' => signed($pk, 'GET', '/security'))->status_is(200)->content_type_like(qr{^application/json})->header_is('X-Hearth-Exit' => '0')->header_is('X-Hearth-Age' => '0')
+      ->json_is('/hostname' => 'node1')->json_is('/sections/os/kernel' => '6.8');
+    my $run = $main::verb_runs[-1];
+    ok $run, 'ran as a transient unit through run_verb (systemd-run --wait --pipe), not as a child of the sandboxed listener' or diag explain \@cmds;
+    is_deeply [ @{ $run->{cmd} }[ 0 .. 3 ] ], [ 'systemd-run', '--quiet', '--wait', '--pipe' ], 'systemd-run --wait --pipe';
+    my ($ti) = grep { $run->{cmd}[$_] eq 'timeout' } 0 .. $#{ $run->{cmd} };
+    is_deeply [ @{ $run->{cmd} }[ $ti .. $#{ $run->{cmd} } ] ], [ 'timeout', '-k', '5', 120, "$d/hearth", '--json', 'security', 'facts' ], 'exactly hearth --json security facts, under a 120 s clock: nothing a master sends reaches the argv';
+    ok !(grep { $_->[0] eq "$d/hearth" } @cmds), 'run_hearth (in the sandbox) was never used';
+    is $main::verb_inside, 1, 'HEARTH_FLEET_INSIDE is set for it';
+    like $audit[-1], qr/^key=master from=127\.0\.0\.1 GET \/security ok exit=0 \d+ms$/, 'the audit line' or diag $audit[-1];
+    $now += 59;
+    $t->get_ok('/security' => signed($pk, 'GET', '/security'))->status_is(200)->header_is('X-Hearth-Age' => '59')->json_is('/hostname' => 'node1');
+    is scalar @main::verb_runs, 1, '59 s later: served from the cache, though cache_seconds is 0 (its own 60 s window)';
+    like $audit[-1], qr/GET \/security ok exit=0 \d+ms age=59$/, 'the age in the audit line';
+    $t->get_ok('/security' => signed($other_line =~ /./ ? $pk : $pk, 'GET', '/security'))->status_is(200)->header_is('X-Hearth-Age' => '59');
+    $now += 1;
+    $t->get_ok('/security' => signed($pk, 'GET', '/security'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    is scalar @main::verb_runs, 2, 'after 60 s it runs again';
+    spew_atomic("$d/applied-sec", '');
+    $t->get_ok('/security' => signed($pk, 'GET', '/security'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    is scalar @main::verb_runs, 3, 'a hearth apply here (the stamp) empties it too';
+    # a run that fails is a 500 and is not kept
+    {
+        my $saved = $app->runner;
+        $app->runner(sub (@c) { my $opt = ref $c[-1] eq 'HASH' ? pop @c : {}; return (3, '', "hearth: boom\n") });
+        $now += 61;
+        $t->get_ok('/security' => signed($pk, 'GET', '/security'))->status_is(500)->json_like('/error' => qr/^hearth security facts exited 3: hearth: boom/);
+        like $audit[-1], qr/GET \/security error \d+ms status=500$/;
+        $app->runner($saved);
+        $t->get_ok('/security' => signed($pk, 'GET', '/security'))->status_is(200)->header_is('X-Hearth-Age' => '0', 'after an error the next ask runs it');
+    }
+    # the status cache (cache_seconds) is untouched by it, and unsigned asks are refused before anything runs
+    @main::verb_runs = ();
+    $t->get_ok('/security')->status_is(401);
+    $t->get_ok('/security' => signed($other, 'GET', '/security'))->status_is(401)->json_is('/error' => 'refused: unknown key');
+    is scalar @main::verb_runs, 0, 'refused: nothing ran';
+    $app->applied_stamp("$d/applied"); $app->forget_cached;
+}
+
 # the real run_cmd: what the listener's runner does with the caps and the clock
 {
     my $o = { stdin => '', max => 1000 };
@@ -537,6 +583,19 @@ finish_job($live);
     $reply = { status => 404, reason => 'Not Found', json => { error => 'no such path' } };
     eval { $c->verb('10.0.0.9', ['x']) }; like $@, qr/answered HTTP 404: no such path \(a hearthd older than remote verbs\?\)/, 'an older node';
     eval { $c->verb('10.0.0.9', []) }; like $@, qr/^verb: argv/, 'no argv';
+}
+# ... and ask('security'): GET /security with the long wait and the big body; the other asks as before
+{
+    my $c = Hearth::Fleet::Client->new(key_file => "$d/keys/master.key");
+    my @seen;
+    no warnings qw(redefine once);
+    local *Hearth::Fleet::Client::request = sub ($self, $node, $method, $path, $body = undef, %o) { push @seen, [ $node, $method, $path, $self->{read_wait}, $self->{read_deadline}, $self->{max_body} ]; return { status => 200, json => { hostname => 'n', sections => {} }, headers => { 'x-hearth-age' => '12', 'x-hearth-exit' => '0' }, content => '{"hostname":"n","sections":{}}', exit => 0 } };
+    my $a = $c->ask('10.0.0.9', 'security');
+    is_deeply $seen[0], [ '10.0.0.9', 'GET', '/security', 150, 150, 16_000_000 ], 'GET /security: a 150 s wait for the node, a 16 MB body';
+    is $a->{hostname}, 'n', 'the document rides along'; is $a->{age}, 12, 'with its age'; is $a->{text}, '{"hostname":"n","sections":{}}', 'and the text as the node printed it';
+    $c->ask('10.0.0.9', 'status');
+    is_deeply [ @{ $seen[1] }[ 2 .. 5 ] ], [ '/status', undef, undef, undef ], 'status: the usual waits, the long ones did not outlive the call';
+    eval { $c->ask('10.0.0.9', 'nonsense') }; like $@, qr/^ask: nonsense is not one of status, doctor, features, security/, 'the whitelist';
 }
 
 # ---- the masters as the app reads them: junk left out;the config re-read when it changes on disk -------

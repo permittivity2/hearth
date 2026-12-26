@@ -26,6 +26,10 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
 #                          features.fleet.cache_seconds, default 30, and served to every asker in that window
 #                          with its age in X-Hearth-Age -- nine masters asking a minute cost one run, not nine;
 #                          a job ending here or a `hearth apply` run here (the stamp /run/hearth/applied) empties it)
+#   GET  /security         signed: `hearth --json security facts` (Hearth::Security, docs/security.md) run OUTSIDE this unit's
+#                          sandbox -- through run_verb, as a transient unit, the way a remote verb is: ProtectHome=yes would hide
+#                          every authorized_keys file from a child of this process -- under a 120 s clock; the document is kept
+#                          60 s whatever cache_seconds says (a cold run takes a node tens of seconds); the audit line as the verbs'
 #   POST /verb             signed, { argv: [...], timeout }: `hearth <argv...>` run here as root, no stdin, answered whole as
 #                          { rc, out, err } -- a verb of a feature this node runs, for a node that does not (docs/fleet.md "One
 #                          hearth"); refused (403) for enable disable forget apply import export mcp fleet help and any option
@@ -66,6 +70,9 @@ use constant VERB_TIMEOUT_MAX => 600;
 # the first words a remote verb is refused for: apply and the upgrade have jobs, fleet would recurse, export prints the
 # secrets, import and enable/disable/forget change what this node is (or read stdin), mcp and help are interactive
 use constant VERB_REFUSED => qw(enable disable forget apply import export mcp fleet help);
+use constant SECURITY_ARGV    => qw(--json security facts);   # GET /security runs exactly this, and nothing a master sends
+use constant SECURITY_TIMEOUT => 120;    # seconds hearth security facts may take (cold: dpkg -V and two finds)
+use constant SECURITY_CACHE   => 60;     # seconds its document is served to every asker
 
 has hearth_bin => sub { $ENV{HEARTH_BIN} // '/usr/bin/hearth' };
 has jobs_dir   => sub { $ENV{HEARTH_FLEET_JOBS} // '/var/lib/hearth/fleet/jobs' };
@@ -133,6 +140,7 @@ sub startup ($self) {
     $signed->get('/status')->to('main#verb', verb => 'status');
     $signed->get('/doctor')->to('main#verb', verb => 'doctor');
     $signed->get('/features')->to('main#verb', verb => 'features');
+    $signed->get('/security')->to('main#security');
     $signed->post('/verb')->to('main#remote_verb');
     $signed->post('/jobs/apply')->to('main#start_job', what => 'apply');
     $signed->post('/jobs/upgrade')->to('main#start_job', what => 'upgrade');
@@ -237,6 +245,16 @@ sub run_verb ($self, $argv, $timeout) {
     return ($rc, $out // '', $err // '');
 }
 
+# `hearth --json security facts` as root outside this unit's sandbox: run_verb (systemd-run --wait --pipe), never run_hearth --
+# hearth-fleet.service has ProtectHome=yes and ProtectSystem=full, and a child of this process would see no home directory,
+# so no authorized_keys file, and could not write the daily cache. ($rc, $json_text) or ($rc, undef, $error)
+sub run_security ($self) {
+    my ($rc, $out, $err) = $self->run_verb([SECURITY_ARGV], SECURITY_TIMEOUT);
+    return ($rc, undef, "hearth security facts exited $rc: " . errmsg($err || $out || 'no output')) unless $rc == 0 || $rc == 1;
+    return ($rc, undef, "no JSON from hearth security facts: " . errmsg($err || $out || 'no output')) unless ($out // '') =~ /^\s*\{/ && eval { JSON::PP->new->decode($out); 1 };
+    return ($rc, $out);
+}
+
 # ---- the answers kept: N masters asking within the window cost one run of hearth ------------------------
 
 has applied_stamp => sub { Hearth::Apply::applied_stamp() };   # /run/hearth/applied, touched by every hearth apply here
@@ -256,15 +274,16 @@ sub cache_seconds ($self, @set) {
 sub applied_at ($self) { my @s = Time::HiRes::stat($self->applied_stamp); return @s ? $s[9] : 0 }
 # a kept answer for this request, still good: { rc, json, age }; undef when there is none, it is too old, a
 # hearth apply ran here since, or the cache is off
-sub cached ($self, $key) {
-    my $ttl = $self->cache_seconds or return undef;
+sub cached ($self, $key, $ttl = undef) {
+    $ttl //= $self->cache_seconds;
+    return undef unless $ttl;
     my $e = $self->cache->{$key} or return undef;
     my $age = $self->now->() - $e->{at};
     if ($age < 0 || $age >= $ttl || $e->{applied} != $self->applied_at) { delete $self->cache->{$key}; return undef }
     return { rc => $e->{rc}, json => $e->{json}, age => $age };
 }
-sub keep ($self, $key, $rc, $json) {
-    return unless $self->cache_seconds;
+sub keep ($self, $key, $rc, $json, %o) {
+    return unless $o{always} || $self->cache_seconds;     # always: a window of its own (GET /security), whatever cache_seconds says
     $self->cache->{$key} = { at => $self->now->(), applied => $self->applied_at, rc => $rc, json => $json };
 }
 sub forget_cached ($self) { %{ $self->cache } = (); return 1 }   # a job started or ended here: the next ask runs hearth
@@ -487,6 +506,33 @@ sub verb ($c) {
             return $c->render(json => { error => $err }, status => 500);
         }
         $app->keep($key, $rc, $json) unless $app->cached($key);     # the first of the askers sharing this run keeps it
+        $c->res->headers->header('X-Hearth-Exit' => $rc);
+        $c->res->headers->header('X-Hearth-Age' => 0);
+        $c->_done("ok exit=$rc");
+        return $c->render(data => $json, format => 'json');
+    });
+    return;
+}
+
+# GET /security: the node's security facts, kept SECURITY_CACHE seconds for every asker; run outside the sandbox (run_security)
+sub security ($c) {
+    my $app = $c->app;
+    my $key = '/security';
+    if (my $hit = $app->cached($key, Hearth::Fleet::App::SECURITY_CACHE)) {
+        $c->res->headers->header('X-Hearth-Exit' => $hit->{rc});
+        $c->res->headers->header('X-Hearth-Age' => $hit->{age});
+        $c->_done("ok exit=$hit->{rc}", age => $hit->{age});
+        return $c->render(data => $hit->{json}, format => 'json');
+    }
+    $c->render_later;
+    $c->inactivity_timeout(Hearth::Fleet::App::SECURITY_TIMEOUT + 60);
+    $app->run_async($key, sub { $app->run_security }, sub ($died, $rc = undef, $json = undef, $err = undef) {
+        $err //= "hearth security facts could not be run: $died" if defined $died;
+        if (defined $err) {
+            $c->_done('error', status => 500);
+            return $c->render(json => { error => $err }, status => 500);
+        }
+        $app->keep($key, $rc, $json, always => 1) unless $app->cached($key, Hearth::Fleet::App::SECURITY_CACHE);
         $c->res->headers->header('X-Hearth-Exit' => $rc);
         $c->res->headers->header('X-Hearth-Age' => 0);
         $c->_done("ok exit=$rc");
