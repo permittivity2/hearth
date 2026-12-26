@@ -1,3 +1,38 @@
+hearthd (0.106.0) unstable; urgency=medium
+
+  [ login ]
+  * For the phone app: a connect link and a QR code. The account page
+    gets a "Get the app" block: the link https://account.<bd>/app/connect
+    ?u=<address> as text with Copy and as a QR code, the store and source
+    links when set, and the sentence that the password is typed on this
+    suite's own sign-in page, never in the app. The link opens a page for
+    anyone (the same page for any address; nothing is looked up) with an
+    "Open in the Hearth app" button (hearth://connect?bd=&u=, and an
+    Android intent link naming the package when configured), the QR for a
+    desktop, and the store/source links. /app/qr?u= serves the PNG
+    (Imager::QRCode, libimager-qrcode-perl, now a dependency), cached a
+    day; /.well-known/assetlinks.json on the account and login sites
+    lists the package and signing fingerprints from
+    features.login.app.sha256_fingerprints (empty: []). Config
+    features.login.app {enabled true, package, android_url, github_url,
+    sha256_fingerprints}, validated by check; the doctor notes a package
+    without a fingerprint. Both routes under the account site's limit.
+  * The welcome mail (hearth account invite --mail and the admin page's
+    invitation) carries the connect link and the QR as an inline PNG
+    attachment; a reset link carries neither. Hearth::Mailer can attach
+    files (multipart/mixed); a mail without attachments is unchanged.
+  * OAuth 2.1: a public client may register a private-use redirect
+    scheme of the reverse-domain kind (com.example.app:/oauth2redirect,
+    RFC 8252), beside https and loopback http; the scheme compares
+    case-insensitively; plain http elsewhere, dotless schemes and
+    javascript:/file:/data: stay refused.
+
+  [ api ]
+  * GET /api/v1/account carries app {connect_url, android_url,
+    github_url} when the block is on.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 22:05:02 -0600
+
 hearthd (0.105.0) unstable; urgency=medium
 
   [ drive ]
