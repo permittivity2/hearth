@@ -893,7 +893,7 @@ SKIP: {
             POSIX::_exit(0);
         }
         push @kids, $pid;
-        for (1 .. 100) { last if IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 1); select undef, undef, undef, 0.05 }
+        for (1 .. 600) { last if IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 1); select undef, undef, undef, 0.05 }   # up to 30 s: a loaded CI runner takes longer than 5 s to bring the forked listener up (0.110.0's first run)
         return $pid;
     };
     END { kill 'TERM', $_ for @kids }
