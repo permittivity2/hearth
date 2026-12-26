@@ -1,3 +1,24 @@
+hearthd (0.105.0) unstable; urgency=medium
+
+  [ drive ]
+  * Every address the drive hands out is by id, never by name: downloads
+    /d/<id> (the quick view /d/<id>?inline=1), folders /f/<id>, what is
+    under a shared folder /s/<token>/<id> and under a grant
+    /shared/<gid>/<id>; the rows, crumbs, tree, pager, row menu, share
+    panel, Sharing page and the search's file hits link by id; the forms
+    post id=. A name with any character at all is no longer in a URL,
+    and a shared file renamed or moved within its folder keeps its link.
+    An id under a share must be the owner's, live and under the shared
+    folder, else the same 404 a path outside answered. The old forms
+    (/d/<path>, /f/<path>, ?path=, /s/<token>/<path>) keep answering so
+    bookmarks and scripts hold; a bare number is tried as an id first.
+  * The API: drive-list and drive-tree take id=, drive-mkdir and
+    drive-upload take id= for the folder; hearth-cli drive ls|tree|
+    mkdir|put --id, and drive mv / drive zip may name the items with
+    --ids alone. docs/drive.md "Addresses".
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 20:53:16 -0600
+
 hearthd (0.104.1) unstable; urgency=medium
 
   [ drive ]
