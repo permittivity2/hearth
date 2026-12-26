@@ -170,7 +170,7 @@ sub startup ($self) {
         my $me = $c->api_current;
         if (!$me && (my $id = $c->cookie($self->cookie_name))) {
             my $s = $id =~ /^[A-Za-z0-9]{32,128}$/ ? eval { $self->identity->session($id) } : undef;
-            if (ref $s eq 'HASH' && defined $s->{account_id}) {
+            if (ref $s eq 'HASH' && defined $s->{account_id} && !$s->{enrol_only}) {     # a session that may only enrol a factor reads nothing here
                 $me = { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name}, roles => $s->{roles}, status => $s->{status}, kind => 'cookie', scope => 'read', session_id => $s->{session_id} };
                 $stash->{current} = $s;
             }

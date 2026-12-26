@@ -7,6 +7,7 @@ use Time::Local ();
 use Mojo::Util ();
 use Hearth::Identity::Password;
 use Hearth::Identity::Store ();
+use Hearth::Identity::Admin ();
 use Hearth::Identity::TOTP ();
 use Hearth::Identity::FactorMail ();
 use Hearth::Util ();
@@ -170,8 +171,21 @@ sub sign_in ($c) {
         }
         return $c->render(json => signed_in($store->api_session($a, %session, factor => 'trusted')));
     }
-    return $c->render(json => signed_in($store->api_session($a, %session)));
+    # no factor on an account that must have one (identity 014): within the grace the token comes with a word about it; past
+    # the grace no token at all -- the factor is set up on the account page, the one place such an account may still go
+    my $g = Hearth::Identity::Store::second_factor_grace($a, grace_days($c));
+    if ($g && $g->{over}) {
+        eval { $store->audit($a->{account_id}, 'login.refused', { client => $client, via => 'api', reason => 'no second factor after the grace' }) } if $store->can('audit');
+        $c->app->log->warn('sign-in refused for ' . Hearth::Util::one_line($email) . " from $client: the account must have a second factor and the grace ended " . iso_time($g->{ends_epoch}));
+        $c->res->headers->cache_control('no-store');
+        return $c->render(json => { error => 'set up a second factor first', how => 'https://account.' . $c->app->base_domain . '/#security', grace_ended_at => iso_time($g->{ends_epoch}) }, status => 403);
+    }
+    return $c->render(json => signed_in($store->api_session($a, %session), ($g ? (second_factor => grace_item($g)) : ())));
 }
+# the days of grace to enrol (features.login.second_factor_grace_days, 7)
+sub grace_days ($c) { return Hearth::Identity::Admin::grace_days($c->app->hearth) }
+# { required, enrolled: [], grace_ends_at, days_left } for a sign-in's answer while the grace runs
+sub grace_item ($g) { return { required => \1, enrolled => [], grace_ends_at => iso_time($g->{ends_epoch}), days_left => (defined $g->{days_left} ? $g->{days_left} + 0 : undef) } }
 # the sign-in's answer, from what api_session (api_login) gave
 sub signed_in ($in, %more) {
     return { token => $in->{token}, refresh_token => $in->{refresh_token}, expires_in => $in->{expires_in} + 0, token_type => 'Bearer',
@@ -450,7 +464,11 @@ sub second_factor ($c) {
     my $ch = ($store->can('challenge_of_session') && defined $me->{session_id}) ? scalar eval { $store->challenge_of_session($me->{session_id}) } : undef;
     my $acct = eval { $store->find_by_id($me->{account_id}) } // {};
     my @browsers = $store->can('trusted_browsers_of') ? eval { $store->trusted_browsers_of($me->{account_id}) } : ();
+    # the requirement's clock (identity 014): since when, and -- with nothing enrolled -- when the grace ends or ended
+    my $g = Hearth::Identity::Store::second_factor_grace($acct, grace_days($c));
+    my $any = (($f && $f->{confirmed}) || $mf) ? 1 : 0;
     return $c->render(json => { required => bool((is_admin($me) && second_factor_required($c)) || $acct->{second_factor_required}), enrolled => [ (($f && $f->{confirmed}) ? 'totp' : ()), ($mf ? 'mail' : ()) ],
+                                required_since => iso_time($g ? $g->{since_epoch} : undef), grace_ends_at => iso_time(($g && !$any) ? $g->{ends_epoch} : undef),
                                 ($mf ? (mail_to => Hearth::Identity::Store::mask_address($mf->{address})) : ()),
                                 pending => bool($f && !$f->{confirmed}), recovery_codes_left => ($f && $f->{confirmed}) ? $store->recovery_codes_left($me->{account_id}) + 0 : 0,
                                 recovery_email => ($rec ? Hearth::Identity::Store::mask_address($rec->{address}) : undef), recovery_email_confirmed => bool($rec && $rec->{confirmed}),

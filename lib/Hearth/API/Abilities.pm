@@ -47,6 +47,7 @@ my @AUTH = (
                     { name => 'browser', in => 'body', required => 0, about => 'The `browser_token` a sign-in with `trust: true` answered (sign-in-second-factor): this device is trusted and the second factor is not asked.', example => '...' } ],
         response => '{"token": "...", "refresh_token": "...", "expires_in": 86400, "token_type": "Bearer", "account_id": 12, "email": "you@example.com", "roles": ["user"], "scope": "write"}',
         notes => [ 'An account with a second factor (an authenticator app, or a code by mail) on a device that is not trusted answers 403 `{"error": "needs a second factor", "how": "/auth/login/second-factor", "attempt": "...", "methods": ["totp"], "expires_in": 600}` instead of a token: finish with sign-in-second-factor.',
+                   'An account that must have a second factor (an administrator on a suite that asks its administrators for one -- the default -- or an account an operator marked with `hearth account 2fa require`) and has none yet gets its token with a word beside it while the grace runs: `"second_factor": {"required": true, "enrolled": [], "grace_ends_at": "2027-01-01T10:00:00Z", "days_left": 6}` (features.login.second_factor_grace_days, 7 by default). Once the grace has run the sign-in answers 403 `{"error": "set up a second factor first", "how": "https://account.example.com/#security", "grace_ended_at": "2027-01-01T10:00:00Z"}` and mints nothing: the factor is set up on the account page, in a browser.',
                    'An unknown address answers 401, the same as a wrong password.',
                    'An Authorization header that is not Basic base64(email:password) answers 400. This is the one ability that reads Basic: every other reads a bearer token and nothing else, and answers a Basic header with the usual 401.',
                    'Ten failed sign-ins in fifteen minutes for an address or from a client address answer 429 with `Retry-After: 900` until the window passes.',
@@ -202,8 +203,9 @@ my @AUTH = (
         summary => 'Whether this account needs a second factor, what is enrolled, the recovery address and its confirmation, a mailed code on its way, the trusted browsers.',
         description => '`required` is true for an administrator on a suite that asks admins for the factor (the default), or for an account an operator requires one of. `enrolled` lists the confirmed factors '
                      . '(`totp`: an authenticator app; `mail`: a code mailed to the recovery address, `mail_to` says where, masked); `pending` says an app enrolment was started and awaits its first code; `recovery_email` and `recovery_email_confirmed` '
-                     . 'say whether a mail factor could be turned on; `challenge` is the mailed code of this session when one is out (`status` sent, approved, refused or expired, `expires_in`); `trusted_browsers` counts the devices that skip the factor at sign-in.',
-        response => '{"required": true, "enrolled": ["totp", "mail"], "mail_to": "a***@example.net", "pending": false, "recovery_codes_left": 10, "recovery_email": "a***@example.net", "recovery_email_confirmed": true, "challenge": null, "trusted_browsers": 1}',
+                     . 'say whether a mail factor could be turned on; `challenge` is the mailed code of this session when one is out (`status` sent, approved, refused or expired, `expires_in`); `trusted_browsers` counts the devices that skip the factor at sign-in. '
+                     . '`required_since` says when the account was told it must have a factor (the admin role granted, an operator\'s mark, or the upgrade that brought the rule), and `grace_ends_at` -- while nothing is enrolled -- when its grace to enrol ends or ended (features.login.second_factor_grace_days, 7): after that a sign-in without a factor may do nothing but set one up, and this API answers it 403.',
+        response => '{"required": true, "enrolled": ["totp", "mail"], "required_since": "2026-12-25T10:00:00Z", "grace_ends_at": null, "mail_to": "a***@example.net", "pending": false, "recovery_codes_left": 10, "recovery_email": "a***@example.net", "recovery_email_confirmed": true, "challenge": null, "trusted_browsers": 1}',
     },
     {
         id => 'enable-mail-factor', title => 'Turn the code by mail on', method => 'POST', path => '/auth/second-factor/mail', who => 'signed-in', scope => 'write',
@@ -1060,17 +1062,18 @@ my @ADMIN = (
     {
         id => 'list-accounts', title => 'Find accounts', method => 'GET', path => '/admin/accounts', who => 'admin',
         summary => 'Search the accounts by address or name, or list them by status.',
-        description => 'With q, the search the admin page\'s box uses: accounts whose address or name contains the text, the ones whose address starts with it first (deprovisioned accounts only with all=1). Without q: the active and suspended accounts; archived=1 the archived ones alone; all=1 everyone. The page itself never lists every account -- that list grows for ever -- so prefer q.',
+        description => 'With q, the search the admin page\'s box uses: accounts whose address or name contains the text, the ones whose address starts with it first (deprovisioned accounts only with all=1). Without q: the active and suspended accounts; archived=1 the archived ones alone; all=1 everyone. The page itself never lists every account -- that list grows for ever -- so prefer q. '
+                     . 'Every row carries `second_factor`: whether one is `required` of the account, the kinds `enrolled` (totp, mail), and -- while nothing is enrolled -- `grace_ends_at`, when its grace to enrol ends or ended (null once a factor is enrolled, or when nothing is required).',
         params => [ { name => 'q', in => 'query', about => 'Text of an address or a name.', example => 'ann' }, { name => 'archived', in => 'query', about => '1: the archived accounts alone.', example => '1' },
                     { name => 'all', in => 'query', about => '1: every account, deprovisioned ones too.', example => '1' }, { name => 'limit', in => 'query', about => 'How many, 50 by default, 500 at most.', example => '50' } ],
-        response => '{"items": [{"account_id": 12, "email": "ann@example.com", "display_name": "Ann", "status": "active", "status_word": "active", "roles": ["admin", "user"], "created_at": "2026-12-01T09:00:00Z"}], "total": 1, "counts": {"active": 8, "disabled": 1, "archived": 0, "deleted": 2}}',
+        response => '{"items": [{"account_id": 12, "email": "ann@example.com", "display_name": "Ann", "status": "active", "status_word": "active", "roles": ["admin", "user"], "created_at": "2026-12-01T09:00:00Z", "second_factor": {"required": true, "enrolled": [], "grace_ends_at": "2027-01-01T10:00:00Z"}}], "total": 1, "counts": {"active": 8, "disabled": 1, "archived": 0, "deleted": 2}}',
     },
     {
         id => 'show-account', title => 'Show an account', method => 'GET', path => '/admin/accounts/#id', who => 'admin',
         summary => 'What the admin page shows of one account.',
-        description => 'Who it is, its status in words with its stamp, roles, since when, the last sign-in, open sessions, whether a password is set, the recovery address, its own domain and how many addresses and blocks it has, its mailbox and drive limits and use, and its ten most recent audit rows.',
+        description => 'Who it is, its status in words with its stamp, roles, since when, the last sign-in, open sessions, whether a password is set, the recovery address, its second factor (`required`, the kinds `enrolled`, `grace_ends_at` while nothing is enrolled), its own domain and how many addresses and blocks it has, its mailbox and drive limits and use, and its ten most recent audit rows.',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' } ],
-        response => '{"account_id": 12, "email": "ann@example.com", "display_name": "Ann", "status": "active", "status_word": "active", "roles": ["user"], "created_at": "2026-12-01T09:00:00Z", "recovery_email": null, "disabled_at": null, "archived_at": null, "has_password": true, "sessions": 1, "last_login": "2026-12-23T10:40:12Z", "domain": "ann.example.com", "addresses": 4, "blocked": 1, "limits": {"mail": {"limit_mb": 1048576, "own_limit": false, "over": false}}, "usage": {}, "recent": []}',
+        response => '{"account_id": 12, "email": "ann@example.com", "display_name": "Ann", "status": "active", "status_word": "active", "roles": ["user"], "created_at": "2026-12-01T09:00:00Z", "second_factor": {"required": false, "enrolled": ["totp"], "grace_ends_at": null}, "recovery_email": null, "disabled_at": null, "archived_at": null, "has_password": true, "sessions": 1, "last_login": "2026-12-23T10:40:12Z", "domain": "ann.example.com", "addresses": 4, "blocked": 1, "limits": {"mail": {"limit_mb": 1048576, "own_limit": false, "over": false}}, "usage": {}, "recent": []}',
     },
     {
         id => 'invite', title => 'Invite someone', method => 'POST', path => '/admin/accounts/invite', who => 'admin', status => 201,
@@ -1099,8 +1102,9 @@ my @ADMIN = (
     {
         id => 'grant-role', title => 'Grant a role', method => 'POST', path => '/admin/accounts/#id/roles', who => 'admin',
         summary => 'Give an account a role (admin, user).',
+        description => 'The admin role brings the second factor\'s requirement with it on a suite that asks its administrators for one (features.login.admin_second_factor, the default): the account is marked required from now, with features.login.second_factor_grace_days (7) to enrol; the answer\'s `second_factor` says so. Revoking the role leaves the mark: `hearth account 2fa require --off` lifts it.',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' }, { name => 'role', in => 'body', required => 1, about => 'One of the known roles.', example => 'admin' } ],
-        response => '{"account_id": 12, "email": "ann@example.com", "roles": ["admin", "user"]}',
+        response => '{"account_id": 12, "email": "ann@example.com", "roles": ["admin", "user"], "second_factor": {"required": true, "enrolled": [], "grace_ends_at": "2027-01-01T10:00:00Z"}}',
     },
     {
         id => 'revoke-role', title => 'Revoke a role', method => 'DELETE', path => '/admin/accounts/#id/roles/:role', who => 'admin',

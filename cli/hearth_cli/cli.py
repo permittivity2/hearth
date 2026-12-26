@@ -189,6 +189,10 @@ def cmd_login(args, ctx):
         if e.status == 429:
             wait = e.headers.get("Retry-After")
             raise ApiError(429, e.message + (f" (wait {wait} seconds)" if wait else "")) from e
+        if e.status == 403 and e.body.get("how") and "second factor" in e.message:
+            # the account must have a second factor, the grace has run, it has none: no token at all -- the factor is set up on
+            # the account page, in a browser (this tool cannot: it has no token)
+            raise ApiError(403, f"{e.message}: open {e.body['how']} in a browser and set one up (the grace to enrol ended {e.body.get('grace_ended_at') or 'already'}); then sign in again") from e
         raise
     store.set_profile(profile, api, email, ca)
     fetched = None
@@ -200,7 +204,15 @@ def cmd_login(args, ctx):
     roles = body.get("roles") or []
     index_words = f"{fetched} abilities in the tree" if isinstance(fetched, int) else f"the ability index could not be fetched ({fetched}): hearth-cli update"
     ctx.say(f"signed in as {email} on {profile} ({api}); roles: {', '.join(roles) or 'user'}; {index_words}. The token lasts a day and is refreshed by itself.",
-            {"ok": True, "email": email, "profile": profile, "api": api, "roles": roles, "scope": body.get("scope"), "abilities": fetched if isinstance(fetched, int) else None})
+            {"ok": True, "email": email, "profile": profile, "api": api, "roles": roles, "scope": body.get("scope"), "abilities": fetched if isinstance(fetched, int) else None,
+             **({"second_factor": body["second_factor"]} if body.get("second_factor") else {})})
+    # the server's word beside the token: the account must have a second factor and has none -- the grace, while it runs
+    sf = body.get("second_factor") or {}
+    if sf.get("required") and not sf.get("enrolled"):
+        left, ends = sf.get("days_left"), sf.get("grace_ends_at")
+        when = f" within {left} day{'' if left == 1 else 's'} (by {ends})" if left is not None and ends else ""
+        say_err(f"note: your account must have a second factor{when}: hearth-cli 2fa enrol (then 2fa confirm), or the account page's Security block."
+                + " After that a sign-in without one may do nothing but set one up.")
     return 0
 
 

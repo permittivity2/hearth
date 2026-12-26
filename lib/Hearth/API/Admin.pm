@@ -73,11 +73,19 @@ sub target ($c) {
     $a = undef if $a && $a->{status} eq 'deleted';
     return $a // $c->api_error(404, 'no such account');
 }
-# an account row for a list: the page's columns
-sub account_item ($a) {
+# an account row for a list: the page's columns, and the second factor's state (identity 014: a list row carries whether a
+# factor is required, since when and the confirmed kinds; $days = the suite's grace)
+sub account_item ($a, $days = 7) {
     return { account_id => $a->{account_id} + 0, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, status_word => Hearth::Identity::Admin::status_word($a->{status}),
-             roles => [ ref $a->{roles} eq 'ARRAY' ? @{ $a->{roles} } : grep { length } split /,/, ($a->{roles} // '') ], created_at => iso($a->{created_at}) };
+             roles => [ ref $a->{roles} eq 'ARRAY' ? @{ $a->{roles} } : grep { length } split /,/, ($a->{roles} // '') ], created_at => iso($a->{created_at}), second_factor => second_factor_item($a, $days) };
 }
+# { required, enrolled: [kinds], grace_ends_at } -- grace_ends_at only while nothing is enrolled and the clock is set
+sub second_factor_item ($a, $days, @kinds) {
+    @kinds = grep { length } split /,/, ($a->{second_factor_kinds} // '') unless @kinds;
+    my $g = Hearth::Identity::Store::second_factor_grace($a, $days);
+    return { required => jbool($a->{second_factor_required}), enrolled => \@kinds, grace_ends_at => iso(($g && !@kinds && !$g->{open}) ? $g->{ends_epoch} : undef) };
+}
+sub grace_days ($app) { return Hearth::Identity::Admin::grace_days($app->hearth) }
 # the account page's view of one account
 sub account_view ($c, $a) {
     my $app = $c->app; my $store = $app->identity;
@@ -88,7 +96,8 @@ sub account_view ($c, $a) {
     my $domains = Hearth::API::Account::mail_domains($app);
     my $own = Hearth::Identity::Account::own_domain($a->{email}, $domains);
     my @masked = Hearth::Identity::Account::masked_addresses($store, $a->{account_id}, own_domain => $own, blocklinks => blocklinks($app));
-    return { %{ account_item({ %$a, roles => \@roles }) }, recovery_email => $a->{recovery_email}, disabled_at => iso($a->{disabled_at}), archived_at => iso($a->{archived_at}),
+    my @kinds = $store->can('factor_kinds') ? eval { $store->factor_kinds($a->{account_id}) } : ();
+    return { %{ account_item({ %$a, roles => \@roles }, grace_days($app)) }, second_factor => second_factor_item($a, grace_days($app), @kinds), recovery_email => $a->{recovery_email}, disabled_at => iso($a->{disabled_at}), archived_at => iso($a->{archived_at}),
              has_password => jbool(eval { $store->password_hash($a->{account_id}) }), sessions => scalar @sessions, last_login => iso($last ? $last->{at} : undef),
              domain => $own, addresses => scalar @masked, blocked => scalar(grep { $_->{state} eq 'blocked' } @masked),
              Hearth::API::Account::limits_and_usage($app, $a->{account_id}), recent => [ map { Hearth::API::Account::activity_item($_) } @audit[0 .. ($#audit < 9 ? $#audit : 9)] ] };
@@ -119,7 +128,8 @@ sub list_accounts ($c) {
     $rows //= [];
     my $total = scalar @$rows;
     splice @$rows, $limit if @$rows > $limit;
-    return $c->render(json => { items => [ map { account_item($_) } @$rows ], total => $total, counts => (eval { $store->counts } // {}) });
+    my $days = grace_days($c->app);
+    return $c->render(json => { items => [ map { account_item($_, $days) } @$rows ], total => $total, counts => (eval { $store->counts } // {}) });
 }
 sub show_account ($c) { my $a = target($c) or return; return $c->render(json => account_view($c, $a)) }
 sub invite ($c) {
@@ -130,7 +140,7 @@ sub invite ($c) {
     my $admin = Hearth::Util::bool($b->{admin});
     return $c->api_error(400, "'$email' is not an email address") unless $email =~ $ADDRESS;
     return $c->api_error(409, "$email exists already") if $store->find($email) || $store->find_alias($email);
-    my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => undef, roles => [ 'user', ($admin ? 'admin' : ()) ]) };
+    my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => undef, roles => [ 'user', ($admin ? 'admin' : ()) ], admin_second_factor => Hearth::Identity::Admin::admin_second_factor($app->hearth), via => 'api') };
     return $c->api_error(500, "$email could not be added: " . Hearth::Util::errmsg($@)) unless defined $id;
     my (undef, $days) = Hearth::Identity::Admin::link_life($app->hearth);
     my $raw = $store->create_token($id, 'invite', $days * 24);
@@ -186,8 +196,10 @@ sub grant_role ($c) {
     my $b = body($c) // return;
     my $role = ref $b->{role} ? '' : $b->{role} // '';
     return $c->api_error(400, "unknown role '$role'") unless grep { $_->{role} eq $role } $store->known_roles;
-    $store->grant($a->{account_id}, $role);
-    return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, roles => [ $store->roles_of($a->{account_id}) ] });
+    $store->grant($a->{account_id}, $role, via => 'api', admin_second_factor => Hearth::Identity::Admin::admin_second_factor($c->app->hearth));
+    my $after = eval { $store->find_by_id($a->{account_id}) } // $a;
+    return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, roles => [ $store->roles_of($a->{account_id}) ],
+                                second_factor => second_factor_item($after, grace_days($c->app), ($store->can('factor_kinds') ? eval { $store->factor_kinds($a->{account_id}) } : ())) });
 }
 sub revoke_role ($c) {
     my $me = $c->api_current; my $store = $c->app->identity; my $a = target($c) or return;

@@ -266,6 +266,12 @@ is $store->{audit}[-1]{event}, 'app.revoked'; is $store->{audit}[-1]{details}{vi
 $L->get_ok('/account')->status_is(200)->text_like('.notice' => qr/The app is disconnected/)->content_like(qr/None\. An app appears here once you allow it/);
 $L->post_ok('/account/apps/revoke' => \%origin => form => { client_id => $CID })->status_is(302); $L->get_ok('/account')->text_like('.notice' => qr/No such connected app/);
 $L->get_ok($auth->(state => 'after'))->status_is(200)->text_is('h1' => 'Allow Claude?', 'disconnected: the app asks again');
+# a session that may only set up a second factor (identity 014, enrol_only) allows no app in: the door sends it to the login (which sends it to enrol)
+$_->{enrol_only} = 1 for values %{ $store->{sessions} };
+$L->get_ok($auth->(state => 'limited'))->status_is(302)->header_like(Location => qr{^/login\?next=%2Foauth%2Fauthorize}, 'an enrolment-only session: to the login, no consent page');
+$L->post_ok('/oauth/authorize' => \%origin => form => { %{ Mojo::URL->new($auth->(state => 'limited'))->query->to_hash }, decision => 'allow' })->status_is(302)->header_like(Location => qr{^/login\?next=}, 'nor may it consent');
+delete $_->{enrol_only} for values %{ $store->{sessions} };
+$L->get_ok($auth->(state => 'again'))->status_is(200)->text_is('h1' => 'Allow Claude?', 'a full session again: the consent page');
 # the suite's own client keeps the plain flow (no PKCE, no consent page, the secret required)
 {
     $store->{clients}{roundcube} = { client_id => 'roundcube', name => 'Roundcube', secret_hash => Digest::SHA::sha256_hex('rc-s3cret'), redirect_uri => 'https://webmail.example.com/index.php/login/oauth' };

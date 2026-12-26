@@ -17,6 +17,7 @@ sub find ($self, $email) {
     return $self->{dbh}->selectrow_hashref(
         'SELECT account_id, email, display_name, status, created_at, updated_at, disabled_at, deleted_at' . ($self->archived_col ? ', archived_at' : '') . ($self->api_cols ? ', recovery_email' : '')
         . ($self->mf_cols ? ', recovery_email_confirmed_at, second_factor_required' : '')
+        . ($self->grace_cols ? ', second_factor_required_since, floor(extract(epoch FROM second_factor_required_since))::bigint AS second_factor_required_epoch' : '')
         . ' FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email);
 }
 # ...and by id (the API names an account by its id in admin paths)
@@ -52,6 +53,20 @@ sub mf_cols ($self) {
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'recovery_email_confirmed_at'") };
     return $self->{mf_cols} = $ok ? 1 : 0;
 }
+# ...and accounts.second_factor_required_since with sessions.enrol_only (the grace period and the enrolment-only session)
+# since identity 014. Checked once per handle.
+sub grace_cols ($self) {
+    return $self->{grace_cols} if defined $self->{grace_cols};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'second_factor_required_since'") };
+    return $self->{grace_cols} = $ok ? 1 : 0;
+}
+# the second factor's columns a list row carries since identity 014: required, since when (as unix seconds), and the
+# confirmed kinds as 'totp,mail' -- the admin page marks an account that must enrol and has not
+sub _sf_list_cols ($self) {
+    return '' unless $self->grace_cols;
+    return ", a.second_factor_required, floor(extract(epoch FROM a.second_factor_required_since))::bigint AS second_factor_required_epoch,\n"
+         . "       (SELECT string_agg(f.kind, ',' ORDER BY f.kind) FROM identity.second_factors f WHERE f.account_id = a.account_id AND f.confirmed_at IS NOT NULL) AS second_factor_kinds";
+}
 
 # the accounts: the active and disabled ones by default -- an archived account is out of the day-to-day lists, a
 # deprovisioned one gone; status => 'archived' (any one status) lists those alone, all => 1 everything
@@ -60,9 +75,10 @@ sub list ($self, %o) {
     if (defined $o{status}) { push @where, 'a.status = ?'; push @bind, $o{status} }
     elsif (!$o{all}) { push @where, "a.status IN ('active', 'disabled')" }
     my $where = @where ? 'WHERE ' . join(' AND ', @where) : '';
+    my $sf = $self->_sf_list_cols;
     return $self->{dbh}->selectall_arrayref(<<"SQL", { Slice => {} }, @bind);
 SELECT a.account_id, a.email, a.display_name, a.status, a.created_at,
-       coalesce(string_agg(r.role, ',' ORDER BY r.role), '') AS roles
+       coalesce(string_agg(r.role, ',' ORDER BY r.role), '') AS roles$sf
   FROM identity.accounts a LEFT JOIN identity.account_roles r USING (account_id)
   $where
  GROUP BY a.account_id ORDER BY lower(a.email)
@@ -76,9 +92,10 @@ sub search ($self, $q, %o) {
     return [] unless length $t;
     my $esc = $t =~ s/([\\%_])/\\$1/gr;
     my $where = $o{all} ? '' : "AND a.status <> 'deleted'";
+    my $sf = $self->_sf_list_cols;
     return $self->{dbh}->selectall_arrayref(<<"SQL", { Slice => {} }, "%$esc%", "%$esc%", "$esc%", int($o{limit} // 10) || 10);
 SELECT a.account_id, a.email, a.display_name, a.status, a.created_at,
-       coalesce(string_agg(r.role, ',' ORDER BY r.role), '') AS roles
+       coalesce(string_agg(r.role, ',' ORDER BY r.role), '') AS roles$sf
   FROM identity.accounts a LEFT JOIN identity.account_roles r USING (account_id)
  WHERE (lower(a.email) LIKE ? OR lower(a.display_name) LIKE ?) $where
  GROUP BY a.account_id ORDER BY (lower(a.email) LIKE ?) DESC, lower(a.email) LIMIT ?
@@ -116,6 +133,8 @@ sub create ($self, %a) {
         $dbh->do('INSERT INTO identity.credentials (account_id, kind, secret_hash) VALUES (?, ?, ?)', undef, $id, 'password', $a{secret_hash}) if defined $a{secret_hash};
         $dbh->do('INSERT INTO identity.account_roles (account_id, role) VALUES (?, ?)', undef, $id, $_) for @{ $a{roles} // [] };
         $self->_audit($id, 'account.created', { email => $a{email}, roles => $a{roles} // [] });
+        # an administrator is required to have a second factor from the start (admin_second_factor => 0: the suite switched that off)
+        $self->require_second_factor($id, reason => 'the admin role', _via(%a)) if (grep { $_ eq 'admin' } @{ $a{roles} // [] }) && ($a{admin_second_factor} // 1) && $self->grace_cols;
         $dbh->commit;
         $id;
     };
@@ -168,20 +187,33 @@ sub set_display_name ($self, $id, $name) {
     return 1;
 }
 
-sub grant  ($self, $id, $role) { $self->{dbh}->do('INSERT INTO identity.account_roles (account_id, role) VALUES (?, ?) ON CONFLICT DO NOTHING', undef, $id, $role); $self->_audit($id, 'role.granted', { role => $role }); 1 }
-sub revoke ($self, $id, $role) { $self->{dbh}->do('DELETE FROM identity.account_roles WHERE account_id = ? AND role = ?', undef, $id, $role); $self->_audit($id, 'role.revoked', { role => $role }); 1 }
+# grant: the admin role brings the second factor's requirement with it (docs/login.md "The second factor": the grace runs from
+# now) unless admin_second_factor => 0 says the suite asks its administrators for none; revoke leaves the mark as it is (an
+# operator lifts it with hearth account 2fa require --off)
+sub grant  ($self, $id, $role, %o) {
+    $self->{dbh}->do('INSERT INTO identity.account_roles (account_id, role) VALUES (?, ?) ON CONFLICT DO NOTHING', undef, $id, $role);
+    $self->_audit($id, 'role.granted', { role => $role, _via(%o) });
+    $self->require_second_factor($id, reason => 'the admin role', _via(%o)) if $role eq 'admin' && ($o{admin_second_factor} // 1) && $self->grace_cols;
+    return 1;
+}
+sub revoke ($self, $id, $role, %o) { $self->{dbh}->do('DELETE FROM identity.account_roles WHERE account_id = ? AND role = ?', undef, $id, $role); $self->_audit($id, 'role.revoked', { role => $role, _via(%o) }); 1 }
 
 # ---- sessions (the login service) ----
 # via ('api') and user_agent (identity 010) are the API's: written only when given, so a page sign-in reads nothing
 # ahead of a migration
 sub create_session ($self, %s) {
     my $api = (defined $s{via} || defined $s{user_agent}) ? 1 : 0;
-    $self->{dbh}->do('INSERT INTO identity.sessions (session_id, account_id, expires_at, client' . ($api ? ', via, user_agent' : '') . ') VALUES (?, ?, now() + make_interval(days => ?), ?' . ($api ? ', ?, ?' : '') . ')',
+    # enrol_only (identity 014): the account must have a second factor, the grace has run, and it has none -- this session may
+    # do nothing but enrol one (written only when asked for, so nothing is read ahead of the migration)
+    my $limited = $s{enrol_only} ? 1 : 0;
+    $self->{dbh}->do('INSERT INTO identity.sessions (session_id, account_id, expires_at, client' . ($api ? ', via, user_agent' : '') . ($limited ? ', enrol_only' : '') . ') VALUES (?, ?, now() + make_interval(days => ?), ?' . ($api ? ', ?, ?' : '') . ($limited ? ', true' : '') . ')',
         undef, $s{session_id}, $s{account_id}, $s{days} // 30, $s{client}, ($api ? ($s{via}, $s{user_agent}) : ()));
     # factor: how the sign-in proved the second factor (totp | mail | recovery), or 'trusted' when a trusted browser stood in for it
-    $self->_audit($s{account_id}, 'login.ok', { client => $s{client}, (defined $s{via} ? (via => $s{via}) : ()), (defined $s{factor} ? (factor => $s{factor}) : ()) });
+    $self->_audit($s{account_id}, 'login.ok', { client => $s{client}, (defined $s{via} ? (via => $s{via}) : ()), (defined $s{factor} ? (factor => $s{factor}) : ()), ($limited ? (enrol_only => 1) : ()) });
     return 1;
 }
+# the enrolment-only session is through: a factor was confirmed on it
+sub clear_enrol_only ($self, $sid) { return $self->grace_cols ? $self->{dbh}->do('UPDATE identity.sessions SET enrol_only = false WHERE session_id = ? AND enrol_only', undef, $sid) + 0 : 0 }
 # the session proved the second factor at its sign-in: its second_factor_at is now (the admin page's gate and the API's
 # step-up read it), no audit row of its own -- the login.ok row says how (factor => ...)
 sub session_proved ($self, $sid) { $self->{dbh}->do('UPDATE identity.sessions SET second_factor_at = now() WHERE session_id = ?', undef, $sid); 1 }
@@ -191,8 +223,9 @@ sub session ($self, $id) {
     my $recovery = $self->api_cols ? 'a.recovery_email, ' : '';
     my $sf = $self->sf_cols ? 'extract(epoch FROM s.second_factor_at)::bigint AS second_factor_epoch, ' : '';
     my $mf = $self->mf_cols ? 'a.recovery_email_confirmed_at, a.second_factor_required, ' : '';
+    my $gr = $self->grace_cols ? 's.enrol_only, a.second_factor_required_since, floor(extract(epoch FROM a.second_factor_required_since))::bigint AS second_factor_required_epoch, ' : '';
     return $self->{dbh}->selectrow_hashref(<<"SQL", undef, $id);
-SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf$mf
+SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf$mf$gr
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.sessions s JOIN identity.accounts a USING (account_id)
  WHERE s.session_id = ? AND s.expires_at > now() AND a.status = 'active'
@@ -907,11 +940,53 @@ sub new_recovery_codes ($self, $id, %o) {
     } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
     return \@codes;
 }
-# an operator's mark: the account must have a second factor (the page says so and sends it to enrol; the API's `required`)
+# an operator's mark: the account must have a second factor (the page says so and sends it to enrol; the API's `required`).
+# Since identity 014 the mark carries its clock, second_factor_required_since: set when the mark goes on (kept when it is on
+# already, so a second `require` does not restart the grace), cleared when it goes off
 sub set_second_factor_required ($self, $id, $on, %o) {
-    $self->{dbh}->do('UPDATE identity.accounts SET second_factor_required = ?, updated_at = now() WHERE account_id = ?', undef, ($on ? 1 : 0), $id);
+    if ($self->grace_cols) {
+        $self->{dbh}->do($on ? 'UPDATE identity.accounts SET second_factor_required = true, second_factor_required_since = coalesce(CASE WHEN second_factor_required THEN second_factor_required_since END, now()), updated_at = now() WHERE account_id = ?'
+                             : 'UPDATE identity.accounts SET second_factor_required = false, second_factor_required_since = NULL, updated_at = now() WHERE account_id = ?', undef, $id);
+    }
+    else { $self->{dbh}->do('UPDATE identity.accounts SET second_factor_required = ?, updated_at = now() WHERE account_id = ?', undef, ($on ? 1 : 0), $id) }
     $self->_audit($id, $on ? 'second_factor.required' : 'second_factor.optional', { _via(%o) });
     return 1;
+}
+# the mark put on by the admin role (grant, create, the login's apply): only where it is not on yet -- then the clock starts
+# and an audit row says why (reason => 'the admin role'); an account marked already is left alone. 1 when it changed.
+sub require_second_factor ($self, $id, %o) {
+    my $n = $self->{dbh}->do('UPDATE identity.accounts SET second_factor_required = true, second_factor_required_since = now(), updated_at = now() WHERE account_id = ? AND NOT second_factor_required', undef, $id) + 0;
+    $self->_audit($id, 'second_factor.required', { (defined $o{reason} ? (reason => $o{reason}) : ()), _via(%o) }) if $n;
+    return $n;
+}
+# every account holding the admin role that is not marked yet (the login feature's apply, with features.login.admin_second_factor
+# on): marked now, the grace running from this moment; the list of the addresses it touched, each audited. Nothing to do the
+# second time: idempotent. dry_run => 1 lists without marking.
+sub require_admins ($self, %o) {
+    return () unless $self->grace_cols;
+    my $rows = $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} });
+SELECT a.account_id, a.email FROM identity.accounts a
+ WHERE NOT a.second_factor_required AND a.status <> 'deleted'
+   AND EXISTS (SELECT 1 FROM identity.account_roles r WHERE r.account_id = a.account_id AND r.role = 'admin')
+ ORDER BY lower(a.email)
+SQL
+    return map { $_->{email} } @$rows if $o{dry_run};
+    my @done;
+    for my $r (@$rows) { push @done, $r->{email} if $self->require_second_factor($r->{account_id}, reason => 'the admin role', via => $o{via} // 'apply') }
+    return @done;
+}
+# the grace of an account that must have a second factor, from its row (second_factor_required, second_factor_required_epoch)
+# and the suite's features.login.second_factor_grace_days: undef when nothing is required; else { since_epoch, ends_epoch,
+# days_left, over }. over: the grace has run -- a sign-in without a factor gets an enrolment-only session. A required row with
+# no clock (marked before identity 014, the migration not applied here yet) has an open grace: nothing is refused on it.
+sub second_factor_grace ($a, $days, $now = time) {
+    return undef unless ref $a eq 'HASH' && $a->{second_factor_required};
+    my $since = $a->{second_factor_required_epoch};
+    return { open => 1, over => 0, days_left => undef, since_epoch => undef, ends_epoch => undef } unless defined $since && $since =~ /^\d+$/;
+    $days = 7 unless defined $days && $days =~ /^\d+$/;
+    my $ends = $since + $days * 86400;
+    my $left = $ends > $now ? int(($ends - $now + 86399) / 86400) : 0;
+    return { since_epoch => $since + 0, ends_epoch => $ends, days_left => $left, over => (($days == 0 || $now >= $ends) ? 1 : 0), open => 0 };
 }
 
 # -- the challenge

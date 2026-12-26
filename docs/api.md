@@ -136,6 +136,18 @@ in `identity.oauth_tokens` (migrations `identity/010` and `011`):
    `?browser=` names this one), `DELETE /auth/browsers/:id` and `DELETE /auth/browsers` forget them. The admin
    step-up never skips the factor. A spent, refused or stale attempt answers 410.
 
+   **The sign-in refuses.** An account that must have a second factor (an administrator on a suite that asks its
+   administrators for one -- the default -- or one an operator marked with `hearth account 2fa require`) and has none
+   yet gets its token while the grace runs (`features.login.second_factor_grace_days`, 7; `docs/login.md`, "The second
+   factor"), with a word beside it: `"second_factor": {"required": true, "enrolled": [], "grace_ends_at": "...",
+   "days_left": 6}` -- hearth-cli prints it as a note. Once the grace has run, `POST /auth/login` answers `403 {"error":
+   "set up a second factor first", "how": "https://account.<base_domain>/#security", "grace_ended_at": "..."}` and mints
+   nothing: the factor is set up on the account page, in a browser (the refusal is the audit row `login.refused`, not a
+   failure, so the throttle does not count it). A token minted before keeps working until it expires. `GET
+   /auth/second-factor` says `required_since` and, while nothing is enrolled, `grace_ends_at`; the admin's `list-accounts`
+   and `show-account` rows carry `second_factor: {required, enrolled, grace_ends_at}`, and `grant-role` answers it too
+   (the admin role marks the account, with the grace running from the grant).
+
 **Scopes.** `read` < `write` < `admin`. A sign-in token is `write`, an administrator's too -- a day on a
 password alone is not what should run the fleet -- and a refresh keeps it; a personal token is `read` or
 `write`; only the admin token is `admin`. An ability says what it needs; the guard answers `403 {"error":

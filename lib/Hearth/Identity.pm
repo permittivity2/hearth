@@ -6,6 +6,7 @@ use Hearth::Util qw(table errmsg);
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
 use Hearth::Identity::Store;
+use Hearth::Identity::Admin ();
 use Hearth::Identity::Password;
 use Hearth::Mailer;
 
@@ -111,8 +112,9 @@ sub cmd_add ($self, @args) {
     die "identity: an account with the email $email already exists\n" if $self->store->find($email);
     if ($self->dry_run) { $self->say("identity: would create $email" . (@roles ? " with roles @roles" : '')); return 0 }
     my $hash = $o->{'no-password'} ? undef : Hearth::Identity::Password::hash($self->read_secret_stdin("password for $email"));
-    my $id = $self->store->create(email => $email, display_name => $o->{name}, secret_hash => $hash, roles => \@roles);
+    my $id = $self->store->create(email => $email, display_name => $o->{name}, secret_hash => $hash, roles => \@roles, admin_second_factor => $self->admin_factor_on);
     $self->say("identity: account $email created (#$id)" . (@roles ? ", roles: @roles" : '') . ($o->{'no-password'} ? ', no password (hearth account passwd to set one)' : ''));
+    $self->say($self->required_line($email)) if grep { $_ eq 'admin' } @roles;
     return 0;
 }
 
@@ -121,6 +123,17 @@ sub cmd_add ($self, @args) {
 sub login_fcfg ($self) { my $f = $self->config->load->{features}{login}; return ref $f eq 'HASH' ? $f : {} }
 sub reset_hours ($self) { return $self->login_fcfg->{reset_hours} // 2 }
 sub invite_days ($self) { return $self->login_fcfg->{invite_days} // 7 }
+# the second factor's requirement as the suite sets it (docs/login.md "The second factor"): does the admin role bring it,
+# and the days of grace to enrol
+sub admin_factor_on ($self) { return Hearth::Identity::Admin::admin_second_factor($self->config->load) }
+sub grace_days ($self) { return Hearth::Identity::Admin::grace_days($self->config->load) }
+# the line said after the admin role is granted: what the account must do now ('' when the suite asks nothing)
+sub required_line ($self, $email) {
+    return () unless $self->admin_factor_on && $self->store->can('grace_cols') && eval { $self->store->grace_cols };
+    my $a = eval { $self->store->find($email) } or return ();
+    my $g = Hearth::Identity::Store::second_factor_grace($a, $self->grace_days) or return ();
+    return "identity: a second factor is " . Hearth::Identity::Admin::grace_words($g) . " for $email (the admin role): without one by then a sign-in may do nothing but set one up";
+}
 sub link_base ($self) {
     return $self->{link_base} if defined $self->{link_base};
     my $cli = $self->cli;
@@ -159,8 +172,9 @@ sub cmd_invite ($self, @args) {
     die "usage: hearth account invite: unknown role '$_' (hearth account roles)\n" for grep { !$known{$_} } @roles;
     die "identity: an account with the email $email already exists (hearth account reset-link $email)\n" if $self->store->find($email);
     if ($self->dry_run) { $self->say("identity: would create $email without a password and " . ($o->{mail} ? 'mail' : 'print') . ' an invitation link'); return 0 }
-    my $id = $self->store->create(email => $email, display_name => $o->{name}, secret_hash => undef, roles => \@roles);
+    my $id = $self->store->create(email => $email, display_name => $o->{name}, secret_hash => undef, roles => \@roles, admin_second_factor => $self->admin_factor_on);
     $self->say("identity: account $email created (#$id)" . (@roles ? ", roles: @roles" : '') . ', no password yet');
+    $self->say($self->required_line($email)) if grep { $_ eq 'admin' } @roles;
     my $raw = $self->store->create_token($id, 'invite', $self->invite_days * 24);
     return $self->_link_out({ account_id => $id, email => $email, display_name => $o->{name} }, 'invite', $raw, $o->{mail});
 }
@@ -234,8 +248,10 @@ sub cmd_role ($self, @args) {
     my %known = map { $_->{role} => 1 } $self->store->known_roles;
     die "identity: unknown role '$role' (hearth account roles)\n" unless $known{$role};
     if ($self->dry_run) { $self->say("identity: would $action $role for $email"); return 0 }
-    $action eq 'grant' ? $self->store->grant($a->{account_id}, $role) : $self->store->revoke($a->{account_id}, $role);
+    $action eq 'grant' ? $self->store->grant($a->{account_id}, $role, admin_second_factor => $self->admin_factor_on) : $self->store->revoke($a->{account_id}, $role);
     $self->say("identity: $role " . ($action eq 'grant' ? 'granted to' : 'revoked from') . " $email");
+    $self->say($self->required_line($email)) if $action eq 'grant' && $role eq 'admin';
+    $self->say("identity: the second factor stays required of $email (hearth account 2fa require --off $email lifts it)") if $action eq 'revoke' && $role eq 'admin' && $a->{second_factor_required};
     return 0;
 }
 
@@ -385,11 +401,16 @@ sub cmd_2fa ($self, $action = '', @args) {
         my @ups = $any ? $store->step_ups($a->{email}, 5) : ();
         my $rec = $store->can('recovery_address') ? eval { $store->recovery_address($a->{account_id}) } : undef;
         my @browsers = $store->can('trusted_browsers_of') ? eval { $store->trusted_browsers_of($a->{account_id}) } : ();
-        if ($self->opt('json')) { $self->json({ email => $a->{email}, factor => $f, mail_factor => $mf, recovery_codes_left => $left, recovery_address => $rec, required => ($a->{second_factor_required} ? JSON::PP::true : JSON::PP::false), trusted_browsers => \@browsers, step_ups => \@ups }); return 0 }
+        # the requirement's clock (identity 014): since when, and the grace left -- or run
+        my $g = Hearth::Identity::Store::second_factor_grace($a, $self->grace_days);
+        if ($self->opt('json')) { $self->json({ email => $a->{email}, factor => $f, mail_factor => $mf, recovery_codes_left => $left, recovery_address => $rec, required => ($a->{second_factor_required} ? JSON::PP::true : JSON::PP::false),
+                                                required_since => Hearth::Util::iso_time($g ? $g->{since_epoch} : undef), grace_ends_at => Hearth::Util::iso_time(($g && !$any) ? $g->{ends_epoch} : undef), grace_over => (($g && !$any && $g->{over}) ? JSON::PP::true : JSON::PP::false),
+                                                trusted_browsers => \@browsers, step_ups => \@ups }); return 0 }
         my @lines = (!$f ? () : !$f->{confirmed} ? ("an authenticator app enrolment was started $f->{enrolled_at} and not confirmed yet") :
                      ("authenticator app since $f->{enrolled_at}" . ($f->{last_used_at} ? ", last used $f->{last_used_at}" : '') . ", $left recovery code" . ($left == 1 ? '' : 's') . ' left'));
         push @lines, "code by mail to $mf->{address} since $mf->{enrolled_at}" . ($mf->{last_used_at} ? ", last used $mf->{last_used_at}" : '') if $mf;
-        $self->say("$a->{email}: " . (@lines ? join('; ', @lines) : 'no second factor enrolled') . ($a->{second_factor_required} ? ' (required of this account by an operator)' : ''));
+        $self->say("$a->{email}: " . (@lines ? join('; ', @lines) : 'no second factor enrolled') . ($a->{second_factor_required} ? ' (required of this account' . (($g && !$g->{open}) ? '' : ' by an operator') . ')' : ''));
+        $self->say('  ' . ($any ? 'required since ' . Hearth::Identity::Admin::when_text($g->{since_epoch}) . ' (a factor is enrolled: the grace does not matter)' : 'second factor ' . Hearth::Identity::Admin::grace_words($g) . ($g->{over} ? ': a sign-in without one may do nothing but set one up' : ''))) if $g && !$g->{open};
         $self->say('  recovery address: ' . ($rec ? "$rec->{address}, " . ($rec->{confirmed} ? "confirmed $rec->{confirmed_at}" : 'not confirmed') : 'none'));
         $self->say('  trusted browsers: ' . (@browsers ? scalar(@browsers) : 'none'));
         $self->say(map { sprintf('    %s · %s · from %s · trusted %s, last seen %s, until %s', $_->{name} // 'a browser', $_->{id}, $_->{client} // '?', map { s/\.\d+//r =~ s/[+-]\d\d(:\d\d)?$//r } @$_{qw(created_at last_seen_at expires_at)}) } @browsers);
@@ -401,7 +422,9 @@ sub cmd_2fa ($self, $action = '', @args) {
         my $on = $opts->{off} ? 0 : 1;
         if ($self->dry_run) { $self->say("identity: would " . ($on ? 'require a second factor of' : 'make a second factor optional for') . " $a->{email}"); return 0 }
         $store->set_second_factor_required($a->{account_id}, $on, via => 'cli');
-        $self->say("identity: a second factor is " . ($on ? "required of $a->{email} from now on: without one the sign-in lands on the account page's Security block" : "optional for $a->{email} again"));
+        my $days = $self->grace_days;
+        $self->say("identity: a second factor is " . ($on ? "required of $a->{email} from now on: without one the sign-in lands on the account page's Security block" . ($store->can('grace_cols') && $store->grace_cols ? ($days ? ', and after ' . Hearth::Identity::Admin::days_word($days) . ' of grace a sign-in without one may do nothing but set one up' : ', and a sign-in without one may do nothing but set one up') : '') : "optional for $a->{email} again"));
+        $self->say("identity: $a->{email} holds the admin role: the next hearth apply on a login node marks it again while features.login.admin_second_factor is on") if !$on && $self->admin_factor_on && grep { $_ eq 'admin' } $store->roles_of($a->{account_id});
         return 0;
     }
     die "identity: $a->{email} has no second factor to reset\n" unless $f || $mf;
@@ -513,7 +536,7 @@ sub cmd_import ($self, @args) {
         elsif ($have) { $n{existed}++; $self->say("$email: exists, left as it is") }
         elsif ($dry) { $would{$email} = 1; $n{created}++; $self->say("$email: would create" . (@$roles ? " (roles @$roles)" : '') . (defined $r->{password_hash} ? ', password kept (' . Hearth::Identity::Password::kind_of($r->{password_hash}) . ')' : ', no password') . ($status ne 'active' ? ", $status" : '')) }
         else {
-            my $id = eval { $store->create(email => $email, display_name => (defined $r->{name} && length $r->{name} ? $r->{name} : undef), secret_hash => $r->{password_hash}, roles => $roles) };
+            my $id = eval { $store->create(email => $email, display_name => (defined $r->{name} && length $r->{name} ? $r->{name} : undef), secret_hash => $r->{password_hash}, roles => $roles, admin_second_factor => $self->admin_factor_on) };
             if (!defined $id) { $n{bad}++; $self->say_err("line $line: $email: " . errmsg($@)); next }
             $store->set_status($id, $status) if $status ne 'active';
             $n{created}++;

@@ -27,7 +27,7 @@ require Hearth::Identity::TOTP;
     sub password_hash ($self, $id) { return $self->{accounts}{$id}{hash} }
     sub create_session ($self, %s) { $self->{sessions}{ $s{session_id} } = { %s, expires_at => '2027-01-01 00:00:00+00', created_at => 'now', last_seen_at => 'now' }; push @{ $self->{audit} }, "login.ok:$s{account_id}"; $self->_event($s{account_id}, 'login.ok', { client => $s{client} }); 1 }
     sub session ($self, $id) { my $s = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{ $s->{account_id} }; return undef unless $a->{status} eq 'active';
-                               return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles}, recovery_email => $a->{recovery_email}, second_factor_required => $a->{second_factor_required} } }
+                               return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles}, recovery_email => $a->{recovery_email}, second_factor_required => $a->{second_factor_required}, second_factor_required_epoch => $a->{second_factor_required_epoch} } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
     # the API's tokens (docs/api.md), as api_token_resolve answers them: the raw token -> the account with kind, scope, name, session_id
     sub api_token_resolve ($self, $raw) { my $t = $self->{api_tokens}{$raw // ''} or return undef; my $a = $self->{accounts}{ $t->{account_id} }; return undef unless $a && $a->{status} eq 'active';
@@ -69,8 +69,12 @@ require Hearth::Identity::TOTP;
                                            if ($status eq 'active') { delete @$a{qw(disabled_at archived_at deleted_at)} }
                                            else { $a->{ $stamp{$status} } = '2026-12-23 09:15:00+00'; delete $a->{hash} if $status eq 'deleted'; delete $self->{sessions}{$_} for grep { $self->{sessions}{$_}{account_id} == $id } keys %{ $self->{sessions} } }
                                            push @{ $self->{audit} }, "account.$status:$id"; $self->_event($id, "account.$status", {}); 1 }
-    sub grant ($self, $id, $role) { my %r = map { $_ => 1 } split /,/, $self->{accounts}{$id}{roles}; $r{$role} = 1; $self->{accounts}{$id}{roles} = join(',', sort keys %r); $self->_event($id, 'role.granted', { role => $role }); 1 }
-    sub revoke ($self, $id, $role) { $self->{accounts}{$id}{roles} = join(',', sort grep { $_ ne $role } split /,/, $self->{accounts}{$id}{roles}); $self->_event($id, 'role.revoked', { role => $role }); 1 }
+    # grant: the admin role marks the account as needing a second factor (identity 014) unless admin_second_factor => 0, as the store does
+    sub grant ($self, $id, $role, %o) { my %r = map { $_ => 1 } split /,/, $self->{accounts}{$id}{roles}; $r{$role} = 1; $self->{accounts}{$id}{roles} = join(',', sort keys %r); $self->_event($id, 'role.granted', { role => $role }); push @{ $self->{grants} }, [ $id, $role, { %o } ];
+                                          if ($role eq 'admin' && ($o{admin_second_factor} // 1) && !$self->{accounts}{$id}{second_factor_required}) { @{ $self->{accounts}{$id} }{qw(second_factor_required second_factor_required_epoch)} = (1, time); $self->_event($id, 'second_factor.required', { reason => 'the admin role' }) } 1 }
+    sub revoke ($self, $id, $role, %o) { $self->{accounts}{$id}{roles} = join(',', sort grep { $_ ne $role } split /,/, $self->{accounts}{$id}{roles}); $self->_event($id, 'role.revoked', { role => $role }); 1 }
+    sub grace_cols ($self) { 1 }
+    sub clear_enrol_only ($self, $sid) { my $s = $self->{sessions}{$sid} or return 0; return delete $s->{enrol_only} ? 1 : 0 }
     sub sessions_of ($self, $id) { return map { { %$_ } } sort { $a->{session_id} cmp $b->{session_id} } grep { $_->{account_id} == $id } values %{ $self->{sessions} } }
     sub delete_other_sessions ($self, $id, $keep) { my @gone = grep { $self->{sessions}{$_}{account_id} == $id && $_ ne $keep } keys %{ $self->{sessions} }; delete $self->{sessions}{$_} for @gone; return scalar @gone }
     sub aliases_of ($self, $id) { return map { { %$_ } } sort { $a->{address} cmp $b->{address} } grep { $_->{account_id} == $id } values %{ $self->{aliases} // {} } }
@@ -576,6 +580,7 @@ $t->post_ok('/admin/accounts/password' => \%origin => form => { email => 'bob@ho
 ok Hearth::Identity::Password::verify('reset by admin 1', $bob->{hash}), 'password reset'; ok !$store->{sessions}{'b' x 48}, 'his sessions signed out';
 $t->post_ok('/admin/accounts/password' => \%origin => form => { email => 'bob@home.test', password => 'short' })->status_is(400);
 $t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'bob@home.test', role => 'admin', action => 'grant' })->status_is(302); is $bob->{roles}, 'admin,user', 'admin granted';
+is_deeply $store->{grants}[-1][2], { admin_second_factor => 0 }, 'the page tells the store whether the suite asks its administrators for the factor (switched off in this config)'; ok !$bob->{second_factor_required}, 'switched off: the role brings no mark';
 $t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'bob@home.test', role => 'admin', action => 'revoke' })->status_is(302); is $bob->{roles}, 'user', 'admin revoked';
 $t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'bob@home.test', role => 'root', action => 'grant' })->status_is(400)->text_like('.error' => qr/Unknown role/);
 $t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'ann@home.test', role => 'admin', action => 'revoke' })->status_is(400)->text_like('.error' => qr/cannot take the admin role from your own account/);
@@ -1332,6 +1337,9 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     my $login_cfg = sub ($fcfg) { return Hearth::Login->new(cli => $cli, name => 'login', config => $cfg, fcfg => { enabled => 1, %$fcfg }, runner => $runner, http => $http) };
     like join("\n", @{ $login_cfg->({ admin_second_factor => 'maybe' })->check->{problems} }), qr/admin_second_factor must be true or false \(got 'maybe'\)/, 'check: the switch takes true or false';
     like join("\n", @{ $login_cfg->({ admin_second_factor => 'false' })->check->{notes} }), qr/the second factor is switched off for administrators/, 'check notes a suite that switched it off';
+    like join("\n", @{ $login_cfg->({ second_factor_grace_days => 'soon' })->check->{problems} }), qr/second_factor_grace_days must be a whole number/, 'check: the grace is a number of days';
+    like join("\n", @{ $login_cfg->({ second_factor_grace_days => 0 })->check->{notes} }), qr/no grace for a second factor \(features\.login\.second_factor_grace_days: 0\)/, 'check notes a suite with no grace';
+    is scalar(grep { /grace/ } @{ $login_cfg->({ second_factor_grace_days => 7 })->check->{notes} }), 0, 'seven days: nothing to note';
     unlike join("\n", @{ $login_cfg->({ admin_second_factor => 'true' })->check->{notes} }, @{ $login_cfg->({})->check->{notes} }), qr/switched off/, 'on, or unsaid: nothing';
 }
 
@@ -1548,6 +1556,56 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame', next => '/account#tokens' })->status_is(302)->header_is(Location => '/account#security', 'required, none: to Security');
     $t3->get_ok('/account')->text_like('.notice' => qr/^Your account must have a second factor: set up an authenticator app or the code by mail here\.$/)->content_like(qr/An operator requires one of this account: set one up below\./);
     delete $store->{accounts}{78}{second_factor_required};
+    # ---- identity 014: the mark's clock and the grace (features.login.second_factor_grace_days, 7). Within it: a full session, the
+    # notice says how long is left, the Security block carries the banner, the admin page marks the account. Past it: an
+    # enrolment-only session -- /whoami and /auth answer 401 (every other site bounces to the login), the login's form sends it
+    # to the Security block, the account page opens and says so; the app's first code clears the mark in the same request.
+    @{ $store->{accounts}{78} }{qw(second_factor_required second_factor_required_epoch)} = (1, time - 86400);
+    $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame', next => '/account#tokens' })->status_is(302)->header_is(Location => '/account#security', 'within the grace: to Security');
+    my $eve_sid = $t3->tx->res->cookie('hearth_session')->value;
+    ok !$store->{sessions}{$eve_sid}{enrol_only}, 'a full session';
+    $t3->get_ok('/account')->status_is(200)->text_like('.notice' => qr/^Your account must have a second factor within 6 days \(by \d{4}-\d\d-\d\d \d\d:\d\d\): set up an authenticator app or the code by mail here\.$/, 'the notice says how long is left')
+       ->text_like('#grace.banner--warn' => qr/^Your account must have a second factor within 6 days \(by \d{4}-\d\d-\d\d \d\d:\d\d\): set one up below\. After that a sign-in without one may only do that\.$/, 'the Security block carries the banner')
+       ->content_like(qr/Second factor: none\. A second factor is required since \d{4}-\d\d-\d\d \d\d:\d\d; the grace ends \d{4}-\d\d-\d\d \d\d:\d\d \(6 days left\): set one up below\./, 'and the state in words');
+    $t3->get_ok('/whoami')->status_is(200)->json_is('/email', 'eve@home.test', 'within the grace: every site opens');
+    $t3->get_ok('/auth')->status_is(200);
+    $ta->get_ok('/admin/accounts?q=eve')->status_is(200)->content_like(qr/eve\@home\.test.*second factor missing: the grace ends \d{4}-\d\d-\d\d \d\d:\d\d/s, 'the admin page\'s list marks the account');
+    $ta->get_ok('/admin/accounts/show?email=eve%40home.test')->status_is(200)->content_like(qr/<dt>Second factor<\/dt><dd>none; required since \d{4}-\d\d-\d\d \d\d:\d\d; the grace ends \d{4}-\d\d-\d\d \d\d:\d\d \(6 days left\)/, 'and the account page says since when');
+    # the grace run (the config says 0 days): the sign-in is an enrolment-only session
+    $t3->app->{second_factor_grace_days} = 0;
+    $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame', next => '/account#tokens' })->status_is(302)->header_is(Location => '/account#security', 'past the grace: to Security still');
+    $eve_sid = $t3->tx->res->cookie('hearth_session')->value;
+    is $store->{sessions}{$eve_sid}{enrol_only}, 1, 'an enrolment-only session';
+    $t3->get_ok('/whoami')->status_is(401)->json_is('/error', 'this sign-in may only set up a second factor', '/whoami: nobody');
+    $t3->get_ok('/auth')->status_is(401)->json_is('/error', 'this sign-in may only set up a second factor', '/auth: nobody, so every site behind the login bounces');
+    $t3->get_ok('/login?next=%2Fdrive')->status_is(302)->header_is(Location => '/account#security', 'the login\'s form sends such a session to the Security block, never the form');
+    $t3->get_ok('/account')->status_is(200)->text_like('.notice' => qr/^Your sign-in is limited to setting up a second factor: set up an authenticator app or the code by mail here, and you are through\.$/)
+       ->text_like('#grace.banner--error' => qr/^Your sign-in is limited to setting up a second factor: it has been required of this account since \d{4}-\d\d-\d\d \d\d:\d\d and the grace ended \d{4}-\d\d-\d\d \d\d:\d\d\. Set one up below and you are through\.$/, 'the account page opens and says so');
+    $ta->get_ok('/admin/accounts?q=eve')->content_like(qr/second factor missing: the grace ends /, 'the admin agent keeps its own grace (its app was built with seven days)');
+    $t3->get_ok('/oauth/authorize?response_type=code&client_id=nonsense&redirect_uri=x')->status_is(400, 'an unknown client is still refused first');
+    $store->{oauth_clients}{limited} = { client_id => 'limited', name => 'Limited', secret_hash => Digest::SHA::sha256_hex('s'), redirect_uri => 'https://app.home.test/cb' };
+    $t3->get_ok('/oauth/authorize?response_type=code&client_id=limited&redirect_uri=https%3A%2F%2Fapp.home.test%2Fcb')->status_is(302)->header_like(Location => qr{^/login\?next=}, 'the OAuth door treats such a session as nobody: to the login (which sends it to enrol)');
+    # the app's first code on that session, and it is through
+    $t3->post_ok('/account/second-factor/totp' => \%o)->status_is(200);
+    my $eve_secret = $store->{factors}{78}{secret};
+    $t3->post_ok('/account/second-factor/confirm' => \%o => form => { code => Hearth::Identity::TOTP::code($eve_secret, time) })->status_is(302)->header_is(Location => '/account#security');
+    ok !$store->{sessions}{$eve_sid}{enrol_only}, 'the mark on the session is cleared by the request that confirmed the app';
+    $t3->get_ok('/account')->text_like('.notice' => qr/^Your authenticator app is enrolled\. Your sign-in is no longer limited: everything is open to you again\.$/)->element_exists_not('#grace', 'no banner once a factor is enrolled')
+       ->content_like(qr/Second factor: an authenticator app\..*A second factor is required of this account since \d{4}-\d\d-\d\d \d\d:\d\d\./, 'the state with a factor: since when');
+    $t3->get_ok('/whoami')->status_is(200)->json_is('/email', 'eve@home.test', 'and every site opens again');
+    $ta->get_ok('/admin/accounts?q=eve')->content_unlike(qr/second factor missing/, 'the list no longer marks eve');
+    delete $t3->app->{second_factor_grace_days};
+    # a plain account is untouched throughout, and the admin role grants the mark on the admin page when the suite asks for it
+    $store->{accounts}{79} = { account_id => 79, email => 'pat@home.test', display_name => 'Pat', status => 'active', roles => 'user', hash => Hearth::Identity::Password::hash('open sesame'), created_at => '2026-12-01 09:00:00+00' };
+    my $tp = Test::Mojo->new('Hearth::Login::App'); $tp->app->hearth($t->app->hearth); $tp->app->store($store); $tp->ua->max_redirects(0); $tp->app->{second_factor_grace_days} = 0;
+    $tp->post_ok('/login' => form => { email => 'pat@home.test', password => 'open sesame', next => '/account#tokens' })->status_is(302)->header_is(Location => '/account#tokens', 'a plain account: straight to next, no grace at all');
+    $tp->get_ok('/whoami')->status_is(200)->json_is('/email', 'pat@home.test'); $tp->get_ok('/account')->status_is(200)->element_exists_not('#grace');
+    $ta->app->{admin_second_factor} = 1;
+    $ta->post_ok('/admin/accounts/role' => \%o => form => { email => 'pat@home.test', role => 'admin', action => 'grant' })->status_is(302);
+    is_deeply $store->{grants}[-1][2], { admin_second_factor => 1 }, 'the page passes the switch (on) to the store'; is $store->{accounts}{79}{second_factor_required}, 1, 'the admin role marks pat';
+    $ta->get_ok('/admin/accounts/show?email=pat%40home.test')->text_like('.notice' => qr/^pat\@home\.test: admin granted\. A second factor is required of an administrator: 7 days of grace to set one up, then a sign-in without one may only do that\.$/, 'the notice says what the role brings');
+    delete $ta->app->{admin_second_factor};
+    delete $store->{accounts}{79}; delete $store->{factors}{78}; delete @{ $store->{accounts}{78} }{qw(second_factor_required second_factor_required_epoch)};
 }
 # the mail texts and the browser names, as pure functions
 {

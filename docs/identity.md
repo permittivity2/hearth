@@ -126,12 +126,20 @@ minute, not a table.
 ## The second factor from the terminal
 ```
 sudo hearth account 2fa status <email>     the authenticator app and the code by mail (since when, last used), recovery codes left,
-                                           the recovery address and its confirmation, the trusted browsers, the last step-ups
+                                           the recovery address and its confirmation, the trusted browsers, the last step-ups; since when a
+                                           factor is required and when the grace to enrol ends (or ended); --json: required_since,
+                                           grace_ends_at, grace_over
 sudo hearth account 2fa reset <email>      remove every factor, the recovery codes, the trusted browsers and the open attempts: for a
                                            person locked out; audited (second_factor.reset), the person mailed; they enrol again
 sudo hearth account 2fa require <email>    an operator's mark: the account must have a second factor -- the sign-in of one without lands on
-                                           the account page's Security block, the API's `required` says so; --off lifts it
+                                           the account page's Security block while the grace runs (features.login.second_factor_grace_days,
+                                           7), then may do nothing but set one up; the API's `required` says so; --off lifts it (an account
+                                           that holds the admin role is marked again by the next apply on a login node)
 ```
+
+The admin role brings the mark with it (`docs/login.md`, "The second factor"): `hearth account role <email> grant admin`
+and `hearth account add|invite --role admin` mark the account (the verb says so, with the grace), unless
+`features.login.admin_second_factor` is false on this node; `role revoke admin` leaves the mark and says how to lift it.
 
 `013_mail_factor_and_trusted_browsers.sql`: the code by mail and trusted browsers (`docs/login.md`, "The code by mail") --
 `identity.second_factors` takes the kind `mail` (the address the factor was enrolled for in `secret`),
@@ -139,3 +147,12 @@ sudo hearth account 2fa require <email>    an operator's mark: the account must 
 `identity.second_factor_challenges` (a sign-in or a step-up waiting for the factor: the attempt's or the link's hash, the
 mailed code's hash, tries, approved/refused/used) and `identity.trusted_browsers` (a browser's token, hashed, bound to the
 account, named from its user agent, 30 days).
+
+`014_second_factor_grace.sql`: the grace and the enrolment-only session (`docs/login.md`, "The second factor") --
+`identity.accounts.second_factor_required_since` (when the account was told it must have a factor: the grace,
+`features.login.second_factor_grace_days`, runs from it; an account marked before this migration gets its clock set by
+the migration, so its grace starts at the upgrade) and `identity.sessions.enrol_only` (a sign-in past the grace, without
+a factor: the session may do nothing but enrol one; cleared by the request that confirms a factor). The administrators
+themselves are marked by the login feature's apply (it reads `features.login.admin_second_factor`; a migration cannot):
+every account holding the admin role and not marked yet, once, audited `second_factor.required` with the reason `the
+admin role`. A sign-in the API refused for want of a factor is the audit row `login.refused`.
