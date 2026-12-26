@@ -252,7 +252,11 @@ sub mail_changes ($c) {
             # every subscribed mailbox (what a mail client shows); a server that keeps no subscriptions: every mailbox
             my $subs = eval { $imap->subscribed } // [];
             my %sub = map { $_ => 1 } @$subs;
-            @boxes = grep { !%sub || $sub{ $_->{raw} } } $imap->mailboxes;
+            my @all = $imap->mailboxes;
+            @boxes = grep { !%sub || $sub{ $_->{raw} } } @all;
+            # INBOX always: a fresh account's server subscribes only the folders it made (Sent, Junk), and the one
+            # mailbox a phone's poll is for would be missing
+            unshift @boxes, grep { uc $_->{raw} eq 'INBOX' } @all unless grep { uc $_->{raw} eq 'INBOX' } @boxes;
         }
         my (%next, @out);
         for my $b (@boxes) {

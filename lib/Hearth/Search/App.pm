@@ -144,6 +144,11 @@ sub ai_consent ($c) {
 sub api ($c) {
     my ($q, $avail, $kinds, $results, $src, $range) = $c->ask;
     return $c->render(json => { error => 'q is required' }, status => 400) unless length $q;
+    # the flags as JSON booleans (the sources carry 0/1, which the pages test; a typed client wants true/false)
+    for my $r (grep { ref $_ eq 'HASH' } values %{ $results // {} }) {
+        $r->{$_} = $r->{$_} ? \1 : \0 for grep { exists $r->{$_} } qw(more truncated indexed needs_index);
+        $_->{snippet_html} = $_->{snippet_html} ? \1 : \0 for grep { ref $_ eq 'HASH' && exists $_->{snippet_html} } @{ $r->{hits} // [] };
+    }
     return $c->render(json => { q => $q, sources => $kinds, range => $range, results => $results });
 }
 

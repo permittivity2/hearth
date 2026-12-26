@@ -471,7 +471,7 @@ sub _mail_hit ($self, $s, $folder) {
     my $subject = _trim(_mime($s->{subject}), 200);
     return { kind => 'mail', title => (length $subject ? $subject : '(no subject)'),
              snippet => _trim(join(" \x{b7} ", grep { length } (length $from ? "From $from" : ''), (length $to ? "To $to" : '')), 160),
-             when => ($ep ? _stamp($ep) : ''), epoch => $ep // 0, folder => $folder, size => (defined $s->{size} && $s->{size} =~ /^\d+$/ ? $s->{size} + 0 : undef),
+             when => ($ep ? _stamp($ep) : ''), epoch => $ep // 0, folder => $folder, uid => (defined $s->{uid} && $s->{uid} =~ /^\d+$/ ? $s->{uid} + 0 : $s->{uid}), size => (defined $s->{size} && $s->{size} =~ /^\d+$/ ? $s->{size} + 0 : undef),
              url => "$self->{mail}{webmail_url}/?_task=mail&_mbox=" . Mojo::Util::url_escape(Encode::encode('UTF-8', $folder)) . "&_uid=$s->{uid}&_action=show" };
 }
 # for `hearth search probe`: the drive daemon's /healthz, nothing more (no session to search with)

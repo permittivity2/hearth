@@ -499,4 +499,13 @@ $A->post_ok('/mcp' => { %mcp_h, Authorization => "Bearer $APPW" } => json => $rp
     my $sql = do { local (@ARGV, $/) = ("$FindBin::Bin/../schema/identity/012_oauth_apps.sql"); <> };
     like $sql, qr/^-- identity 012:/; like $sql, qr/CREATE TABLE IF NOT EXISTS identity\.oauth_consents/; like $sql, qr/CHECK \(kind IN \('access', 'refresh', 'personal', 'admin', 'app'\)\)/; like $sql, qr/ALTER COLUMN secret_hash DROP NOT NULL/; like $sql, qr/code_challenge text/;
 }
+# login_hint: a phone that knows the address (from a connect link) sends it; the sign-in page is prefilled with it when it is one
+{
+    my $U = Test::Mojo->new('Hearth::Login::App'); $U->app->hearth({ %cfg }); $U->app->store($store); $U->ua->max_redirects(0);
+    $U->get_ok('/oauth/authorize?response_type=code&client_id=roundcube&redirect_uri=https%3A%2F%2Fwebmail.example.com%2Findex.php%2Flogin%2Foauth&state=s&login_hint=Ann%40Example.test')->status_is(302)
+      ->header_like(Location => qr{^/login\?next=.*&email=ann%40example\.test$}, 'login_hint prefills the sign-in page');
+    $U->get_ok('/oauth/authorize?response_type=code&client_id=roundcube&redirect_uri=https%3A%2F%2Fwebmail.example.com%2Findex.php%2Flogin%2Foauth&state=s&login_hint=nonsense')->status_is(302)
+      ->header_unlike(Location => qr{email=}, '... not when it is no address');
+}
+
 done_testing;

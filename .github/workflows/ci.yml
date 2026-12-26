@@ -477,7 +477,7 @@ jobs:
           printf '{"title":"Imported one","body":"from the old system","notebook":"Old","pinned":true,"created_at":"2024-01-02T03:04:05Z"}\n{"body":"Imported two"}\n' | sudo hearth notes import ann@example.test | grep "created 2 notes for ann@example.test, 0 existed" >/dev/null
           printf '{"body":"Imported two"}\n' | sudo hearth notes import ann@example.test | grep "created 0 notes for ann@example.test, 1 existed" >/dev/null
           sudo hearth notes accounts | grep -E "^ann@example.test\s+4\s" >/dev/null                                                              # Groceries, Readme and the two imported
-          curl -fsS -b /tmp/jar -H "Host: notes.example.com" "http://127.0.0.1/api/notes?q=Imported" | grep '"title":"Imported one"' | grep '"created_at":"2024-01-02 03:04:05+00"' >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: notes.example.com" "http://127.0.0.1/api/notes?q=Imported" | grep '"title":"Imported one"' | grep '"created_at":"2024-01-02T03:04:05Z"' >/dev/null
           printf 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:old\r\nX-WR-CALNAME:Imported\r\nBEGIN:VEVENT\r\nUID:imp-1\r\nDTSTAMP:20261209T070000Z\r\nDTSTART:20261211T150000Z\r\nDTEND:20261211T160000Z\r\nSUMMARY:Imported lunch\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTAMP:20261209T070000Z\r\nDTSTART:20261212T150000Z\r\nDTEND:20261212T160000Z\r\nSUMMARY:Imported dinner\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n' > /tmp/imported.ics
           sudo hearth calendar import ann@example.test /tmp/imported.ics | grep "added 2 items (2 events), 0 already there; 1 had no UID and got one" >/dev/null
           sudo hearth calendar import ann@example.test /tmp/imported.ics | grep "added 0 items, 2 already there" >/dev/null

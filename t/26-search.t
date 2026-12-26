@@ -166,7 +166,7 @@ my $b = fresh(as => 'a' x 48, sources => $broken);
 $b->get_ok('/?q=x')->status_is(200)->text_like('p.err' => qr/Could not ask: the calendar server answered 500/)->content_like(qr/<h2>Notes <small>0<\/small><\/h2>\s*<p class="none">Nothing\./);
 my $none = fresh(as => 'a' x 48, sources => FakeSources->new(kinds => []));
 $none->get_ok('/?q=x')->status_is(200)->content_like(qr/Nothing to search here yet/);
-$a->get_ok('/api/search?q=butter')->status_is(200)->json_is('/q' => 'butter')->json_is('/sources' => [qw(notes files)])->json_is('/results/notes/total' => 1)->json_is('/results/files/hits/1/kind' => 'folder');
+$a->get_ok('/api/search?q=butter')->status_is(200)->json_is('/q' => 'butter')->json_is('/sources' => [qw(notes files)])->json_is('/results/notes/total' => 1)->json_is('/results/files/hits/1/kind' => 'folder')->json_is('/results/notes/hits/0/snippet_html' => Mojo::JSON->true, 'the flags are JSON booleans in the API answer (snippet_html; this fixture carries no more/truncated)');
 # an API token in place of the session (docs/api.md "One token everywhere"): a personal read token searches as the account
 fresh()->get_ok('/api/search?q=butter' => { Authorization => 'Bearer ' . ('r' x 48) })->status_is(200)->json_is('/q' => 'butter')->json_is('/results/notes/total' => 1, 'a read token searches');
 fresh()->get_ok('/api/search?q=butter' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401, 'an unknown token: a stranger');
@@ -379,7 +379,7 @@ is $imap->{log}[-1], 'logout', 'the connection is closed';
 is $mr->{total}, 4, 'the total is the sum of the folders\' counts'; ok !$mr->{more}; ok !$mr->{truncated};
 is_deeply [ map { $_->{title} } @{ $mr->{hits} } ], [ 'Pie time =', 'Re: pumpkin pie', '(no subject)', 'old pumpkin' ], 'newest first across folders, a MIME subject decoded, a missing one named';
 is_deeply $mr->{hits}[0], { kind => 'mail', title => 'Pie time =', snippet => "From Ann <ann\@home.test> \x{b7} To tester\@home.test", when => Hearth::Search::Sources::_stamp(Time::Local::timegm(5, 4, 3, 22, 11, 2026)), folder => 'INBOX', size => 2048,
-                            url => 'https://webmail.home.test/?_task=mail&_mbox=INBOX&_uid=12&_action=show' }, 'a hit, and the link into Roundcube';
+                            uid => 12, url => 'https://webmail.home.test/?_task=mail&_mbox=INBOX&_uid=12&_action=show' }, 'a hit with its uid, and the link into Roundcube';
 is $mr->{hits}[1]{url}, 'https://webmail.home.test/?_task=mail&_mbox=Sent%20Items&_uid=7&_action=show', 'the folder name is escaped';
 like $mr->{note}, qr/^searched 5 folders in \d+\.\d s\. Big is large: searched by subject, sender and recipients only, not the text$/, 'the section says a folder was searched by headers only, and the time taken';
 is $mr->{folders}, 5, 'the folders searched are counted'; ok defined $mr->{seconds}, 'and the time kept';

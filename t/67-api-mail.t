@@ -317,6 +317,7 @@ $t->get_ok('/api/v1/mail/messages?mailbox=' . ('x' x 300) => $R)->status_is(400)
     # a server without subscriptions: every mailbox
     { local $mail->{subscribed} = []; $t->get_ok('/api/v1/mail/changes' => $R)->status_is(200); is scalar @{ $t->tx->res->json->{mailboxes} }, 4, 'no LSUB answer: every mailbox' }
     { local $mail->{subscribed} = ['INBOX']; $t->get_ok('/api/v1/mail/changes' => $R)->status_is(200); is scalar @{ $t->tx->res->json->{mailboxes} }, 1, 'subscribed to INBOX alone: INBOX alone' }
+    { local $mail->{subscribed} = ['Sent']; $t->get_ok('/api/v1/mail/changes' => $R)->status_is(200); my $m = $t->tx->res->json->{mailboxes}; is scalar @$m, 2, 'subscribed to Sent alone (a fresh account: the server subscribed only the folders it made): INBOX still'; is $m->[0]{name}, 'INBOX', '... and first' or diag explain $m }
     $mail->{folders} = mailbox();
 }
 

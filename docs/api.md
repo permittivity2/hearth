@@ -511,6 +511,10 @@ What a client sees:
   client does them, and are not audited.
 - `GET /mail/usage` -- the quota live from the mail server (bytes, the limit, the percentage), the message
   counts summed over the folders, and the suite's own `limits` and `usage` as `/account` says them.
+  INBOX is in the default set always: a fresh account's server has subscribed only the folders it made (Sent, Junk),
+  and the one mailbox a poll is for must not depend on that. `search` answers its flags (`more`, `truncated`,
+  `indexed`, `needs_index`, a hit's `snippet_html`) as JSON booleans, and a mail hit carries `uid` and `folder`
+  beside its webmail link, so a client opens the message without parsing the link.
 
 Folder names are given and taken as a mail client shows them (the API translates the wire's modified UTF-7).
 A read token is enough for the GETs; the rest take a write token.

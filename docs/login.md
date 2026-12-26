@@ -243,6 +243,8 @@ reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps
   many do -- gets a refresh token and may write, and the consent page says so. `resource` (RFC 8707), when
   given, must be the API's address or a path under it. A stranger is sent to `/login?next=` and comes back; an
   API token in place of a browser session is refused (consent is given in a browser, signed in as oneself).
+  `login_hint=<address>` (what a phone sends once a connect link named the account) prefills the address on the
+  sign-in page when the person is not signed in yet; anything that is not an address is ignored.
 - **The consent page.** "Allow <App>?": *<App> asks to act as you@example.com. It would:* one line per scope --
   see your mail, files, notes, calendar and contacts; change them; stay connected -- with what the client said
   of itself (its https address) and its id, **Allow** and **Deny**. Deny sends `error=access_denied` back. Allow

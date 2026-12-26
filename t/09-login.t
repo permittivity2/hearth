@@ -453,6 +453,8 @@ $store->{accounts}{1}{hash} = Hearth::Identity::Password::hash('open sesame');
 # not signed in: the account page sends you to the form, and back afterwards
 my $t5 = Test::Mojo->new('Hearth::Login::App'); $t5->app->hearth($t->app->hearth); $t5->app->store($store); $t5->ua->max_redirects(0);
 $t5->get_ok('/account')->status_is(302)->header_is(Location => '/login?next=%2Faccount');
+$t5->get_ok('/login?email=Ann%40Home.test')->status_is(200)->element_exists('input#email[value="ann@home.test"]', '?email= prefills the address (an app\'s login_hint)');
+$t5->get_ok('/login?email=nonsense')->status_is(200)->element_exists('input#email[value=""]', '... not when it is no address');
 $t5->post_ok('/account/block' => \%origin => form => { address => 'x@ann.home.test' })->status_is(302);
 
 # ---- the admin page: ann has the admin role

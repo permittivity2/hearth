@@ -1,3 +1,21 @@
+hearthd (0.109.1) unstable; urgency=medium
+
+  [ api ]
+  * mail-changes always looks at INBOX: a fresh account's server subscribes
+    only the folders it made (Sent, Junk), and the one mailbox a phone's
+    poll is for was left out of the default set (found by the first proof
+    from the internet as a new account).
+  * The search answer's more, truncated, indexed, needs_index and a hit's
+    snippet_html are JSON booleans; a mail hit carries its uid beside the
+    folder, so a client opens the message without parsing the webmail link.
+
+  [ login ]
+  * /oauth/authorize carries login_hint to the sign-in page, which prefills
+    the address (?email= on /login) when it is one: a phone that learned the
+    account from a connect link does not ask for it twice.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 26 Dec 2026 09:57:17 -0600
+
 hearthd (0.109.0) unstable; urgency=medium
 
   [ api ]

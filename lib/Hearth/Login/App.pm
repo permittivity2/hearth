@@ -1590,7 +1590,9 @@ sub form ($c) {
     # a session that may only set up a second factor (identity 014) is sent where that is done, not shown the form: an app that
     # bounced the person here lands them on the Security block, and the Security block alone
     if (my $s = $c->current) { if ($s->{enrol_only}) { $c->flash(notice => LIMITED_NOTICE); return $c->redirect_to('/account#security') } }
-    $c->stash(error => undef, email => '', next => $c->param('next') // '', notice => $c->flash('notice'));
+    # ?email= prefills the address (an app's login_hint through /oauth/authorize, or a link made for one person) when it is an address
+    my $email = lc($c->param('email') // ''); $email =~ s/^\s+|\s+$//g; $email = '' unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ && length $email <= 254;
+    $c->stash(error => undef, email => $email, next => $c->param('next') // '', notice => $c->flash('notice'));
     $c->render('form');
 }
 
@@ -1864,7 +1866,7 @@ sub oauth_authorize ($c) {
     return $c->_oauth_redirect($p{redirect_uri}, error => 'unsupported_response_type', state => $p{state}) unless $p{response_type} eq 'code';
     my $s = $c->current;
     $s = undef if $s && $s->{enrol_only};      # a session that may only enrol a factor opens no app (the login then sends it to enrol)
-    $s or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->to_string));
+    $s or return $c->redirect_to(Hearth::Login::OAuth::login_url($c, $c->req->url->to_string));   # login_hint prefills the address
     my $code = Hearth::Login::App::_random(48);
     $c->app->store->create_oauth_code(code => $code, client_id => $client->{client_id}, session_id => $s->{session_id}, account_id => $s->{account_id}, redirect_uri => $p{redirect_uri}, minutes => 5);
     return $c->_oauth_redirect($p{redirect_uri}, code => $code, state => $p{state});

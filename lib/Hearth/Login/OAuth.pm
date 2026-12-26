@@ -242,11 +242,17 @@ sub scope_lines ($scope) { return [ map { $SCOPE_WORDS{$_} } grep { $SCOPE_WORDS
 
 # GET /oauth/authorize for an app: a stranger signs in first (and comes back here), a token is no way to consent (a browser
 # session is), a consent that covers the scopes skips the page unless prompt=consent, else the page
+# not signed in: the sign-in page, back here after; login_hint (OpenID's companion parameter, what a phone sends once a
+# connect link named the account) prefills the address when it is one
+sub login_url ($c, $next) {
+    my $hint = lc($c->param('login_hint') // ''); $hint =~ s/^\s+|\s+$//g;
+    return '/login?next=' . Mojo::Util::url_escape($next) . ($hint =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ && length $hint <= 254 ? '&email=' . Mojo::Util::url_escape($hint) : '');
+}
 sub authorize ($c, $client) {
     my $r = authorize_request($c, $client) or return;
     my $s = $c->current;
     $s = undef if $s && $s->{enrol_only};      # a session that may only set up a second factor allows no app in (the login sends it to enrol)
-    $s or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path_query));
+    $s or return $c->redirect_to(login_url($c, $c->req->url->path_query));
     return plain($c, 403, 'Consent is given in a browser, signed in as yourself; an API token cannot allow an app.') if $s->{api_token};
     my $have = eval { $c->app->store->consent($s->{account_id}, $client->{client_id}) };
     return issue_code($c, $s, $r) if $r->{prompt} ne 'consent' && Hearth::Identity::Store::consent_covers($have, $r->{scope});
@@ -263,7 +269,7 @@ sub consent ($c, $client) {
     my $r = authorize_request($c, $client) or return;
     my $s = $c->current;
     $s = undef if $s && $s->{enrol_only};
-    $s or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape('/oauth/authorize?' . $c->req->url->query->to_string));
+    $s or return $c->redirect_to(login_url($c, '/oauth/authorize?' . $c->req->url->query->to_string));
     return plain($c, 403, 'Consent is given in a browser, signed in as yourself; an API token cannot allow an app.') if $s->{api_token};
     my $decision = $c->param('decision') // '';
     if ($decision eq 'allow') {
