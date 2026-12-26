@@ -9,6 +9,7 @@ use Hearth::Drive::Store;
 use Hearth::Drive::Index;
 use Hearth::Drive::Extract ();
 use Hearth::Drive::Zip;
+use Hearth::Drive::Stream;
 use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 
 # The drive page: the account's files, behind the login. Runs as hearth-drive behind nginx (drive.<base_domain>, a
@@ -115,6 +116,7 @@ sub store ($self, @set) {
     return $self->store_for('store', 'Hearth::Drive::Store', @set) if @set;
     my $s = $self->store_for('store', 'Hearth::Drive::Store');
     $s->root($self->root) if ref $s && $s->can('root') && !defined $s->root;    # the blobs live under the root
+    $s->encrypt(Hearth::Util::bool($self->fcfg->{encrypt})) if ref $s && $s->can('encrypt');      # features.drive.encrypt: new blobs encrypted
     return $s;
 }
 sub schema_ok ($self) { return $self->{schema_ok} ||= eval { $self->store->table_ok } ? 1 : 0 }    # once there, it stays
@@ -360,6 +362,7 @@ use Mojo::Date;
 use Hearth;
 use Hearth::Drive::Store;
 use Hearth::Drive::Zip;
+use Hearth::Drive::Stream;
 use Hearth::Drive::Extract ();
 use Hearth::App ();
 use Hearth::Util qw(size_text);
@@ -634,8 +637,7 @@ sub api_item ($c) {
     my $f = $c->app->with_index(sub ($ix) {
         my $f = $ix->facts($id, $row->{rel}, owner => 1);
         if (!$f || !defined $f->{extractor_version} || $f->{mtime} != $row->{mtime} || ($f->{size} // -1) != $row->{size}) {
-            my $blob = store($c)->blob_path($row);
-            $ix->record_row($row, $blob) if defined $blob && -f $blob;
+            $ix->record_row($row, store($c));
             $f = $ix->facts($id, $row->{rel}, owner => 1);
         }
         return $f;
@@ -656,8 +658,10 @@ sub api_item ($c) {
 # drive site) the answer is the headers and X-Accel-Redirect: nginx serves the blob itself (sendfile, ranges) and keeps the
 # headers that matter (Content-Type, Content-Disposition, ETag, the policy).
 sub send_row ($c, $row, $inline = 0) {
-    my $path = store($c)->blob_path($row);
+    my $store = store($c);
+    my $path = $store->blob_path($row);
     return $c->missing('file') unless defined $path && -f $path;
+    my $enc = $store->can('blob_encrypted') ? $store->blob_encrypted($row) : 0;      # an encrypted blob is the daemon's to send (nginx cannot decrypt)
     my $name = $row->{name};
     my $kind = $inline ? Hearth::Drive::App::viewable($name) : undef;
     my $h = $c->res->headers;
@@ -668,11 +672,17 @@ sub send_row ($c, $row, $inline = 0) {
     $h->etag(qq{"$row->{blob}-$row->{mtime}"});
     $h->last_modified(Mojo::Date->new($row->{mtime})->to_string);
     $h->cache_control('private, no-cache');
-    if ($c->req->headers->header('X-Hearth-Accel')) {
+    if ($c->req->headers->header('X-Hearth-Accel') && !$enc) {
         $h->header('X-Accel-Redirect' => Hearth::Drive::Store::accel_uri($row));
         return $c->rendered(200);
     }
     return $c->rendered(304) if $c->app->static->is_fresh($c, {});
+    if ($enc) {
+        my $reader = eval { $store->open_blob($row) };
+        unless ($reader) { my $e = $@ =~ s/\s+$//r; $c->app->log->error("drive: $e"); $h->remove($_) for qw(Content-Disposition ETag Last-Modified Content-Security-Policy); return $c->refuse(500, ucfirst($e) . '.') }
+        $c->inactivity_timeout(600);
+        return Hearth::Drive::Stream::serve($c, $reader, name => $row->{blob});
+    }
     my $res = $c->res;
     $res->code(200)->headers->accept_ranges('bytes');
     my $asset = Mojo::Asset::File->new(path => $path);
@@ -708,8 +718,9 @@ sub _store_upload ($c, $folder, $name, $upload) {
     my $store = store($c);
     my $row = eval { $store->new_file($folder, $name, replace => 1) };
     if (!$row) { my $e = $@ // ''; die "a folder stands where the file would go\n" if _exists_err($e); die "cannot make the file: " . ($e =~ s/\s+$//r) . "\n" }
-    my $tmp = $store->tmp_path($row->{account_id}, $row->{blob});
-    unless (eval { $upload->move_to($tmp); 1 }) { my $e = $@; eval { $store->abandon_blob($row) }; die "cannot write the file: " . ($e =~ s/\s+$//r) . "\n" }
+    my $ok = $store->can('write_blob') ? eval { $store->write_blob($row, $upload); 1 }           # (encrypted on the way in when the store encrypts)
+                                       : eval { $upload->move_to($store->tmp_path($row->{account_id}, $row->{blob})); 1 };
+    unless ($ok) { my $e = $@; eval { $store->abandon_blob($row) }; die "cannot write the file: " . ($e =~ s/\s+$//r) . "\n" }
     my $done = eval { $store->commit_blob($row) };
     unless ($done) { my $e = $@; eval { $store->abandon_blob($row) }; die "cannot place the file: " . ($e =~ s/\s+$//r) . "\n" }
     return $done;
@@ -773,8 +784,7 @@ sub upload ($c) {
         push @rows, $row;
         # the new file's own facts, now: ExifTool reads headers in milliseconds, so a photo shows its camera and date the moment it
         # is there (best effort: the nightly sweep catches whatever this misses)
-        my $blob = $store->blob_path($row);
-        $c->app->with_index(sub ($ix) { $ix->record_row($row, $blob) });
+        $c->app->with_index(sub ($ix) { $ix->record_row($row, $store) });
     }
     for (@skipped) { next unless exists $under{$_}; my $k = $under{$_}; $_ .= ' (not a usable name' . ($k ? ", $k file" . ($k == 1 ? '' : 's') . ' in it' : '') . ')' }
     my $notice = ($n == 1 ? '1 file uploaded.' : "$n files uploaded.") . ($made ? ($made == 1 ? ' 1 folder created.' : " $made folders created.") : '') . (@skipped ? ' Skipped: ' . join(', ', @skipped) : '');
@@ -863,8 +873,7 @@ sub upload_finish ($c) {
         return $c->refuse(409, 'A folder stands where the file would go.') if _exists_err($e);
         return $c->refuse(500, "Cannot finish the upload: $e.");
     }
-    my $blob = $store->blob_path($row);
-    $c->app->with_index(sub ($ix) { $ix->record_row($row, $blob) });
+    $c->app->with_index(sub ($ix) { $ix->record_row($row, $store) });
     $c->res->headers->cache_control('no-store');
     return $c->render(json => { ok => \1, upload_id => $m->{upload_id}, %{ row_json($row) }, sha256 => $row->{sha256} });
 }
@@ -1001,7 +1010,7 @@ sub move ($c) {
 # the zip's entries for an item: a file, or a folder and everything live under it (dot names left out, as the page leaves them out)
 sub zip_entries ($c, $row, $name) {
     my $store = store($c);
-    return ({ path => $store->blob_path($row), name => encode('UTF-8', $name), size => $row->{size} // 0, mtime => $row->{mtime} }) unless $row->{is_dir};
+    return ({ path => $store->blob_path($row), name => encode('UTF-8', $name), size => $row->{size} // 0, mtime => $row->{mtime}, ($store->can('open_blob') ? (open => sub { $store->open_blob($row) }) : ()) }) unless $row->{is_dir};
     my @e = ({ name => encode('UTF-8', "$name/"), dir => 1, mtime => $row->{mtime} });
     push @e, zip_entries($c, $_, "$name/$_->{name}") for grep { !hidden($_->{name}) } @{ $store->children($row) };
     return @e;
@@ -1038,7 +1047,13 @@ sub zip ($c) {
     # one piece per turn of the event loop: the next is made when the last has gone out, so memory stays flat
     my $step;
     $step = sub ($c, @) {                    # the drain callback gets the controller and more
-        my $piece = $z->next_chunk;
+        my $piece = eval { $z->next_chunk };
+        if ($@) {                                # a file that will not read (a damaged blob): logged, and the zip cut off -- never a quiet wrong file
+            $c->app->log->error('drive: the zip stopped: ' . ($@ =~ s/\s+$//r));
+            undef $step;
+            if (my $s = Mojo::IOLoop->stream($c->tx->connection // '')) { $s->close }
+            return;
+        }
         return $c->write_chunk($piece, $step) if defined $piece;
         undef $step;
         return $c->finish;

@@ -86,7 +86,11 @@ the **data plane** (everything Hearth does, the default route through the gatewa
    the storage side: the pinned uid + the container's offset, the mailbox root `2770`), `identity mail antispam
    metrics backup` with `hearth enable firewall certificates fleet` first. Web: `identity web login notes drive
    calendar contacts search`, `features.web.vip`, `features.calendar.vip`, the drive and the collections on
-   shared directories, `features.login.smtp: <mail vip>:25`. Webmail on the web pool with
+   shared directories, `features.login.smtp: <mail vip>:25`. **Turn on `features.drive.encrypt: true` before the
+   first file arrives** (recommended for every new suite: the NAS share and the hypervisor's copies then hold no
+   readable byte; `docs/drive.md` "Encryption at rest"): the first drive node's apply makes
+   `/etc/hearth/secrets/drive.key`, the other drive and webdav nodes get it from that node's `hearth export`, and
+   **an export goes into the password manager beside the borg passphrase** -- without the key the files are lost. Webmail on the web pool with
    `features.webmail.mail_host: <mail vip>` (0.69; before, with the mail feature on the same node). Every
    node's `fleet.nodes` lists the whole fleet, so the edges learn their routes from everyone.
 8. **Backups.** The backupserver's repositories on local disk or on a share owned by its pinned account on the

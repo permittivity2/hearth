@@ -74,9 +74,11 @@ sub which_many ($b) { my %f; my $p = list($b, 'paths', 'path'); my $i = [ grep {
 sub drive_download ($c) {
     my $path = $c->param('path') // '';
     my $id = $c->param('id') // '';
-    return relay($c, path => "/i/$id", stream => 1) if $id =~ /^\d{1,18}$/;
+    # a Range (and the validators) go through to the app, which answers 206 itself -- an encrypted file too (docs/drive.md)
+    my %h = map { my $v = $c->req->headers->header($_); defined $v ? ($_ => $v) : () } qw(Range If-Range If-None-Match If-Modified-Since);
+    return relay($c, path => "/i/$id", stream => 1, headers => \%h) if $id =~ /^\d{1,18}$/;
     return $c->api_error(400, 'path or id is required: the file inside your folder') unless length $path;
-    return relay($c, path => '/d/' . path_url($path), stream => 1);
+    return relay($c, path => '/d/' . path_url($path), stream => 1, headers => \%h);
 }
 sub drive_upload ($c) {
     return $c->api_error(400, 'the body is multipart/form-data: dir, one or more file parts, tree') unless $c->req->content->is_multipart;

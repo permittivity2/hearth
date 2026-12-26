@@ -143,6 +143,18 @@ like join("\n", with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.c
     unlink "$a/secrets/login.secret";
     $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
 }
+# the drive key (features.drive.encrypt): a suite secret -- every drive and webdav node must open the same files
+{
+    ok((grep { $_ eq 'drive.key' } @{ +Hearth::Join::SECRETS }), 'the drive key is one of the secrets that travel');
+    my $hex = 'ab' x 32;
+    spew_atomic("$a/secrets/drive.key", "$hex\n", 0600);
+    $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    is YAML::XS::Load($bundle)->{secrets}{'drive.key'}, $hex, 'exported';
+    my @w = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) });
+    is_deeply \@w, [ "wrote $n/secrets/drive.key" ], 'written on the joining node'; is read_secret("$n/secrets/drive.key"), $hex, 'the same key';
+    unlink "$a/secrets/drive.key";
+    $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+}
 # junk
 for my $junk ([ '', qr/not a hearth export bundle/ ], [ "hello: world\n", qr/no hearth_export marker/ ], [ "hearth_export: 1\n", qr/no base_domain/ ], [ "hearth_export: 1\nbase_domain: x.test\n", qr/no database block/ ]) {
     my $e = with_env($n, sub { eval { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($junk->[0]) }; $@ });

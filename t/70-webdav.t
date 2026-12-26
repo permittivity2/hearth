@@ -401,7 +401,7 @@ req($bob, PROPFIND => '/', { Depth => 0 })->status_is(207, 'converted: answers')
     my $put = $tx->req->env->{hearth_put};
     ok $put->{row} && $put->{tmp} && -f $put->{tmp}, 'the headers came: a row with a blob, its tmp file open' or diag explain $put;
     is $put->{len}, 100, 'the Content-Length remembered'; ok $store->resolve(1, 'Work/lost.txt'), 'the row is there while the body comes';
-    is ref($tx->req->content->asset), 'Mojo::Asset::File', 'the body streams to the file'; is $tx->req->content->asset->path, $put->{tmp};
+    is ref($tx->req->content->asset), 'Hearth::WebDAV::BlobAsset', 'the body streams into the blob\'s writer'; is $tx->req->content->asset->writer->path, $put->{tmp}, 'at the tmp path';
     $tx->emit('finish');
     ok !$store->resolve(1, 'Work/lost.txt'), 'the connection ended before the body: no row'; ok !-f $put->{tmp}, 'the tmp file is gone'; is scalar(() = glob("$d/root/1/tmp/*")), $n_tmp, 'nothing left in tmp/';
     # a refused PUT drains its body into a sink
@@ -410,6 +410,46 @@ req($bob, PROPFIND => '/', { Depth => 0 })->status_is(207, 'converted: answers')
     $t2->app->put_begin($tx2);
     is ref($tx2->req->content->asset), 'Hearth::WebDAV::Sink', 'refused before the body: a sink'; is $tx2->req->env->{hearth_put}{error}[0], 409;
     $tx2->req->content->asset->add_chunk('x' x 10); is $tx2->req->content->asset->size, 10, 'the sink counts and keeps nothing';
+}
+
+# ---- encryption at rest (features.drive.encrypt): PUT encrypts as the body arrives, GET decrypts as it streams, ranges by the chunks
+{
+    require Hearth::Drive::Crypt;
+    my $before = fresh(as => $ann);
+    $before->put_ok('/Work/before.txt' => 'written plain')->status_is(201);
+    $store->encrypt(1);
+    my $e = fresh(as => $ann);
+    my $plain = join '', map { chr(($_ * 17 + 5) % 256) } 0 .. 204799;
+    $e->put_ok('/Work/enc.bin' => { 'Content-Length' => length $plain } => $plain)->status_is(201);
+    my $row = $store->resolve(1, 'Work/enc.bin');
+    is $row->{size}, 204800, 'the row: the plaintext size (not the bytes on the disk)';
+    my $disk = do { open my $fh, '<:raw', $store->blob_path($row) or die; local $/; <$fh> };
+    is substr($disk, 0, 11), 'HEARTHBLOB1', 'the blob begins with the header'; is length $disk, Hearth::Drive::Crypt::stored_size(204800), 'header + chunks + tags';
+    ok index($disk, substr($plain, 9000, 100)) < 0, 'and holds no plaintext';
+    $e->get_ok('/Work/enc.bin')->status_is(200)->header_is('Content-Length' => 204800)->header_is('X-Accel-Redirect' => undef, 'an encrypted blob: no X-Accel-Redirect (nginx cannot decrypt)')
+      ->header_is('ETag' => Hearth::WebDAV::App::etag_of($row), 'the ETag PROPFIND gives'); is $e->tx->res->body, $plain, 'GET: the plaintext, streamed by the daemon';
+    $e->get_ok('/Work/enc.bin' => { Range => 'bytes=70000-140000' })->status_is(206)->header_is('Content-Range' => 'bytes 70000-140000/204800'); is $e->tx->res->body, substr($plain, 70000, 70001), 'a Range across chunk boundaries';
+    $e->get_ok('/Work/enc.bin' => { Range => 'bytes=131072-131072' })->status_is(206); is $e->tx->res->body, substr($plain, 131072, 1), 'one byte on a boundary';
+    $e->head_ok('/Work/enc.bin')->status_is(200)->header_is('Content-Length' => 204800)->content_is('', 'HEAD: the length, no body');
+    $e->request_ok($e->ua->build_tx(PROPFIND => '/Work/enc.bin' => { Depth => 0 }))->status_is(207)->content_like(qr{<D:getcontentlength>204800</D:getcontentlength>}, 'PROPFIND: the plaintext size');
+    my $b = $store->resolve(1, 'Work/before.txt'); ok !$store->blob_encrypted($b), 'a file written before the switch stays plain';
+    $e->get_ok('/Work/before.txt')->status_is(200)->header_like('X-Accel-Redirect' => qr{^/_hearth/blob/}, 'and is still handed to nginx');
+    fresh(as => $ann, accel => 0)->get_ok('/Work/before.txt')->status_is(200)->content_is('written plain', 'or served plain without nginx');
+    $e->request_ok($e->ua->build_tx(COPY => '/Work/enc.bin' => { Destination => 'https://webdav.example.com/Work/enc-copy.bin' }))->status_is(201);
+    my $cp = $store->resolve(1, 'Work/enc-copy.bin'); ok $store->blob_encrypted($cp), 'COPY: encrypted under the copy\'s own key'; $e->get_ok('/Work/enc-copy.bin')->status_is(200); is $e->tx->res->body, $plain, 'and reads back';
+    $e->request_ok($e->ua->build_tx(MOVE => '/Work/enc-copy.bin' => { Destination => 'https://webdav.example.com/moved.bin' }))->status_is(201); $e->get_ok('/moved.bin')->status_is(200); is length $e->tx->res->body, 204800, 'MOVE: the same blob, read at its new name';
+    $e->put_ok('/Work/enc.bin' => 'short now')->status_is(204); $e->get_ok('/Work/enc.bin')->status_is(200)->content_is('short now', 'a PUT over it: replaced, encrypted');
+    ok $store->blob_encrypted($store->resolve(1, 'Work/enc.bin'));
+    $e->put_ok('/Work/empty.bin' => '')->status_is(201); $e->get_ok('/Work/empty.bin')->status_is(200)->header_is('Content-Length' => 0)->content_is('', 'an empty file');
+    # a damaged blob: 500 naming the blob
+    my $r2 = $store->resolve(1, 'Work/enc.bin');
+    { open my $fh, '+<:raw', $store->blob_path($r2) or die; seek $fh, 25, 0; print {$fh} "\x00\x00"; close $fh }
+    $e->get_ok('/Work/enc.bin')->status_is(500)->content_like(qr/the file \Q$r2->{blob}\E cannot be read: chunk 0 fails its check/, 'a damaged blob: 500 that names it');
+    { no warnings 'redefine'; local *FakeDriveStore::blob_writer = sub { die "the drive key /etc/hearth/secrets/drive.key cannot be read (No such file or directory): encrypted files cannot be read or written until it is back\n" };
+      $e->put_ok('/Work/keyless.txt' => 'x')->status_is(500)->content_like(qr/the drive key .* cannot be read/, 'no drive key: the PUT is a 500 that says so (never a dropped connection)');
+      ok !$store->resolve(1, 'Work/keyless.txt'), 'and leaves no row' }
+    $store->destroy($_) for grep { $_ } map { $store->resolve(1, $_) } 'Work/enc.bin', 'Work/empty.bin', 'moved.bin', 'Work/before.txt';
+    $store->encrypt(0);
 }
 
 # ---- the feature module: the site, the drive's /dav/, the checks, bad-ips
@@ -424,7 +464,8 @@ my $http = sub ($url) { return $health{res} // { success => 0, status => 599, re
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI';
 sub mod (%o) { my $m = Hearth::WebDAV->new(cli => $cli, name => 'webdav', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http); $m->{wait_tries} = 1; return $m }
 my $m = mod();
-is $m->unit, 'hearth-webdav.service'; is $m->service_user, 'hearth-drive', 'runs as the drive\'s user (it reads and writes the blobs)'; is_deeply [ $m->service_groups ], ['www-data']; is $m->default_port, 8088; is $m->listen, 'http://127.0.0.1:8088';
+is $m->unit, 'hearth-webdav.service'; is $m->service_user, 'hearth-drive', 'runs as the drive\'s user (it reads and writes the blobs)'; is_deeply [ $m->service_groups ], ['www-data', 'hearth-drive'], 'www-data (nginx) and hearth-drive (the drive key)'; is $m->default_port, 8088; is $m->listen, 'http://127.0.0.1:8088';
+is ref($m->config_view->{drive_settings}), 'HASH', 'its configuration view carries the drive block (a change to features.drive.encrypt restarts it at apply)';
 is $m->root, "$d/root", 'the drive\'s root'; is $m->max_file_mb, 300, 'the drive\'s max_file_mb';
 is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url)], 'the daemon verbs';
 my ($site) = $m->http_sites;

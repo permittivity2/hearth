@@ -369,8 +369,8 @@ my @migrated;
 sub mod (%o) { my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http, connect => sub { $connect->() }, migrate => sub { push @migrated, 1; return @{ $o{pending} // [] } }); $m->{wait_tries} = 1; $m->{identity} = $ids; $m->{store} = $S; return $m }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
-is $m->root, $root, 'root (from the test env)'; is $m->unit, 'hearth-drive.service'; is $m->service_user, 'hearth-drive'; is_deeply [ $m->service_groups ], ['www-data'], 'in www-data: nginx reads the blobs';
-is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota shares unshare grants ungrant index purge import convert maintenance fsck export)], 'the verbs (no recount: the rows are the truth, nothing is a running total)';
+is $m->root, $root, 'root (from the test env)'; is $m->unit, 'hearth-drive.service'; is $m->service_user, 'hearth-drive'; is_deeply [ $m->service_groups ], ['www-data', 'hearth-drive'], 'in www-data: nginx reads the blobs; in hearth-drive: the drive key';
+is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota shares unshare grants ungrant index purge import convert maintenance fsck encrypt export)], 'the verbs (no recount: the rows are the truth, nothing is a running total)';
 my ($site) = $m->http_sites;
 is $site->{name}, 'drive'; is $site->{auth}, 1, 'the page is behind the login (cookie)'; is $site->{proxy}, 'http://127.0.0.1:8083'; is_deeply $site->{proxy_headers}, { 'X-Hearth-Accel' => '1' }, 'the daemon is told the request came through nginx';
 like $site->{extra}, qr/client_max_body_size 2048m;\n\s+proxy_request_buffering off;/, 'big uploads, streamed';
@@ -406,6 +406,15 @@ ok !$mp->{nginx_changed}, 'no reload of its own: the web feature re-renders the 
 like "@ch", qr/wrote \Q$d\E\/systemd\/hearth-drive\.service\.d\/hearth-root\.conf/, 'a drop-in: the root is not the default here'; like slurp("$d/systemd/hearth-drive.service.d/hearth-root.conf"), qr/^\[Service\]\nReadWritePaths=\Q$root\E$/m; like "@cmds", qr/systemctl daemon-reload/;
 unlike "@ch", qr/mode/, 'the root is 2750 already: nothing said about it';
 @cmds = (); my $m2 = mod(); @ch = $m2->prepare; unlike "@ch", qr/wrote|removed/, 'second prepare: nothing to write';
+# features.drive.encrypt: the group the key is read through (made before the user joins it), the key made by the first apply with it on
+like "@cmds", qr/groupadd --system (?:--gid 5003 )?hearth-drive/, 'the group hearth-drive is made (the drive key is read through it)' unless defined getgrnam('hearth-drive');
+ok !-e "$d/secrets/drive.key", 'no key while encryption is off';
+{ my $me = mod(fcfg => { encrypt => 1 }); my @c = $me->prepare; like "@c", qr/made the drive key \(\Q$d\E\/secrets\/drive\.key; hearth export carries it/, 'encrypt: true -- the first apply makes the key';
+  like slurp("$d/secrets/drive.key"), qr/^[0-9a-f]{64}\n$/, '32 random bytes as 64 hexadecimal characters';
+  unlike join(' ', $me->prepare), qr/made the drive key/, 'once';
+  like join("\n", @{ $me->check->{problems} }), qr/the drive key \Q$d\E\/secrets\/drive\.key is mode 06[04]0 owner \d+ group \d+, not 0640 root:hearth-drive/, 'the doctor wants it 0640 root:hearth-drive (a test cannot chown it)' unless defined getgrnam('hearth-drive') && $> == 0;
+  like join("\n", @{ mod(fcfg => { encrypt => 'maybe' })->check->{problems} }), qr/features\.drive\.encrypt must be true or false \(got 'maybe'\)/, 'the switch is checked';
+  unlink "$d/secrets/drive.key"; }
 # reconcile: the daemon answers, nothing else to do (no folders made on apply, no nginx of its own)
 $nginx_active = 1; @cmds = ();
 $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"}) };   # the daemon answers (a silent one fails the apply)

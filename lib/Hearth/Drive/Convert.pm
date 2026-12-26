@@ -6,6 +6,8 @@ use Time::HiRes ();
 use File::Copy ();
 use JSON::PP ();
 use Hearth::Drive::Store;
+use Hearth::Drive::Crypt;
+use Digest::SHA ();
 
 # Moving an account's folder from the old tree layout (names on the disk, what every folder had before 0.97.0) to
 # blobs-v1 (docs/drive.md, "The layout on disk"), and the checks that go with the new one. Everything here is a
@@ -32,9 +34,14 @@ use Hearth::Drive::Store;
 #                                          (for a tree account: a plain copy).
 #   import_tree($store, $id, $src, %o)     the other way: a directory tree from another system into the account's rows
 #                                          and blobs (hearth drive import).
+#   encrypt_account($store, $id, back => 0|1, dry_run => 0|1)   every blob of the account encrypted with the suite's key (back:
+#                                          decrypted), one at a time through tmp/ with an fsync and a rename over the old bytes;
+#                                          resumable by the header (a blob of the asked kind already is left alone); the account's
+#                                          encrypted:<id> in drive.settings set (removed with back) when every blob is done.
+#                                          (hearth drive encrypt; docs/drive.md "Encryption at rest")
 # Names on the disk of the tree layout are UTF-8 bytes; the rows hold characters in NFC. Blob paths are ASCII.
 
-our $ABORT_AFTER;          # a test's hook: die once this many files have been moved (a conversion cut short)
+our $ABORT_AFTER;          # a test's hook: die once this many files have been moved (a conversion cut short), or encrypted
 use constant OURS => qw(blobs tmp lost);
 use constant STORE_MARK => '.hearth-store';     # inside blobs/, tmp/ and lost/: these directories are the store's, not a person's folder
 
@@ -307,20 +314,41 @@ sub fsck ($store, $id, %o) {
     my $layout = $store->layout_of($id);
     return { layout => 'tree', ok => 1 } if $layout ne 'blobs-v1';
     my $fix = $o{fix} ? 1 : 0;
-    my %n = (layout => 'blobs-v1', files => 0, missing => 0, size_mismatch => 0, orphans => 0, tmp_old => 0, strays => 0, lost => 0, modes => 0, fixed => 0);
+    my %n = (layout => 'blobs-v1', files => 0, missing => 0, size_mismatch => 0, orphans => 0, tmp_old => 0, strays => 0, lost => 0, modes => 0, fixed => 0, encrypted => 0, plain => 0);
+    @n{qw(verified unreadable corrupt)} = (0, 0, 0) if $o{verify};
     my $dbh = $store->dbh;
-    my $rows = $dbh->selectall_arrayref('SELECT item_id, blob::text, size FROM drive.items WHERE account_id = ? AND blob IS NOT NULL', undef, $id);
+    my $rows = $dbh->selectall_arrayref("SELECT item_id, blob::text, size, encode(sha256, 'hex') FROM drive.items WHERE account_id = ? AND blob IS NOT NULL", undef, $id);
     my %known;
     for my $r (@$rows) {
-        my ($item, $blob, $size) = @$r;
+        my ($item, $blob, $size, $sha) = @$r;
         $known{$blob} = 1;
         $n{files}++;
-        my @st = stat $store->blob_path_of($id, $blob);
+        my $path = $store->blob_path_of($id, $blob);
+        my @st = stat $path;
         if (!@st) { $n{missing}++; next }
-        if ($st[7] != ($size // -1)) {
+        # an encrypted blob: the header and the arithmetic (header + the row's size + a tag per 64 KiB chunk); a plain one: the size
+        my $enc = Hearth::Drive::Crypt::is_encrypted($path, $size // 0);
+        if ($enc) { $n{encrypted}++ }
+        elsif ($st[7] == ($size // -1)) { $n{plain}++ }
+        else {
             $n{size_mismatch}++;
-            if ($fix) { $dbh->do('UPDATE drive.items SET size = ?, extractor_version = NULL, sha256 = NULL WHERE item_id = ?', undef, $st[7], $item); $n{fixed}++ }
+            my $h = Hearth::Drive::Crypt::read_header($path);
+            my $real = $h ? Hearth::Drive::Crypt::plain_size($st[7]) : $st[7];       # a header whose sizes add up: the row is wrong, not the blob
+            if ($fix && defined $real) { $dbh->do('UPDATE drive.items SET size = ?, extractor_version = NULL, sha256 = NULL WHERE item_id = ?', undef, $real, $item); $n{fixed}++ }
+            next;
         }
+        next unless $o{verify};
+        # --verify: every byte read back (an encrypted blob decrypted, every chunk's tag checked) and the sha256 compared where one is kept
+        my $digest = eval {
+            my $rd = $store->open_blob({ account_id => $id, blob => $blob, size => $size });
+            my $d = Digest::SHA->new(256);
+            while (1) { my $b = $rd->read(4 * Hearth::Drive::Crypt::CHUNK); last unless length $b; $d->add($b) }
+            $rd->close;
+            $d->hexdigest;
+        };
+        if (!defined $digest) { $n{unreadable}++; push @{ $n{unreadable_blobs} }, $blob; next }
+        if (defined $sha && $digest ne $sha) { $n{corrupt}++; push @{ $n{corrupt_blobs} }, $blob; next }
+        $n{verified}++;
     }
     if (opendir my $bh, "$home/blobs") {
         for my $ab (grep { /^[0-9a-f]{2}$/ } readdir $bh) {
@@ -349,7 +377,7 @@ sub fsck ($store, $id, %o) {
     # the modes (Hearth::Drive::Store, the comment at its top): a folder converted before 0.99.0 is 2770/0660 from the tree layout
     my ($loose, $tightened) = $store->check_modes($id, fix => $fix);
     $n{modes} = $loose - $tightened; $n{fixed} += $tightened;
-    $n{ok} = ($n{missing} + $n{size_mismatch} + $n{orphans} + $n{tmp_old} + $n{strays} + $n{modes}) ? 0 : 1;
+    $n{ok} = ($n{missing} + $n{size_mismatch} + $n{orphans} + $n{tmp_old} + $n{strays} + $n{modes} + ($n{unreadable} // 0) + ($n{corrupt} // 0)) ? 0 : 1;
     return \%n;
 }
 
@@ -404,7 +432,10 @@ sub _export_file ($ctx, $row, $path) {
     my ($store, $n) = @{$ctx}{qw(store n)};
     my $blob = $store->blob_path($row);
     unless (defined $blob && -f $blob) { $n->{missing}++; return }
-    File::Copy::copy($blob, $path) or die "cannot copy a file: $!\n";
+    my $in = $store->open_blob($row);                                 # an encrypted blob is written out plain: export is the readable copy
+    my $w = Hearth::Drive::Crypt::PlainWriter->new(path => $path);
+    Hearth::Drive::Crypt::pump($in, $w); $in->close; $w->close;
+    chmod 0640, $path;
     utime $row->{mtime}, $row->{mtime}, $path;
     $n->{files}++; $n->{bytes} += $row->{size} // 0;
     return;
@@ -463,7 +494,7 @@ sub import_tree ($store, $id, $src, %o) {
         unless ($dry) {
             my $row = eval { $store->new_file($into, $name, replace => 1) } or return $skip->($rel, 'cannot make the file: ' . ($@ =~ s/\s+$//r));
             my $tmp = $store->tmp_path($id, $row->{blob});
-            my $ok = eval { File::Copy::copy($p, $tmp) or die "$!\n"; utime $st[8], $st[9], $tmp; $store->commit_blob($row); 1 };
+            my $ok = eval { $store->write_blob($row, $p)->close; utime $st[8], $st[9], $tmp; $store->commit_blob($row); 1 };     # (encrypted on the way when the store encrypts)
             unless ($ok) { my $e = errmsg($@); eval { $store->abandon_blob($row) }; return $skip->($rel, "copy failed: $e") }
         }
         $n{files}++; $n{bytes} += $st[7];
@@ -471,6 +502,58 @@ sub import_tree ($store, $id, $src, %o) {
     } }, $src);
     return \%n;
 }
+# ---- encryption at rest: every blob of an account to the other kind ----------------------------------------------------------
+# encrypt_account($store, $id, back => 0|1, dry_run => 0|1, log => sub ($line)) -> { ok, blobs, changed, already, bytes, missing, failed,
+# failed_blobs, seconds }. One blob at a time (Hearth::Drive::Store::recrypt_blob: tmp/, fsync, rename over); a blob already of the asked
+# kind is counted and left, so a run cut short is finished by the next. The flag encrypted:<id> follows once nothing failed. A blob
+# that cannot be read (damaged, another key) is counted by its uuid and the run goes on: the operator sees which with fsck --verify.
+sub encrypt_account ($store, $id, %o) {
+    my $t0 = Time::HiRes::time;
+    my $back = $o{back} ? 1 : 0;
+    my $log = $o{log} // sub ($l) { };
+    my %n = (ok => 1, blobs => 0, changed => 0, already => 0, bytes => 0, missing => 0, failed => 0, failed_blobs => []);
+    return { %n, layout => 'none' } unless $store->has_root_row($id);
+    # one run per account at a time, held by this connection (the work's own): a run whose parent was killed goes on to the end of the
+    # account, and a second run waits for it rather than turning the same blobs over beside it
+    unless ($o{dry_run}) {
+        my $dbh = $store->dbh;
+        $dbh->do("SET lock_timeout = '" . int($o{lock_wait} // 60) . "s'");
+        eval { $dbh->do("SELECT pg_advisory_lock(hashtext('hearth.drive.encrypt.account'), ?::int)", undef, $id); 1 }
+            or die "another hearth drive encrypt is turning this account's files over (waited " . int($o{lock_wait} // 60) . " s): let it finish\n";
+        $dbh->do('SET lock_timeout = 0');
+    }
+    my $unlock = sub { eval { $store->dbh->do("SELECT pg_advisory_unlock(hashtext('hearth.drive.encrypt.account'), ?::int)", undef, $id) } unless $o{dry_run} };
+    my $r = eval { _encrypt_account($store, $id, $back, $t0, $log, \%n, %o) };
+    my $e = $@;
+    $unlock->();
+    die $e unless $r;
+    return $r;
+}
+sub _encrypt_account ($store, $id, $back, $t0, $log, $n_ref, %o) {
+    my %n = %$n_ref;
+    $store->account_key($id) unless $back || $o{dry_run};             # the account's key, made now (once) rather than inside the first blob
+    my $rows = $store->dbh->selectall_arrayref('SELECT item_id, account_id, blob::text AS blob, size FROM drive.items WHERE account_id = ? AND blob IS NOT NULL ORDER BY item_id', { Slice => {} }, $id);
+    my ($moved, $last) = (0, time);
+    for my $r (@$rows) {
+        $n{blobs}++;
+        my $p = $store->blob_path_of($id, $r->{blob});
+        unless (defined $p && -f $p) { $n{missing}++; next }
+        my $enc = Hearth::Drive::Crypt::is_encrypted($p, $r->{size});
+        if ($back ? !$enc : $enc) { $n{already}++; next }
+        if ($o{dry_run}) { $n{changed}++; $n{bytes} += $r->{size} // 0; next }
+        die "stopped after $ABORT_AFTER files (a test)\n" if defined $ABORT_AFTER && $moved >= $ABORT_AFTER;
+        die "stopped: the command that ran it is gone (killed); run it again to go on\n" if $o{stop} && $o{stop}->();     # checked between blobs
+        my $ok = eval { $store->recrypt_blob($r, back => $back); 1 };
+        unless ($ok) { $n{failed}++; push @{ $n{failed_blobs} }, $r->{blob}; next }
+        $moved++; $n{changed}++; $n{bytes} += $r->{size} // 0;
+        if (time - $last >= 10) { $last = time; $log->(sprintf('%d of %d files %s (%.1f MB)', $n{changed} + $n{already}, scalar @$rows, $back ? 'decrypted' : 'encrypted', $n{bytes} / 1048576)) }
+    }
+    $store->set_encrypted($id, $back ? 0 : 1) if !$o{dry_run} && !$n{failed};
+    $n{ok} = $n{failed} ? 0 : 1;
+    $n{seconds} = sprintf('%.1f', Time::HiRes::time - $t0) + 0;
+    return \%n;
+}
+
 sub errmsg ($e) { my $m = "$e"; $m =~ s/\s+at \S+ line \d+\.?\s*$//; $m =~ s/\s+$//; return $m }
 
 1;

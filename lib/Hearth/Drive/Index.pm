@@ -61,7 +61,7 @@ sub sweep ($self, $id, $store, %o) {
     my %n = (seen => 0, extracted => 0, pending => 0, layout => 'blobs-v1');
     my $ok = eval {
         ($n{seen}) = $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ? AND parent_id IS NOT NULL AND deleted_at IS NULL AND rel NOT LIKE '.Trash/%'", undef, $id);
-        my $todo = $dbh->selectall_arrayref('SELECT item_id, rel, name, blob::text AS blob FROM drive.items WHERE account_id = ? AND NOT is_dir AND blob IS NOT NULL AND deleted_at IS NULL AND rel NOT LIKE ' . "'.Trash/%'" . ($o{full} ? '' : ' AND (extractor_version IS NULL OR extractor_version < ' . Hearth::Drive::Extract::EXTRACTOR_VERSION . ')') . ' ORDER BY item_id', { Slice => {} }, $id);
+        my $todo = $dbh->selectall_arrayref('SELECT item_id, rel, name, blob::text AS blob, size FROM drive.items WHERE account_id = ? AND NOT is_dir AND blob IS NOT NULL AND deleted_at IS NULL AND rel NOT LIKE ' . "'.Trash/%'" . ($o{full} ? '' : ' AND (extractor_version IS NULL OR extractor_version < ' . Hearth::Drive::Extract::EXTRACTOR_VERSION . ')') . ' ORDER BY item_id', { Slice => {} }, $id);
         my $c = 0;
         $dbh->begin_work;
         for my $t (@$todo) {
@@ -69,7 +69,7 @@ sub sweep ($self, $id, $store, %o) {
             my $path = $store->blob_path_of($id, $t->{blob});
             unless (defined $path && -f $path) { $n{pending}++; next }        # a blob that is not there: fsck's to report, not the sweep's to mark
             $dbh->pg_savepoint('f');
-            eval { $self->_read($id, $t->{item_id}, $t->{rel}, $t->{name}, $path); 1 } or do { eval { $dbh->pg_rollback_to('f') }; next };
+            eval { $self->_read_blob($store, { %$t, account_id => $id }); 1 } or do { eval { $dbh->pg_rollback_to('f') }; next };
             $dbh->pg_release('f');
             $n{extracted}++;
             if (++$c % BATCH == 0) { $dbh->commit; $dbh->begin_work; $log->(sprintf('extracted %d of %d', $n{extracted}, scalar @$todo)) }
@@ -121,13 +121,25 @@ sub record_facts ($self, $id, $item, $rel, $facts) {
     return 1;
 }
 
-# an upload: the row is there already (Hearth::Drive::Store::new_file + commit_blob made it), its bytes are at $path (the blob);
-# what is left is the extractor, now, so a photo shows its camera and date the moment it is there
-sub record_row ($self, $row, $path) {
+# one row's blob through the store: ExifTool wants a file, so an encrypted blob is read from a decrypted copy under the account's
+# tmp/ (0600) that goes when the extractor is done (Hearth::Drive::Store::with_plain_file); a plain blob is read where it lies. A
+# kind the extractor does not read is not decrypted at all.
+sub _read_blob ($self, $store, $row) {
+    return $self->record_facts($row->{account_id}, $row->{item_id}, $row->{rel}, {}) unless Hearth::Drive::Extract::readable($row->{name});
+    return $store->with_plain_file($row, sub ($path) { $self->_read($row->{account_id}, $row->{item_id}, $row->{rel}, $row->{name}, $path) });
+}
+
+# an upload: the row is there already (Hearth::Drive::Store::new_file + commit_blob made it); $from is the store (the blob is read
+# through it, decrypted when it is encrypted) or the path of its bytes. What is left is the extractor, now, so a photo shows its
+# camera and date the moment it is there.
+sub record_row ($self, $row, $from) {
     my $dbh = $self->{dbh};
-    return 0 unless ref $row eq 'HASH' && defined $row->{item_id} && defined $path && -f $path;
+    return 0 unless ref $row eq 'HASH' && defined $row->{item_id} && defined $from;
+    my $store = ref $from && $from->can('with_plain_file') ? $from : undef;
+    if ($store) { my $p = $store->blob_path_of($row->{account_id}, $row->{blob}); return 0 unless defined $p && -f $p }
+    else { return 0 unless -f $from }
     $dbh->begin_work;
-    my $ok = eval { $self->_read($row->{account_id}, $row->{item_id}, $row->{rel}, $row->{name}, $path); 1 };
+    my $ok = eval { $store ? $self->_read_blob($store, $row) : $self->_read($row->{account_id}, $row->{item_id}, $row->{rel}, $row->{name}, $from); 1 };
     $ok ? $dbh->commit : eval { $dbh->rollback };
     return $ok ? 1 : 0;
 }

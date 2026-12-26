@@ -12,7 +12,8 @@ use Hearth::Drive::Convert;
 use POSIX ();
 use Hearth::Storage;
 use Hearth::VIP;
-use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text bool DEFAULT_QUOTA);
+use Hearth::Util qw(slurp spew_atomic write_secret table errmsg parse_size size_text bool DEFAULT_QUOTA);
+use Hearth::Drive::Crypt;
 
 # Feature module `drive`: files, one folder per account, at drive.<base_domain>.
 #   the page      https://drive.<bd>/        Hearth::Drive::App (hearth-drive.service): browse, upload,
@@ -44,6 +45,9 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text bool DEF
 #       quota: 1T                        # everyone's folder limit (10G, 500M, 1T; 0 = unlimited; a terabyte unless set); drive.quotas overrides per account
 #       trash_days: 30                   # what was deleted is dropped from the trash after this many days
 #       upload_part_mb: 32               # a part of an upload in parts (the API's drive-upload-start: a file too big for one request)
+#       encrypt: false                   # true: new files are written encrypted at rest (docs/drive.md "Encryption at rest"); the
+#                                        # apply makes /etc/hearth/secrets/drive.key (0640 root:hearth-drive), hearth export carries it,
+#                                        # and `hearth drive encrypt` turns the files already there over
 #       storage: auto                    # local | shared | auto: is the root on storage other nodes share (docs/drive.md,
 #                                        # "Several drive nodes"; Hearth::Storage) -- auto looks at what is mounted there
 #
@@ -62,6 +66,8 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text bool DEF
 #   hearth drive fsck [--fix] [--account <email>] [--json]   every file row has its blob and the size matches, every blob has a row, the modes
 #                                      are the store's; --fix removes stale tmp/ writes, sets orphan blobs aside under lost/ (never deletes them), tightens the modes
 #   hearth drive export <email> <dir>  the account's files as files, with their names, the trash under Trash/
+#   hearth drive encrypt [--account <email>] [--back] [--dry-run]   every blob of the account(s) encrypted with the suite's key (or,
+#                                      --back, decrypted), in place, resumable; under maintenance (docs/drive.md "Encryption at rest")
 #
 # What a folder uses is the sum of its file rows, the trash included (Hearth::Drive::Store::usage; Hearth::Quotas::usage_source
 # for the login nodes and the API), so every reader agrees without a running total. Every verb that reads the store itself
@@ -71,7 +77,7 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text bool DEF
 sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{migrate} = $o{migrate} }
 sub default_port   ($self) { return 8083 }
 sub site_auth      ($self) { return 1 }
-sub service_groups ($self) { return ('www-data') }
+sub service_groups ($self) { return ('www-data', 'hearth-drive') }      # www-data: nginx reads the blobs; hearth-drive: the drive key
 # who owns the root: the daemon's user, nginx's group (a test passes owner_ids => [uid, gid])
 sub owner_ids ($self) { return @{ $self->{owner_ids} } if $self->{owner_ids}; return ((getpwnam($self->service_user))[2], (getgrnam('www-data'))[2]) }
 # Inside an unprivileged container, root cannot change the owner of a bind-mounted network share it does not own
@@ -105,7 +111,8 @@ sub verbs ($self) {
         { name => 'import', args => '<email> <dir> [--into <subfolder>] [--replace] [--dry-run]', summary => 'copy a directory tree into the account\'s drive: paths and mtimes kept; what is there already is left alone', code => 'cmd_import', root => 1 },
         { name => 'convert', args => '[--account <email>] [--dry-run]', summary => 'move a folder still in the old tree layout (a suite upgraded from 0.98) to blobs-v1: the bytes under ids on the disk, the names in the database; one node at a time, resumable', code => 'cmd_convert', root => 1 },
         { name => 'maintenance', args => '<on|off|status>', summary => 'while on, the page, WebDAV and the API answer 503 "Drive is being upgraded, back in a few minutes" (for the conversion)', code => 'cmd_maintenance', root => 1 },
-        { name => 'fsck', args => '[--fix] [--account <email>] [--json]', summary => 'the blobs against the rows: every file has its bytes and the size matches, every blob has a row, the modes are the store\'s; --fix drops stale tmp writes, sets orphan blobs aside under lost/ and tightens the modes', code => 'cmd_fsck', root => 1 },
+        { name => 'fsck', args => '[--fix] [--verify] [--account <email>] [--json]', summary => 'the blobs against the rows: every file has its bytes and the size matches (an encrypted one by its header and the arithmetic), every blob has a row, the modes are the store\'s; --fix drops stale tmp writes, sets orphan blobs aside under lost/ and tightens the modes; --verify reads every byte back (decrypting) and compares the sha256 where one is kept', code => 'cmd_fsck', root => 1 },
+        { name => 'encrypt', args => '[--account <email>] [--back] [--dry-run]', summary => 'encrypt every blob already on the disk with the suite\'s drive key (features.drive.encrypt), in place and resumable, under hearth drive maintenance on; --back decrypts them again', code => 'cmd_encrypt', root => 1 },
         { name => 'export', args => '<email> <dir>', summary => 'write the account\'s files as files under <dir>, with their names, the trash under Trash/', code => 'cmd_export', root => 1 },
     );
 }
@@ -114,8 +121,72 @@ sub dbh ($self) {
     return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load);
 }
 sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
-sub store    ($self) { return $self->{store}    //= Hearth::Drive::Store->new(dbh => $self->dbh, root => $self->root) }
+sub store    ($self) { return $self->{store}    //= $self->new_store($self->dbh) }
 sub index_store ($self) { return $self->{index}   //= Hearth::Drive::Index->new(dbh => $self->dbh) }
+# a store for a verb's work (in the child that became hearth-drive: the suite key read as root before the fork rides along)
+sub new_store ($self, $dbh) { return Hearth::Drive::Store->new(dbh => $dbh, root => $self->root, encrypt => $self->encrypting, key => $self->suite_key) }
+
+# ---- the drive key (encryption at rest: docs/drive.md; Hearth::Drive::Crypt has the format) -----------------------------------------
+# /etc/hearth/secrets/drive.key, 64 hexadecimal characters (32 random bytes), 0640 root:hearth-drive: the group the drive and the
+# webdav daemons' user is in, so they read it and no other daemon of Hearth does. Made on the first apply with features.drive.encrypt
+# on -- but never where the suite's database holds account keys already: those were wrapped by the suite's key, which a new one
+# would not open; the key comes from another node then (hearth export | hearth import) or from the backup of /etc/hearth.
+use constant KEY_GROUP => 'hearth-drive';
+sub key_path { return Hearth::Daemon::secrets_dir() . '/drive.key' }
+sub encrypting ($self) { return bool($self->fcfg->{encrypt}) ? 1 : 0 }
+# the key's 32 bytes as root reads them (cached; undef when there is none)
+sub suite_key ($self) { return $self->{suite_key} //= eval { Hearth::Drive::Crypt::key_from_text(slurp(key_path())) } }
+# the group, before the user is made or brought up to date (the webdav feature calls it too)
+sub ensure_key_group ($mod) {
+    return () if defined getgrnam(KEY_GROUP);
+    $mod->_run('groupadd', '--system', Hearth::Storage::gid_args(KEY_GROUP), KEY_GROUP) unless $mod->dry_run;
+    return ('created group ' . KEY_GROUP . ' (its members read the drive key)');
+}
+# the key file when encryption is on (made if missing and the database holds no account key), its owner and mode either way
+sub ensure_key ($mod, $on, $count_keys) {
+    my @changed;
+    my $f = key_path();
+    if (!-f $f && $on) {
+        my $n = eval { $count_keys->() };
+        if (!defined $n) { push @changed, "features.drive.encrypt is on but the suite's database did not answer: the drive key is made on the next apply" }
+        elsif ($n > 0) { push @changed, "features.drive.encrypt is on and $f is MISSING, while $n account key" . ($n == 1 ? ' was' : 's were') . " made with the suite's drive key: not making a new one (it would open nothing) -- bring it here: hearth export on a drive node | sudo hearth import here, or restore /etc/hearth from the backup" }
+        else {
+            unless ($mod->dry_run) { require Hearth::Drive::Crypt; write_secret($f, Hearth::Drive::Crypt::key_to_text(Hearth::Drive::Crypt::random_key())) }
+            push @changed, "made the drive key ($f; hearth export carries it to the other drive and webdav nodes -- keep an export in the password manager: without the key the encrypted files are lost)";
+        }
+    }
+    my $gid = (getgrnam(KEY_GROUP))[2];
+    if (-f $f && defined $gid) {
+        my @st = stat $f;
+        if (($st[2] & 07777) != 0640 || $st[5] != $gid || $st[4] != 0) {
+            unless ($mod->dry_run) { chown 0, $gid, $f; chmod 0640, $f }
+            push @changed, 'the drive key readable by the drive daemons (0640 root:' . KEY_GROUP . ')';
+        }
+    }
+    return @changed;
+}
+# what the doctor says about the key: problems (a list) -- with encryption on, or with account keys in the database (encrypted
+# files somewhere in the suite), a key that is missing, loose, or not the one the account keys were wrapped with
+sub key_problems ($self) {
+    my $counts = eval { $self->store->encryption_counts } // { keys => 0, accounts => 0 };
+    return [] unless $self->encrypting || $counts->{keys};
+    my $f = key_path();
+    my $why = $self->encrypting ? 'features.drive.encrypt is on' : "$counts->{keys} account" . ($counts->{keys} == 1 ? ' has' : 's have') . ' encrypted files';
+    return [ "$why but the drive key $f is missing: the encrypted files cannot be read (nor new files written) until it is back -- hearth export on a drive node | sudo hearth import here, or restore /etc/hearth from the backup (docs/drive.md \"Encryption at rest\")" ] unless -f $f;
+    my @st = stat $f;
+    my $gid = (getgrnam(KEY_GROUP))[2];
+    my @p;
+    push @p, sprintf('the drive key %s is mode %04o owner %d group %d, not 0640 root:%s: the daemons cannot read it or others can (sudo hearth apply sets it)', $f, $st[2] & 07777, $st[4], $st[5], KEY_GROUP)
+        if ($st[2] & 07777) != 0640 || $st[4] != 0 || !defined $gid || $st[5] != $gid;
+    my $key = eval { Hearth::Drive::Crypt::key_from_text(slurp($f)) };
+    return [ @p, "the drive key $f is not a key (64 hexadecimal characters): the encrypted files cannot be read until the suite's key is back (hearth export | hearth import)" ] unless $key;
+    if ($counts->{keys}) {
+        my $row = eval { $self->dbh->selectrow_arrayref('SELECT account_id, wrapped FROM drive.keys ORDER BY key_id LIMIT 1') };
+        push @p, "the drive key $f is not the one the suite's account keys were made with: the encrypted files cannot be read until the suite's key is back (hearth export | hearth import from a node that reads them)"
+            if $row && !eval { Hearth::Drive::Crypt::unwrap($key, $row->[0], $row->[1]); 1 };
+    }
+    return \@p;
+}
 
 # the schema (drive.quotas, shares, grants, the index, the settings, the tree): before the daemon first starts, and on every apply
 sub migrate ($self) {
@@ -219,10 +290,12 @@ sub prepare ($self) {
     my $root = $self->root;
     if (my $p = Hearth::Storage::mount_problem($self, $root)) { die "$p\n" }
     my $shared = Hearth::Storage::shared($self, $root);
-    my @changed = $self->SUPER::prepare;
+    my @changed = ensure_key_group($self);         # before the user: it joins the group the drive key is read through
+    push @changed, $self->SUPER::prepare;
     my @m = eval { $self->migrate };               # no database yet: reconcile tries again, after the units
     $self->{migrated} = 1 unless $@;
     push @changed, @m;
+    push @changed, ensure_key($self, $self->encrypting, sub { $self->store->keys_ok ? $self->store->encryption_counts->{keys} : 0 });
     my ($uid, $gid) = $self->owner_ids;
     if (!-d $root) {
         make_path($root) unless $self->dry_run;
@@ -292,6 +365,8 @@ sub check ($self) {
     }
     push @{ $r->{notes} }, @{ $s{notes} };
     push @{ $r->{notes} }, 'the drive is in maintenance: the page and the API answer 503 until `hearth drive maintenance off`' if eval { $self->store->maintenance_on };
+    push @{ $r->{problems} }, @{ $self->key_problems };
+    push @{ $r->{problems} }, "features.drive.encrypt must be true or false (got '" . $self->fcfg->{encrypt} . "')" if defined $self->fcfg->{encrypt} && !ref $self->fcfg->{encrypt} && $self->fcfg->{encrypt} !~ /^\s*(?:1|0|true|false|yes|no|on|off)\s*$/i;
     my ($bad, $notes) = $self->index_health;
     push @{ $r->{problems} }, @$bad; push @{ $r->{notes} }, @$notes;
     push @{ $r->{notes} }, @{ $self->fsck_health };
@@ -413,7 +488,8 @@ sub cmd_status ($self, @args) {
     my $tree_ok = eval { $self->store->tree_ok } ? 1 : 0;
     my $layouts = $tree_ok ? (eval { $self->layouts } // undef) : undef;
     my $fsck = $tree_ok ? eval { $self->store->fsck_result } : undef;
-    if ($self->opt('json')) { $self->json({ %$h, index => $st, layouts => $layouts, fsck => $fsck }); return $h->{up} ? 0 : 1 }
+    my $enc = $tree_ok ? (eval { $self->store->encryption_counts } // undef) : undef;
+    if ($self->opt('json')) { $self->json({ %$h, index => $st, layouts => $layouts, fsck => $fsck, encryption => { on => ($self->encrypting ? JSON::PP::true() : JSON::PP::false()), key => (-f key_path() ? JSON::PP::true() : JSON::PP::false()), %{ $enc // {} }, ($fsck && defined $fsck->{encrypted} ? (blobs_encrypted => $fsck->{encrypted}, blobs_plain => $fsck->{plain}) : ()) } }); return $h->{up} ? 0 : 1 }
     $self->say($h->{up} ? sprintf('drive: answering on %s (hearthd %s, db %s)', $self->listen, $h->{hearthd} // '?', $h->{db} // '?')
                         : "drive: not answering on " . $self->listen . " ($h->{error})");
     $self->say('  ' . $self->url_label . ' ' . $self->url . '/');
@@ -426,6 +502,11 @@ sub cmd_status ($self, @args) {
         $self->say(sprintf('  layout: %d account%s in blobs-v1%s%s', $layouts->{'blobs-v1'}, $layouts->{'blobs-v1'} == 1 ? '' : 's',
                            $layouts->{tree} ? sprintf(', %d still in the old tree layout (sudo hearth drive convert)', $layouts->{tree}) : '',
                            $layouts->{'blobs-v1'} ? ($fsck ? sprintf('; last fsck %s: %d orphan blob%s, %d stale tmp write%s, %d missing', _stamp($fsck->{at}), $fsck->{orphans} // 0, ($fsck->{orphans} // 0) == 1 ? '' : 's', $fsck->{tmp_stale} // 0, ($fsck->{tmp_stale} // 0) == 1 ? '' : 's', $fsck->{missing} // 0) : '; no fsck yet (sudo hearth drive fsck)') : ''));
+    }
+    if ($enc) {
+        $self->say(sprintf('  encryption: %s; %d account%s encrypted, %d with a key%s%s', $self->encrypting ? 'on (new files are written encrypted)' : 'off', $enc->{accounts}, $enc->{accounts} == 1 ? '' : 's', $enc->{keys},
+                           $fsck && defined $fsck->{encrypted} ? sprintf('; at the last fsck %s blob%s encrypted, %s plain', _n($fsck->{encrypted}), $fsck->{encrypted} == 1 ? '' : 's', _n($fsck->{plain})) : '',
+                           ($self->encrypting || $enc->{keys}) && !-f key_path() ? '; THE DRIVE KEY IS MISSING HERE (' . key_path() . ')' : ''));
     }
     return $h->{up} ? 0 : 1;
 }
@@ -450,6 +531,7 @@ sub _as_owner ($self, $code, %o) {
         eval { $dbh->disconnect } unless $dbh == $self->dbh;
         return $r;
     }
+    $self->suite_key;                                         # read as root now: the child (hearth-drive:www-data) cannot
     pipe(my $rd, my $wr) or die "pipe: $!\n";
     my $pid = fork // die "fork: $!\n";
     if (!$pid) {
@@ -514,7 +596,7 @@ sub cmd_index ($self, @args) {
         my ($got) = $self->dbh->selectrow_array('SELECT pg_try_advisory_lock(?::bigint)', undef, $lock);
         unless ($got) { $self->say("$a->{email}: another node is sweeping it"); next }
         my $r = eval { $self->_as_owner(sub ($dbh) {
-            my $store = Hearth::Drive::Store->new(dbh => $dbh, root => $self->root);
+            my $store = $self->new_store($dbh);
             return Hearth::Drive::Index->new(dbh => $dbh)->sweep($id, $store, full => ($o->{full} ? 1 : 0), log => sub { $self->say("$a->{email}: $_[0]") });
         }) } // { ok => 0, error => errmsg($@) };
         $self->dbh->do('SELECT pg_advisory_unlock(?::bigint)', undef, $lock);
@@ -590,7 +672,7 @@ sub cmd_purge ($self, @args) {
         my %email = map { $_->{account_id} => $_->{email} } @{ $self->identity->list(all => 1) };
         for my $id (@{ $self->store->accounts_with_old_trash($days) }) {
             my $dry = $self->dry_run;
-            my $r = eval { $self->_as_owner(sub ($dbh) { my ($i, $f, $b) = Hearth::Drive::Store->new(dbh => $dbh, root => $self->root)->purge_trash($id, $days, dry_run => $dry); return { ok => 1, items => $i, files => $f, bytes => $b } }) } // { ok => 0, error => errmsg($@) };
+            my $r = eval { $self->_as_owner(sub ($dbh) { my ($i, $f, $b) = $self->new_store($dbh)->purge_trash($id, $days, dry_run => $dry); return { ok => 1, items => $i, files => $f, bytes => $b } }) } // { ok => 0, error => errmsg($@) };
             unless ($r->{ok}) { $self->say_err(($email{$id} // "account $id") . ': the trash purge failed: ' . ($r->{error} // 'unknown')); next }
             next unless $r->{items};
             ($items, $bytes, $folders) = ($items + $r->{items}, $bytes + $r->{bytes}, $folders + 1);
@@ -627,7 +709,7 @@ sub cmd_import ($self, @args) {
     my ($dry, $replace, $verbose) = ($self->dry_run ? 1 : 0, $o->{replace} ? 1 : 0, $self->opt('verbose') ? 1 : 0);
     $src =~ s{/+$}{};
     my $r = eval { $self->_as_owner(sub ($dbh) {
-        my $store = Hearth::Drive::Store->new(dbh => $dbh, root => $self->root);
+        my $store = $self->new_store($dbh);
         return Hearth::Drive::Convert::import_tree($store, $id, $src, into => \@into, replace => $replace, dry_run => $dry, verbose => $verbose);
     }) } // { ok => 0, error => errmsg($@) };
     die "the import failed: " . ($r->{error} // 'unknown') . "\n" unless $r->{ok};
@@ -653,13 +735,14 @@ sub cmd_import ($self, @args) {
 sub _accounts_arg ($self, $email) {
     return defined $email ? ($self->identity->find($email) // die "no account $email\n") : grep { $_->{status} ne 'deleted' } @{ $self->identity->list(all => 1) };
 }
-sub _convert_lock ($self) {
+sub _convert_lock ($self, $name = 'hearth.drive.convert') {
     my $dbh = $self->dbh;
     my $wait = Hearth::DB::Schema::lock_wait_seconds($self->config->load);
+    my $verb = $name =~ s/^hearth\.drive\.//r;
     $dbh->begin_work;
     $dbh->do("SET LOCAL lock_timeout = '${wait}s'");
-    eval { $dbh->do("SELECT pg_advisory_xact_lock(hashtext('hearth.drive.convert'))"); 1 }
-        or do { my $e = $@; eval { $dbh->rollback }; die "waited $wait s: another node's hearth drive convert holds the lock -- let it finish, or raise features.db.lock_wait_seconds\n" if Hearth::DB::Schema::lock_timed_out($e); die $e };
+    eval { $dbh->do('SELECT pg_advisory_xact_lock(hashtext(?))', undef, $name); 1 }
+        or do { my $e = $@; eval { $dbh->rollback }; die "waited $wait s: another node's hearth drive $verb holds the lock -- let it finish, or raise features.db.lock_wait_seconds\n" if Hearth::DB::Schema::lock_timed_out($e); die $e };
     return 1;
 }
 sub _convert_unlock ($self) { eval { $self->dbh->commit }; return 1 }
@@ -687,7 +770,7 @@ sub cmd_convert ($self, @args) {
     my %sum = (folders => 0, files => 0, bytes => 0, trash => 0, renames => 0, accounts => 0);
     for my $a (@accounts) {
         my $id = $a->{account_id};
-        my $r = eval { $self->_as_owner(sub ($dbh) { Hearth::Drive::Convert::convert(Hearth::Drive::Store->new(dbh => $dbh, root => $self->root), $id, dry_run => $dry) }, fresh => 1) } // { ok => 0, error => errmsg($@) };
+        my $r = eval { $self->_as_owner(sub ($dbh) { Hearth::Drive::Convert::convert($self->new_store($dbh), $id, dry_run => $dry) }, fresh => 1) } // { ok => 0, error => errmsg($@) };
         push @rows, { email => $a->{email}, account_id => $id + 0, %$r };
         unless ($r->{ok}) { $bad++; $self->say_err("$a->{email}: the conversion stopped: " . ($r->{error} // 'unknown') . ' -- run it again: it goes on where it stopped'); next }
         $self->say(_report_line($a->{email}, $r, $dry));
@@ -698,6 +781,45 @@ sub cmd_convert ($self, @args) {
     $self->_convert_unlock;
     $self->say(sprintf('%d account%s: %s folder%s, %s file%s (%.1f MB), %s trash entr%s%s', $sum{accounts}, $sum{accounts} == 1 ? '' : 's', _n($sum{folders}), $sum{folders} == 1 ? '' : 's', _n($sum{files}), $sum{files} == 1 ? '' : 's', $sum{bytes} / 1048576, _n($sum{trash}), $sum{trash} == 1 ? 'y' : 'ies', $sum{renames} ? ", $sum{renames} rename" . ($sum{renames} == 1 ? '' : 's') : '')) if @rows > 1;
     $self->say('next: hearth drive fsck, then hearth drive maintenance off') if !$dry && $sum{accounts};
+    $self->json(\@rows) if $self->opt('json');
+    return $bad ? 1 : 0;
+}
+
+# ---- encryption at rest: hearth drive encrypt [--back] (docs/drive.md "Encryption at rest") ---------------------------------------
+# Under maintenance only: the page and WebDAV must not write a blob while it is turned over. One run per suite at a time (the
+# advisory lock hearth.drive.encrypt, held like the convert's), one account at a time as the folder's owner; the suite key is read
+# as root first (the child that becomes hearth-drive cannot). Resumable: a blob of the asked kind already is left alone.
+sub cmd_encrypt ($self, @args) {
+    my $o = $self->getopts(\@args, 'account=s', 'back');
+    die "usage: hearth drive encrypt [--account <email>] [--back] [--dry-run]\n" if @args;
+    die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->tree_ok && $self->store->keys_ok;
+    my $back = $o->{back} ? 1 : 0;
+    my $dry = $self->dry_run;
+    die "features.drive.encrypt is off: turn it on first (encrypt: true under features.drive in /etc/hearth/config.d/, then sudo hearth apply on every drive and webdav node -- the first makes the key, hearth export | hearth import carries it), so what is written from now on is encrypted too\n" if !$back && !$self->encrypting;
+    die "the drive key " . key_path() . " cannot be read here: bring it with hearth export | hearth import (or, with encryption on and no account key yet, sudo hearth apply makes it)\n" unless defined $self->suite_key;
+    die "hearth drive encrypt runs under maintenance only (the page and WebDAV must not write while the files are turned over): sudo hearth drive maintenance on first\n" unless $dry || $self->store->maintenance_on;
+    $self->say('features.drive.encrypt is on: files written after this are encrypted again (set it to false and apply first to stay plain)') if $back && $self->encrypting && !$dry;
+    my @accounts = $self->_accounts_arg($o->{account});
+    $self->_convert_lock('hearth.drive.encrypt');
+    my ($bad, @rows) = (0);
+    my %sum = (accounts => 0, changed => 0, already => 0, bytes => 0, failed => 0);
+    my $verb = $back ? 'decrypted' : 'encrypted';
+    my $me = $$;
+    my $stop = sub { return getppid() != $me && $$ != $me };    # the work's child, its parent killed: it stops after the blob under way
+    for my $a (@accounts) {
+        my $id = $a->{account_id};
+        my $r = eval { $self->_as_owner(sub ($dbh) { Hearth::Drive::Convert::encrypt_account($self->new_store($dbh), $id, back => $back, dry_run => $dry, lock_wait => Hearth::DB::Schema::lock_wait_seconds($self->config->load), stop => $stop, log => sub ($l) { $self->say("$a->{email}: $l") }) }, fresh => 1) } // { ok => 0, error => errmsg($@) };
+        push @rows, { email => $a->{email}, account_id => $id + 0, %$r };
+        if (defined $r->{error}) { $bad++; $self->say_err("$a->{email}: stopped: $r->{error} -- run it again: it goes on where it stopped"); next }
+        next if ($r->{layout} // '') eq 'none';
+        $sum{accounts}++; $sum{$_} += $r->{$_} // 0 for qw(changed already bytes failed);
+        $bad++ unless $r->{ok};
+        $self->say(sprintf('%s: %s %s file%s (%.1f MB), %s %s already%s%s%s', $a->{email}, $dry ? "would have $verb" : $verb, _n($r->{changed}), $r->{changed} == 1 ? '' : 's', $r->{bytes} / 1048576, _n($r->{already}), $back ? 'plain' : 'encrypted',
+                           $r->{missing} ? ", $r->{missing} missing from the store (hearth drive fsck)" : '', $r->{failed} ? ", $r->{failed} COULD NOT BE READ (" . join(', ', @{ $r->{failed_blobs} // [] }) . ')' : '', $dry ? '' : ", $r->{seconds} s"));
+    }
+    $self->_convert_unlock;
+    $self->say(sprintf('%d account%s: %s file%s %s (%.1f MB), %s already %s', $sum{accounts}, $sum{accounts} == 1 ? '' : 's', _n($sum{changed}), $sum{changed} == 1 ? '' : 's', $dry ? "to be $verb" : $verb, $sum{bytes} / 1048576, _n($sum{already}), $back ? 'plain' : 'encrypted')) if @rows > 1;
+    $self->say('next: sudo hearth drive fsck --verify, then sudo hearth drive maintenance off') if !$dry && $sum{changed};
     $self->json(\@rows) if $self->opt('json');
     return $bad ? 1 : 0;
 }
@@ -716,15 +838,16 @@ sub cmd_maintenance ($self, @args) {
 }
 
 sub cmd_fsck ($self, @args) {
-    my $o = $self->getopts(\@args, 'fix', 'account=s');
-    die "usage: hearth drive fsck [--fix] [--account <email>] [--json]\n" if @args;
+    my $o = $self->getopts(\@args, 'fix', 'verify', 'account=s');
+    die "usage: hearth drive fsck [--fix] [--verify] [--account <email>] [--json]\n" if @args;
+    my $verify = $o->{verify} ? 1 : 0;
     die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->tree_ok;
     my @accounts = $self->_accounts_arg($o->{account});
     my $fix = ($o->{fix} && !$self->dry_run) ? 1 : 0;
     my ($bad, @rows) = (0);
     for my $a (@accounts) {
         my $id = $a->{account_id};
-        my $r = eval { $self->_as_owner(sub ($dbh) { my $f = Hearth::Drive::Convert::fsck(Hearth::Drive::Store->new(dbh => $dbh, root => $self->root), $id, fix => $fix); $f->{ok} //= 1; $f }) } // { ok => 0, error => errmsg($@) };
+        my $r = eval { $self->_as_owner(sub ($dbh) { my $f = Hearth::Drive::Convert::fsck($self->new_store($dbh), $id, fix => $fix, verify => $verify); $f->{ok} //= 1; $f }) } // { ok => 0, error => errmsg($@) };
         push @rows, { email => $a->{email}, account_id => $id + 0, %$r };
         if (defined $r->{error}) { $bad++; $self->say_err("$a->{email}: the check failed: $r->{error}"); next }
         next if ($r->{layout} // '') eq 'none';
@@ -732,6 +855,7 @@ sub cmd_fsck ($self, @args) {
         $bad++ unless $r->{ok};
         $self->say(sprintf('%s: %s file%s checked, %d missing, %d size mismatch%s, %d orphan blob%s, %d stale tmp write%s, %d stray entr%s%s%s%s%s', $a->{email}, _n($r->{files}), $r->{files} == 1 ? '' : 's', $r->{missing}, $r->{size_mismatch}, $r->{size_mismatch} == 1 ? '' : 'es',
                            $r->{orphans}, $r->{orphans} == 1 ? '' : 's', $r->{tmp_old}, $r->{tmp_old} == 1 ? '' : 's', $r->{strays}, $r->{strays} == 1 ? 'y' : 'ies', $r->{modes} ? ", $r->{modes} loose mode" . ($r->{modes} == 1 ? '' : 's') : '', $r->{lost} ? ", $r->{lost} under lost/" : '', $r->{fixed} ? ", $r->{fixed} fixed" : '', $r->{ok} ? ' -- ok' : ($fix ? '' : ' -- --fix sets orphans aside, drops stale writes and tightens the modes')));
+        $self->say(sprintf('  %s encrypted, %s plain%s', _n($r->{encrypted} // 0), _n($r->{plain} // 0), $verify ? sprintf('; --verify: %s read back whole%s%s', _n($r->{verified} // 0), $r->{unreadable} ? ", $r->{unreadable} UNREADABLE (" . join(', ', @{ $r->{unreadable_blobs} // [] }) . ')' : '', $r->{corrupt} ? ", $r->{corrupt} NOT MATCHING THEIR SHA256 (" . join(', ', @{ $r->{corrupt_blobs} // [] }) . ')' : '') : ''));
     }
     my @checked = grep { ($_->{layout} // '') eq 'blobs-v1' && !defined $_->{error} } @rows;
     $self->say('nothing to check: no account is in the blobs-v1 layout yet (hearth drive convert)') unless grep { ($_->{layout} // '') eq 'blobs-v1' } @rows;
@@ -739,7 +863,8 @@ sub cmd_fsck ($self, @args) {
     # hearth_drive_tmp_stale) and the doctor; what --fix fixed is gone from the counts, so a run after --fix records what is left
     if (@checked && !defined $o->{account} && !$self->dry_run) {
         my %sum = (accounts => scalar @checked, ok => ((grep { !$_->{ok} } @checked) ? 0 : 1));
-        for my $k (qw(files missing size_mismatch orphans strays lost modes fixed)) { $sum{$k} = 0; $sum{$k} += $_->{$k} // 0 for @checked }
+        for my $k (qw(files missing size_mismatch orphans strays lost modes fixed encrypted plain)) { $sum{$k} = 0; $sum{$k} += $_->{$k} // 0 for @checked }
+        if ($verify) { for my $k (qw(verified unreadable corrupt)) { $sum{$k} = 0; $sum{$k} += $_->{$k} // 0 for @checked } }
         $sum{tmp_stale} = 0; $sum{tmp_stale} += $_->{tmp_old} // 0 for @checked;
         if ($fix) { $sum{orphans} = 0; $sum{tmp_stale} = 0 }      # --fix set the orphans aside and dropped the stale writes: none are left
         eval { $self->store->set_fsck_result(\%sum); 1 } or $self->say_err('the fsck counts could not be recorded: ' . errmsg($@));
@@ -761,7 +886,7 @@ sub cmd_export ($self, @args) {
     my ($uid, $gid) = $self->owner_ids;
     chown $uid, $gid, $dest if $> == 0 && defined $uid && defined $gid && $uid != 0;
     my $id = $a->{account_id};
-    my $r = eval { $self->_as_owner(sub ($dbh) { my $e = Hearth::Drive::Convert::export(Hearth::Drive::Store->new(dbh => $dbh, root => $self->root), $id, $dest); $e->{ok} = 1; $e }) } // { ok => 0, error => errmsg($@) };
+    my $r = eval { $self->_as_owner(sub ($dbh) { my $e = Hearth::Drive::Convert::export($self->new_store($dbh), $id, $dest); $e->{ok} = 1; $e }) } // { ok => 0, error => errmsg($@) };
     die "the export failed: " . ($r->{error} // 'unknown') . "\n" unless $r->{ok};
     if ($self->opt('json')) { $self->json({ email => $email, dir => $dest, %$r }); return 0 }
     $self->say(sprintf('exported %s file%s (%.1f MB) in %s folder%s and %s trash entr%s from %s (%s layout) to %s%s', _n($r->{files}), $r->{files} == 1 ? '' : 's', $r->{bytes} / 1048576, _n($r->{folders}), $r->{folders} == 1 ? '' : 's', _n($r->{trash}), $r->{trash} == 1 ? 'y' : 'ies', $email, $r->{layout}, $dest,
@@ -799,6 +924,7 @@ sub account_purge ($self, $email, %o) {
     die "refusing to remove $dir: not an account's folder under " . $self->root . "\n" unless $dir =~ m{^\Q${\ $self->root}\E/\d+$};
     Hearth::Storage::remove_dir($self, $self->service_user, $dir, %o);
     eval { $self->store->forget_usage($id) };    # a legacy running-total row; the account row takes the rest along (or took it already)
+    eval { $self->store->set_encrypted($id, 0) };  # its encrypted:<id> in drive.settings (the key row went with the account)
     return ("removed the $obj->{what} $obj->{detail}");
 }
 # the admin page (docs/login.md "Features"; the worker is hearth fleet requests, docs/fleet.md): drive.purge-account { email, account_id }

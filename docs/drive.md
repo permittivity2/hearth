@@ -39,6 +39,7 @@ features:
     trash_days: 30                   # what the page deleted is dropped from the trash after this many days
     upload_part_mb: 32               # a part of an upload in parts (the API's drive-upload-start; "Large files")
     storage: auto                    # local | shared | auto: is the root on storage other nodes share ("Several drive nodes")
+    encrypt: false                   # true: files are written encrypted at rest ("Encryption at rest"); recommended for a new suite
 ```
 
 ## The page
@@ -552,7 +553,9 @@ restore: the search's haystack, the shares and the facts read it.
 an inline picture or text -- and `X-Accel-Redirect` to the one internal location `/_hearth/blob/` over the root,
 which nginx serves itself (sendfile, ranges); the webdav daemon's GET does the same, and both sites render the same
 block (`Hearth::Drive::Store::blob_location`). The drive site tells the daemon the request came through nginx
-(`X-Hearth-Accel: 1`); a daemon reached without nginx (a test) streams the blob itself with the same headers.
+(`X-Hearth-Accel: 1`); a daemon reached without nginx (a test) streams the blob itself with the same headers. An
+**encrypted** blob ("Encryption at rest", below) is never handed to nginx -- it cannot decrypt -- and the daemon streams
+it, ranges and all.
 
 **Shares and grants name their row** (`item_id`), so a link or a grant follows a rename or a move and dies with the
 item. **Modes:** the directories are `2750` (the setgid bit comes down from the root, so the group stays `www-data`),
@@ -614,6 +617,82 @@ when asked for by `--account`). The counts of a whole run feed `hearth_drive_orp
 same night; the store alone is bytes without names.** `hearth drive export` on the restored pair gives the files
 back as files.
 
+## Encryption at rest
+
+With `features.drive.encrypt: true` the bytes of every file written from then on are **encrypted before they reach
+the disk**, and `hearth drive encrypt` turns the files already there over. What it covers: the live store on the NAS
+(anyone who can read the share, or a copy of it, sees `HEARTHBLOB1` and noise) and the hypervisor's vzdump copies of a
+container whose store is local. What it does not need to cover: **borg already encrypts its repositories**
+(`docs/backup.md`), so the nightly backups were never the gap -- the live share and the hypervisor's copies were.
+The names were never on the disk (they are rows); now the bytes are not readable there either.
+
+**The keys.** One suite key, `/etc/hearth/secrets/drive.key` -- 32 random bytes written as 64 hexadecimal characters,
+`0640 root:hearth-drive` (the group the drive and webdav daemons' user `hearth-drive` is in; no other daemon reads it).
+The first `hearth apply` with `encrypt: true` makes it on a node where the suite has none yet; **it is never made where
+the suite's database already holds account keys** (a new key would open nothing -- the apply says so and leaves it
+missing). `hearth export | hearth import` carries it like the login secret, so every drive and webdav node of the pool
+holds the same key; the nightly borg of `/etc/hearth` carries it too. Under it, one key per account (32 random bytes,
+made on first need), kept in `drive.keys` (schema `drive` 008) **wrapped** by the suite key with AES-256-GCM, the
+account id as the associated data -- the database alone opens nothing, and rotating the suite key means re-wrapping
+these rows, never touching a blob. Under that, a key per blob derived with HKDF-SHA256 from the account key and the
+blob's uuid, never stored.
+
+**Losing the suite key loses every encrypted file. There is no way back without it: not for the operator, not for
+Hearth.** Keep a copy where you keep the borg passphrase: on a drive node, `sudo hearth export` (the bundle carries the
+key among the suite's secrets) into the password manager, or `sudo cat /etc/hearth/secrets/drive.key` into a secure
+note. A node whose key is missing or is not the suite's: the doctor says it as a problem ("the encrypted files cannot
+be read until the key is back -- hearth export | hearth import from a node of the suite, or the backup of /etc/hearth"),
+the page and WebDAV answer 500 for an encrypted file, and nothing is written encrypted.
+
+**The format.** A blob is a 23-byte header -- `HEARTHBLOB1`, the account key's id (4 bytes, big-endian), the chunk size
+(4 bytes, 65536), a random 4-byte nonce prefix -- then the file in 64 KiB chunks, each encrypted with AES-256-GCM and
+followed by its 16-byte tag; a chunk's nonce is the prefix and its index (8 bytes, big-endian), its associated data the
+header and its index, so a chunk cannot be moved, swapped or taken from another blob unnoticed. The row keeps the
+plaintext's size; the blob is `23 + size + 16 x ceil(size / 65536)` bytes, and that arithmetic with the magic is how a
+reader tells an encrypted blob from a plain one (a plain file that happens to begin with `HEARTHBLOB1` is the row's
+size exactly). A Range request is chunk arithmetic: the chunk of the first byte is decrypted and the bytes asked are
+delivered. A tag that fails is an error that names the blob (its uuid) -- **never a wrong byte**: a 500 before the first
+byte goes out, a connection cut short after (the client sees the download fail).
+
+**Where it is read and written.** Every write goes through the Store and is encrypted as the bytes arrive: the page's
+upload, a WebDAV PUT (the body is encrypted into `tmp/` as it streams in), an upload in parts at its finish (the parts
+put together and encrypted in one pass), `hearth drive import`, a copy. Every read goes through `open_blob`: the page's
+download, a link, the quick view and the zip (the daemon decrypts and streams in 256 KiB pieces as the client drains
+them; no X-Accel-Redirect, which stays for plain blobs), a WebDAV GET (the same), `hearth drive export` (writes plain
+files: the readable copy). The metadata index hands ExifTool a decrypted copy under the account's `tmp/` (`0600`) and
+removes it when the extraction is done. Plain and encrypted blobs are served side by side, so a suite half way through
+`hearth drive encrypt` works the whole time.
+
+**Turning it on for a suite that has files:**
+
+```
+features.drive.encrypt: true  in /etc/hearth/config.d/drive-encrypt.yml on every drive and webdav node
+sudo hearth apply                              on the first drive node: the key is made; then hearth export | hearth import (or the
+                                               config + apply) on the others, so they hold the same key -- new files are encrypted from here
+sudo hearth drive maintenance on               the page, WebDAV and the API answer 503 while the files are turned over
+sudo hearth drive encrypt --dry-run            how many files, how much
+sudo hearth drive encrypt [--account <email>]  every blob: encrypted into tmp/, fsynced, renamed over the plain one (the mtime and the mode kept)
+sudo hearth drive fsck --verify                every byte read back and the sha256 compared where one is kept
+sudo hearth drive maintenance off
+```
+
+`hearth drive encrypt` refuses outside maintenance (a dry run excepted) and while the feature is off; it holds the
+advisory lock `hearth.drive.encrypt` for the run (a second node's run waits, then says who holds it), works one account
+at a time as the folder's owner, prints a line per account (and progress every ten seconds on a big one), and is
+**resumable**: a blob that already carries the header is left alone, so a run cut short is finished by the next. An
+account whose every blob is encrypted is marked `encrypted:<account id>` in `drive.settings` (beside `layout:<id>`); a
+new account is born encrypted when the feature is on. A blob it cannot read (damaged) is named by its uuid and the run
+goes on; the account is not marked until it is dealt with. **`--back`** decrypts the same way (and unmarks the account)
+-- reversible by design; turn the feature off first, or what is written afterwards is encrypted again.
+`hearth drive status` says whether encryption is on, how many accounts are encrypted and have keys, and the last
+fsck's count of encrypted and plain blobs. `fsck` checks an encrypted blob by its header and the size arithmetic;
+`fsck --verify` decrypts every blob whole (every tag checked) and compares the row's sha256 where one is stored,
+naming any blob that fails.
+
+**What it costs.** nginx's sendfile cannot serve an encrypted blob, so the daemon streams the plaintext: one core per
+download at a few hundred MB/s (AES instructions; more than a gigabit link), memory flat. The metadata sweep reads at
+the same speed.
+
 ## Importing
 
 `sudo hearth drive import <email> <dir> [--into <subfolder>] [--replace] [--dry-run]` copies a directory
@@ -650,7 +729,8 @@ hearth drive index [--account <email>] [--full] [--status] [--json]   the sweep 
 hearth drive import <email> <dir> [--into <subfolder>] [--replace]   copy a directory tree into the drive, as rows and blobs (above)
 hearth drive convert [--account <email>] [--dry-run]   a folder still in the old tree layout (a suite upgraded from 0.98) -> blobs-v1, once
 hearth drive maintenance on|off|status        while on, the page, WebDAV and the API answer 503 "Drive is being upgraded, back in a few minutes"
-hearth drive fsck [--fix] [--account <email>] [--json]   the blobs against the rows and the modes; --fix sets orphans aside under lost/, drops stale tmp writes, tightens the modes
+hearth drive fsck [--fix] [--verify] [--account <email>] [--json]   the blobs against the rows and the modes (an encrypted blob by its header and the size arithmetic); --fix sets orphans aside under lost/, drops stale tmp writes, tightens the modes; --verify reads every byte back
+hearth drive encrypt [--account <email>] [--back] [--dry-run]   every blob encrypted with the suite's key (--back: decrypted), in place, resumable, under maintenance ("Encryption at rest")
 hearth drive export <email> <dir>             the account's files as files, with their names, the trash under Trash/
 ```
 
@@ -668,8 +748,9 @@ The site `drive.<base_domain>`: the page behind the login, the one internal `/_h
 root (downloads by `X-Accel-Redirect`; the site passes `X-Hearth-Accel: 1` to the daemon; the webdav site carries
 the same block), `/dav/` proxied to the webdav daemon when that feature is on the node and a 503 with the words
 when it is not, and the public `/s/` location (`auth_request off`, the identity headers emptied); the root
-`hearth-drive:www-data 2750`; a drop-in `hearth-drive.service.d/hearth-root.conf` for a root that is not the default;
-and the schema `drive` (quotas, shares, grants, the file index, the settings, the tree and the locks). An account's
+`hearth-drive:www-data 2750`; the group `hearth-drive` (the daemons' user is in it) and, with `encrypt: true`, the key
+`/etc/hearth/secrets/drive.key` (`0640 root:hearth-drive`); a drop-in `hearth-drive.service.d/hearth-root.conf` for a root that is not the default;
+and the schema `drive` (quotas, shares, grants, the file index, the settings, the tree and the locks, the account keys). An account's
 folder is made by the daemon on its first use: `.hearth-layout`, `blobs/`, `tmp/` (with `uploads/` for the parts of an upload
 under way, "Large files"), `lost/`. The nginx snippet
 `/etc/nginx/conf.d/hearth-drive.conf` that 0.98 and before wrote for nginx's dav module is removed on apply (nginx

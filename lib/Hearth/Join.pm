@@ -31,7 +31,7 @@ use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 #
 # The bundle carries secrets: pipe it, never keep it.
 
-use constant SECRETS => [qw(db.password db.superuser.password db.replication.password mail.password dns.password webmail.password webmail.des_key webmail.oauth_secret badips.password login.secret ai.anthropic.key ai.token)];   # webmail.oauth_secret: one Roundcube client for the suite -- a second webmail node with a secret of its own re-registers the client and breaks the first
+use constant SECRETS => [qw(db.password db.superuser.password db.replication.password mail.password dns.password webmail.password webmail.des_key webmail.oauth_secret badips.password login.secret ai.anthropic.key ai.token drive.key)];   # webmail.oauth_secret: one Roundcube client for the suite -- a second webmail node with a secret of its own re-registers the client and breaks the first
 
 sub new ($class, %o) { return bless { cli => $o{cli}, runner => $o{runner}, move => $o{move} }, $class }
 sub cli ($self) { $self->{cli} }
@@ -187,6 +187,10 @@ sub import_bundle ($self, $text) {
         push @changed, $self->_login_secret_in_use(defined $cur) if $name eq 'login.secret';
         if ($name eq 'ai.token') {       # the apps that call the AI service read the token as their own user, in group hearth
             my $gid = (getgrnam('hearth'))[2];
+            if (defined $gid) { chown 0, $gid, $p; chmod 0640, $p }
+        }
+        if ($name eq 'drive.key') {      # the drive and webdav daemons read it as hearth-drive (the drive feature's apply sets the same)
+            my $gid = (getgrnam('hearth-drive'))[2];
             if (defined $gid) { chown 0, $gid, $p; chmod 0640, $p }
         }
     }
