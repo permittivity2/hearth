@@ -1,3 +1,14 @@
+hearthd (0.112.1) unstable; urgency=medium
+
+  [ search ]
+  * Search through the API with a phone app's sign-in (or a personal token)
+    asked mail and files without a result: "could not sign in to the mail
+    server", "could not ask the drive". The short token the search mints for
+    the person no longer needs a browser session behind it; with one it still
+    dies with it, without one it stands alone for two minutes and is deleted
+    after the search, as the API's own mail token is.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 27 Dec 2026 00:19:39 -0600
 hearthd (0.112.0) unstable; urgency=medium
 
   [ login ]

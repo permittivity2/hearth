@@ -447,7 +447,7 @@ is_deeply mail_src()->mail($acct, '   '), { hits => [], total => 0, error => und
     my $keep = $os->{clients}{'hearth-search'}; $os->{clients}{'hearth-search'} = { client_id => 'hearth-search', name => 'Mine', redirect_uri => 'https://elsewhere/' };
     is(Hearth::Search::Sources::ensure_oauth_client($os, redirect_uri => 'x'), 0, 'an existing client is never overwritten'); is $os->{clients}{'hearth-search'}{name}, 'Mine';
     my $no = FakeOauth->new; $no->{ok} = 0; is(Hearth::Search::Sources::ensure_oauth_client($no, redirect_uri => 'x'), 0, 'no OAuth tables: nothing made'); ok !$no->{clients}{'hearth-search'};
-    ok !eval { $mint->({ account_id => 1 }); 1 }, 'no session, no token'; like $@, qr/signed-in session/;
+    { my ($r2, $d2) = $mint->({ account_id => 1 }); like $r2, qr/^[A-Za-z0-9]{48}$/, 'no session (an app\'s or personal token): a token all the same'; is $os->{tokens}{$r2}{session_id}, undef, 'bound to no session'; $d2->(); ok !$os->{tokens}{$r2}, 'and deleted afterwards' }
 }
 
 # the page: the Mail section, the form, the range, the API

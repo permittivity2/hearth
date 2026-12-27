@@ -330,12 +330,12 @@ sub ensure_oauth_client ($store, %o) {
     return 1;
 }
 # a token minter on the identity store: ($acct) -> ($raw access token, $cleanup); the token is good for two
-# minutes and bound to the account's signed-in session (it dies with it)
+# minutes; bound to the account's signed-in session when the request has one (it dies with it), else alone
 sub store_token ($store, %o) {
     my $ensured;
     return sub ($acct) {
-        my $sid = $acct->{session_id};
-        die "mail is searched with a signed-in session\n" unless defined $sid && length $sid;
+        my $sid = $acct->{session_id};          # an app's or a personal token has none (the API mints its mail token the same way): the token then stands alone for two minutes
+        $sid = undef unless defined $sid && length $sid;
         $ensured //= eval { ensure_oauth_client($store, %o); 1 } ? 1 : 0;
         my $raw = _random(48);
         $store->create_oauth_token(token => $raw, kind => 'access', client_id => OAUTH_CLIENT, session_id => $sid, account_id => $acct->{account_id}, seconds => 120);
