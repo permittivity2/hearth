@@ -492,7 +492,7 @@ h2.note{font-size:var(--app-xl);margin:var(--space-2) 0 var(--space-1);overflow-
 .md a.wikilink{text-decoration:none;border-bottom:1px dashed var(--border-strong)}.md a.wikilink--missing{color:var(--text-muted);border-bottom-style:dotted}.md span.wikilink{border-bottom:1px dashed var(--border)}
 .md table{border-collapse:collapse;display:block;overflow-x:auto}.md th,.md td{border:1px solid var(--border);padding:var(--space-1) var(--space-2)}.md th{text-align:left}.md .align-left{text-align:left}.md .align-center{text-align:center}.md .align-right{text-align:right}.md caption{color:var(--text-muted);font-size:var(--app-sm);caption-side:top}
 .md input[type=checkbox]{margin-right:.4em}
-.app__main .btn{min-height:40px}
+.app__main .btn{min-height:40px}.app__main .btn-sm{min-height:30px;padding-top:var(--space-1);padding-bottom:var(--space-1)}.bar--top{margin:var(--space-2) 0 var(--space-1)}
 
 @@ layouts/notes.html.ep
 <!doctype html>
@@ -685,6 +685,14 @@ form#note textarea{min-height:60vh;font-family:var(--font-mono);font-size:var(--
 <p class="banner banner--warn notice">This note is in the trash since <%= stamp($note->{deleted_at}) %>. It goes for good after <%= app->trash_days %> days.</p>
 % }
 <h2 class="note<%= $note->{pinned} ? ' pin' : '' %>"><%= note_title($note) %></h2>
+% unless ($note->{deleted_at}) {
+<div class="bar bar--top">
+  <a class="btn btn-sm btn-primary edit" href="/n/<%= $note->{note_id} %>/edit<%= qs() %>">Edit</a>
+  <form method="post" action="/n/<%= $note->{note_id} %>/pin"><input type="hidden" name="on" value="<%= $note->{pinned} ? 0 : 1 %>"><button type="submit" class="btn btn-sm"><%= $note->{pinned} ? 'Unpin' : 'Pin to the top' %></button></form>
+  <form method="post" action="/n/<%= $note->{note_id} %>/trash"><button type="submit" class="btn btn-sm btn-danger">Move to the trash</button></form>
+  <span class="sp"></span><a class="btn btn-sm btn-ghost hide-md" href="/<%= qs() %>">Back to the notes</a>
+</div>
+% }
 <p class="meta">saved <%= stamp($note->{updated_at}) %><%= $note->{revision} > 1 ? ' (revision ' . $note->{revision} . ')' : '' %>
 % if (defined $note->{notebook}) {
  · in <a href="/?notebook=<%= Mojo::Util::url_escape($note->{notebook}) %>"><%= $note->{notebook} %></a><% if (defined $note->{folder}) { %> / <a href="/?notebook=<%= Mojo::Util::url_escape($note->{notebook}) %>&amp;folder=<%= Mojo::Util::url_escape($note->{folder}) %>"><%= $note->{folder} %></a><% } %>
@@ -703,12 +711,6 @@ form#note textarea{min-height:60vh;font-family:var(--font-mono);font-size:var(--
   <span class="sp"></span><a class="btn btn-ghost" href="/trash">Trash</a>
 </div>
 % } else {
-<div class="bar">
-  <a class="btn btn-primary edit" href="/n/<%= $note->{note_id} %>/edit<%= qs() %>">Edit</a>
-  <form method="post" action="/n/<%= $note->{note_id} %>/pin"><input type="hidden" name="on" value="<%= $note->{pinned} ? 0 : 1 %>"><button type="submit" class="btn"><%= $note->{pinned} ? 'Unpin' : 'Pin to the top' %></button></form>
-  <form method="post" action="/n/<%= $note->{note_id} %>/trash"><button type="submit" class="btn btn-danger">Move to the trash</button></form>
-  <span class="sp"></span><a class="btn btn-ghost hide-md" href="/<%= qs() %>">Back to the notes</a>
-</div>
 <section class="share panel">
 % if ($share) {
 <div class="panel__head"><h3 class="panel__title">Shared by link<%= $share->{expired} ? ' (expired)' : '' %></h3></div><div class="panel__body">

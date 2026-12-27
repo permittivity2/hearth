@@ -403,7 +403,7 @@ sign-in or the admin page, for which account, from which address and browser, ho
 **This wasn't me** buttons, both POSTs. Approve settles *that attempt*: the page that waits (it polls
 `/login/second-factor/status` every three seconds) continues by itself, and the phone that pressed the button is not
 signed in by it. *This wasn't me* ends the attempt (audited `second_factor.refused`, with the attempt's address) and the
-page tells the person to change the password. Three mails an hour per account; a wrong code counts like the app's
+page tells the person to change the password. Three mails an hour per account and at least 30 seconds between two (the page says how long to wait); with the mail as the only factor the page shows the **Send me a code** button first and the code box only once a code is out, with **Send again** beneath it; a wrong code counts like the app's
 (five in ten minutes). A sign-in that proved the factor is fresh for the admin page's hour.
 
 **Trusted browsers.** "Trust this browser for 30 days" on the sign-in's second step sets a cookie (`hearth_browser`)

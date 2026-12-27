@@ -108,6 +108,10 @@ like exception(sub { Hearth::Identity::TOTP::seal($secret, '') }), qr/no login s
         if ($sql =~ /SELECT count\(\*\) FROM identity\.audit WHERE event = 'second_factor\.mailed' AND account_id = \? AND at > now\(\) - make_interval\(mins => \?\)/) {
             return (scalar grep { $_->{event} eq 'second_factor.mailed' && ($_->{account_id} // 0) == $b[0] && $_->{at} > $self->{now} - $b[1] * 60 } @{ $self->{audit} });
         }
+        if ($sql =~ /SELECT ceil\(\? - extract\(epoch FROM now\(\) - max\(at\)\)\)::int FROM identity\.audit WHERE event = 'second_factor\.mailed' AND account_id = \? AND at > now\(\) - make_interval\(secs => \?\)/) {
+            my ($last) = sort { $b <=> $a } map { $_->{at} } grep { $_->{event} eq 'second_factor.mailed' && ($_->{account_id} // 0) == $b[1] && $_->{at} > $self->{now} - $b[2] } @{ $self->{audit} };
+            return defined $last ? (int($b[0] - ($self->{now} - $last) + 0.999)) : (undef);
+        }
         die "unexpected selectrow_array: $sql";
     }
     sub selectrow_hashref ($self, $sql, $attr = undef, @b) {
@@ -376,6 +380,8 @@ is $st->remove_second_factor(1, via => 'page'), 1; is_deeply last_event(), { acc
     is $st->complete_challenge($ch->{challenge_id}), 1, 'completed'; is $st->complete_challenge($ch->{challenge_id}), 0, 'once'; is $st->challenge_by_attempt($ch->{attempt})->{status}, 'used';
     like exception(sub { $st->mail_code_for($ch->{challenge_id}) }), qr/^this attempt is used: sign in again$/, 'a spent challenge takes no mail';
     # the approve link: approved once, the link spent, a few minutes added; "This wasn't me" refuses
+    like exception(sub { $st->mail_code_for($st->create_challenge(1, kind => 'login')->{challenge_id}) }), qr/^a code was just mailed: wait \d+ seconds before asking for another$/, 'a second mail within 30 seconds: asked to wait';
+    $dbh->now($dbh->now + 31);
     my $c2 = $st->create_challenge(1, kind => 'login', client => '203.0.113.10'); my $m2 = $st->mail_code_for($c2->{challenge_id});
     is $st->approve_challenge('nonsense'), undef; is $st->refuse_challenge(undef), undef;
     $dbh->now($dbh->now + 540);
@@ -383,6 +389,7 @@ is $st->remove_second_factor(1, via => 'page'), 1; is_deeply last_event(), { acc
     is_deeply last_event(), { account_id => 1, event => 'second_factor.approved', details => { kind => 'login', via => 'link', client => '198.51.100.7' } };
     is $st->challenge_by_link($m2->{link}), undef, 'the link is spent'; my $r2 = $st->challenge($c2->{challenge_id}); is $r2->{status}, 'approved'; is $r2->{approved_via}, 'link'; ok $r2->{expires_in} >= 170, 'three minutes added for the page that waits';
     is $st->approve_challenge($m2->{link}), undef, 'once';
+    $dbh->now($dbh->now + 31);
     my $c3 = $st->create_challenge(1, kind => 'login'); my $m3 = $st->mail_code_for($c3->{challenge_id});
     like exception(sub { $st->mail_code_for($st->create_challenge(1, kind => 'login')->{challenge_id}) }), qr/^three codes an hour: wait before asking for another$/, 'the fourth mail in an hour: refused';
     my $rf = $st->refuse_challenge($m3->{link}, client => '198.51.100.7'); is $rf->{kind}, 'login'; is $st->challenge($c3->{challenge_id})->{status}, 'refused';

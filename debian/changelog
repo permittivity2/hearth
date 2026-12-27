@@ -1,3 +1,19 @@
+hearthd (0.112.0) unstable; urgency=medium
+
+  [ login ]
+  * The second step of a sign-in, with the code by mail as the only factor,
+    shows one thing first: the Send me a code button, with a Cancel beside
+    it. The code box appears once a code is out, and the button moves below
+    it as Send again. With an authenticator app too, the code box stays and
+    the Send button sits above it.
+  * A second mailed code to one account waits at least 30 seconds (the page
+    says how long), on top of the three an hour.
+
+  [ notes ]
+  * A note's Edit, Pin and Move to the trash buttons are smaller and sit
+    right under the title instead of below the text.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 26 Dec 2026 23:23:02 -0600
 hearthd (0.111.1) unstable; urgency=medium
 
   [ drive ]

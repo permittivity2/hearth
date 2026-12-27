@@ -2287,6 +2287,14 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
   <p>Approved from the mail. <button type="submit" class="btn btn-primary">Continue</button></p>
 </div></form>
 % } else {
+%   if ($mf && !$code_out) {
+<form method="post" action="<%= $send_action %>" class="panel"><div class="panel__body">
+  <input type="hidden" name="next" value="<%= $next %>">
+  <p><%= $totp ? 'No phone at hand? ' : '' %>A ten-digit code and an approve link can be mailed to <%= $mf_masked %>.</p>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Send me a code</button><%== $mode eq 'login' ? '<a class="btn btn-ghost" href="/login">Cancel</a>' : '<a class="btn btn-ghost" href="/account#security">Cancel</a>' %></div>
+</div></form>
+%   }
+%   if (!$mf || $totp || $code_out) {
 <form method="post" action="<%= $action %>" class="panel"><div class="panel__body">
   <input type="hidden" name="next" value="<%= $next %>">
   <div class="form-row"><label class="form-label" for="code">Code</label>
@@ -2296,21 +2304,17 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 %   }
   <div class="form-actions"><button type="submit" class="btn btn-primary">Continue</button><%== $mode eq 'login' ? '<button type="submit" class="btn btn-ghost" name="cancel" value="1" formnovalidate>Cancel</button>' : '<a class="btn btn-ghost" href="/account#security">Your account</a>' %></div>
 </div></form>
-%   if ($mf) {
+%   }
+%   if ($mf && $code_out) {
 <form method="post" action="<%= $send_action %>" class="panel"><div class="panel__body">
   <input type="hidden" name="next" value="<%= $next %>">
-%     if ($code_out) {
   <p>A code was mailed to <%= $mf_masked %> <%= ago_text($code_out->{sent_epoch}) %>; it works for ten minutes. Type it above, or press <b>Approve</b> in the mail: this page continues by itself.</p>
-  <div class="form-actions"><button type="submit" class="btn btn-ghost">Send another</button></div>
-%     } else {
-  <p><%= $totp ? 'No phone at hand? ' : '' %>A ten-digit code and an approve link can be mailed to <%= $mf_masked %>.</p>
-  <div class="form-actions"><button type="submit" class="btn">Send me a code</button></div>
-%     }
+  <div class="form-actions"><button type="submit" class="btn btn-ghost">Send again</button></div>
 </div></form>
+%   }
 %     if ($code_out) {
 <form method="post" action="<%= $action %>" id="approved-form" hidden><input type="hidden" name="next" value="<%= $next %>"><input type="hidden" name="approved" value="1"><button type="submit" class="btn btn-ghost">I approved it in the mail -- continue</button></form>
 %     }
-%   }
 % }
 </div>
 

@@ -861,6 +861,7 @@ sub step_ups ($self, $email, $limit = 5) { return $self->audit_rows(email => $em
 use constant MAIL_CODE_MINUTES   => 10;     # a mailed code's life, and a challenge's
 use constant MAIL_CODE_TRIES     => 5;      # wrong mailed codes per challenge before it is dead
 use constant MAIL_CODES_PER_HOUR => 3;      # mails per account per hour
+use constant MAIL_CODE_GAP_SECONDS => 30;   # between two mails to one account: Send again waits this long
 use constant TRUSTED_BROWSER_DAYS => 30;
 
 # every factor of the account, confirmed or pending: { kind, enrolled_at, confirmed_at, last_used_at, confirmed, address
@@ -1059,6 +1060,8 @@ sub mail_code_for ($self, $cid, %o) {
     # the limit counts mails, not attempts (the audit row each leaves): "Send another" on one attempt is a mail like any other
     my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM identity.audit WHERE event = 'second_factor.mailed' AND account_id = ? AND at > now() - make_interval(mins => ?)", undef, $ch->{account_id}, 60);
     die "three codes an hour: wait before asking for another\n" if $n >= MAIL_CODES_PER_HOUR;
+    my ($gap) = $self->{dbh}->selectrow_array("SELECT ceil(? - extract(epoch FROM now() - max(at)))::int FROM identity.audit WHERE event = 'second_factor.mailed' AND account_id = ? AND at > now() - make_interval(secs => ?)", undef, MAIL_CODE_GAP_SECONDS, $ch->{account_id}, MAIL_CODE_GAP_SECONDS);
+    die "a code was just mailed: wait $gap seconds before asking for another\n" if defined $gap && $gap > 0;
     my ($code, $link) = (_digits(10), _random(48));
     $self->{dbh}->do('UPDATE identity.second_factor_challenges SET code_hash = ?, link_hash = ?, sent_to = ?, sent_at = now(), tries = 0, expires_at = now() + make_interval(mins => ?) WHERE challenge_id = ?',
                      undef, _code_hash($cid, $code), sha256_hex($link), $m->{address}, MAIL_CODE_MINUTES, $cid);

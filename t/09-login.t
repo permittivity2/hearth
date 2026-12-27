@@ -1454,8 +1454,8 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     my ($ch) = grep { $_->{kind} eq 'login' } values %{ $store->{challenges} }; ok $ch, 'one login challenge'; is $ch->{next_path}, '/account#tokens', 'where to go after'; is $ch->{client}, '127.0.0.1';
     $t3->get_ok('/account')->status_is(302)->header_like(Location => qr{^/login}, 'nothing is signed in');
     $t3->get_ok('/login/second-factor')->status_is(200)->text_like('h1' => qr/^Your second factor$/)->content_like(qr/Signing in as eve\@home\.test\. Enter the ten-digit code mailed to e\*\*\*\@elsewhere\.test\./)
-      ->element_exists('form[action="/login/second-factor"] input[name=code][autocomplete=one-time-code]')->element_exists('input[name=trust][value="1"]')->element_exists('button[name=cancel]')
-      ->element_exists('form[action="/login/second-factor/send"] button')->element_exists('#factor[data-waiting="0"][data-status="/login/second-factor/status"]')->element_exists_not('#approved-form');
+      ->element_exists_not('input[name=code]', 'the mail alone: no code box until a code is out')->element_exists('form[action="/login/second-factor/send"] button')->element_exists('a[href="/login"]')
+      ->element_exists_not('input[name=trust]')->element_exists('#factor[data-waiting="0"][data-status="/login/second-factor/status"]')->element_exists_not('#approved-form');
     $t3->get_ok('/login/second-factor/status')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/status', 'open');
     # a wrong code is counted; the mail carries a ten-digit code in groups and the approve link, says who asked from where; the page then polls
     $t3->post_ok('/login/second-factor' => \%o => form => { code => '000000' })->status_is(401)->text_like('.error' => qr/^That code is not right\./);
@@ -1469,7 +1469,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     unlike $mails[-1]{msg}, qr/\Q${\ $att->value}\E/, 'the attempt token is never in the mail';
     is $store->{audit}[-1], 'second_factor.mailed:78';
     $t3->get_ok('/login/second-factor')->status_is(200)->text_like('.notice' => qr/^A code is on its way to e\*\*\*\@elsewhere\.test\. Type it here, or press Approve in the mail/)
-      ->element_exists('#factor[data-waiting="1"]')->element_exists('form#approved-form[hidden] input[name=approved][value="1"]', 'the hidden form the poll submits')->content_like(qr/Send another/);
+      ->element_exists('#factor[data-waiting="1"]')->element_exists('form#approved-form[hidden] input[name=approved][value="1"]', 'the hidden form the poll submits')->content_like(qr/Send again/)->element_exists('form[action="/login/second-factor"] input[name=code][autocomplete=one-time-code]')->element_exists('input[name=trust][value="1"]')->element_exists('button[name=cancel]');
     $t3->get_ok('/login/second-factor/status')->json_is('/status', 'sent');
     $t3->post_ok('/login/second-factor' => \%o => form => { approved => 1 })->status_is(409)->text_like('.error' => qr/^Not approved yet/);
     # the approve page from the mail: GET changes nothing; "This wasn't me" ends the attempt and spends the link
