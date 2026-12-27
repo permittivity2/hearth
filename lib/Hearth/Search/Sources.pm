@@ -138,7 +138,7 @@ SQL
     $sql =~ s/\@WHEN\@/$when/;
     my $rows = $self->{dbh}->selectall_arrayref($sql, { Slice => {} }, $q, $q, $acct->{account_id}, $q, $like, grep({ defined } $from, $to), $q, $self->{limit} + 1);
     my @hits = map { {
-        kind => 'note', title => (length $_->{title} ? $_->{title} : _first_line($_->{body})),
+        kind => 'note', id => $_->{note_id} + 0, title => (length $_->{title} ? $_->{title} : _first_line($_->{body})),
         snippet => ($_->{snippet} =~ /<b>/ ? $_->{snippet} : _trim($_->{body})), snippet_html => ($_->{snippet} =~ /<b>/ ? 1 : 0),
         when => substr("$_->{updated_at}", 0, 16), url => ($self->{urls}{notes} ? "$self->{urls}{notes}/n/$_->{note_id}" : undef),
     } } @$rows;
@@ -192,7 +192,7 @@ sub _file_hit ($self, $h) {
     my $at = (!$is_dir && defined $h->{taken} && $h->{taken} =~ /^(\d{4}-\d\d-\d\d)/) ? "taken $1" : undef;
     my $about = join " \x{b7} ", _file_facts($h->{facts});
     my $where = (defined $h->{id} && $h->{id} =~ /^\d+$/) ? $h->{id} : join('/', map { Mojo::Util::url_escape(Encode::encode('UTF-8', $_)) } split m{/}, $h->{rel});
-    return { kind => ($is_dir ? 'folder' : 'file'), title => $h->{name}, snippet => join(" \x{b7} ", (length $dir ? "in $dir" : 'in the top folder'), (length $about ? $about : ())), size => ($is_dir ? undef : $h->{size}),
+    return { kind => ($is_dir ? 'folder' : 'file'), (defined $h->{id} && $h->{id} =~ /^\d+$/ ? (id => $h->{id} + 0) : ()), title => $h->{name}, snippet => join(" \x{b7} ", (length $dir ? "in $dir" : 'in the top folder'), (length $about ? $about : ())), size => ($is_dir ? undef : $h->{size}),
              when => $at // _stamp($h->{mtime}), url => ($self->{urls}{drive} ? "$self->{urls}{drive}/" . ($is_dir ? 'f' : 'd') . "/$where" : undef) };
 }
 # what a file hit's line may say about the file: the camera, the picture's size, the length, a document's title, author and

@@ -40,6 +40,7 @@ sub sources ($self, $scheme = 'https', @set) {
     my %urls = map { $_->[0] => "$scheme://$_->[1].$bd" } grep { $self->on($_->[0]) } ([ notes => 'notes' ], [ drive => 'drive' ], [ calendar => 'calendar' ], [ contacts => 'contacts' ]);
     my $dbh = eval { $self->identity->dbh };
     my $notes_ok = $dbh && eval { my ($ok) = $dbh->selectrow_array("SELECT to_regclass('notes.notes') IS NOT NULL"); $ok };
+    $urls{notes} //= "$scheme://notes.$bd" if $notes_ok;     # the notes app is somewhere in the suite whenever its table is: a hit links to it even from a node that does not run it
     my $drive = $self->on('drive');
     my $cal = $self->on('calendar');
     return Hearth::Search::Sources->new(

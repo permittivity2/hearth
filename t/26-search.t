@@ -38,7 +38,7 @@ my $src = Hearth::Search::Sources->new(dbh => $dbh, urls => { notes => 'https://
 is_deeply [ $src->kinds ], ['notes'], 'only notes here';
 my $r = $src->notes($ann, 'butter');
 is $r->{total}, 2; ok !$r->{more}; ok !$r->{error};
-is_deeply $r->{hits}[0], { kind => 'note', title => 'Shopping', snippet => 'milk <b>butter</b>', snippet_html => 1, when => '2026-12-09 10:11', url => 'https://notes.home.test/n/7' }, 'a hit with a highlighted snippet';
+is_deeply $r->{hits}[0], { kind => 'note', id => 7, title => 'Shopping', snippet => 'milk <b>butter</b>', snippet_html => 1, when => '2026-12-09 10:11', url => 'https://notes.home.test/n/7' }, 'a hit with a highlighted snippet';
 is $r->{hits}[1]{title}, 'Butter prices', 'the first line stands in for a missing title'; is $r->{hits}[1]{snippet_html}, 0, 'no highlight: the body start, plain';
 like $dbh->{sql}[0][0], qr/FROM notes\.notes\s+WHERE account_id = \? AND deleted_at IS NULL AND \(search @@ websearch_to_tsquery\('simple', \?\) OR title ILIKE \?\)/, 'scoped to the account, trash left out';
 like $dbh->{sql}[0][0], qr/ts_headline\('simple', replace\(replace\(replace\(left\(body, 20000\), '&', '&amp;'\), '<', '&lt;'\), '>', '&gt;'\)/, 'the body is escaped before the <b> markers go in: a note cannot put HTML on the search page';
