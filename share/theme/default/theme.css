@@ -127,6 +127,9 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
   border-radius: var(--radius-sm);
 }
 
+/* a section reached by a bookmark or the side list stops below the sticky top bar */
+html { scroll-padding-top: calc(var(--topbar-height) + var(--space-4)); }
+
 /* --- app shell ----------------------------------------------------------- */
 .app { min-height: 100vh; display: flex; flex-direction: column; }
 

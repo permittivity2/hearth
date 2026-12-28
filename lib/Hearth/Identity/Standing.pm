@@ -138,7 +138,9 @@ sub invite_state ($self, $id, $a = undef) {
     return { %st, reason => 'Your account is banned: it cannot invite anyone.' } if $a->{standing} eq 'banned';
     return { %st, reason => 'Your account is limited: no invites while it lasts.' } if $a->{standing} eq 'limited';
     return { %st, reason => 'Your account is not active.' } unless ($a->{status} // '') eq 'active';
-    my $opens = ($a->{created_epoch} // 0) + $s->{wait_days} * DAY;
+    # an administrator never waits: the wait is for new people
+    my ($is_admin) = $self->{dbh}->selectrow_array("SELECT 1 FROM identity.account_roles WHERE account_id = ? AND role = 'admin'", undef, $id);
+    my $opens = $is_admin ? 0 : ($a->{created_epoch} // 0) + $s->{wait_days} * DAY;
     if ($now < $opens) { my $d = _days_left($opens - $now); return { %st, opens_in_days => $d, reason => "Invites open in $d day" . ($d == 1 ? '' : 's') . '.' } }
     my $until = $self->invite_block_until($id, $r);
     if ($now < $until) { my $d = _days_left($until - $now); return { %st, opens_in_days => $d, reason => "Invites open again in $d day" . ($d == 1 ? '' : 's') . ' (after your account was limited).' } }
