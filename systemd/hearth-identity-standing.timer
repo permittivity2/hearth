@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth identity -- the day's standing and score, daily
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the identity feature. Every identity node runs it;
+# the first to take the database's lock does the day and the others find it done (docs/invites.md, "The daily job").
+[Timer]
+OnCalendar=*-*-* 00:20
+RandomizedDelaySec=30m
+Persistent=true

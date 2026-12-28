@@ -1,0 +1,543 @@
+package Hearth::Identity::Standing;
+use v5.36;
+use Digest::SHA qw(sha256_hex);
+use JSON::PP ();
+use POSIX ();
+use Hearth::Util ();
+use Hearth::Identity::Invites ();
+use Hearth::Identity::Credit ();
+
+# Invites, the account's standing and the social credit score in the suite's database (schema identity 015;
+# docs/invites.md). One object per database handle, like Hearth::Identity::Store; the login, the API, the apps' page
+# header and `hearth account` all go through here, so they never disagree. The rules themselves are plain functions
+# (Hearth::Identity::Invites: the similar-address key and the refusals; Hearth::Identity::Credit: the arithmetic).
+#
+#   new(dbh => $dbh, cfg => \%config | sub { \%config }, mailer => $mailer, now => sub { time })
+#   table_ok                                      is schema identity 015 in the database (checked once a minute until it is)
+#   invite_state($id)                             { open, left, quota, used, opens_in_days, reason, score }: may this account invite now
+#   invite_bar($id)                               the page header's few facts (undef before the migration)
+#   send_invite($id, $address, via => ...)        { invite_id, address, link, mailed, expires_at, left } or dies { status, error }
+#   invites_of($id)  revoke_invite($id, $invite_id)  invite_by_token($raw)
+#   accept_invite($raw, name => ..., password_hash => ..., display_name => ..., client => ...)   the new account's id, or dies { status, error }
+#   set_standing($id, 'limited'|'banned'|'good', reason => ..., by => { account_id, email }, abuse => 1, auto => 0)
+#                                                 { event_id, from, to, penalties => [...], restored => [...] }, or dies { status, error }
+#   history($id)  counts($id)  summary($id)  admin_view($id)
+#   events_of($id)  score_of($id)  rules  perks
+#   daily(day => 'YYYY-MM-DD')                    the day's job: good days, expired invites, the score's limits, the reviews
+#   write_to_admins($id, $text)                   a banned (or limited) account's words to whathappened@<base_domain>
+#
+# A refusal dies with a hash { status => 400|403|404|409, error => 'the sentence' }: the page shows the sentence, the
+# API answers it with the status, the CLI prints it.
+
+use constant DAY => 86400;
+
+sub new ($class, %o) { return bless { dbh => $o{dbh}, cfg => $o{cfg} // {}, mailer => $o{mailer}, now => $o{now} }, $class }
+sub dbh ($self) { $self->{dbh} }
+sub cfg ($self) { return ref $self->{cfg} eq 'CODE' ? $self->{cfg}->() : $self->{cfg} }
+sub bd ($self) { return lc($self->cfg->{base_domain} // 'localhost') }
+sub now ($self) { return $self->{now} ? $self->{now}->() : time }
+sub login_base ($self) { return 'https://login.' . $self->bd }
+sub account_url ($self) { return 'https://account.' . $self->bd . '/' }
+sub mailer ($self) { return $self->{mailer} //= do { require Hearth::Mailer; Hearth::Mailer->for_suite($self->cfg) } }
+sub settings ($self) { return Hearth::Identity::Invites::settings($self->cfg) }
+
+sub refuse ($status, $error) { die { status => $status, error => $error } }
+# the sentence of a refusal (or of any error) for a page or a terminal
+sub error_text ($e) { return ref $e eq 'HASH' ? ($e->{error} // 'refused') : Hearth::Util::errmsg($e) }
+
+sub table_ok ($self) {
+    return 1 if $self->{table_ok};
+    return 0 if defined $self->{table_checked} && time - $self->{table_checked} < 60;
+    $self->{table_checked} = time;
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('identity.scs_rules') IS NOT NULL") };
+    return $self->{table_ok} = $ok ? 1 : 0;
+}
+
+# ---- reading ------------------------------------------------------------------------------------------------------
+
+sub account ($self, $id) {
+    return undef unless defined $id && $id =~ /^\d+$/;
+    return $self->{dbh}->selectrow_hashref(<<'SQL', undef, $id);
+SELECT account_id, email, display_name, status, standing, standing_reason, recovery_email, invited_by,
+       extract(epoch FROM standing_at)::float8 AS standing_epoch, extract(epoch FROM created_at)::float8 AS created_epoch, created_at, standing_at
+  FROM identity.accounts WHERE account_id = ?
+SQL
+}
+sub account_by_email ($self, $email) {
+    my ($id) = $self->{dbh}->selectrow_array('SELECT account_id FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email // '');
+    return defined $id ? $self->account($id) : undef;
+}
+sub rules ($self) {
+    my %t = map { $_->[0] => $_->[1] } @{ $self->{dbh}->selectall_arrayref('SELECT name, value::float8 FROM identity.scs_rules') };
+    return Hearth::Identity::Credit::rules(\%t);
+}
+sub perks ($self) { return $self->{dbh}->selectall_arrayref('SELECT min_score::float8 AS min_score, extra_invites, storage_gb, arrears, about FROM identity.perks ORDER BY min_score', { Slice => {} }) }
+sub events_of ($self, $id) {
+    return $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }, $id);
+SELECT event_id, kind, extract(epoch FROM at)::float8 AS at, day::text AS day, points::float8 AS points, streak, depth, cause, cause_account, undoes, note
+  FROM identity.scs_events WHERE account_id = ? ORDER BY at, event_id
+SQL
+}
+sub score_of ($self, $id, $r = undef) { return Hearth::Identity::Credit::score($self->events_of($id), $self->now, $r // $self->rules) }
+
+sub history ($self, $id) {
+    return $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }, $id);
+SELECT e.event_id, e.action, e.from_standing, e.to_standing, e.reason, e.abuse, e.by_email, e.at, extract(epoch FROM e.at)::float8 AS at_epoch
+  FROM identity.standing_events e WHERE e.account_id = ? ORDER BY e.at DESC, e.event_id DESC
+SQL
+}
+sub counts ($self, $id) {
+    my ($l, $b, $r) = $self->{dbh}->selectrow_array(<<'SQL', undef, $id);
+SELECT count(*) FILTER (WHERE action IN ('limit', 'auto-limit')), count(*) FILTER (WHERE action = 'ban'), count(*) FILTER (WHERE action = 'reinstate')
+  FROM identity.standing_events WHERE account_id = ?
+SQL
+    return { limited => $l + 0, banned => $b + 0, reinstated => $r + 0 };
+}
+
+# ---- invites ------------------------------------------------------------------------------------------------------
+
+sub taken ($self, $key) {
+    my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM identity.invites WHERE address_key = ? AND (status = 'accepted' OR (status = 'sent' AND expires_at > now()))", undef, $key);
+    return $n ? 1 : 0;
+}
+sub expire_invites ($self) {
+    my $n = $self->{dbh}->do("UPDATE identity.invites SET status = 'expired' WHERE status = 'sent' AND expires_at <= now()");
+    return $n eq '0E0' ? 0 : $n + 0;
+}
+# the domains no invite may go to: the base domain, the mail domains, the zones of the config and the zones the suite's
+# DNS serves (PowerDNS's table in the suite's database, when it is there and readable)
+sub managed ($self) {
+    my @zones = eval { map { $_->[0] } @{ $self->{dbh}->selectall_arrayref("SELECT lower(name) FROM pdns.domains") } };
+    return Hearth::Identity::Invites::managed_domains($self->cfg, @zones);
+}
+sub used ($self, $id) {
+    my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM identity.invites WHERE account_id = ? AND (status = 'accepted' OR (status = 'sent' AND expires_at > now()))", undef, $id);
+    return $n + 0;
+}
+# when the account may invite again after a limit or a ban was lifted (unix seconds), or 0
+sub invite_block_until ($self, $id, $r) {
+    my ($at) = $self->{dbh}->selectrow_array("SELECT extract(epoch FROM max(at))::float8 FROM identity.standing_events WHERE account_id = ? AND to_standing = 'good' AND from_standing IN ('limited', 'banned')", undef, $id);
+    return defined $at ? $at + $r->{invite_block_days} * DAY : 0;
+}
+
+# whole days to go, at least 1 (a minute and a half of slack: the database's stamps carry fractions of a second)
+sub _days_left ($secs) { my $d = POSIX::ceil($secs / DAY - 0.001); return $d < 1 ? 1 : $d }
+sub invite_state ($self, $id, $a = undef) {
+    $a //= $self->account($id) or return { open => 0, left => 0, reason => 'No such account.' };
+    my $s = $self->settings;
+    my $r = $self->rules;
+    my $now = $self->now;
+    my $score = $self->score_of($id, $r);
+    my $quota = $s->{quota} + Hearth::Identity::Credit::extra_invites($self->perks, $score);
+    my $used = $self->used($id);
+    my $left = $quota - $used; $left = 0 if $left < 0;
+    my %st = (open => 0, left => $left, quota => $quota, used => $used, score => $score, opens_in_days => undef, standing => $a->{standing});
+    return { %st, reason => 'Invites are off on this suite.' } unless $s->{enabled};
+    return { %st, reason => 'Your account is banned: it cannot invite anyone.' } if $a->{standing} eq 'banned';
+    return { %st, reason => 'Your account is limited: no invites while it lasts.' } if $a->{standing} eq 'limited';
+    return { %st, reason => 'Your account is not active.' } unless ($a->{status} // '') eq 'active';
+    my $opens = ($a->{created_epoch} // 0) + $s->{wait_days} * DAY;
+    if ($now < $opens) { my $d = _days_left($opens - $now); return { %st, opens_in_days => $d, reason => "Invites open in $d day" . ($d == 1 ? '' : 's') . '.' } }
+    my $until = $self->invite_block_until($id, $r);
+    if ($now < $until) { my $d = _days_left($until - $now); return { %st, opens_in_days => $d, reason => "Invites open again in $d day" . ($d == 1 ? '' : 's') . ' (after your account was limited).' } }
+    return { %st, reason => 'You have no invites left.' } unless $left > 0;
+    return { %st, open => 1, reason => undef };
+}
+# the header's facts, cheap enough for every page: undef before the migration (the header then shows nothing)
+sub invite_bar ($self, $id) {
+    return undef unless defined $id && $self->table_ok;
+    my $st = eval { $self->invite_state($id) } or return undef;
+    return { open => $st->{open} ? 1 : 0, left => $st->{left} + 0, opens_in_days => $st->{opens_in_days}, reason => $st->{reason}, standing => $st->{standing} };
+}
+
+sub own_keys ($self, $a) { return [ map { Hearth::Identity::Invites::canonical($_) } grep { defined && length } ($a->{email}, $a->{recovery_email}) ] }
+
+sub send_invite ($self, $id, $address, %o) {
+    my $a = $self->account($id) or refuse(404, 'No such account.');
+    my $st = $self->invite_state($id, $a);
+    refuse(403, $st->{reason}) unless $st->{open};
+    $self->expire_invites;
+    $address = lc(($address // '') =~ s/^\s+|\s+$//gr);
+    my $why = Hearth::Identity::Invites::refusal(address => $address, managed => $self->managed, own_keys => $self->own_keys($a), taken => sub ($k) { $self->taken($k) });
+    refuse($why =~ /has invited/ ? 409 : 400, $why) if defined $why;
+    my $key = Hearth::Identity::Invites::canonical($address);
+    my $days = $self->settings->{days};
+    my $raw = Hearth::Util::random_token(40, 'alnum');
+    my $row = eval { $self->{dbh}->selectrow_hashref(<<'SQL', undef, $id, $address, $key, sha256_hex($raw), $days) };
+INSERT INTO identity.invites (account_id, address, address_key, token_hash, expires_at) VALUES (?, ?, ?, ?, now() + make_interval(days => ?))
+RETURNING invite_id, expires_at
+SQL
+    refuse(409, "Someone has invited $address (or an address like it) already.") if !$row && ($@ // '') =~ /invites_live_key|duplicate key/;
+    die $@ unless $row;
+    my $link = $self->login_base . "/invite/$raw";
+    my ($mailed, $mail_error) = (0, undef);
+    eval { $self->mailer->send(to => $address, invite_mail($self->bd, $a, $link, $days, $self->login_base)); $mailed = 1 }
+        or do { $mail_error = Hearth::Util::errmsg($@); $self->_audit($id, 'mail.failed', { what => 'invite', error => $mail_error }) };
+    $self->_audit($id, 'invite.sent', { address => $address, invite_id => $row->{invite_id} + 0, ($o{via} ? (via => $o{via}) : ()), mailed => ($mailed ? JSON::PP::true : JSON::PP::false) });
+    return { invite_id => $row->{invite_id} + 0, address => $address, expires_at => $row->{expires_at}, mailed => $mailed, (defined $mail_error ? (mail_error => $mail_error, link => $link) : ()),
+             left => ($st->{left} - 1 < 0 ? 0 : $st->{left} - 1), ($o{want_link} ? (link => $link) : ()) };
+}
+
+sub invites_of ($self, $id) {
+    return $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }, $id);
+SELECT i.invite_id, i.address, CASE WHEN i.status = 'sent' AND i.expires_at <= now() THEN 'expired' ELSE i.status END AS status,
+       i.created_at, i.expires_at, i.accepted_at, a.email AS account
+  FROM identity.invites i LEFT JOIN identity.accounts a ON a.account_id = i.accepted_account_id
+ WHERE i.account_id = ? ORDER BY i.created_at DESC, i.invite_id DESC
+SQL
+}
+sub revoke_invite ($self, $id, $invite_id, %o) {
+    return 0 unless defined $invite_id && $invite_id =~ /^\d+$/;
+    my $n = $self->{dbh}->do("UPDATE identity.invites SET status = 'revoked' WHERE account_id = ? AND invite_id = ? AND status = 'sent' AND expires_at > now()", undef, $id, $invite_id);
+    $n = $n eq '0E0' ? 0 : $n + 0;
+    $self->_audit($id, 'invite.revoked', { invite_id => $invite_id + 0, ($o{via} ? (via => $o{via}) : ()) }) if $n;
+    return $n;
+}
+sub invite_by_token ($self, $raw) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
+    return $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw));
+SELECT i.invite_id, i.account_id, i.address, i.address_key, i.expires_at, a.email AS inviter_email, a.display_name AS inviter_name, a.status AS inviter_status, a.standing AS inviter_standing
+  FROM identity.invites i JOIN identity.accounts a ON a.account_id = i.account_id
+ WHERE i.token_hash = ? AND i.status = 'sent' AND i.expires_at > now()
+SQL
+}
+
+# the invite's page: a name and a password make the account <name>@<base_domain>, invited by the sender, its recovery
+# address the invited one (confirmed: the link came there). The invite is spent in the same transaction.
+sub accept_invite ($self, $raw, %o) {
+    my $inv = $self->invite_by_token($raw) or refuse(404, 'This invite link is not valid any more: it was used, withdrawn, or is too old.');
+    refuse(410, 'This invite was withdrawn.') unless ($inv->{inviter_status} // '') eq 'active' && ($inv->{inviter_standing} // '') ne 'banned';
+    my $bd = $self->bd;
+    my $name = lc(($o{name} // '') =~ s/^\s+|\s+$//gr);
+    if (defined(my $why = Hearth::Identity::Invites::name_refusal($name, $bd))) { refuse(400, $why) }
+    my $email = "$name\@$bd";
+    my $dbh = $self->{dbh};
+    my ($exists) = $dbh->selectrow_array('SELECT 1 FROM identity.accounts WHERE lower(email) = lower(?) UNION SELECT 1 FROM identity.aliases WHERE lower(address) = lower(?)', undef, $email, $email);
+    refuse(409, "$email is taken; choose another name.") if $exists;
+    refuse(400, 'No password given.') unless defined $o{password_hash} && length $o{password_hash};
+    my $name_txt = defined $o{display_name} && length $o{display_name} ? substr($o{display_name}, 0, 100) : undef;
+    my ($mf) = $dbh->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'recovery_email_confirmed_at'");
+    $dbh->begin_work;
+    my $id = eval {
+        my $n = $dbh->do("UPDATE identity.invites SET status = 'accepted', accepted_at = now() WHERE invite_id = ? AND status = 'sent'", undef, $inv->{invite_id});
+        die "the invite was used a moment ago\n" if $n eq '0E0';
+        my ($id) = $dbh->selectrow_array('INSERT INTO identity.accounts (email, display_name, invited_by, recovery_email' . ($mf ? ', recovery_email_confirmed_at' : '') . ') VALUES (?, ?, ?, ?' . ($mf ? ', now()' : '') . ') RETURNING account_id',
+            undef, $email, $name_txt, $inv->{account_id}, $inv->{address});
+        $dbh->do("INSERT INTO identity.credentials (account_id, kind, secret_hash) VALUES (?, 'password', ?)", undef, $id, $o{password_hash});
+        $dbh->do("INSERT INTO identity.account_roles (account_id, role) VALUES (?, 'user')", undef, $id);
+        $dbh->do('UPDATE identity.invites SET accepted_account_id = ? WHERE invite_id = ?', undef, $id, $inv->{invite_id});
+        $self->_audit($id, 'account.created', { email => $email, roles => ['user'], via => 'invite', invited_by => $inv->{inviter_email}, (defined $o{client} ? (client => $o{client}) : ()) });
+        $self->_audit($inv->{account_id}, 'invite.accepted', { invite_id => $inv->{invite_id} + 0, address => $inv->{address} });
+        $dbh->commit;
+        $id;
+    };
+    if (!defined $id) { my $e = $@; eval { $dbh->rollback }; refuse(409, 'This invite was used a moment ago.') if "$e" =~ /used a moment ago/; refuse(409, "$email is taken; choose another name.") if "$e" =~ /accounts_email_key|duplicate key/; die $e }
+    return $id;
+}
+
+# ---- standing -----------------------------------------------------------------------------------------------------
+
+my %ACTION = (limited => 'limit', banned => 'ban', good => 'reinstate');
+sub set_standing ($self, $id, $to, %o) {
+    my $action = $ACTION{ $to // '' } or refuse(400, 'standing must be limited, banned or good');
+    $action = 'auto-limit' if $action eq 'limit' && $o{auto};
+    my $a = $self->account($id) or refuse(404, 'No such account.');
+    my $from = $a->{standing};
+    my $reason = ($o{reason} // '') =~ s/^\s+|\s+$//gr;
+    refuse(400, 'Give a reason: it is kept in the history and told to the account.') unless length $reason;
+    refuse(400, "$a->{email} is " . ($to eq 'good' ? 'in good standing' : $to) . ' already.') if $from eq $to;
+    my $abuse = ($action eq 'limit' || $action eq 'ban') ? (exists $o{abuse} ? ($o{abuse} ? 1 : 0) : 1) : 0;
+    my $by = ref $o{by} eq 'HASH' ? $o{by} : {};
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    my $eid = eval {
+        my ($eid) = $dbh->selectrow_array(<<'SQL', undef, $id, $action, $from, $to, $reason, ($abuse ? 1 : 0), $by->{account_id}, $by->{email} // ($o{auto} ? 'the daily job' : ''));
+INSERT INTO identity.standing_events (account_id, action, from_standing, to_standing, reason, abuse, by_account, by_email) VALUES (?, ?, ?, ?, ?, ?::boolean, ?, ?) RETURNING event_id
+SQL
+        $dbh->do('UPDATE identity.accounts SET standing = ?, standing_at = now(), standing_reason = ?, updated_at = now() WHERE account_id = ?', undef, $to, ($to eq 'good' ? undef : $reason), $id);
+        $self->_audit($id, "standing.$to", { reason => $reason, action => $action, (defined $by->{email} ? (by => $by->{email}) : ()), ($o{via} ? (via => $o{via}) : ()) });
+        $dbh->commit;
+        $eid;
+    };
+    if (!defined $eid) { my $e = $@; eval { $dbh->rollback }; die $e }
+    my $r = $self->rules;
+    my $out = { event_id => $eid + 0, email => $a->{email}, from => $from, to => $to, action => $action, penalties => [], restored => [] };
+    # the account hears of it (a banned account's mailbox refuses mail: its recovery address, if any, hears instead)
+    $self->notify_account($a, $action, $reason, $r);
+    if ($abuse) { $out->{penalties} = $self->_penalise($a, $action, $eid, $r) }
+    if ($action eq 'reinstate') { $out->{restored} = $self->_restore($a, $eid, $r) }
+    return $out;
+}
+
+# every account above this one in the invite tree: [ [ $ancestor_id, $depth ], ... ], depth 1 the one who invited it
+sub ancestors ($self, $id) {
+    my (@up, %seen);
+    my $cur = $id; $seen{$cur} = 1;
+    for my $depth (1 .. 64) {
+        my ($p) = $self->{dbh}->selectrow_array('SELECT invited_by FROM identity.accounts WHERE account_id = ?', undef, $cur);
+        last unless defined $p && !$seen{$p}++;
+        push @up, [ $p, $depth ];
+        $cur = $p;
+    }
+    return @up;
+}
+sub descendants_count ($self, $id) {
+    my ($n) = $self->{dbh}->selectrow_array(<<'SQL', undef, $id);
+WITH RECURSIVE t(id, depth) AS (SELECT account_id, 1 FROM identity.accounts WHERE invited_by = ?
+  UNION ALL SELECT a.account_id, t.depth + 1 FROM identity.accounts a JOIN t ON a.invited_by = t.id WHERE t.depth < 64)
+SELECT count(*) FROM t
+SQL
+    return $n + 0;
+}
+
+sub _penalise ($self, $a, $action, $eid, $r) {
+    my $cause = $action eq 'ban' ? 'ban' : 'limit';
+    my @done;
+    for my $up ($self->ancestors($a->{account_id})) {
+        my ($anc, $depth) = @$up;
+        my $now = $self->now;
+        my $events = $self->events_of($anc);
+        my $before = Hearth::Identity::Credit::score($events, $now, $r);
+        my $base = Hearth::Identity::Credit::penalty_base($cause, $depth, $r);
+        if ($cause eq 'ban') {     # a ban after a limit: the limit's penalty is counted in, not taken twice
+            my %undone = map { ($_->{undoes} // '') => 1 } grep { $_->{kind} eq 'restore' } @$events;
+            my $prior = 0; $prior += -$_->{points} for grep { $_->{kind} eq 'penalty' && ($_->{cause_account} // 0) == $a->{account_id} && !$undone{ $_->{event_id} } } @$events;
+            $base -= $prior; $base = 0 if $base < 0;
+        }
+        my $applied = Hearth::Identity::Credit::capped($base, Hearth::Identity::Credit::recent_loss($events, $now, $r), $r);
+        $applied = Hearth::Identity::Credit::round2($applied);
+        $self->{dbh}->do(<<'SQL', undef, $anc, -$applied, $depth, $cause, $a->{account_id}, $eid, ($applied < $base ? 'capped' : ''));
+INSERT INTO identity.scs_events (account_id, kind, points, depth, cause, cause_account, cause_event, note) VALUES (?, 'penalty', ?, ?, ?, ?, ?, ?)
+SQL
+        my $after = $self->score_of($anc, $r);
+        push @done, { account_id => $anc + 0, depth => $depth, points => -$applied, base => $base, before => $before, after => $after };
+        my $who = $self->account($anc) or next;
+        $self->_send($who->{email}, drop_mail($self->bd, $depth, $cause, $applied, $before, $after, $r, $self->account_url), $anc, 'standing') if $applied > 0 && $who->{standing} ne 'banned';
+        # below 0: the account itself is limited -- never banned by the tree alone, never while an administrator's reinstatement holds
+        if ($after < 0 && $who->{standing} eq 'good' && !$self->in_grace($anc, $r)) {
+            eval { $self->set_standing($anc, 'limited', auto => 1, abuse => 0, reason => 'The score fell below 0 after someone in the invite tree was ' . ($cause eq 'ban' ? 'banned' : 'limited') . '.') };
+        }
+    }
+    return \@done;
+}
+
+sub _restore ($self, $a, $eid, $r) {
+    my $rows = $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }, $a->{account_id});
+SELECT p.event_id, p.account_id, extract(epoch FROM p.at)::float8 AS at, p.points::float8 AS points, p.depth, p.kind
+  FROM identity.scs_events p
+ WHERE p.kind = 'penalty' AND p.cause_account = ? AND p.points < 0
+   AND NOT EXISTS (SELECT 1 FROM identity.scs_events x WHERE x.kind = 'restore' AND x.undoes = p.event_id)
+ ORDER BY p.account_id, p.event_id
+SQL
+    my %by;
+    my $now = $self->now;
+    for my $p (@$rows) {
+        my $back = Hearth::Identity::Credit::round2(-Hearth::Identity::Credit::value($p, $now, $r));
+        $self->{dbh}->do(<<'SQL', undef, $p->{account_id}, $back, $p->{depth}, $a->{account_id}, $eid, $p->{event_id});
+INSERT INTO identity.scs_events (account_id, kind, points, depth, cause, cause_account, cause_event, undoes) VALUES (?, 'restore', ?, ?, 'reinstate', ?, ?, ?)
+SQL
+        my $b = $by{ $p->{account_id} } //= { account_id => $p->{account_id} + 0, depth => $p->{depth}, points => 0 };
+        $b->{points} += $back; $b->{depth} = $p->{depth} if $p->{depth} < $b->{depth};
+    }
+    for my $b (values %by) {
+        my $who = $self->account($b->{account_id}) or next;
+        $b->{after} = $self->score_of($b->{account_id}, $r);
+        $self->_send($who->{email}, restore_mail($self->bd, $b->{depth}, $b->{points}, $b->{after}, $self->account_url), $b->{account_id}, 'standing') if $who->{standing} ne 'banned';
+        # limited by the score alone, and the score is back: reinstated by itself
+        if ($who->{standing} eq 'limited' && $b->{after} >= 0) {
+            my ($last) = $self->{dbh}->selectrow_array('SELECT action FROM identity.standing_events WHERE account_id = ? ORDER BY at DESC, event_id DESC LIMIT 1', undef, $b->{account_id});
+            eval { $self->set_standing($b->{account_id}, 'good', auto => 1, reason => 'The score is back at 0 or above.') } if ($last // '') eq 'auto-limit';
+        }
+    }
+    return [ sort { $a->{account_id} <=> $b->{account_id} } values %by ];
+}
+
+# an administrator reinstated this account lately: a low score does not limit it again for reinstate_grace_days
+sub in_grace ($self, $id, $r) {
+    my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM identity.standing_events WHERE account_id = ? AND action = 'reinstate' AND by_account IS NOT NULL AND at > now() - make_interval(days => ?)", undef, $id, int $r->{reinstate_grace_days});
+    return $n ? 1 : 0;
+}
+
+sub notify_account ($self, $a, $action, $reason, $r) {
+    my $to = $a->{email};
+    if ($action eq 'ban') { $to = $a->{recovery_email}; return unless defined $to && length $to }
+    $self->_send($to, notice_mail($self->bd, $a, $action, $reason, $r, $self->login_base, $self->account_url), $a->{account_id}, 'standing');
+}
+
+# what the account page and the API show: the score, its changes, the bands, the invites, the standing
+sub summary ($self, $id) {
+    my $a = $self->account($id) or return undef;
+    my $r = $self->rules;
+    my $events = $self->events_of($id);
+    my $now = $self->now;
+    my $st = $self->invite_state($id, $a);
+    my $changes = Hearth::Identity::Credit::changes($events, $now, $r);
+    return { score => Hearth::Identity::Credit::score($events, $now, $r), standing => $a->{standing}, standing_reason => $a->{standing_reason}, standing_at => $a->{standing_at},
+             changes => $changes, bands => Hearth::Identity::Credit::bands($self->perks, $self->settings->{quota}, $r), invites => $st,
+             rules => { map { $_ => $r->{$_} } qw(day_step streak_cap heal_days loss_cap loss_cap_days limited_daily_sends invite_block_days) },
+             whathappened => Hearth::Identity::Invites::whathappened($self->bd) };
+}
+sub admin_view ($self, $id) {
+    my $s = $self->summary($id) or return undef;
+    my $a = $self->account($id);
+    my ($inviter) = defined $a->{invited_by} ? $self->{dbh}->selectrow_array('SELECT email FROM identity.accounts WHERE account_id = ?', undef, $a->{invited_by}) : ();
+    my ($invited) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.accounts WHERE invited_by = ?', undef, $id);
+    return { %$s, history => $self->history($id), counts => $self->counts($id), invited_by => $inviter, invited => $invited + 0, tree => $self->descendants_count($id) };
+}
+
+# ---- the daily job ------------------------------------------------------------------------------------------------
+
+# Once a day on every identity node (hearth-identity-standing.timer): the first to take the database lock does the day,
+# the others find it done -- a good day is one row per account per day, so a second run adds nothing. Catches up to
+# seven days a node missed.
+sub daily ($self, %o) {
+    my $dbh = $self->{dbh};
+    my ($got) = $dbh->selectrow_array("SELECT pg_try_advisory_lock(hashtext('hearth.identity.standing'))");
+    return { skipped => 'another node is running it' } unless $got;
+    my %n = (good_days => 0, expired => 0, limited => 0, reviews => 0);
+    my $ok = eval {
+        $n{expired} = $self->expire_invites;
+        my $r = $self->rules;
+        my $last = $o{day} // ($dbh->selectrow_array("SELECT (current_date - 1)::text"))[0];
+        my $rows = $dbh->selectall_arrayref(<<'SQL', { Slice => {} }, $last);
+SELECT a.account_id, a.created_at::date::text AS created_day, a.standing_at::date::text AS standing_day,
+       (SELECT max(day)::text FROM identity.scs_events e WHERE e.account_id = a.account_id AND e.kind = 'good-day') AS last_good,
+       (SELECT streak FROM identity.scs_events e WHERE e.account_id = a.account_id AND e.kind = 'good-day' ORDER BY day DESC LIMIT 1) AS last_streak,
+       ?::date::text AS until
+  FROM identity.accounts a WHERE a.status = 'active' AND a.standing = 'good'
+SQL
+        for my $row (@$rows) {
+            my @days = @{ $dbh->selectcol_arrayref(<<'SQL', undef, $row->{until}, $row->{created_day}, $row->{last_good}, $row->{standing_day}, $row->{until}) };
+SELECT d::date::text FROM generate_series(greatest(?::date - 6, ?::date, coalesce(?::date + 1, '-infinity'::date), coalesce(?::date + 1, '-infinity'::date)), ?::date, interval '1 day') d
+SQL
+            # (the generate_series bounds: at most seven days back, not before the account was made, after the last good day, after the last change of standing)
+            my ($prev_day, $streak) = ($row->{last_good}, $row->{last_streak} // 0);
+            for my $d (@days) {
+                my ($yesterday) = $dbh->selectrow_array('SELECT (?::date - 1)::text', undef, $d);
+                $streak = (defined $prev_day && $prev_day eq $yesterday) ? $streak + 1 : 1;
+                my $pts = Hearth::Identity::Credit::day_points($streak, $r);
+                my $n = $dbh->do("INSERT INTO identity.scs_events (account_id, kind, day, at, points, streak) VALUES (?, 'good-day', ?::date, least(now(), ?::date + interval '12 hours'), ?, ?) ON CONFLICT DO NOTHING",
+                    undef, $row->{account_id}, $d, $d, $pts, $streak);
+                $n{good_days}++ if $n ne '0E0';
+                $prev_day = $d;
+            }
+        }
+        # the score below 0 limits the account; an administrator is asked to look at the ones far below, or long below
+        my $now = $self->now;
+        for my $a (@{ $dbh->selectall_arrayref("SELECT account_id, standing FROM identity.accounts WHERE status = 'active' AND standing IN ('good', 'limited')", { Slice => {} }) }) {
+            my $score = $self->score_of($a->{account_id}, $r);
+            if ($a->{standing} eq 'good') {
+                next unless $score < 0 && !$self->in_grace($a->{account_id}, $r);
+                eval { $self->set_standing($a->{account_id}, 'limited', auto => 1, abuse => 0, reason => 'The score is below 0.'); $n{limited}++ };
+                next;
+            }
+            my $lim = $dbh->selectrow_hashref("SELECT event_id, extract(epoch FROM at)::float8 AS at FROM identity.standing_events WHERE account_id = ? AND to_standing = 'limited' ORDER BY at DESC, event_id DESC LIMIT 1", undef, $a->{account_id}) or next;
+            next unless $score <= $r->{review_score} || ($score < 0 && $now - $lim->{at} >= $r->{review_days} * DAY);
+            my ($seen) = $dbh->selectrow_array("SELECT 1 FROM identity.standing_events WHERE account_id = ? AND action = 'review' AND event_id > ?", undef, $a->{account_id}, $lim->{event_id});
+            next if $seen;
+            my $acc = $self->account($a->{account_id});
+            my $why = $score <= $r->{review_score} ? "its score is $score (at or under $r->{review_score})" : "its score has been below 0 for $r->{review_days} days or more ($score)";
+            $dbh->do("INSERT INTO identity.standing_events (account_id, action, from_standing, to_standing, reason, abuse, by_email) VALUES (?, 'review', 'limited', 'limited', ?, false, 'the daily job')", undef, $a->{account_id}, "An administrator should look at this account: $why.");
+            $self->_send(Hearth::Identity::Invites::whathappened($self->bd), review_mail($self->bd, $acc, $why, $self->login_base), undef, 'review');
+            $n{reviews}++;
+        }
+        1;
+    };
+    my $err = $@;
+    $dbh->selectrow_array("SELECT pg_advisory_unlock(hashtext('hearth.identity.standing'))");
+    die $err unless $ok;
+    return \%n;
+}
+
+# a banned (or limited) account's words to the administrators: whathappened@<base_domain>, from the suite's sender, with
+# the account's recovery address to answer; three a day
+sub write_to_admins ($self, $id, $text) {
+    my $a = $self->account($id) or refuse(404, 'No such account.');
+    $text = ($text // '') =~ s/^\s+|\s+$//gr;
+    refuse(400, 'Write a few words first.') unless length $text;
+    refuse(400, 'That is too long: 5000 characters at most.') if length $text > 5000;
+    my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM identity.audit WHERE account_id = ? AND event = 'standing.wrote' AND at > now() - interval '1 day'", undef, $id);
+    refuse(429, 'You have written three times today; an administrator will answer.') if $n >= 3;
+    my $to = Hearth::Identity::Invites::whathappened($self->bd);
+    $self->mailer->send(to => $to, (defined $a->{recovery_email} ? (reply_to => $a->{recovery_email}) : ()),
+        subject => "From $a->{email} ($a->{standing})",
+        body => "$a->{email} wrote from the page a " . ($a->{standing} eq 'banned' ? 'banned' : 'limited') . " account sees:\n\n$text\n\n"
+              . 'Its standing: ' . $a->{standing} . (defined $a->{standing_reason} ? " -- $a->{standing_reason}" : '') . "\n"
+              . (defined $a->{recovery_email} ? "Reply to this mail to answer at its recovery address ($a->{recovery_email}).\n" : "It has no recovery address: its own mailbox refuses mail while it is banned.\n")
+              . 'The account on the admin page: ' . $self->login_base . '/admin/accounts/show?email=' . $a->{email} . "\n");
+    $self->_audit($id, 'standing.wrote', { to => $to });
+    return 1;
+}
+
+# one mail: _send($to, subject => ..., body => ..., $account_id, $what) -- a failure is an audit row (mail.failed), never an error
+sub _send ($self, $to, @rest) {
+    my $what = pop @rest; my $id = pop @rest;
+    my %m = @rest;
+    return 0 unless defined $to && length $to;
+    my $ok = eval { $self->mailer->send(to => $to, %m); 1 };
+    $self->_audit($id, 'mail.failed', { what => $what, error => Hearth::Util::errmsg($@) }) unless $ok;
+    return $ok ? 1 : 0;
+}
+
+sub _audit ($self, $id, $event, $details) {
+    eval { $self->{dbh}->do('INSERT INTO identity.audit (account_id, event, details) VALUES (?, ?, ?::jsonb)', undef, $id, $event, JSON::PP->new->canonical->encode($details)); 1 };
+}
+
+# ---- the mails: plain words, privacy-safe (nobody below a direct invite is named) ---------------------------------
+
+sub _fmt ($x) { my $s = sprintf('%.2f', $x); $s =~ s/\.?0+$//; return $s }
+sub _name ($a) { return (defined $a->{display_name} && length $a->{display_name}) ? "$a->{display_name} ($a->{email})" : $a->{email} }
+
+sub invite_mail ($bd, $a, $link, $days, $login_base) {
+    my $who = _name($a);
+    return (subject => "$who invited you to $bd",
+            body => "Hello,\n\n$who invited you to $bd: mail, files, notes and a calendar of your own, at an address you choose there.\n\n"
+                  . "Take the invite here; the link works once, for $days days:\n\n  $link\n\n"
+                  . "If you do not know $a->{email}, ignore this mail: nothing happens, and nobody learns more than this address.\n");
+}
+sub below_zero_words ($r) {
+    return "If your score goes below 0 your account becomes limited: mail still comes in, but at most $r->{limited_daily_sends} recipients a day go out, "
+         . "the links you shared from the drive and the notes are paused, and you cannot invite anyone. An administrator looks at an account that stays below 0. "
+         . "Nothing changes while it stays at 0 or above.";
+}
+sub drop_mail ($bd, $depth, $cause, $points, $before, $after, $r, $account_url) {
+    my $who = Hearth::Identity::Credit::who_words($depth);
+    return (subject => "Your score at $bd went down by " . _fmt($points),
+            body => "Hello,\n\n" . ucfirst($who) . ' was ' . ($cause eq 'ban' ? 'banned' : 'limited') . " for abuse, so your score went down by " . _fmt($points)
+                  . ' (from ' . _fmt($before) . ' to ' . _fmt($after) . ").\n\n"
+                  . "Points lost this way come back by themselves over $r->{heal_days} days, and all at once if an administrator reinstates that account.\n\n"
+                  . below_zero_words($r) . "\n\nYour score and every change to it: $account_url#standing\n");
+}
+sub restore_mail ($bd, $depth, $points, $after, $account_url) {
+    my $who = Hearth::Identity::Credit::who_words($depth);
+    return (subject => "Your score at $bd went up by " . _fmt($points),
+            body => "Hello,\n\n" . ucfirst($who) . ' was reinstated by an administrator, so the points their limit or ban took from your score are back: '
+                  . _fmt($points) . ' (your score is ' . _fmt($after) . " now).\n\nYour score and every change to it: $account_url#standing\n");
+}
+sub notice_mail ($bd, $a, $action, $reason, $r, $login_base, $account_url) {
+    my $wh = Hearth::Identity::Invites::whathappened($bd);
+    if ($action eq 'ban') {
+        return (subject => "Your account $a->{email} at $bd is banned",
+                body => "Hello,\n\nThe account $a->{email} at $bd is banned.\n\nWhy: $reason\n\n"
+                      . "No mail reaches it and none goes out, its shared links are off, and signing in shows a page that says why.\n"
+                      . "To ask about it, sign in at $login_base/login and write from that page, or mail $wh.\n");
+    }
+    if ($action eq 'limit' || $action eq 'auto-limit') {
+        return (subject => "Your account at $bd is limited",
+                body => "Hello,\n\nYour account $a->{email} at $bd is limited.\n\nWhy: $reason\n\n"
+                      . "Mail still comes in. At most $r->{limited_daily_sends} recipients a day go out, the links you shared from the drive and the notes are paused, "
+                      . "and you cannot invite anyone while it lasts (and for $r->{invite_block_days} days after).\n"
+                      . ($action eq 'auto-limit' ? "Your score is below 0: it climbs back a little every day in good standing, and an administrator looks at accounts that stay low.\n" : '')
+                      . "To ask about it, write to $wh.\n\nYour account: $account_url#standing\n");
+    }
+    return (subject => "Your account at $bd is in good standing again",
+            body => "Hello,\n\nYour account $a->{email} at $bd is in good standing again.\n\nWhy: $reason\n\n"
+                  . "Mail goes out as usual and your shared links work again. Invites open again $r->{invite_block_days} days from now.\n\nYour account: $account_url#standing\n");
+}
+sub review_mail ($bd, $a, $why, $login_base) {
+    return (subject => "Review: $a->{email} at $bd",
+            body => "Hello,\n\nThe account $a->{email} is limited and $why.\nThe score never bans anyone by itself: decide on the admin page whether to reinstate it, ban it, or leave it limited.\n\n"
+                  . "  $login_base/admin/accounts/show?email=$a->{email}\n");
+}
+
+1;

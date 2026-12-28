@@ -50,6 +50,9 @@ NAMES = {
     "my-addresses": ("addresses", "list"),
     "blocked-list": ("blocks", "list"), "block-address": ("blocks", "add"), "unblock-address": ("blocks", "remove"),
     "block-link": ("footer", "show"), "set-block-link": ("footer", "set"),
+    # invites and standing (docs/invites.md): the invites, sending and withdrawing one, taking one, the account's standing and score
+    "invites": ("invites", "list"), "invite-send": ("invites", "send"), "invite-revoke": ("invites", "revoke"), "invite-accept": ("invitation", "join"),
+    "standing": ("account", "standing"),
     # the drive: files and folders, the trash, shares by link and with a person
     "drive-list": ("drive", "ls"), "drive-tree": ("drive", "tree"), "drive-item": ("drive", "show"), "drive-find": ("drive", "find"),
     "drive-download": ("drive", "get"), "drive-upload": ("drive", "put"), "drive-mkdir": ("drive", "mkdir"), "drive-move": ("drive", "mv"),
@@ -95,6 +98,7 @@ NAMES = {
     "set-status": ("admin", "accounts", "status"), "set-password": ("admin", "accounts", "password"),
     "grant-role": ("admin", "accounts", "grant-role"), "revoke-role": ("admin", "accounts", "revoke-role"),
     "set-limits": ("admin", "accounts", "limits"), "delete-account": ("admin", "accounts", "delete"),
+    "set-standing": ("admin", "accounts", "standing"), "standing-history": ("admin", "accounts", "history"),
     "fleet": ("admin", "fleet", "show"), "fleet-node": ("admin", "fleet", "node"), "fleet-problems": ("admin", "fleet", "problems"),
     "fleet-features": ("admin", "fleet", "features"), "fleet-certificates": ("admin", "fleet", "certificates"),
     "fleet-backups": ("admin", "fleet", "backups"), "fleet-mail": ("admin", "fleet", "mail"), "fleet-upgrades": ("admin", "fleet", "upgrades"),
@@ -110,6 +114,7 @@ GROUP_HELP = {
     ("account",): "your account: show it, change it, its activity",
     ("addresses",): "your own domain and the masked addresses mail has come to",
     ("blocks",): "the addresses of yours that refuse mail",
+    ("invites",): "your invites: how many are left, send one, withdraw one",
     ("footer",): "the footer in your incoming mail: the block link and the reply line",
     ("sessions",): "where you are signed in",
     ("tokens",): "your personal API tokens (for a script or an app)",
@@ -122,7 +127,7 @@ GROUP_HELP = {
     ("cal",): "your calendar: the calendars, the events of a range of days, one event, new, edit, rm (a series or one occurrence), the settings, the AI's suggestions, an import of an .ics or a zip of them",
     ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import; Merge & fix (dups, merge, merge-all, not-dups, merge-suggest, ai-consent)",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
-    ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete",
+    ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete, standing (limit, ban, reinstate) and its history",
     ("admin", "fleet"): "the fleet: the overview, one node, problems, features, certificates, backups, mail, versions",
     ("admin", "requests"): "the requests the admin page's buttons make: list, add, cancel",
 }
@@ -136,6 +141,7 @@ GROUP_HELP = {
 # not carry is still a positional (drive put's local files are no parameter of the API).
 ARGUMENTS = {
     "search": [("q", "+")],
+    "invite-send": [("address", "1")], "set-standing": [("standing", "1")],
     "drive-list": [("path", "?")], "drive-tree": [("dir", "?")], "drive-find": [("q", "1")], "drive-item": [("path", "?")],
     "drive-download": [("path", "?")], "drive-upload": [("file", "+")], "drive-mkdir": [("name", "1")],
     "drive-move": [("paths", "*"), ("to", "1")], "drive-zip": [("paths", "*")], "drive-delete": [("path", "?")], "drive-restore": [("name", "?")],

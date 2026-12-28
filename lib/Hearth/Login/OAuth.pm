@@ -251,7 +251,7 @@ sub login_url ($c, $next) {
 sub authorize ($c, $client) {
     my $r = authorize_request($c, $client) or return;
     my $s = $c->current;
-    $s = undef if $s && $s->{enrol_only};      # a session that may only set up a second factor allows no app in (the login sends it to enrol)
+    $s = undef if $s && ($s->{enrol_only} || ($s->{standing} // '') eq 'banned');      # a session that may only set up a second factor (or a banned account) allows no app in
     $s or return $c->redirect_to(login_url($c, $c->req->url->path_query));
     return plain($c, 403, 'Consent is given in a browser, signed in as yourself; an API token cannot allow an app.') if $s->{api_token};
     my $have = eval { $c->app->store->consent($s->{account_id}, $client->{client_id}) };
@@ -268,7 +268,7 @@ sub consent_page ($c, $s, $r, %o) {
 sub consent ($c, $client) {
     my $r = authorize_request($c, $client) or return;
     my $s = $c->current;
-    $s = undef if $s && $s->{enrol_only};
+    $s = undef if $s && ($s->{enrol_only} || ($s->{standing} // '') eq 'banned');
     $s or return $c->redirect_to(login_url($c, '/oauth/authorize?' . $c->req->url->query->to_string));
     return plain($c, 403, 'Consent is given in a browser, signed in as yourself; an API token cannot allow an app.') if $s->{api_token};
     my $decision = $c->param('decision') // '';

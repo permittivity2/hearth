@@ -18,6 +18,7 @@ sub find ($self, $email) {
         'SELECT account_id, email, display_name, status, created_at, updated_at, disabled_at, deleted_at' . ($self->archived_col ? ', archived_at' : '') . ($self->api_cols ? ', recovery_email' : '')
         . ($self->mf_cols ? ', recovery_email_confirmed_at, second_factor_required' : '')
         . ($self->grace_cols ? ', second_factor_required_since, floor(extract(epoch FROM second_factor_required_since))::bigint AS second_factor_required_epoch' : '')
+        . ($self->standing_col ? ', standing, standing_reason, standing_at, invited_by' : '')
         . ' FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email);
 }
 # ...and by id (the API names an account by its id in admin paths)
@@ -59,6 +60,13 @@ sub grace_cols ($self) {
     return $self->{grace_cols} if defined $self->{grace_cols};
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'second_factor_required_since'") };
     return $self->{grace_cols} = $ok ? 1 : 0;
+}
+# ...and accounts.standing (good, limited, banned: docs/invites.md) with invited_by and the invites' tables since identity 015.
+# Checked once per handle.
+sub standing_col ($self) {
+    return $self->{standing_col} if defined $self->{standing_col};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'standing'") };
+    return $self->{standing_col} = $ok ? 1 : 0;
 }
 # the second factor's columns a list row carries since identity 014: required, since when (as unix seconds), and the
 # confirmed kinds as 'totp,mail' -- the admin page marks an account that must enrol and has not
@@ -224,8 +232,9 @@ sub session ($self, $id) {
     my $sf = $self->sf_cols ? 'extract(epoch FROM s.second_factor_at)::bigint AS second_factor_epoch, ' : '';
     my $mf = $self->mf_cols ? 'a.recovery_email_confirmed_at, a.second_factor_required, ' : '';
     my $gr = $self->grace_cols ? 's.enrol_only, a.second_factor_required_since, floor(extract(epoch FROM a.second_factor_required_since))::bigint AS second_factor_required_epoch, ' : '';
+    my $sd = $self->standing_col ? 'a.standing, a.standing_reason, ' : '';
     return $self->{dbh}->selectrow_hashref(<<"SQL", undef, $id);
-SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf$mf$gr
+SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf$mf$gr$sd
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.sessions s JOIN identity.accounts a USING (account_id)
  WHERE s.session_id = ? AND s.expires_at > now() AND a.status = 'active'
@@ -505,10 +514,12 @@ sub create_oauth_token ($self, %t) {
 # (Hearth::API::Mail) -- and stands on its own expiry; the login's code flow always binds a session.
 sub oauth_token ($self, $raw, $kind) {
     return undef unless defined $raw && length $raw;
-    return $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), $kind);
+    # a banned account's tokens open nothing (docs/invites.md): Roundcube's and Dovecot's XOAUTH2 ask through here
+    my $sd = $self->standing_col ? " AND a.standing <> 'banned'" : '';
+    return $self->{dbh}->selectrow_hashref(<<"SQL", undef, sha256_hex($raw), $kind);
 SELECT t.token_hash, t.kind, t.client_id, t.session_id, t.account_id, extract(epoch FROM t.expires_at)::bigint AS expires, a.email, a.display_name
   FROM identity.oauth_tokens t JOIN identity.accounts a ON a.account_id = t.account_id LEFT JOIN identity.sessions s ON s.session_id = t.session_id
- WHERE t.token_hash = ? AND t.kind = ? AND t.expires_at > now() AND (t.session_id IS NULL OR s.expires_at > now()) AND a.status = 'active'
+ WHERE t.token_hash = ? AND t.kind = ? AND t.expires_at > now() AND (t.session_id IS NULL OR s.expires_at > now()) AND a.status = 'active'$sd
 SQL
 }
 sub delete_oauth_token ($self, $raw) { return $self->{dbh}->do('DELETE FROM identity.oauth_tokens WHERE token_hash = ?', undef, sha256_hex($raw // '')) + 0 }
@@ -535,8 +546,9 @@ use constant SECOND_FACTOR_TRIES => 5;        # wrong codes per account in ten m
 # otherwise); a session token keeps its session's last_seen_at too, an app token its consent's last_used_at.
 sub api_token_resolve ($self, $raw) {
     return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
-    my $t = $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), API_CLIENT) or return undef;
-SELECT t.token_hash, t.kind, t.scope, t.name, t.session_id, t.account_id, t.expires_at, t.client_id, c.name AS client_name, a.email, a.display_name, a.status,
+    my $sd = $self->standing_col ? 'a.standing, a.standing_reason, ' : '';
+    my $t = $self->{dbh}->selectrow_hashref(<<"SQL", undef, sha256_hex($raw), API_CLIENT) or return undef;
+SELECT t.token_hash, t.kind, t.scope, t.name, t.session_id, t.account_id, t.expires_at, t.client_id, c.name AS client_name, a.email, a.display_name, a.status, $sd
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.oauth_tokens t JOIN identity.accounts a ON a.account_id = t.account_id
   LEFT JOIN identity.sessions s ON s.session_id = t.session_id

@@ -7,6 +7,9 @@ use Hearth::DB::Client;
 use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Identity::Admin ();
+use Hearth::Identity::Invites ();
+use Hearth::Identity::Standing ();
+use Hearth::Identity::Credit ();
 use Hearth::Identity::Password;
 use Hearth::Mailer;
 # ---- app connect ----
@@ -50,6 +53,16 @@ sub verbs ($self) {
         { name => 'alias', args => 'list [<email>]', summary => 'aliases, all or one account\'s (paused ones are the blocked addresses)', code => 'cmd_alias', root => 1, read => 1 },
         { name => 'import', args => '[--dry-run]', summary => 'accounts from another system, one JSON object per line on stdin (email, name, roles, status, password_hash, aliases); passwords stay', code => 'cmd_import', root => 1 },
         { name => 'check-schema', summary => 'every table with an account_id must cascade from identity.accounts', code => 'cmd_check_schema', root => 1, read => 1 },
+        # invites, standing and the score (docs/invites.md)
+        { name => 'invites', args => '[<email>]', summary => 'the invites an account sent (or every account\'s), with their state; and whether it may invite now', code => 'cmd_invites', root => 1, read => 1 },
+        { name => 'invites', args => 'send <email> <address> [--link]', summary => 'send an invite as the account, under the same rules as its page (the 14-day wait, the quota, similar addresses, the suite\'s domains); --link prints the link too, to hand over by another way', code => 'cmd_invites', root => 1 },
+        { name => 'invites', args => 'revoke <email> <invite_id>', summary => 'withdraw an invite the account has out', code => 'cmd_invites', root => 1 },
+        { name => 'standing', args => '<email>', summary => 'the account\'s standing (good, limited, banned), its score and changes, the history of limits, bans and reinstatements, who invited it and its tree', code => 'cmd_standing', root => 1, read => 1 },
+        { name => 'limit', args => '<email> --reason <words> [--not-abuse]', summary => 'limit the account: mail out capped per day, shared links paused, no invites; for abuse (the default) the accounts above it in the invite tree lose points', code => 'cmd_limit', root => 1 },
+        { name => 'ban', args => '<email> --reason <words> [--not-abuse]', summary => 'ban the account: no mail in, none out but to whathappened@<base_domain>, links off, sign-in shows why; the tree above loses points', code => 'cmd_ban', root => 1 },
+        { name => 'reinstate', args => '<email> --reason <words>', summary => 'good standing again; every point its limit or ban took from the tree above is given back', code => 'cmd_reinstate', root => 1 },
+        { name => 'credit', args => 'run [--day <YYYY-MM-DD>]', summary => 'the daily job (hearth-identity-standing.timer): good days, expired invites, the score\'s limits, the reviews -- once a day across the suite, whichever node runs it first', code => 'cmd_credit', root => 1 },
+        { name => 'credit', args => 'rules [<name> <value>]', summary => 'the score\'s constants (identity.scs_rules), or set one: the score is replayed from the log with the new value', code => 'cmd_credit', root => 1 },
     );
 }
 
@@ -109,6 +122,7 @@ sub cmd_add ($self, @args) {
     my $email = shift @args;
     die "usage: hearth account add <email> [--name <display name>] [--role <role>]... [--no-password]\n" if !defined $email || @args;
     die "usage: hearth account add: '$email' is not an email address\n" unless _email_ok($email);
+    if (defined(my $why = Hearth::Identity::Invites::reserved_refusal($email, Hearth::Identity::Invites::managed_domains($self->config->load)))) { die "identity: $why\n" }
     my @roles = @{ $o->{role} // [] };
     my %known = map { $_->{role} => 1 } $self->store->known_roles;
     die "usage: hearth account add: unknown role '$_' (hearth account roles)\n" for grep { !$known{$_} } @roles;
@@ -173,6 +187,7 @@ sub cmd_invite ($self, @args) {
     my $email = shift @args;
     die "usage: hearth account invite <email> [--name <display name>] [--role <role>]... [--mail]\n" if !defined $email || @args;
     die "usage: hearth account invite: '$email' is not an email address\n" unless _email_ok($email);
+    if (defined(my $why = Hearth::Identity::Invites::reserved_refusal($email, Hearth::Identity::Invites::managed_domains($self->config->load)))) { die "identity: $why\n" }
     my @roles = @{ $o->{role} // [] };
     my %known = map { $_->{role} => 1 } $self->store->known_roles;
     die "usage: hearth account invite: unknown role '$_' (hearth account roles)\n" for grep { !$known{$_} } @roles;
@@ -461,6 +476,129 @@ sub cmd_sessions ($self, $action = '', @args) {
     my $t = $self->store->can('purge_tokens') ? $self->store->purge_tokens : 0;
     $self->say("identity: $n expired session" . ($n == 1 ? '' : 's') . " and $t spent or expired link" . ($t == 1 ? '' : 's') . ' deleted');
     return 0;
+}
+
+# ---- invites, standing and the score (docs/invites.md; Hearth::Identity::Standing) ----------------------------------
+
+sub standing ($self) {
+    return $self->{standing_obj} //= Hearth::Identity::Standing->new(dbh => $self->dbh, cfg => sub { $self->config->load }, mailer => $self->mailer);
+}
+sub _standing_ready ($self) {
+    my $st = $self->standing;
+    die "identity: the invites and standing tables are not in the database yet (identity 015): sudo hearth apply on an identity node\n" unless $st->table_ok;
+    return $st;
+}
+sub _account_or_die ($self, $email) {
+    my $a = $self->store->find($email // '') or die "identity: no account $email\n";
+    return $a;
+}
+sub _refusal ($e) { return 'identity: ' . lcfirst(Hearth::Identity::Standing::error_text($e)) =~ s/\.?\s*$//r . "\n" }
+
+sub cmd_invites ($self, @args) {
+    my $o = $self->getopts(\@args, 'link');
+    my $st = $self->_standing_ready;
+    my $sub = $args[0] // '';
+    if ($sub eq 'send') {
+        my (undef, $email, $address) = @args;
+        die "usage: hearth account invites send <email> <address> [--link]\n" unless defined $address && @args == 3;
+        my $a = $self->_account_or_die($email);
+        if ($self->dry_run) { my $s = $st->invite_state($a->{account_id}); $self->say("identity: would invite $address as $a->{email}" . ($s->{open} ? '' : " -- but: $s->{reason}")); return 0 }
+        my $r = eval { $st->send_invite($a->{account_id}, $address, via => 'cli', want_link => $o->{link}) } or die _refusal($@);
+        $self->say("identity: $a->{email} invited $r->{address} (#$r->{invite_id}); " . ($r->{mailed} ? 'the mail is out' : "the mail could not go out ($r->{mail_error})") . "; $r->{left} left");
+        $self->say("  the link (it works once): $r->{link}") if defined $r->{link};
+        return 0;
+    }
+    if ($sub eq 'revoke') {
+        my (undef, $email, $iid) = @args;
+        die "usage: hearth account invites revoke <email> <invite_id>\n" unless defined $iid && @args == 3;
+        my $a = $self->_account_or_die($email);
+        my $n = $self->dry_run ? 0 : $st->revoke_invite($a->{account_id}, $iid, via => 'cli');
+        $self->say($n ? "identity: invite #$iid of $a->{email} withdrawn" : "identity: $a->{email} has no invite #$iid out");
+        return $n || $self->dry_run ? 0 : 1;
+    }
+    die "usage: hearth account invites [<email>] | send <email> <address> | revoke <email> <invite_id>\n" if @args > 1;
+    my @who = @args ? ($self->_account_or_die($args[0])) : @{ $self->store->list };
+    my (@rows, %out);
+    for my $a (@who) {
+        my $s = $st->invite_state($a->{account_id});
+        my $inv = $st->invites_of($a->{account_id});
+        $out{ $a->{email} } = { state => $s, invites => $inv };
+        next if !@args && !@$inv;
+        push @rows, [ $a->{email}, $_->{address}, $_->{status}, substr("$_->{created_at}", 0, 16), $_->{account} // '' ] for @$inv;
+        $self->say("$a->{email}: " . ($s->{open} ? "may invite, $s->{left} of $s->{quota} left" : $s->{reason})) if @args;
+    }
+    if ($self->opt('json')) { $self->json(\%out); return 0 }
+    $self->say(@rows ? table([ 'ACCOUNT', 'INVITED', 'STATE', 'SENT', 'BECAME' ], @rows) : 'no invites sent');
+    return 0;
+}
+
+sub cmd_standing ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth account standing <email>\n" unless @args == 1;
+    my $st = $self->_standing_ready;
+    my $a = $self->_account_or_die($args[0]);
+    my $v = $st->admin_view($a->{account_id});
+    if ($self->opt('json')) { $self->json($v); return 0 }
+    $self->say("$a->{email}: " . ($v->{standing} eq 'good' ? 'in good standing' : $v->{standing}) . (defined $v->{standing_reason} ? " -- $v->{standing_reason}" : '') . ", score $v->{score}",
+               '  invited by ' . ($v->{invited_by} // 'nobody (an operator made it)') . "; it invited $v->{invited}, its tree below holds $v->{tree}",
+               "  limited $v->{counts}{limited} times, banned $v->{counts}{banned}, reinstated $v->{counts}{reinstated}",
+               '  invites: ' . ($v->{invites}{open} ? "open, $v->{invites}{left} of $v->{invites}{quota} left" : $v->{invites}{reason}));
+    $self->say('', table([ 'WHEN', 'ACTION', 'FROM', 'TO', 'BY', 'WHY' ], map { [ substr("$_->{at}", 0, 16), $_->{action}, $_->{from_standing}, $_->{to_standing}, $_->{by_email}, $_->{reason} ] } @{ $v->{history} })) if @{ $v->{history} };
+    my @ch = grep { $_->{kind} ne 'good-day' } @{ $v->{changes} };
+    my ($days, $pts) = (0, 0); for (grep { $_->{kind} eq 'good-day' } @{ $v->{changes} }) { $days++; $pts += $_->{points} }
+    $self->say('', "good days: $days, worth $pts points");
+    $self->say(table([ 'DAY', 'CHANGE', 'POINTS', 'COUNTS NOW' ], map { [ $_->{day}, $_->{words}, $_->{points}, $_->{now} ] } @ch)) if @ch;
+    return 0;
+}
+
+sub _set_standing ($self, $to, @args) {
+    my $o = $self->getopts(\@args, 'reason=s', 'not-abuse');
+    my $verb = { limited => 'limit', banned => 'ban', good => 'reinstate' }->{$to};
+    die "usage: hearth account $verb <email> --reason <words>" . ($to eq 'good' ? '' : ' [--not-abuse]') . "\n" unless @args == 1 && defined $o->{reason} && length $o->{reason};
+    my $st = $self->_standing_ready;
+    my $a = $self->_account_or_die($args[0]);
+    if ($self->dry_run) { $self->say("identity: would set $a->{email} $to (it is $a->{standing})"); return 0 }
+    my $r = eval { $st->set_standing($a->{account_id}, $to, reason => $o->{reason}, abuse => ($o->{'not-abuse'} ? 0 : 1), by => { email => 'cli' }, via => 'cli') } or die _refusal($@);
+    $self->say("identity: $a->{email} is " . ($to eq 'good' ? 'in good standing again' : $to) . " (was $r->{from})");
+    $self->say('  ' . ($_->{points} ? "#$_->{account_id} (depth $_->{depth}) loses " . (-$_->{points}) . " points: $_->{before} -> $_->{after}" : "#$_->{account_id} (depth $_->{depth}) loses nothing: its 90-day cap is reached")) for @{ $r->{penalties} };
+    $self->say("  #$_->{account_id} (depth $_->{depth}) gets $_->{points} points back: now $_->{after}") for @{ $r->{restored} };
+    return 0;
+}
+sub cmd_limit     ($self, @args) { return $self->_set_standing('limited', @args) }
+sub cmd_ban       ($self, @args) { return $self->_set_standing('banned', @args) }
+sub cmd_reinstate ($self, @args) { return $self->_set_standing('good', @args) }
+
+sub cmd_credit ($self, $action = '', @args) {
+    my $o = $self->getopts(\@args, 'day=s');
+    my $st = $self->_standing_ready;
+    if ($action eq 'run') {
+        die "usage: hearth account credit run [--day <YYYY-MM-DD>]\n" if @args || (defined $o->{day} && $o->{day} !~ /^\d{4}-\d\d-\d\d$/);
+        if ($self->dry_run) { $self->say('identity: would count the good days, expire the old invites, limit accounts below 0 and ask for reviews'); return 0 }
+        my $n = $st->daily(defined $o->{day} ? (day => $o->{day}) : ());
+        if ($self->opt('json')) { $self->json($n); return 0 }
+        $self->say($n->{skipped} ? "identity: the daily job is running on another node: $n->{skipped}"
+            : "identity: $n->{good_days} good day" . ($n->{good_days} == 1 ? '' : 's') . " counted, $n->{expired} invite" . ($n->{expired} == 1 ? '' : 's') . " expired, $n->{limited} account" . ($n->{limited} == 1 ? '' : 's') . " limited by the score, $n->{reviews} review" . ($n->{reviews} == 1 ? '' : 's') . ' asked for');
+        return 0;
+    }
+    if ($action eq 'rules') {
+        if (@args == 2) {
+            my ($name, $value) = @args;
+            die "identity: no constant '$name' (hearth account credit rules lists them)\n" unless exists Hearth::Identity::Credit::defaults()->{$name};
+            die "identity: '$value' is not a number\n" unless $value =~ /^-?\d+(?:\.\d+)?$/;
+            if ($self->dry_run) { $self->say("identity: would set $name to $value"); return 0 }
+            $self->dbh->do('INSERT INTO identity.scs_rules (name, value) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value', undef, $name, $value);
+            $self->store->_audit(undef, 'credit.rule', { name => $name, value => $value + 0 });
+            $self->say("identity: $name is $value now; every score is replayed with it");
+            return 0;
+        }
+        die "usage: hearth account credit rules [<name> <value>]\n" if @args;
+        my $r = $st->rules;
+        my %about = map { $_->[0] => $_->[1] } @{ $self->dbh->selectall_arrayref('SELECT name, about FROM identity.scs_rules') };
+        if ($self->opt('json')) { $self->json($r); return 0 }
+        $self->say(table([ 'NAME', 'VALUE', 'WHAT' ], map { [ $_, $r->{$_}, $about{$_} // '' ] } sort keys %$r));
+        return 0;
+    }
+    die "usage: hearth account credit run [--day <YYYY-MM-DD>] | rules [<name> <value>]\n";
 }
 
 sub cmd_check_schema ($self, @args) {

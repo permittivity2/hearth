@@ -36,6 +36,9 @@ my %NAMES = (
     'my-addresses' => [qw(addresses list)],
     'blocked-list' => [qw(blocks list)], 'block-address' => [qw(blocks add)], 'unblock-address' => [qw(blocks remove)],
     'block-link' => [qw(footer show)], 'set-block-link' => [qw(footer set)],
+    # invites and standing (docs/invites.md)
+    'invites' => [qw(invites list)], 'invite-send' => [qw(invites send)], 'invite-revoke' => [qw(invites revoke)], 'invite-accept' => [qw(invitation join)],
+    'standing' => [qw(account standing)],
     'drive-list' => [qw(drive ls)], 'drive-tree' => [qw(drive tree)], 'drive-item' => [qw(drive show)], 'drive-find' => [qw(drive find)],
     'drive-download' => [qw(drive get)], 'drive-upload' => [qw(drive put)], 'drive-mkdir' => [qw(drive mkdir)], 'drive-move' => [qw(drive mv)],
     # an upload in parts: `drive put` does it by itself for a big file (--chunked for any), so the four are no commands of their own
@@ -71,6 +74,7 @@ my %NAMES = (
     'set-status' => [qw(admin accounts status)], 'set-password' => [qw(admin accounts password)],
     'grant-role' => [qw(admin accounts grant-role)], 'revoke-role' => [qw(admin accounts revoke-role)],
     'set-limits' => [qw(admin accounts limits)], 'delete-account' => [qw(admin accounts delete)],
+    'set-standing' => [qw(admin accounts standing)], 'standing-history' => [qw(admin accounts history)],
     'fleet' => [qw(admin fleet show)], 'fleet-node' => [qw(admin fleet node)], 'fleet-problems' => [qw(admin fleet problems)],
     'fleet-features' => [qw(admin fleet features)], 'fleet-certificates' => [qw(admin fleet certificates)],
     'fleet-backups' => [qw(admin fleet backups)], 'fleet-mail' => [qw(admin fleet mail)], 'fleet-upgrades' => [qw(admin fleet upgrades)],
@@ -83,6 +87,7 @@ my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token', '/auth/browse
 # ARGUMENTS: the positionals of the few commands the rule would spell badly, in order, with how many each takes
 my %ARGUMENTS = (
     'search' => [ [ q => '+' ] ],
+    'invite-send' => [ [ address => '1' ] ], 'set-standing' => [ [ standing => '1' ] ],
     'drive-list' => [ [ path => '?' ] ], 'drive-tree' => [ [ dir => '?' ] ], 'drive-find' => [ [ q => '1' ] ], 'drive-item' => [ [ path => '?' ] ],
     'drive-download' => [ [ path => '?' ] ], 'drive-upload' => [ [ file => '+' ] ], 'drive-mkdir' => [ [ name => '1' ] ],
     'drive-move' => [ [ paths => '*' ], [ to => '1' ] ], 'drive-zip' => [ [ paths => '*' ] ], 'drive-delete' => [ [ path => '?' ] ], 'drive-restore' => [ [ name => '?' ] ],

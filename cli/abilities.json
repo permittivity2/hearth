@@ -544,6 +544,16 @@
       "who" : "signed-in"
     },
     {
+      "id" : "standing",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/account/standing",
+      "scope" : "read",
+      "summary" : "Your account's standing (good, limited), your score, every change to it and what each band of score unlocks.",
+      "title" : "Show my standing and score",
+      "who" : "signed-in"
+    },
+    {
       "id" : "my-addresses",
       "method" : "GET",
       "params" : [],
@@ -623,6 +633,85 @@
       "summary" : "Turn the footer in your incoming mail on or off.",
       "title" : "Set the footer switch",
       "who" : "signed-in"
+    },
+    {
+      "id" : "invites",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/invites",
+      "scope" : "read",
+      "summary" : "How many invites you have left, whether you may invite now, and every invite you sent with its state.",
+      "title" : "List my invites",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "invite-send",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The person's email address.",
+          "in" : "body",
+          "name" : "address",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/invites",
+      "scope" : "write",
+      "summary" : "Send an invite to a person outside the suite: they get a mail with a link to make an account.",
+      "title" : "Invite someone",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "invite-revoke",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The invite_id from invites.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/invites/{id}",
+      "scope" : "write",
+      "summary" : "Withdraw an invite that is out: its link stops working and the invite is yours again.",
+      "title" : "Withdraw an invite",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "invite-accept",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The token at the end of the invite's link (.../invite/<token>).",
+          "in" : "body",
+          "name" : "token",
+          "required" : true
+        },
+        {
+          "about" : "The name for the address.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        },
+        {
+          "about" : "The password, ten characters or more.",
+          "in" : "body",
+          "name" : "password",
+          "required" : true
+        },
+        {
+          "about" : "The name shown beside the address.",
+          "in" : "body",
+          "name" : "display_name",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/invites/accept",
+      "scope" : null,
+      "summary" : "Make the account an invite offers: a name at the base domain and a password.",
+      "title" : "Take an invite",
+      "who" : "anyone"
     },
     {
       "id" : "mailboxes",
@@ -3062,6 +3151,58 @@
       "scope" : "admin",
       "summary" : "What the page's Suspend/Unsuspend and Archive/Restore buttons do.",
       "title" : "Suspend, archive or restore an account",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-standing",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "limited, banned or good.",
+          "in" : "body",
+          "name" : "standing",
+          "required" : true
+        },
+        {
+          "about" : "Why, in a sentence: kept in the history and told to the account.",
+          "in" : "body",
+          "name" : "reason",
+          "required" : true
+        },
+        {
+          "about" : "false: not for abuse, so the invite tree above loses nothing (true by default).",
+          "in" : "body",
+          "name" : "abuse",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/standing",
+      "scope" : "admin",
+      "summary" : "What the admin page's Limit, Ban and Reinstate buttons do, with the reason kept in the account's history.",
+      "title" : "Limit, ban or reinstate an account",
+      "who" : "admin"
+    },
+    {
+      "id" : "standing-history",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/standing",
+      "scope" : "admin",
+      "summary" : "An account's standing, score and history: every limit, ban and reinstatement with when, by whom and why, and how many of each.",
+      "title" : "Show an account's standing",
       "who" : "admin"
     },
     {

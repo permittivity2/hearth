@@ -5,6 +5,7 @@ use Hearth::Config;
 use Hearth::Theme;
 use Hearth::DB::Client;
 use Hearth::Identity::Store;
+use Hearth::Identity::Standing;
 use Hearth::Util qw(bool size_text);
 use Hearth::App::Metrics ();
 
@@ -77,6 +78,8 @@ sub hearth_startup ($self, $class) {
         # the login, which sends them to the account page's Security block -- the one place such a session may go
         $s = undef if $s && $s->{enrol_only};
         $s //= current_from_token($self->identity, $bearer) if defined $bearer;
+        # a banned account (docs/invites.md) is nobody to the apps: they send it to the login, which shows it the page that says why
+        $s = undef if $s && ($s->{standing} // '') eq 'banned';
         return $c->stash->{current} = $s;
     });
     # the login service's address, with the scheme this request came in on (behind nginx: X-Forwarded-Proto)
@@ -85,8 +88,23 @@ sub hearth_startup ($self, $class) {
     $self->helper(human_size => sub ($c, $n) { return human_size($n) });
     $self->helper(size_text => sub ($c, $mb) { return size_text($mb) });
     # the shared look: theme_head / theme_header / theme_footer in the templates, /_theme/<file> served
-    Hearth::Theme::install($self, config => sub { $self->hearth });
+    # ...and the invite box in its header (docs/invites.md): the signed-in account's invites, from the suite's database
+    Hearth::Theme::install($self, config => sub { $self->hearth }, invite => sub ($c) { my $s = $c->current; return ($s && !$s->{api_token}) ? $self->invite_bar($s->{account_id}) : undef });
     return $self;
+}
+# invites and standing (Hearth::Identity::Standing) on the app's one database handle; a test sets a fake with ->store_for('standing', ...)
+sub standing ($self) {
+    my $s = $self->store_for('standing', 'Hearth::Identity::Standing');
+    $s->{cfg} = sub { $self->hearth } if ref $s eq 'Hearth::Identity::Standing';
+    return $s;
+}
+# the page header's invite facts, or undef (nobody signed in, a database before identity 015, a fake store without it)
+# (a test's fake identity store has no handle: nothing is asked then)
+sub invite_bar ($self, $id) {
+    my $i = eval { $self->identity };
+    return undef unless $i && $i->can('dbh') && ref $i->dbh && eval { $i->dbh->isa('DBI::db') };
+    my $s = eval { $self->standing } or return undef;
+    return $s->can('invite_bar') ? scalar eval { $s->invite_bar($id) } : undef;
 }
 
 # a timestamp for a page: an epoch, or the database's text cut to the minute
@@ -114,7 +132,7 @@ sub current_from_token ($store, $raw) {
     return undef unless ref $t eq 'HASH' && defined $t->{account_id};
     my $roles = ref $t->{roles} eq 'ARRAY' ? join(',', @{ $t->{roles} }) : ($t->{roles} // '');
     return { account_id => $t->{account_id}, email => $t->{email}, display_name => $t->{display_name}, status => $t->{status}, roles => $roles,
-             session_id => $t->{session_id}, expires_at => $t->{expires_at}, api_token => 1, kind => $t->{kind}, scope => ($t->{scope} // 'write'), token_name => $t->{name} };
+             session_id => $t->{session_id}, expires_at => $t->{expires_at}, standing => $t->{standing}, standing_reason => $t->{standing_reason}, api_token => 1, kind => $t->{kind}, scope => ($t->{scope} // 'write'), token_name => $t->{name} };
 }
 # a `read` token may only read: true for one on a request that is not a GET or a HEAD (the guards answer 403)
 sub token_may_only_read ($c, $cur = $c->current) {

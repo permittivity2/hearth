@@ -1,0 +1,267 @@
+package Hearth::Login::App::Controller::Invites;
+# the login's controller lives in Hearth::Login::App (Hearth::Login::App::Controller::Main): this one extends it
+BEGIN { require Hearth::Login::App unless Hearth::Login::App::Controller::Main->can('new') }
+use Mojo::Base 'Hearth::Login::App::Controller::Main', -signatures;
+use Mojo::Util ();
+use Hearth::Util ();
+use Hearth::Identity::Password;
+use Hearth::Identity::Standing ();
+use Hearth::Identity::Invites ();
+use Hearth::Identity::Credit ();
+
+# The login's half of invites and standing (docs/invites.md, docs/login.md "Invites"):
+#
+#   POST /invites/send            address [, back]: the invite box in every page's header posts here, from any site of the
+#                                 suite -- the answer is JSON for the box's script (CORS for the suite's own sites, with the
+#                                 cookie), a small page with a link back for a browser without it
+#   GET  /invite/<token>          the page the invite's mail links to: choose a name at <base_domain> and a password
+#   POST /invite/<token>          the account is made (invited by the sender, the invited address its recovery address), signed
+#                                 in, and sent to the account page
+#   POST /account/invites/revoke  invite_id: withdraw an invite that is out
+#   GET  /standing                what a limited or banned account sees: why, since when, what it means, a box to write to
+#                                 the administrators (whathappened@<base_domain>); a banned account is sent here from every page
+#   POST /standing/write          text: the words go to whathappened@<base_domain> (three a day)
+#
+# The account page's Standing and Invites blocks are these templates too (included by account.html.ep).
+
+sub standing_store ($c) { return $c->app->standing }
+
+# CORS for the invite box on another site of the suite: the Origin must be a host under base_domain
+sub cors ($c) {
+    my $o = $c->req->headers->origin // '';
+    my ($host) = $o =~ m{^https?://([^/:]+)(?::\d+)?$} ? lc $1 : ('');
+    my $bd = $c->app->base_domain;
+    return 0 unless length $host && ($host eq $bd || $host =~ /\.\Q$bd\E$/);
+    my $h = $c->res->headers;
+    $h->header('Access-Control-Allow-Origin' => $o); $h->header('Access-Control-Allow-Credentials' => 'true'); $h->append(Vary => 'Origin');
+    return 1;
+}
+sub wants_json ($c) { return (($c->req->headers->accept // '') =~ m{application/json}) ? 1 : 0 }
+
+# the words of the box after a change: the placeholder, and whether it stays open
+sub box_words ($bar) {
+    return 'No invites' unless ref $bar eq 'HASH';
+    my $n = $bar->{left} // 0;
+    return 'You have ' . $n . ' invite' . ($n == 1 ? '' : 's') . ' left' if $bar->{open};
+    return 'Invites open in ' . $bar->{opens_in_days} . ' day' . ($bar->{opens_in_days} == 1 ? '' : 's') if defined $bar->{opens_in_days};
+    return $n ? 'Invites are paused' : 'No invites left';
+}
+
+sub send_invite ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $json = $c->wants_json;
+    $c->cors;
+    my $fail = sub ($status, $msg) {
+        return $c->render(json => { error => $msg }, status => $status) if $json;
+        $c->stash(title_text => 'Invite not sent', message => $msg, ok => 0, back => $c->_safe_next($c->param('back')));
+        return $c->render('invite_result', status => $status);
+    };
+    # from a page of the suite (on top of the SameSite cookie)
+    my $src = $c->req->headers->origin // $c->req->headers->referrer // '';
+    my ($host) = $src =~ m{^https?://([^/:]+)} ? lc $1 : ('');
+    my $bd = $c->app->base_domain;
+    return $fail->(403, "This request did not come from a page of $bd.") unless length $host && ($host eq $bd || $host =~ /\.\Q$bd\E$/ || $host eq lc($c->req->url->to_abs->host // ''));
+    my $s = $c->current;
+    return $fail->(401, 'Sign in first.') unless $s && !$s->{enrol_only};
+    return $fail->(403, Hearth::App::READ_ONLY_TOKEN) if Hearth::App::token_may_only_read($c, $s);
+    my $st = $c->standing_store or return $fail->(503, 'Invites are not set up on this suite yet.');
+    return $fail->(503, 'Invites are not set up on this suite yet.') unless $st->table_ok;
+    my $address = $c->param('address') // '';
+    my $r = eval { $st->send_invite($s->{account_id}, $address, via => 'page') };
+    return $fail->(ref $@ eq 'HASH' ? $@->{status} // 400 : 500, Hearth::Identity::Standing::error_text($@)) unless $r;
+    my $bar = $st->invite_bar($s->{account_id});
+    my $said = $r->{mailed} ? "Invite sent to $r->{address}." : "The invite to $r->{address} is made, but the mail could not go out: copy the link from the account page's Invites block and send it yourself.";
+    $said .= ' ' . box_words($bar) . '.';
+    return $c->render(json => { ok => \1, said => $said, address => $r->{address}, invite_id => $r->{invite_id}, mailed => ($r->{mailed} ? \1 : \0), left => $bar->{left} // 0, open => ($bar->{open} ? \1 : \0), words => box_words($bar) }) if $json;
+    $c->stash(title_text => 'Invite sent', message => $said, ok => 1, back => $c->_safe_next($c->param('back')));
+    return $c->render('invite_result');
+}
+
+sub invite_form ($c, %o) {
+    $c->res->headers->cache_control('no-store');
+    my $st = $c->standing_store;
+    my $inv = ($st && $st->table_ok) ? eval { $st->invite_by_token($c->param('token')) } : undef;
+    return $c->render('invite_gone', status => 404) unless $inv && ($inv->{inviter_status} // '') eq 'active' && ($inv->{inviter_standing} // '') ne 'banned';
+    $c->stash(inv => $inv, error => $o{error}, name => $o{name} // '', display_name => $o{display_name} // '');
+    return $c->render('invite_accept', status => $o{status} // 200);
+}
+
+sub invite_accept ($c) {
+    my $st = $c->standing_store or return $c->render('invite_gone', status => 404);
+    my ($name, $dn, $pw, $pw2) = map { $c->param($_) // '' } qw(name display_name password password2);
+    $name = lc($name =~ s/^\s+|\s+$//gr); $name =~ s/@.*$//;
+    $dn =~ s/^\s+|\s+$//g;
+    my %back = (name => $name, display_name => $dn, status => 400);
+    return $c->invite_form(%back, error => 'The password must be at least 10 characters.') if length $pw < 10;
+    return $c->invite_form(%back, error => 'The two passwords differ.') if $pw ne $pw2;
+    return $c->invite_form(%back, error => 'The display name is up to 100 characters.') if length $dn > 100;
+    my $id = eval { $st->accept_invite($c->param('token'), name => $name, display_name => $dn, password_hash => Hearth::Identity::Password::hash($pw), client => $c->tx->remote_address) };
+    unless ($id) {
+        my $e = $@;
+        return $c->render('invite_gone', status => 404) if ref $e eq 'HASH' && ($e->{status} // 0) =~ /^(?:404|410)$/;
+        return $c->invite_form(%back, status => (ref $e eq 'HASH' ? $e->{status} : 500), error => Hearth::Identity::Standing::error_text($e));
+    }
+    my $a = $c->app->store->find("$name\@" . $c->app->base_domain) or return $c->redirect_to('/login');
+    $c->flash(notice => "Welcome, $a->{email}! Your mailbox, drive, notes and calendar are ready: the apps are in the launcher at the top right.");
+    return $c->start_session($a, '/account');
+}
+
+sub invite_revoke ($c) {
+    my $s = $c->current;
+    my $st = $c->standing_store;
+    my $n = $st ? eval { $st->revoke_invite($s->{account_id}, $c->param('invite_id'), via => 'page') } : 0;
+    $c->flash($n ? (notice => 'The invite is withdrawn: its link does not work any more, and you have the invite back.') : (error => 'That invite was not out any more: nothing to withdraw.'));
+    return $c->redirect_to('/account#invites');
+}
+
+# the page a banned or limited account sees; a banned one is sent here from every page
+sub standing_page ($c, %o) {
+    $c->res->headers->cache_control('no-store');
+    my $s = $c->current or return $c->redirect_to('/login?next=/standing');
+    my $st = $c->standing_store;
+    my $sum = ($st && $st->table_ok) ? eval { $st->summary($s->{account_id}) } : undef;
+    return $c->redirect_to('/account#standing') unless $sum && $sum->{standing} ne 'good';
+    $c->stash(s => $s, sum => $sum, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'), text => $o{text} // '');
+    return $c->render('standing_page', status => $o{status} // 200);
+}
+sub standing_write ($c) {
+    my $s = $c->current or return $c->redirect_to('/login?next=/standing');
+    my $st = $c->standing_store or return $c->redirect_to('/standing');
+    my $text = $c->param('text') // '';
+    my $ok = eval { $st->write_to_admins($s->{account_id}, $text); 1 };
+    return $c->standing_page(error => Hearth::Identity::Standing::error_text($@), text => $text, status => (ref $@ eq 'HASH' ? $@->{status} : 500)) unless $ok;
+    $c->flash(notice => 'Sent. An administrator reads it and answers ' . ($st->account($s->{account_id})->{recovery_email} ? 'at your recovery address.' : 'as soon as they can.'));
+    return $c->redirect_to('/standing');
+}
+
+1;
+
+__DATA__
+
+@@ invite_result.html.ep
+% layout 'hearth', title => $title_text;
+<div class="narrow">
+<h1><%= $title_text %></h1>
+<p class="banner <%= $ok ? 'banner--ok notice' : 'banner--error error' %>"><%= $message %></p>
+<p><a class="btn btn-primary" href="<%= $back %>">Back</a></p>
+</div>
+
+@@ invite_gone.html.ep
+% layout 'hearth', title => 'Invite';
+<div class="narrow">
+<h1>This invite link does not work</h1>
+<p class="lead">It was used already, withdrawn by the person who sent it, or it is older than its time. Ask them for a new one.</p>
+<p><a class="btn btn-ghost" href="/login">Sign in</a></p>
+</div>
+
+@@ invite_accept.html.ep
+% layout 'hearth', title => 'You are invited';
+% my $bd = app->base_domain;
+% my $who = (defined $inv->{inviter_name} && length $inv->{inviter_name}) ? "$inv->{inviter_name} ($inv->{inviter_email})" : $inv->{inviter_email};
+<div class="narrow">
+<h1>Join <%= $bd %></h1>
+<p class="lead"><%= $who %> invited you. Choose your address here and a password: you get a mailbox, a drive, notes and a calendar of your own.</p>
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+<form method="post" action="/invite/<%= param('token') %>" class="panel"><div class="panel__body">
+  <div class="form-row"><label class="form-label" for="name">Your address</label>
+  <div class="form-inline"><input class="form-input" id="name" name="name" required autofocus autocomplete="username" pattern="[A-Za-z0-9][A-Za-z0-9-]{1,31}" value="<%= $name %>" style="max-width:14rem"> <span>@<%= $bd %></span></div>
+  <p class="form-hint">2 to 32 letters, digits or hyphens. Every address at <em>yourname.<%= $bd %></em> is yours too, for the shops and sites you give an address to.</p></div>
+  <div class="form-row"><label class="form-label" for="display_name">Your name <small>(shown beside your address; may stay empty)</small></label>
+  <input class="form-input" id="display_name" name="display_name" maxlength="100" value="<%= $display_name %>"></div>
+  <div class="form-row"><label class="form-label" for="password">Password <small>(10 characters or more)</small></label>
+  <input class="form-input" id="password" name="password" type="password" autocomplete="new-password" required minlength="10"></div>
+  <div class="form-row"><label class="form-label" for="password2">Password, again</label>
+  <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10"></div>
+  <p class="form-hint"><%= $inv->{address} %> becomes your recovery address: a forgotten-password link goes there.</p>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Make my account</button></div>
+</div></form>
+</div>
+
+@@ standing_page.html.ep
+% layout 'hearth', title => 'Your account', app_name => 'Account', menu_email => ($sum->{standing} eq 'banned' ? '' : $s->{email});
+% my $r = $sum->{rules};
+<div class="narrow" style="max-width:40rem">
+% if ($sum->{standing} eq 'banned') {
+<h1>This account is banned</h1>
+<p class="lead"><strong><%= $s->{email} %></strong> was banned<%= $sum->{standing_at} ? ' on ' . substr("$sum->{standing_at}", 0, 10) : '' %>.</p>
+% } else {
+<h1>Your account is limited</h1>
+<p class="lead"><strong><%= $s->{email} %></strong> is limited<%= $sum->{standing_at} ? ' since ' . substr("$sum->{standing_at}", 0, 10) : '' %>.</p>
+% }
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+<div class="panel"><div class="panel__body">
+<p><strong>Why:</strong> <%= $sum->{standing_reason} // 'no reason was written down' %></p>
+% if ($sum->{standing} eq 'banned') {
+<p>No mail reaches this account and none goes out, its shared links are off, and the apps do not open. Everything it holds is kept.</p>
+% } else {
+<p>Mail still comes in. At most <%= $r->{limited_daily_sends} %> recipients a day go out, the links you shared from the drive and the notes are paused, and you cannot invite anyone while it lasts (and for <%= $r->{invite_block_days} %> days after).</p>
+<p>Your score: <strong><%= $sum->{score} %></strong>. <a href="/account#standing">Your account page</a> lists every change.</p>
+% }
+<p>If you think this is a mistake, or want to tell your side, write to the administrators here (or mail <%= $sum->{whathappened} %> from another address).</p>
+</div></div>
+<form method="post" action="/standing/write" class="panel"><div class="panel__body">
+  <div class="form-row"><label class="form-label" for="text">To the administrators</label>
+  <textarea class="form-textarea" id="text" name="text" rows="6" maxlength="5000" required><%= $text %></textarea>
+  <p class="form-hint">They answer at your recovery address when you have one.</p></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Send</button><a class="btn btn-ghost" href="/logout">Sign out</a></div>
+</div></form>
+</div>
+
+@@ account_standing.html.ep
+%# the account page's Standing block: the score, its changes, what each band unlocks
+% my $fmtp = sub { my $x = sprintf('%.2f', $_[0]); $x =~ s/\.?0+$//; $x = '+' . $x if $_[0] > 0; $x };
+<details class="panel block" id="standing"<%== $sum->{standing} ne 'good' || @{ $sum->{changes} } <= 8 ? ' open' : '' %>>
+<summary><h2 class="panel__title">Standing <small>(score <%= $sum->{score} %>)</small></h2><span class="more"><span class="when-closed">Show</span><span class="when-open">Hide</span></span></summary>
+<div class="panel__body">
+% if ($sum->{standing} eq 'limited') {
+<p class="banner banner--warn">Your account is limited: <%= $sum->{standing_reason} // '' %> <a href="/standing">What it means</a>.</p>
+% }
+<p>Your score is <strong><%= $sum->{score} %></strong>. It grows a little every day your account is in good standing (up to <%= $sum->{rules}{day_step} * $sum->{rules}{streak_cap} %> a day after <%= $sum->{rules}{streak_cap} %> days in a row), and it goes down only when someone you invited -- or someone further down the line of invites that started with you -- is limited or banned for abuse. Points lost that way come back by themselves over <%= $sum->{rules}{heal_days} %> days, and at once if that account is reinstated; you never lose more than <%= $sum->{rules}{loss_cap} %> in <%= $sum->{rules}{loss_cap_days} %> days. Below 0 your own account becomes limited.</p>
+<h3>What a score unlocks</h3>
+<ul class="sessions">
+% for my $b (@{ $sum->{bands} }) {
+  <li><strong><%= defined $b->{from} ? ($b->{from} . (defined $b->{to} ? " to $b->{to}" : ' and up')) : 'Below 0' %>:</strong> <%= $b->{words} =~ s/^Below 0: //r %></li>
+% }
+</ul>
+<h3>Changes</h3>
+% if (@{ $sum->{changes} }) {
+<div class="table-wrap"><table class="table table--compact"><thead><tr><th>When</th><th>What</th><th class="num">Points</th><th class="num">Counts now</th></tr></thead><tbody>
+% for my $e (grep { $_->{kind} ne 'good-day' || $_->{streak} == 1 || $_->{at} > time - 7 * 86400 } @{ $sum->{changes} }) {
+  <tr><td><%= substr($e->{day} // '', 0, 10) %></td><td><%= $e->{words} %><%= $e->{undone} ? ' (given back)' : '' %></td><td class="num"><%= $fmtp->($e->{points}) %></td><td class="num"><%= $e->{kind} eq 'restore' ? '' : $fmtp->($e->{now}) %></td></tr>
+% }
+</tbody></table></div>
+<p class="form-hint">Good days older than a week are summed into the score and not listed one by one.</p>
+% } else {
+<p><small>No changes yet: the first good day is counted tomorrow.</small></p>
+% }
+</div></details>
+
+@@ account_invites.html.ep
+%# the account page's Invites block: what is left, when it opens, every invite sent with its state, Withdraw
+% my $iv = $sum->{invites};
+<details class="panel block" id="invites" open>
+<summary><h2 class="panel__title">Invites <small>(<%= $iv->{left} %> left)</small></h2><span class="more"><span class="when-closed">Show</span><span class="when-open">Hide</span></span></summary>
+<div class="panel__body">
+<p>Invite someone with the box at the top of every page: they get a mail with a link to make an account here. You have <strong><%= $iv->{left} %></strong> of <%= $iv->{quota} %> left<%= $iv->{open} ? '.' : ' -- ' . lcfirst($iv->{reason} // '') %> An invite that runs out or that you withdraw gives its place back. What the people you invite do counts toward your score (above).</p>
+% if (@$invite_rows) {
+<div class="rows">
+% for my $i (@$invite_rows) {
+%   my $state = $i->{status} eq 'accepted' ? 'joined as ' . ($i->{account} // 'an account since removed') . ' on ' . substr("$i->{accepted_at}", 0, 10) : $i->{status} eq 'sent' ? 'sent ' . substr("$i->{created_at}", 0, 10) . ', the link works until ' . substr("$i->{expires_at}", 0, 10) : $i->{status} eq 'expired' ? 'ran out unused' : 'withdrawn';
+  <div class="item"><div class="who"><span class="addr"><%= $i->{address} %></span><small><%= $state %></small></div>
+%   if ($i->{status} eq 'sent') {
+  <div class="acts"><form method="post" action="/account/invites/revoke"><button type="submit" name="invite_id" value="<%= $i->{invite_id} %>" class="btn btn-sm btn-ghost">Withdraw</button></form></div>
+%   }
+  </div>
+% }
+</div>
+% } else {
+<p><small>None sent yet.</small></p>
+% }
+</div></details>

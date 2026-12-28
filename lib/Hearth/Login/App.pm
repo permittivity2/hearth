@@ -14,6 +14,7 @@ use Hearth::Util ();
 use Hearth::Quotas ();
 use Hearth::Identity::Account ();
 use Hearth::Identity::Admin ();
+use Hearth::Identity::Invites ();
 use Hearth::Identity::TOTP ();
 use Hearth::Identity::FactorMail ();
 use Hearth::API::Abilities ();
@@ -189,6 +190,17 @@ has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref
 sub app_settings ($self) { return Hearth::Login::Connect::settings($self->hearth) }    # features.login.app with its defaults (docs/login.md "The phone app")
 # ---- end app connect ----
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
+# invites and standing (Hearth::Identity::Standing) on the store's handle, following it when the store reconnects; undef
+# where the store has no handle (a test's fake) -- a fake is set with ->standing($obj)
+sub standing ($self, @set) {
+    if (@set) { $self->{standing} = $set[0]; $self->{standing_set} = 1; return $self }
+    return $self->{standing} if $self->{standing_set};
+    my $dbh = eval { my $s = $self->store; $s->can('dbh') ? $s->dbh : undef };
+    return undef unless ref $dbh && eval { $dbh->isa('DBI::db') };
+    return $self->{standing} if $self->{standing} && $self->{standing}->dbh == $dbh;
+    require Hearth::Identity::Standing;
+    return $self->{standing} = Hearth::Identity::Standing->new(dbh => $dbh, cfg => sub { $self->hearth }, mailer => $self->mailer);
+}
 has fleet_overview_file => sub ($self) { Hearth::Fleet::Overview::file() };     # what the fleet feature's timer writes on a master (the fallback here)
 # the fleet overview in the suite's database, read through the login's own handle (Hearth::Fleet::Store on the store's
 # dbh, following it when the store reconnects); a fake in tests, or undef set by hand for none
@@ -263,8 +275,18 @@ sub startup ($self) {
         $s //= Hearth::App::current_from_token($self->store, $bearer) if defined $bearer;
         return $c->stash->{current} = $s;
     });
-    # the shared look (header, footer, stylesheet): the same helpers every app has
-    Hearth::Theme::install($self, config => sub { $self->hearth }, login_base => sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . $self->base_domain });
+    # the shared look (header, footer, stylesheet): the same helpers every app has -- and the invite box (docs/invites.md) for the
+    # account the page is for (no box for an API token, an enrolment-only session or a banned account)
+    Hearth::Theme::install($self, config => sub { $self->hearth }, login_base => sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . $self->base_domain },
+        invite => sub ($c) {
+            my $s = $c->current;
+            return undef unless $s && !$s->{api_token} && !$s->{enrol_only} && ($s->{standing} // '') ne 'banned';
+            my $st = $self->standing or return undef;
+            return scalar eval { $st->invite_bar($s->{account_id}) };
+        });
+    # invites and standing: their own controller (Hearth::Login::Invites) with its pages
+    require Hearth::Login::Invites;
+    push @{ $self->renderer->classes }, 'Hearth::Login::App::Controller::Invites';
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
     $r->get('/')->to('main#index');
@@ -277,6 +299,13 @@ sub startup ($self) {
     $r->post('/forgot')->to('main#forgot');
     $r->get('/reset/:token')->to('main#reset_form');
     $r->post('/reset/:token')->to('main#reset');
+    # invites (docs/invites.md): the box in every page's header posts here (it checks the origin itself: CORS for the suite's
+    # sites), the invite's page makes the account; a limited or banned account's page, and its words to the administrators
+    $r->post('/invites/send')->to('invites#send_invite');
+    $r->get('/invite/:token')->to('invites#invite_form');
+    $r->under('/invite/:token')->to('main#same_origin')->post('/')->to('invites#invite_accept');
+    $r->get('/standing')->to('invites#standing_page');
+    $r->under('/standing')->to('main#same_origin')->post('/write')->to('invites#standing_write');
     # the account page and its actions: signed in, and the POSTs from a page of ours
     my $me = $r->under('/account')->to('main#signed_in');
     $me->get('/')->to('main#account');
@@ -290,6 +319,7 @@ sub startup ($self) {
     $act->post('/recovery')->to('main#recovery_set');
     $act->post('/tokens/revoke')->to('main#token_revoke');
     $act->post('/apps/revoke')->to('main#app_revoke');
+    $act->post('/invites/revoke')->to('invites#invite_revoke');
     $act->post('/second-factor/totp')->to('main#totp_enrol');
     $act->post('/second-factor/confirm')->to('main#totp_confirm');
     $act->post('/second-factor/off')->to('main#totp_off');
@@ -394,6 +424,9 @@ use constant CODE_BROKEN    => 'The second factor could not be checked on this n
 # the enrolment-only session (identity 014): the account must have a factor, the grace has run, it has none
 use constant LIMITED_NOTICE => 'Your sign-in is limited to setting up a second factor: set up an authenticator app or the code by mail here, and you are through.';
 use constant LIMITED_JSON   => 'this sign-in may only set up a second factor';
+# a banned account (docs/invites.md): signed in, it sees one page -- /standing, why and a box to write to the administrators
+use constant BANNED_JSON    => 'this account is banned';
+sub banned ($s) { return ($s && ($s->{standing} // '') eq 'banned') ? 1 : 0 }
 
 sub healthz ($c) {
     my $db = eval { $c->app->store->count_sessions; 'ok' } // 'error';
@@ -403,6 +436,7 @@ sub healthz ($c) {
 
 sub index ($c) {
     my $s = $c->current or return $c->redirect_to('/login');
+    return $c->redirect_to('/standing') if banned($s);
     return $c->redirect_to('/account');
 }
 
@@ -412,6 +446,7 @@ sub index ($c) {
 sub signed_in ($c) {
     my $s = $c->current;
     if ($s) {
+        if (banned($s)) { $c->redirect_to('/standing'); return undef }
         return 1 unless Hearth::App::token_may_only_read($c, $s);
         $c->render(json => { error => Hearth::App::READ_ONLY_TOKEN }, status => 403);
         return undef;
@@ -476,8 +511,12 @@ sub account_data ($c) {
     my $footer = Hearth::Identity::Account::footer_link(scalar eval { $c->app->blocklinks }, $s->{account_id});
     my @masked = $c->masked_addresses;
     my @delivering = grep { $_->{state} ne 'blocked' && !($_->{kind} eq 'catchall' && $_->{row}) } @masked;
+    # standing, the score and the invites (identity 015, docs/invites.md): undef before the migration
+    my $st = $c->app->standing;
+    my $sum = ($st && $st->table_ok) ? eval { $st->summary($s->{account_id}) } : undef;
+    my $inv = $sum ? (eval { $st->invites_of($s->{account_id}) } // []) : [];
     return (delivering => \@delivering, blocked => [ blocked_rows(@masked) ], domains => [ $c->domains_of ], sessions => \@sessions, tokens => $tokens, apps => $apps,
-            blocklink => (defined $footer ? { on => $footer } : undef));
+            blocklink => (defined $footer ? { on => $footer } : undef), standing_sum => $sum, invite_rows => $inv);
 }
 # the menu at the left: one item per block, with its count. On the account page itself the items are anchors and the first
 # is marked -- the page's script moves the mark to the block chosen and opens it (the layout draws the menu from `nav`, as
@@ -485,7 +524,9 @@ sub account_data ($c) {
 # API item shows when the suite runs the api feature.
 sub account_nav ($c, $d, $active = 'addresses') {
     my $to = sub ($id) { $active eq 'api' ? "/account#$id" : "#$id" };
-    my @nav = ({ key => 'addresses',  href => $to->('addresses'),   label => 'Your addresses', badge => scalar @{ $d->{delivering} } },
+    my @nav = (($d->{standing_sum} ? ({ key => 'standing', href => $to->('standing'), label => 'Standing', badge => $d->{standing_sum}{score} },
+                                       { key => 'invites', href => $to->('invites'), label => 'Invites', badge => $d->{standing_sum}{invites}{left} }) : ()),
+               { key => 'addresses',  href => $to->('addresses'),   label => 'Your addresses', badge => scalar @{ $d->{delivering} } },
                { key => 'blocked',    href => $to->('blocked'),     label => 'Blocked addresses', badge => scalar @{ $d->{blocked} } },
                { key => 'domains',    href => $to->('domains'),     label => 'Your domains', badge => scalar @{ $d->{domains} } },
                { key => 'block-one',  href => $to->('block-one'),   label => 'Block/Unblock an address' },
@@ -1147,6 +1188,7 @@ sub is_admin ($s) { return $s && grep { $_ eq 'admin' } split /,/, ($s->{roles} 
 sub admin_only ($c) {
     my $s = $c->current;
     if (!$s) { $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string)); return undef }
+    if (banned($s)) { $c->redirect_to('/standing'); return undef }
     unless (is_admin($s)) { $c->render(text => "The admin page is for accounts with the admin role.\n", status => 403); return undef }
     if ($s->{enrol_only}) { $c->flash(notice => LIMITED_NOTICE); $c->redirect_to('/account#security'); return undef }
     return 1 unless $c->app->admin_second_factor;
@@ -1376,6 +1418,7 @@ sub admin_add ($c) {
     my $pw    = $c->param('password') // '';
     my $admin = $c->param('admin') ? 1 : 0;
     return $c->admin_invite_page(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (defined(my $why = Hearth::Identity::Invites::reserved_refusal($email, Hearth::Identity::Invites::managed_domains($c->app->hearth)))) { return $c->admin_invite_page(error => $why) }
     return $c->admin_invite_page(error => 'The password must be at least 10 characters.') if length($pw) < 10;
     return $c->admin_invite_page(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
     my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => Hearth::Identity::Password::hash($pw), roles => [ 'user', ($admin ? 'admin' : ()) ], admin_second_factor => $c->app->admin_second_factor) };
@@ -1483,6 +1526,7 @@ sub admin_invite ($c) {
     my $admin = $c->param('admin') ? 1 : 0;
     my $how   = ($c->param('how') // 'mail') eq 'show' ? 'show' : 'mail';
     return $c->admin_invite_page(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (defined(my $why = Hearth::Identity::Invites::reserved_refusal($email, Hearth::Identity::Invites::managed_domains($c->app->hearth)))) { return $c->admin_invite_page(error => $why) }
     return $c->admin_invite_page(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
     my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => undef, roles => [ 'user', ($admin ? 'admin' : ()) ], admin_second_factor => $c->app->admin_second_factor) };
     return $c->admin_invite_page(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
@@ -1589,7 +1633,7 @@ sub admin_request_cancel ($c) {
 sub form ($c) {
     # a session that may only set up a second factor (identity 014) is sent where that is done, not shown the form: an app that
     # bounced the person here lands them on the Security block, and the Security block alone
-    if (my $s = $c->current) { if ($s->{enrol_only}) { $c->flash(notice => LIMITED_NOTICE); return $c->redirect_to('/account#security') } }
+    if (my $s = $c->current) { if ($s->{enrol_only}) { $c->flash(notice => LIMITED_NOTICE); return $c->redirect_to('/account#security') } return $c->redirect_to('/standing') if banned($s) }
     # ?email= prefills the address (an app's login_hint through /oauth/authorize, or a link made for one person) when it is an address
     my $email = lc($c->param('email') // ''); $email =~ s/^\s+|\s+$//g; $email = '' unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ && length $email <= 254;
     $c->stash(error => undef, email => $email, next => $c->param('next') // '', notice => $c->flash('notice'));
@@ -1823,6 +1867,8 @@ sub whoami ($c) {
     my $s = $c->current or return $c->render(json => { error => 'not signed in' }, status => 401);
     # an enrolment-only session (identity 014) is nobody to every other site: 401, and the login sends them to enrol
     return $c->render(json => { error => LIMITED_JSON }, status => 401) if $s->{enrol_only};
+    # a banned account is nobody to every other site: 401, and the login sends it to its page
+    return $c->render(json => { error => BANNED_JSON }, status => 401) if banned($s);
     # a site for one role asks for it (?role=admin, from the web feature's role => on the site): 403 keeps the door
     # shut without sending the account to sign in again (it is signed in; it is just not that)
     if (my $need = $c->param('role')) { return $c->render(json => { error => "needs the $need role" }, status => 403) unless grep { $_ eq $need } split /,/, ($s->{roles} // '') }
@@ -1865,7 +1911,7 @@ sub oauth_authorize ($c) {
     return $c->render(text => "The redirect URI is not the one registered for this client.\n", status => 400) unless $p{redirect_uri} eq $client->{redirect_uri};
     return $c->_oauth_redirect($p{redirect_uri}, error => 'unsupported_response_type', state => $p{state}) unless $p{response_type} eq 'code';
     my $s = $c->current;
-    $s = undef if $s && $s->{enrol_only};      # a session that may only enrol a factor opens no app (the login then sends it to enrol)
+    $s = undef if $s && ($s->{enrol_only} || banned($s));      # a session that may only enrol a factor (or a banned account) opens no app (the login then sends it on)
     $s or return $c->redirect_to(Hearth::Login::OAuth::login_url($c, $c->req->url->to_string));   # login_hint prefills the address
     my $code = Hearth::Login::App::_random(48);
     $c->app->store->create_oauth_code(code => $code, client_id => $client->{client_id}, session_id => $s->{session_id}, account_id => $s->{account_id}, redirect_uri => $p{redirect_uri}, minutes => 5);
@@ -1952,6 +1998,8 @@ sub auth ($c) {
     # an enrolment-only session (identity 014): 401 to every site behind the login, which sends the person to the login and the
     # login to the Security block -- the one place such a session may go
     return $c->render(json => { error => LIMITED_JSON }, status => 401) if $s->{enrol_only};
+    # a banned account is nobody to every other site: 401, and the login sends it to its page
+    return $c->render(json => { error => BANNED_JSON }, status => 401) if banned($s);
     # a site for one role asks for it (?role=admin, from the web feature's role => on the site): 403 keeps the door
     # shut without sending the account to sign in again (it is signed in; it is just not that)
     if (my $need = $c->param('role')) { return $c->render(json => { error => "needs the $need role" }, status => 403) unless grep { $_ eq $need } split /,/, ($s->{roles} // '') }
@@ -2524,6 +2572,11 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 % }
 <p class="lead"><strong><%= $s->{display_name} // $s->{email} %></strong> &lt;<%= $s->{email} %>&gt;<br>
 <small>roles: <%= $s->{roles} || 'none' %> · this session until <%= substr("$s->{expires_at}", 0, 16) %></small></p>
+
+% if (my $sum = stash('standing_sum')) {
+%= include 'account_standing', sum => $sum
+%= include 'account_invites', sum => $sum, invite_rows => stash('invite_rows') // []
+% }
 
 <details class="panel block" id="addresses"<%== @$delivering > $few ? '' : ' open' %>>
 <summary><h2 class="panel__title">Your addresses <small>(<%= $fmt->(scalar @$delivering) %>)</small></h2><%= $more->(scalar @$delivering) %></summary>

@@ -39,7 +39,7 @@ sub message ($self, %m) {
     my @c = ('a' .. 'z', 0 .. 9);
     my $id = sprintf('<%d.%d.%s@%s>', $now, $$, join('', map { $c[ int rand @c ] } 1 .. 12), $self->{from} =~ s/.*@//r);
     my $body = $m{body} // ''; $body =~ s/\r?\n/\r\n/g;
-    my @head = ("From: $self->{from}", "To: $m{to}", "Subject: $m{subject}", "Date: $date", "Message-ID: $id", 'MIME-Version: 1.0');
+    my @head = ("From: $self->{from}", "To: $m{to}", (defined $m{reply_to} && $m{reply_to} =~ /^[^\s@<>]+@[^\s@<>]+$/ ? ("Reply-To: $m{reply_to}") : ()), "Subject: $m{subject}", "Date: $date", "Message-ID: $id", 'MIME-Version: 1.0');
     my @att = grep { ref $_ eq 'HASH' && defined $_->{data} } @{ ref $m{attachments} eq 'ARRAY' ? $m{attachments} : [] };
     return join("\r\n", @head, 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: 8bit', 'Auto-Submitted: auto-generated', '', $body) unless @att;
     my $b = '=_hearth_' . join('', map { $c[ int rand @c ] } 1 .. 24);
@@ -53,7 +53,7 @@ sub message ($self, %m) {
     return join("\r\n", @head, "Content-Type: multipart/mixed; boundary=\"$b\"", 'Auto-Submitted: auto-generated', '', 'This is a multi-part message in MIME format.', @parts, "--$b--", '');
 }
 
-# send(to => ..., subject => ..., body => ...): 1, or dies with the reason
+# send(to => ..., subject => ..., body => ..., reply_to => ...): 1, or dies with the reason
 sub send ($self, %m) {
     die "mailer: '" . ($m{to} // '') . "' is not an address\n" unless ($m{to} // '') =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     my $msg = $self->message(%m);

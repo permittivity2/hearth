@@ -6,6 +6,7 @@ use Hearth::Util ();
 use Hearth::Identity::Password ();
 use Hearth::Identity::Account ();
 use Hearth::Identity::Admin ();
+use Hearth::Identity::Invites ();
 use Hearth::Fleet::Overview ();
 use Hearth::API::Account ();
 
@@ -139,6 +140,7 @@ sub invite ($c) {
     my $name = ref $b->{name} ? '' : $b->{name} // ''; $name =~ s/^\s+|\s+$//g;
     my $admin = Hearth::Util::bool($b->{admin});
     return $c->api_error(400, "'$email' is not an email address") unless $email =~ $ADDRESS;
+    if (defined(my $why = Hearth::Identity::Invites::reserved_refusal($email, Hearth::Identity::Invites::managed_domains($app->hearth)))) { return $c->api_error(400, $why) }
     return $c->api_error(409, "$email exists already") if $store->find($email) || $store->find_alias($email);
     my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => undef, roles => [ 'user', ($admin ? 'admin' : ()) ], admin_second_factor => Hearth::Identity::Admin::admin_second_factor($app->hearth), via => 'api') };
     return $c->api_error(500, "$email could not be added: " . Hearth::Util::errmsg($@)) unless defined $id;
@@ -167,6 +169,32 @@ sub set_status ($c) {
                 disabled => 'is suspended: signed out everywhere; sign-in and mail are refused until unsuspended.',
                 archived => 'is archived: locked out like a suspended account, everything kept, out of the lists. Restore brings it back.');
     return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, status => $to, status_word => Hearth::Identity::Admin::status_word($to), said => "$a->{email} $said{$to}" });
+}
+# Limit, Ban, Reinstate (docs/invites.md): the reason kept, the tree above charged or given back, everyone told by mail
+sub set_standing ($c) {
+    my $me = $c->api_current; my $a = target($c) or return;
+    my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
+    my $b = body($c) // return;
+    my $to = lc(ref $b->{standing} ? '' : $b->{standing} // '');
+    return $c->api_error(400, 'standing must be limited, banned or good') unless $to =~ /^(?:limited|banned|good)$/;
+    return $c->api_error(400, 'you cannot limit or ban your own account') if $a->{account_id} == $me->{account_id} && $to ne 'good';
+    my $r = eval { $st->set_standing($a->{account_id}, $to, reason => (ref $b->{reason} ? '' : $b->{reason} // ''), abuse => (exists $b->{abuse} ? Hearth::Util::bool($b->{abuse}) : 1),
+                                     by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') }
+        or return Hearth::API::Account::refused($c, $@);
+    my %said = (limited => 'is limited: mail out capped, shared links paused, no invites.', banned => 'is banned: no mail in or out (but to whathappened), links off, sign-in shows why.', good => 'is in good standing again.');
+    return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, from => $r->{from}, to => $r->{to}, event_id => $r->{event_id},
+                                penalties => [ map { +{ account_id => $_->{account_id}, depth => $_->{depth}, points => $_->{points} + 0 } } @{ $r->{penalties} } ],
+                                restored => [ map { +{ account_id => $_->{account_id}, depth => $_->{depth}, points => $_->{points} + 0 } } @{ $r->{restored} } ],
+                                said => "$a->{email} $said{$to}" });
+}
+sub standing_history ($c) {
+    my $a = target($c) or return;
+    my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
+    my $v = $st->admin_view($a->{account_id}) or return $c->api_error(404, 'no such account');
+    return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, %{ Hearth::API::Account::standing_json($v) },
+                                counts => $v->{counts}, invited_by => $v->{invited_by}, invited => $v->{invited}, tree => $v->{tree},
+                                history => [ map { +{ event_id => $_->{event_id} + 0, action => $_->{action}, from_standing => $_->{from_standing}, to_standing => $_->{to_standing},
+                                                      reason => $_->{reason}, abuse => jbool($_->{abuse}), by_email => $_->{by_email}, at => iso($_->{at}) } } @{ $v->{history} } ] });
 }
 sub set_password ($c) {
     my $me = $c->api_current; my $app = $c->app; my $store = $app->identity; my $a = target($c) or return;

@@ -11,6 +11,8 @@ use Hearth::Quotas ();
 use Hearth::Fleet::Requests ();
 use Hearth::Fleet::Store ();
 use Hearth::Login::Connect ();
+use Hearth::Identity::Standing ();
+use Hearth::Identity::Password ();
 
 # The account's own half of the API (docs/api.md): what the account page at login.<base_domain>/account shows and
 # does, as JSON for a script or an app holding a token. The records are Hearth::API::Abilities' (account(): the
@@ -32,6 +34,11 @@ use Hearth::Login::Connect ();
 #   DELETE /api/v1/blocks/<address>         unblock-address
 #   GET    /api/v1/settings/block-link      block-link: {enabled} -- the footer (the block link and the reply line) in incoming mail
 #   PUT    /api/v1/settings/block-link      set-block-link: {enabled}
+#   GET    /api/v1/invites                  invites: may the account invite now (open, left, reason, opens_in_days) and every invite sent
+#   POST   /api/v1/invites                  invite-send: {address} -> 201; the mail with the link goes out (docs/invites.md)
+#   DELETE /api/v1/invites/<id>             invite-revoke: an invite that is out is withdrawn
+#   POST   /api/v1/invites/accept           invite-accept (anyone): {token, name, password, display_name} -> 201, the account <name>@<base_domain>
+#   GET    /api/v1/account/standing         standing: the standing, the score, its changes, the bands
 #
 # The reply identity (a reply to mail that came to a masked address goes out from it) has no switch of its own: it is
 # on for the whole suite (features.mail.reply_identity, docs/mail.md "Reply from the alias"), and the footer switch above
@@ -230,6 +237,66 @@ sub set_block_link ($c) {
     my $on = eval { Hearth::Identity::Account::set_footer_link($c->app->identity, blocklinks($c->app), $me->{account_id}, $want, via => 'api', (($me->{kind} // '') eq 'personal' && defined $me->{name} ? (token => $me->{name}) : ())) };
     return $c->api_error(404, lcfirst(Hearth::Util::errmsg($@) =~ s/\.$//r)) unless defined $on;
     return $c->render(json => { enabled => jbool($on) });
+}
+
+# ---- invites and standing (docs/invites.md; Hearth::Identity::Standing, the same store the page and the header use) ----
+
+sub standing_store ($c) { my $st = eval { $c->app->standing }; return ($st && $st->can('table_ok') && $st->table_ok) ? $st : undef }
+sub no_invites ($c) { return $c->api_error(404, 'invites are not set up in this suite yet (identity 015)') }
+# a refusal of the store ({ status, error }) as the API's answer
+sub refused ($c, $e) { return $c->api_error(ref $e eq 'HASH' ? ($e->{status} // 400) : 500, Hearth::Identity::Standing::error_text($e)) }
+sub invite_item ($r) {
+    return { invite_id => $r->{invite_id} + 0, address => $r->{address}, status => $r->{status}, created_at => iso($r->{created_at}), expires_at => iso($r->{expires_at}),
+             accepted_at => iso($r->{accepted_at}), account => $r->{account} };
+}
+
+sub invites ($c) {
+    my $me = $c->api_current; my $st = standing_store($c) or return no_invites($c);
+    my $s = $st->invite_state($me->{account_id});
+    my @items = map { invite_item($_) } @{ $st->invites_of($me->{account_id}) };
+    return $c->render(json => { open => jbool($s->{open}), left => ($s->{left} // 0) + 0, quota => ($s->{quota} // 0) + 0, used => ($s->{used} // 0) + 0,
+                                opens_in_days => $s->{opens_in_days}, reason => $s->{reason}, items => \@items, total => scalar @items });
+}
+sub invite_send ($c) {
+    my $me = $c->api_current; my $st = standing_store($c) or return no_invites($c);
+    my $b = body($c) // return;
+    my $address = ref $b->{address} ? '' : $b->{address} // '';
+    my $r = eval { $st->send_invite($me->{account_id}, $address, via => 'api') } or return refused($c, $@);
+    return $c->render(json => { invite_id => $r->{invite_id}, address => $r->{address}, mailed => jbool($r->{mailed}), left => $r->{left} + 0, expires_at => iso($r->{expires_at}),
+                                (defined $r->{mail_error} ? (mail_error => $r->{mail_error}, link => $r->{link}) : ()) }, status => 201);
+}
+sub invite_revoke ($c) {
+    my $me = $c->api_current; my $st = standing_store($c) or return no_invites($c);
+    my $id = $c->param('id') // '';
+    my $n = eval { $st->revoke_invite($me->{account_id}, $id, via => 'api') };
+    return $c->api_error(404, 'no invite of yours with that id is out') unless $n;
+    return $c->render(json => { invite_id => $id + 0, withdrawn => JSON::PP::true });
+}
+sub invite_accept ($c) {
+    my $st = standing_store($c) or return no_invites($c);
+    my $b = body($c) // return;
+    my %f = map { $_ => (ref $b->{$_} ? '' : $b->{$_} // '') } qw(token name password display_name);
+    return $c->api_error(400, 'the password must be at least 10 characters') if length $f{password} < 10;
+    return $c->api_error(400, 'the display name is up to 100 characters') if length $f{display_name} > 100;
+    my $id = eval { $st->accept_invite($f{token}, name => $f{name}, display_name => $f{display_name}, password_hash => Hearth::Identity::Password::hash($f{password}), client => $c->tx->remote_address) }
+        or return refused($c, $@);
+    my $a = $st->account($id);
+    return $c->render(json => { account_id => $id + 0, email => $a->{email}, recovery_email => $a->{recovery_email} }, status => 201);
+}
+# the standing and the score, for the account itself or (Hearth::API::Admin) an administrator's view of one
+sub standing_json ($sum) {
+    return {
+        score => $sum->{score} + 0, standing => $sum->{standing}, standing_reason => $sum->{standing_reason}, standing_at => iso($sum->{standing_at}),
+        changes => [ map { +{ event_id => $_->{event_id} + 0, kind => $_->{kind}, day => $_->{day}, points => $_->{points} + 0, now => $_->{now} + 0, streak => $_->{streak}, depth => $_->{depth},
+                              undone => jbool($_->{undone}), words => $_->{words} } } @{ $sum->{changes} } ],
+        bands => $sum->{bands}, rules => $sum->{rules}, whathappened => $sum->{whathappened},
+        invites => { open => jbool($sum->{invites}{open}), left => ($sum->{invites}{left} // 0) + 0, quota => ($sum->{invites}{quota} // 0) + 0, opens_in_days => $sum->{invites}{opens_in_days}, reason => $sum->{invites}{reason} },
+    };
+}
+sub standing ($c) {
+    my $me = $c->api_current; my $st = standing_store($c) or return no_invites($c);
+    my $sum = $st->summary($me->{account_id}) or return $c->api_error(404, 'no such account');
+    return $c->render(json => standing_json($sum));
 }
 
 1;

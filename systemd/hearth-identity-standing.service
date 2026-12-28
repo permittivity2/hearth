@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth identity -- the day's standing: good days for the score, expired invites, limits below 0, reviews
+Documentation=man:hearth(8)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/hearth --quiet account credit run

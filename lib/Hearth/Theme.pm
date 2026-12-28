@@ -247,12 +247,14 @@ sub icon_svg ($name = '', %o) {
 
 # ---- the Mojolicious side -------------------------------------------------------------------------
 # install($app, config => sub { the loaded hearth config }, login_base => sub ($c) { 'https://login...' },
-#         email => sub ($c) { the signed-in address or '' }, roles => sub ($c) { their roles: 'admin,user', or a list })
+#         email => sub ($c) { the signed-in address or '' }, roles => sub ($c) { their roles: 'admin,user', or a list },
+#         invite => sub ($c) { the invite box's facts: { open, left, opens_in_days, reason } or undef })
 # gives the app the helpers its templates use:
 #   %= theme_head 'Title'                       the <head> parts (charset, viewport, title, icon, stylesheet)
 #   %= theme_header app => 'Drive', links => [{href,label}], settings => '/settings', home => '/'
 #                                                (email => ..., roles => ... name the visitor outright; by default both
-#                                                come from the app's `current`; the admin tiles need the roles)
+#                                                come from the app's `current`; the admin tiles need the roles; invite => {...}
+#                                                or undef sets the invite box outright, else install's `invite` asks)
 #   %= theme_footer
 #   theme_base                                   '/_theme'
 #   theme_icon('drive')                          a launcher icon; theme_icon('pdf', size => 18) a file icon (class icon icon--pdf)
@@ -267,6 +269,9 @@ sub install ($app, %o) {
     # X-Hearth-Roles into its `current`), asked only once somebody is signed in: the sign-in page has no menu
     my $email = $o{email} // sub ($c) { my $s = eval { $c->current }; return ref $s eq 'HASH' ? ($s->{email} // '') : '' };
     my $roles = $o{roles} // sub ($c) { my $s = eval { $c->current }; return ref $s eq 'HASH' ? ($s->{roles} // '') : '' };
+    # the invite box (docs/invites.md): sub ($c) { { open, left, opens_in_days, reason } or undef } -- the app asks the suite's
+    # database; undef (nobody signed in, no such table yet) shows no box
+    my $invite = $o{invite} // sub ($c) { undef };
     $app->helper(theme => sub ($c) { $theme });
     $app->helper(theme_base => sub ($c) { web_path() });
     $app->helper(theme_icon => sub ($c, $name = '', %o) { Mojo::ByteStream->new(icon_svg($name, %o)) });
@@ -281,7 +286,11 @@ sub install ($app, %o) {
         my $admin = length $who ? is_admin($p{roles} // $roles->($c)) : 0;
         # the account page is the login's second site, reached on the same scheme as the login
         my $account = ($lb =~ m{^(https?)://} ? $1 : 'http') . '://account.' . ($theme->cfg->{base_domain} // 'localhost') . '/';
+        # the invite box: only for the signed-in account the page is for (a page that names nobody, a sign-in form, shows none)
+        my $inv = (length $who && !exists $p{invite}) ? scalar eval { $invite->($c) } : $p{invite};
+        $inv = undef unless ref $inv eq 'HASH';
         return Mojo::ByteStream->new($c->render_to_string(inline => $theme->text('header.html.ep'),
+            theme_invite => $inv, theme_invite_action => "$lb/invites/send", theme_back => $c->req->url->to_abs->to_string,
             theme_base => web_path(), theme_home => $p{home} // '/', theme_app => $p{app} // '', theme_email => $who,
             theme_links => $p{links} // [], theme_sites => $theme->sites, theme_admin_sites => ($admin ? $theme->admin_sites : []),
             theme_settings_url => $p{settings} // '',

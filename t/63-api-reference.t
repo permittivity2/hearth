@@ -100,7 +100,7 @@ sub check_records (@abil) {
         else { like $a->{scope}, qr/^(?:read|write)$/, "$id: signed-in has read or write" }
         ok defined eval { JSON::PP->new->decode($a->{response}) }, "$id: the example answer is JSON" or diag $a->{response};
         my $text = join "\n", $a->{response}, $a->{body} // '', $a->{summary}, $a->{description} // '', @{ $a->{notes} // [] }, map { join ' ', grep { defined } @$_{qw(about example)} } @{ $a->{params} // [] };
-        my @addr = grep { !/\@(?:[a-z0-9-]+\.)*example\.com$/i } $text =~ /([A-Za-z0-9._%+-]+\@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
+        my @addr = grep { !/\@(?:[a-z0-9-]+\.)*example\.(?:com|org|net)$/i } $text =~ /([A-Za-z0-9._%+-]+\@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
         is_deeply \@addr, [], "$id: no address outside example.com in the examples";
         my @tok = $text =~ /\b([A-Za-z0-9]{40,})\b/g;
         is_deeply \@tok, [], "$id: nothing that looks like a token in the examples";
@@ -265,7 +265,7 @@ unlike $gs, qr/--ca/, 'no CA word for a suite that is not on its own authority';
 # {id} and {address} -- and no password on a command line
 sub check_files ($files) {
     for my $f (sort keys %$files) {
-        my @addr = grep { !/\@(?:[a-z0-9-]+\.)*example\.com$/i } $files->{$f} =~ /([A-Za-z0-9._%+-]+\@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
+        my @addr = grep { !/\@(?:[a-z0-9-]+\.)*example\.(?:com|org|net)$/i } $files->{$f} =~ /([A-Za-z0-9._%+-]+\@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
         is_deeply \@addr, [], "$f: no address outside example.com";
         my @tok = $files->{$f} =~ /\b([A-Za-z0-9]{40,})\b/g;
         is_deeply \@tok, [], "$f: nothing that looks like a token";

@@ -147,5 +147,31 @@
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') document.querySelectorAll('details.pop[open]').forEach(function (o) { o.open = false; }); });
   document.addEventListener('click', function (e) { var b = e.target.closest('.pop__close'); if (b) { var d = b.closest('details'); if (d) d.open = false; } });
 
+  /* --- the invite box (docs/invites.md) -------------------------------------
+     form[data-invite] posts to the login (another site of the suite: the cookie is the suite's, the login answers
+     this origin); the answer comes back as a toast and the placeholder counts down. Without a script, or when the
+     request cannot be made, the form posts the plain way and the login answers a page with a link back. */
+  document.addEventListener('submit', function (e) {
+    var f = e.target;
+    if (!f || !f.hasAttribute || !f.hasAttribute('data-invite') || !window.fetch || !window.URLSearchParams) return;
+    e.preventDefault();
+    var input = f.querySelector('input[name="address"]'), btn = f.querySelector('button');
+    if (!input || !input.value.trim()) { if (input) input.focus(); return; }
+    if (btn) btn.disabled = true;
+    var body = new URLSearchParams(new FormData(f));
+    fetch(f.action, { method: 'POST', credentials: 'include', headers: { 'Accept': 'application/json' }, body: body })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (x) {
+        var j = x.j || {};
+        toast(x.ok ? (j.said || 'Invite sent.') : (j.error || 'The invite could not be sent.'), x.ok ? 'ok' : 'error', 6000);
+        if (x.ok) input.value = '';
+        if (j.words) { input.placeholder = j.words; input.setAttribute('aria-label', j.words + ': invite someone by email'); }
+        var open = j.open !== false;
+        input.disabled = !open; if (btn) btn.disabled = !open;
+        f.classList.toggle('is-closed', !open);
+      })
+      .catch(function () { if (btn) btn.disabled = false; f.removeAttribute('data-invite'); f.submit(); });
+  });
+
   window.HearthShell = { toast: toast, openModal: openModal, closeModal: closeModal, closeMenus: function () { closeAll(null); } };
 })();

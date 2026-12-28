@@ -174,7 +174,7 @@ sub startup ($self) {
         my $me = $c->api_current;
         if (!$me && (my $id = $c->cookie($self->cookie_name))) {
             my $s = $id =~ /^[A-Za-z0-9]{32,128}$/ ? eval { $self->identity->session($id) } : undef;
-            if (ref $s eq 'HASH' && defined $s->{account_id} && !$s->{enrol_only}) {     # a session that may only enrol a factor reads nothing here
+            if (ref $s eq 'HASH' && defined $s->{account_id} && !$s->{enrol_only} && ($s->{standing} // '') ne 'banned') {     # a session that may only enrol a factor (or a banned account) reads nothing here
                 $me = { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name}, roles => $s->{roles}, status => $s->{status}, kind => 'cookie', scope => 'read', session_id => $s->{session_id} };
                 $stash->{current} = $s;
             }
@@ -204,6 +204,11 @@ sub startup ($self) {
             }
             $c->res->headers->www_authenticate('Bearer');
             return $c->api_error(401, 'not signed in');
+        }
+        # a banned account (docs/invites.md) may do nothing here: the sentence says why and where to read more
+        if (($me->{standing} // '') eq 'banned') {
+            my $why = $me->{standing_reason};
+            return $c->api_error(403, 'this account is banned' . (defined $why && length $why ? ": $why" : ''), how => 'https://login.' . $self->base_domain . '/standing');
         }
         my $want = scope_rank($scope);
         if (scope_rank($me->{scope} // 'write') < $want) {
