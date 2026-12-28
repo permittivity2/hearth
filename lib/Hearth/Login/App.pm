@@ -391,6 +391,7 @@ sub startup ($self) {
     $aact->post('/accounts/invite')->to('main#admin_invite');
     $aact->post('/accounts/limit')->to('main#admin_limit');
     $aact->post('/accounts/standing')->to('invites#admin_standing');
+    $aact->post('/accounts/invites')->to('invites#admin_invites');
     $aact->post('/accounts/delete')->to('main#admin_delete');
     $aact->post('/requests')->to('main#admin_request_add');
     $aact->post('/requests/cancel')->to('main#admin_request_cancel');
@@ -528,7 +529,7 @@ sub account_nav ($c, $d, $active = 'addresses') {
     my $to = sub ($id) { $active eq 'api' ? "/account#$id" : "#$id" };
     my @nav = ((@{ $d->{space} // [] } ? { key => 'space', href => $to->('space'), label => 'Your space', badge => space_badge($d->{space}) } : ()),
                ($d->{standing_sum} ? ({ key => 'standing', href => $to->('standing'), label => 'Standing', badge => $d->{standing_sum}{score} },
-                                       { key => 'invites', href => $to->('invites'), label => 'Invites', badge => $d->{standing_sum}{invites}{left} }) : ()),
+                                       { key => 'invites', href => $to->('invites'), label => 'Invites', badge => ($d->{standing_sum}{invites}{unlimited} ? "\x{221e}" : $d->{standing_sum}{invites}{left}) }) : ()),
                { key => 'addresses',  href => $to->('addresses'),   label => 'Your addresses', badge => scalar @{ $d->{delivering} } },
                { key => 'blocked',    href => $to->('blocked'),     label => 'Blocked addresses', badge => scalar @{ $d->{blocked} } },
                { key => 'domains',    href => $to->('domains'),     label => 'Your domains', badge => scalar @{ $d->{domains} } },
@@ -3095,6 +3096,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 </div></section>
 
 %= include 'admin_standing' if stash('standing_view');
+%= include 'admin_invites' if stash('standing_view');
 
 % if (@lf && $st ne 'archived') {
 <section class="panel" id="limits"><div class="panel__head"><h2 class="panel__title">Limits</h2></div><div class="panel__body">

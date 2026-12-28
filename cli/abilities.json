@@ -3206,6 +3206,35 @@
       "who" : "admin"
     },
     {
+      "id" : "set-invite-allowance",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The invites left from now, a whole number; 0 = unlimited.",
+          "in" : "body",
+          "name" : "left",
+          "required" : false
+        },
+        {
+          "about" : "true: back to the suite's rules (left is then ignored).",
+          "in" : "body",
+          "name" : "default",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/invites",
+      "scope" : "admin",
+      "summary" : "What the admin page's Invites block does: the number of invites the account has left from now (0 = unlimited), or back to the suite's rules.",
+      "title" : "Set how many invites an account has left",
+      "who" : "admin"
+    },
+    {
       "id" : "set-password",
       "method" : "POST",
       "params" : [

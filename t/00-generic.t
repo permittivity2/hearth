@@ -44,9 +44,9 @@ ok(!@hits, 'no brand, domain or fleet literal in shipped code') or diag(@hits);
         my ($mod) = $src =~ /^package\s+(\S+);/m;
         my $cmd = $command{ $mod // '' } // 'x';
         my (%seen, @dup);
-        while ($body =~ /\{\s*name\s*=>\s*'([a-z][a-z0-9-]*)'(?:\s*,\s*args\s*=>\s*'((?:[^'\\]|\\.)*)')?/g) {
-            my ($name, $args) = ($1, $2);
-            for my $t ($namer->_tools_for($cmd, { name => $name, args => $args, summary => '' })) { push @dup, $t->{name} if $seen{ $t->{name} }++ }
+        while ($body =~ /\{\s*name\s*=>\s*'([a-z][a-z0-9-]*)'(?:\s*,\s*args\s*=>\s*'((?:[^'\\]|\\.)*)')?(?:\s*,\s*mcp_words\s*=>\s*'([^']*)')?/g) {
+            my ($name, $args, $words) = ($1, $2, $3);
+            for my $t ($namer->_tools_for($cmd, { name => $name, args => $args, mcp_words => $words, summary => '' })) { push @dup, $t->{name} if $seen{ $t->{name} }++ }
         }
         is_deeply \@dup, [], "$pm: every verb variant has its own MCP tool name" or diag "duplicates: @dup";
     }

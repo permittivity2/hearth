@@ -35,7 +35,7 @@ use Hearth::Identity::Password ();
 #   DELETE /api/v1/blocks/<address>         unblock-address
 #   GET    /api/v1/settings/block-link      block-link: {enabled} -- the footer (the block link and the reply line) in incoming mail
 #   PUT    /api/v1/settings/block-link      set-block-link: {enabled}
-#   GET    /api/v1/invites                  invites: may the account invite now (open, left, reason, opens_in_days) and every invite sent
+#   GET    /api/v1/invites                  invites: may the account invite now (open, left, unlimited, reason, opens_in_days) and every invite sent
 #   POST   /api/v1/invites                  invite-send: {address} -> 201; the mail with the link goes out (docs/invites.md)
 #   DELETE /api/v1/invites/<id>             invite-revoke: an invite that is out is withdrawn
 #   POST   /api/v1/invites/accept           invite-accept (anyone): {token, name, password, display_name} -> 201, the account <name>@<base_domain>
@@ -274,19 +274,25 @@ sub invite_item ($r) {
              accepted_at => iso($r->{accepted_at}), account => $r->{account} };
 }
 
+# the invites facts as JSON: `left` stays a number -- an unlimited account reads 999 there (UNLIMITED_LEFT), so a client
+# that knows only `left` (the phone apps) shows an open box -- `unlimited` says the truth, `custom` that an administrator
+# set the account's own number (identity 016), `default_quota` what the rules give (the suite's quota plus the score's)
+sub invites_json ($s) {
+    return { open => jbool($s->{open}), left => ($s->{left} // 0) + 0, quota => ($s->{quota} // 0) + 0, used => ($s->{used} // 0) + 0, unlimited => jbool($s->{unlimited}),
+             custom => jbool(defined $s->{own}), default_quota => ($s->{default_quota} // 0) + 0, opens_in_days => $s->{opens_in_days}, reason => $s->{reason} };
+}
 sub invites ($c) {
     my $me = $c->api_current; my $st = standing_store($c) or return no_invites($c);
     my $s = $st->invite_state($me->{account_id});
     my @items = map { invite_item($_) } @{ $st->invites_of($me->{account_id}) };
-    return $c->render(json => { open => jbool($s->{open}), left => ($s->{left} // 0) + 0, quota => ($s->{quota} // 0) + 0, used => ($s->{used} // 0) + 0,
-                                opens_in_days => $s->{opens_in_days}, reason => $s->{reason}, items => \@items, total => scalar @items });
+    return $c->render(json => { %{ invites_json($s) }, items => \@items, total => scalar @items });
 }
 sub invite_send ($c) {
     my $me = $c->api_current; my $st = standing_store($c) or return no_invites($c);
     my $b = body($c) // return;
     my $address = ref $b->{address} ? '' : $b->{address} // '';
     my $r = eval { $st->send_invite($me->{account_id}, $address, via => 'api') } or return refused($c, $@);
-    return $c->render(json => { invite_id => $r->{invite_id}, address => $r->{address}, mailed => jbool($r->{mailed}), left => $r->{left} + 0, expires_at => iso($r->{expires_at}),
+    return $c->render(json => { invite_id => $r->{invite_id}, address => $r->{address}, mailed => jbool($r->{mailed}), left => $r->{left} + 0, unlimited => jbool($r->{unlimited}), expires_at => iso($r->{expires_at}),
                                 (defined $r->{mail_error} ? (mail_error => $r->{mail_error}, link => $r->{link}) : ()) }, status => 201);
 }
 sub invite_revoke ($c) {
@@ -314,7 +320,7 @@ sub standing_json ($sum) {
         changes => [ map { +{ event_id => $_->{event_id} + 0, kind => $_->{kind}, day => $_->{day}, points => $_->{points} + 0, now => $_->{now} + 0, streak => $_->{streak}, depth => $_->{depth},
                               undone => jbool($_->{undone}), words => $_->{words} } } @{ $sum->{changes} } ],
         bands => $sum->{bands}, rules => $sum->{rules}, whathappened => $sum->{whathappened},
-        invites => { open => jbool($sum->{invites}{open}), left => ($sum->{invites}{left} // 0) + 0, quota => ($sum->{invites}{quota} // 0) + 0, opens_in_days => $sum->{invites}{opens_in_days}, reason => $sum->{invites}{reason} },
+        invites => invites_json($sum->{invites}),
     };
 }
 sub standing ($c) {

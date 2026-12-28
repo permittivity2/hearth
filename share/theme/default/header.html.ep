@@ -5,7 +5,7 @@
 %# theme_sites ([{href,label,icon}]), theme_admin_sites (the same shape plus
 %# `menu`, the entry's name in the account menu; empty unless the visitor is an
 %# admin), theme_settings_url, theme_account_url, theme_signout_url,
-%# theme_product, theme_invite (the invite box's facts: { open, left, opens_in_days, reason }, or undef for none),
+%# theme_product, theme_invite (the invite box's facts: { open, left, opens_in_days, reason, unlimited }, or undef for none),
 %# theme_invite_action (the login's POST /invites/send), theme_back (this page, for a browser without scripts).
 %# theme_icon(name) draws a tile's icon.
 %# Every tile and menu entry is a plain <a href>: no script handles its click,
@@ -21,7 +21,7 @@
   % if (ref $theme_invite eq 'HASH' && ($theme_invite->{reason} // '') !~ /off on this suite/) {
   %   my $i = $theme_invite;
   %   my $n = $i->{left} // 0;
-  %   my $words = $i->{open} ? ('You have ' . $n . ' invite' . ($n == 1 ? '' : 's') . ' left') : defined $i->{opens_in_days} ? ('Invites open in ' . $i->{opens_in_days} . ' day' . ($i->{opens_in_days} == 1 ? '' : 's')) : !$n ? 'No invites left' : 'Invites are paused';
+  %   my $words = ($i->{open} && $i->{unlimited}) ? 'Invites: unlimited' : $i->{open} ? ('You have ' . $n . ' invite' . ($n == 1 ? '' : 's') . ' left') : defined $i->{opens_in_days} ? ('Invites open in ' . $i->{opens_in_days} . ' day' . ($i->{opens_in_days} == 1 ? '' : 's')) : !$n ? 'No invites left' : 'Invites are paused';
   <form class="topbar__invite invitebar<%= $i->{open} ? '' : ' is-closed' %>" method="post" action="<%= $theme_invite_action %>" data-invite title="<%= $i->{open} ? 'Invite someone by their email address: they get a link to join' : ($i->{reason} // $words) %>">
     <input type="hidden" name="back" value="<%= $theme_back %>">
     <input class="form-input invitebar__input" type="email" name="address" placeholder="<%= $words %>" aria-label="<%= $words %>: invite someone by email" autocomplete="off"<%== $i->{open} ? '' : ' disabled' %>>
