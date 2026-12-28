@@ -1,0 +1,13 @@
+name: chat
+summary: Chat at chat.<base_domain> -- a placeholder page behind the login until the chat app ships
+module: Hearth::Chat
+requires: [identity, login, web]
+packages: [libmojolicious-perl]
+units: [hearth-chat.service]
+ports: [8089]
+footprint:
+  ram_mb: 32
+  disk_mb: 1
+# the daemon's own counters at /metrics on its site, through nginx, for the metrics node (docs/metrics-exposed.md)
+metrics:
+  - { job: hearth, via: web, site: chat }

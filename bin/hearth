@@ -481,6 +481,16 @@ Needs identity, login and web.
 
 Full reference: F</usr/share/doc/hearthd/search.md>.
 
+=head2 chat
+
+Chat at C<chat.E<lt>base_domainE<gt>> (B<hearth-chat.service>, user hearth-chat),
+behind the login, in the suite's look with a Chat tile in every app's launcher. For
+now one page that says when chat comes. Needs identity, login and web.
+
+  hearth chat status | url
+
+Full reference: F</usr/share/doc/hearthd/chat.md>.
+
 =head2 ai
 
 The suite's one Anthropic client (B<hearth-ai.service>, user hearth-ai): other

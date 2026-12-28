@@ -1,0 +1,42 @@
+#!/usr/bin/perl
+# hearth-chat -- Hearth's chat page (a Mojolicious application; for now a placeholder).
+# `hearth-chat daemon` listens where features.chat.listen says
+# (default http://127.0.0.1:8089); hearth-chat.service runs it as hearth-chat.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Mojolicious::Commands;
+use Hearth::Config;
+
+if (@ARGV && $ARGV[0] eq 'daemon' && !grep { /^(?:-l|--listen)(?:=|$)/ } @ARGV) {
+    my $f = eval { Hearth::Config->new->load->{features}{chat} };
+    push @ARGV, '-l', ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8089');
+}
+Mojolicious::Commands->start_app('Hearth::Chat::App');
+
+__END__
+
+=head1 NAME
+
+hearth-chat - Hearth's chat page
+
+=head1 SYNOPSIS
+
+  hearth-chat daemon [-l http://127.0.0.1:8089]
+  hearth-chat routes | version
+
+=head1 DESCRIPTION
+
+A small Mojolicious application at C<chat.E<lt>base_domainE<gt>>, behind the
+login, in the suite's look. For now it serves one page that says when chat
+comes. It is normally run by B<hearth-chat.service> as the user B<hearth-chat>
+(group hearth), listening where C<features.chat.listen> says, fronted by the web
+feature. Enable it with C<hearth enable chat>.
+
+Routes: C</> (the page), C</healthz>.
+
+=head1 SEE ALSO
+
+hearth(8), hearth-login(8), F</usr/share/doc/hearthd/chat.md>
+
+=cut
