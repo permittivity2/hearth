@@ -511,13 +511,38 @@ What a client sees:
   a `mail-flag`; a write token, since marking is a write).
 - `GET /mail/messages/{uid}/attachments/{n}?mailbox=` -- **the bytes**, not JSON: the attachment's own
   `Content-Type` and a `Content-Disposition` naming it (`curl -OJ`, or `hearth-cli mail attachment -o`).
+- `GET /mail/identities` (mail-identities, a read token) -- **the addresses the account may write from**, for a
+  client's From menu, read from the suite's accounts (no mail server asked): `{default, own_domain, items, total, rule}`,
+  each item `{address, kind, name, default, note, identity}`. The kinds: `own` (the account's address, `default: true`),
+  `own-domain-pattern` (`*@<local>.<domain>`: every address at its own domain -- the masked addresses -- may be typed
+  as `from`; `identity` null), `alias` (an exact alias row that delivers to it: not paused, not a forward, not at its own
+  domain), `catch-all-domain` (`*@<domain>` for a catch-all of its: any address there may be `from`; `identity` suggests
+  `<local>@<domain>`, null when that address is someone else's). `identity` is the one address to put in a menu for
+  the item; `own_domain` repeats the pattern (null when the account's address is under no mail domain); `rule` says it
+  all in a sentence. A paused alias or catch-all is left out (a blocked address may still be written from). The same
+  list fills the webmail's identities (`docs/webmail.md`, "Identities filled in by Hearth"); the code is
+  `Hearth::Identity::Account::from_addresses`, and `identity.from_addresses` the same in SQL. hearth-cli: `mail
+  identities`.
+  ```
+  {"default": "ann@example.com", "own_domain": "*@ann.example.com", "total": 4,
+   "items": [{"address": "ann@example.com", "kind": "own", "name": "Ann", "default": true, "note": "your address", "identity": "ann@example.com"},
+             {"address": "*@ann.example.com", "kind": "own-domain-pattern", "name": "Ann", "default": false, "note": "any address at ann.example.com: every one reaches your mailbox (your masked addresses)", "identity": null},
+             {"address": "sales@example.net", "kind": "alias", "name": "Ann", "default": false, "note": "an alias of yours", "identity": "sales@example.net"},
+             {"address": "*@example.org", "kind": "catch-all-domain", "name": "Ann", "default": false, "note": "any address at example.org: its catch-all is yours", "identity": "ann@example.org"}],
+   "rule": "you may send from ann@example.com, any address at ann.example.com, sales@example.net or any address at example.org"}
+  ```
 - `POST /mail/send` `{to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments?: [{drive_id}]}` -- plain
   text out through the suite's submission port as the person, the Date and Message-ID set here, a copy appended
   to the Sent folder; `202` with the Message-ID, the server's "queued as" line, what was attached and the
   message's size. **The addresses it may send as** are the account's own, by the rule Postfix enforces at the door
   (`smtpd_sender_login_maps`, `docs/mail.md`, "Sending"): the account's address, anything at its own domain
-  (`<local>.<domain>`), an alias or a catch-all of its -- what `my-addresses` lists; a blocked address of its own
-  may still be written from; anything else is `400`. `from` left out is the account's address; the display name
+  (`<local>.<domain>`), an alias or any address at a domain whose catch-all is its -- what `mail-identities` lists; a
+  blocked address of its own may still be written from; anything else is `400` with a sentence naming what is allowed
+  ("'x@example.info' is not one of your addresses: you may send only from ann@example.com, any address at
+  ann.example.com, sales@example.net or any address at example.org (mail-identities lists them)"). The submission server
+  takes the From because it is one the login owns (`smtpd_sender_login_maps` maps each to the account), and DKIM signs
+  it with its mail domain's key (an own domain's mail with its parent's); Reply-To and Sender are not set -- the reply
+  goes to the From. `from` left out is the account's address; the display name
   on the From line is the account's. A reply (`in_reply_to`) to mail that came to a masked address leaves from
   that address by the reply identity when the suite has it on. **Attachments** come two ways, together or apart:
   the body as `multipart/form-data` (what `drive-upload` takes) with the same text fields and one or more parts

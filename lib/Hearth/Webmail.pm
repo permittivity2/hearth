@@ -7,6 +7,7 @@ use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Theme;
 use Digest::SHA qw(sha256_hex);
+use JSON::PP ();
 
 # Feature module `webmail`: Roundcube behind nginx at webmail.<base_domain>,
 # talking to this machine's Dovecot and Postfix (the mail feature) -- or, on a node
@@ -97,6 +98,7 @@ sub verbs ($self) {
     return (
         { name => 'status', summary => 'is the webmail answering behind nginx, which PHP, which Roundcube, where the mail is', code => 'cmd_status', root => 1, read => 1 },
         { name => 'url', summary => 'where to open it', code => 'cmd_url', read => 1 },
+        { name => 'sync-identities', args => '[<email>]', summary => "fill in Roundcube's identities from the addresses an account may write from (one account, or every one Roundcube knows)", code => 'cmd_sync_identities', root => 1 },
     );
 }
 
@@ -290,7 +292,10 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
         [ hearth_logout_uri => "'" . $self->login_url . "/logout'" ],
         [ hearth_account_url => _php_q($self->account_url) ],
         [ hearth_sites => '[' . join(', ', map { "['href' => " . _php_q($_->{href}) . ", 'label' => " . _php_q($_->{label}) . ']' } @{ $self->menu_sites }) . ']' ],
-        [ hearth_dark_default => ($self->dark_default ? 'true' : 'false') ], @dav_conf);
+        [ hearth_dark_default => ($self->dark_default ? 'true' : 'false') ],
+        # the suite's database as the roundcube role, for the identities (identity.from_addresses / may_send_from: EXECUTE on
+        # those two and identity.set_password is all the role may do there)
+        [ hearth_identity_dsn => _php_q("pgsql://roundcube:$pw\@$s->{host}:$s->{port}/$s->{name}") ], @dav_conf);
     # the suite's logo and tab icon, the files every app shows (nginx serves the merged theme at /_theme/
     # on this site too). Full URLs on purpose: Roundcube rewrites a bare absolute path into its skin
     # directory (rcmail_output_html::fix_paths); a URL with a scheme it leaves alone.
@@ -408,17 +413,23 @@ class hearth_sso extends rcube_plugin
 
     private $rc;
     private $contacts;   // the suite's address book, made once per request
+    private $suite;      // the suite's database (identity.from_addresses, may_send_from): null not asked yet, false not at hand
 
     public function init()
     {
         $this->rc = rcmail::get_instance();
         $this->add_hook('logout_after', [$this, 'logout_after']);
-        // Settings > Identities: an identity's address is the account's own, or any address at the account's
-        // own domain (shop@ann.example.com for ann@example.com: the masked addresses she may write from) --
-        // nothing else. The same rule Postfix's submission applies (Hearth::Mail's sender map); checked here so
-        // the person learns it when saving, not from a bounce.
+        // Settings > Identities: an identity's address is one the account may write from -- its own, any address at
+        // its own domain (shop@ann.example.com for ann@example.com: the masked addresses she may write from), an
+        // alias of hers, any address at a domain whose catch-all is hers -- nothing else. The rule Postfix's
+        // submission applies (Hearth::Mail's sender map), asked of the suite's database (identity.may_send_from);
+        // checked here so the person learns it when saving, not from a bounce.
         $this->add_hook('identity_create', [$this, 'identity_check']);
         $this->add_hook('identity_update', [$this, 'identity_check']);
+        // at each sign-in Roundcube's identities are filled in: one for each address the account may write from
+        // (identity.from_addresses in the suite's database, hearth_sync_identities in Roundcube's -- the work is in
+        // those two functions, the same `hearth webmail sync-identities` runs; docs/webmail.md "Identities")
+        $this->add_hook('login_after', [$this, 'login_after']);
 
         // the suite's address book, for every kind of request: the compose autocomplete and the contacts
         // list are JSON answers, not pages
@@ -450,9 +461,11 @@ class hearth_sso extends rcube_plugin
         return $args;
     }
 
-    // the identity being made or changed: its address must be the account's, or at the account's own domain
-    // (the address with the @ made a dot: Hearth::Util::own_domain). The identity Roundcube makes at the first
-    // sign-in (login => true) carries the account's own address and is never questioned.
+    // the identity being made or changed: its address must be one the account may write from, as the suite's database
+    // says (identity.may_send_from); refused, the message names what is allowed. Without the database at hand, the rule
+    // without it: the account's address, or one at its own domain (the address with the @ made a dot:
+    // Hearth::Util::own_domain). The identity Roundcube makes at the first sign-in (login => true) carries the account's
+    // own address and is never questioned.
     public function identity_check($args)
     {
         if (!empty($args['login'])) {
@@ -464,6 +477,17 @@ class hearth_sso extends rcube_plugin
         if ($email === '' || $me === '' || $email === $me) {
             return $args;   // no address: Roundcube's own check says so; the account's own: fine
         }
+        if (($db = $this->suite_db()) !== null) {
+            $res = $db->query('SELECT identity.may_send_from(?, ?) AS ok', $me, $email);
+            if ($res && !$db->is_error($res) && ($row = $db->fetch_assoc($res))) {
+                if (self::truthy($row['ok'])) {
+                    return $args;
+                }
+                $args['abort'] = true;
+                $args['message'] = $this->refusal();
+                return $args;
+            }
+        }
         $local = substr($email, 0, -strlen($own));
         if (strlen($email) > strlen($own) && substr($email, -strlen($own)) === $own && strpos($local, '@') === false) {
             return $args;
@@ -471,6 +495,95 @@ class hearth_sso extends rcube_plugin
         $args['abort'] = true;
         $args['message'] = $this->gettext(['name' => 'identitydomain', 'vars' => ['domain' => substr($own, 1)]]);
         return $args;
+    }
+
+    public function login_after($args)
+    {
+        try {
+            $this->sync_identities();
+        } catch (\Throwable $e) {
+            rcube::raise_error(['code' => 500, 'message' => 'hearth_sso: the identities were not filled in: ' . $e->getMessage()], true, false);
+        }
+        return $args;
+    }
+
+    // one identity for each address the account may write from: the rows identity.from_addresses gives an identity
+    // address for, handed to hearth_sync_identities in Roundcube's database, which adds the missing ones and drops the
+    // ones it made whose address is gone -- never a row the person made, never a name or signature written over
+    private function sync_identities()
+    {
+        $me = strtolower($this->signed_in_as());
+        $rows = $this->from_addresses();
+        if ($me === '' || !$rows) {
+            return;   // the suite's database not at hand, or no such account: nothing added, nothing dropped
+        }
+        $want = [];
+        foreach ($rows as $r) {
+            if (isset($r['identity']) && $r['identity'] !== '') {
+                $want[] = ['address' => (string) $r['identity'], 'name' => (string) ($r['name'] ?? ''), 'default' => self::truthy($r['is_default'] ?? false)];
+            }
+        }
+        $db = $this->rc->get_dbh();
+        $db->query('SELECT hearth_sync_identities(?, CAST(? AS jsonb))', $me, json_encode($want));
+    }
+
+    // the addresses the account may write from (identity.from_addresses: address, kind, name, is_default, identity), or
+    // null when the suite's database cannot be asked
+    private function from_addresses()
+    {
+        if (($db = $this->suite_db()) === null) {
+            return null;
+        }
+        $res = $db->query('SELECT address, kind, name, is_default, identity FROM identity.from_addresses(?)', strtolower($this->signed_in_as()));
+        if (!$res || $db->is_error($res)) {
+            return null;
+        }
+        $rows = [];
+        while ($row = $db->fetch_assoc($res)) {
+            $rows[] = $row;
+        }
+        return $rows;
+    }
+
+    // the refusal in words: "An identity here can only use an address that is yours: ann@example.com, any address at
+    // ann.example.com, sales@example.net or any address at example.org."
+    private function refusal()
+    {
+        $this->add_texts('localization');
+        $words = [];
+        foreach ($this->from_addresses() ?: [] as $r) {
+            $a = (string) $r['address'];
+            $words[] = substr($a, 0, 2) === '*@' ? $this->gettext(['name' => 'identityanyat', 'vars' => ['domain' => substr($a, 2)]]) : $a;
+        }
+        if (!$words) {
+            $words[] = strtolower($this->signed_in_as());
+        }
+        $last = array_pop($words);
+        $list = $words ? implode(', ', $words) . ' ' . $this->gettext('identityor') . ' ' . $last : $last;
+        return $this->gettext(['name' => 'identityallowed', 'vars' => ['allowed' => $list]]);
+    }
+
+    // the suite's database as the roundcube role (hearth_identity_dsn in config.inc.php), once per request; null without it
+    private function suite_db()
+    {
+        if ($this->suite === null) {
+            $this->suite = false;
+            $dsn = (string) $this->rc->config->get('hearth_identity_dsn', '');
+            if ($dsn !== '') {
+                $db = rcube_db::factory($dsn, '', false);
+                $db->db_connect('w');
+                if (!$db->is_error()) {
+                    $this->suite = $db;
+                }
+            }
+        }
+        return $this->suite ?: null;
+    }
+
+    // a boolean as PostgreSQL hands it to PHP
+    private static function truthy($v)
+    {
+        return $v === true || $v === 1 || $v === 't' || $v === '1' || $v === 'true';
     }
 
     public function render_page($args)
@@ -632,6 +745,9 @@ $labels['signedinas'] = 'Signed in as';
 $labels['manageaccount'] = 'Manage your account';
 $labels['signout'] = 'Sign out';
 $labels['identitydomain'] = 'An identity here can only use your own address or an address at your own domain, @$domain (anything@$domain reaches your mailbox).';
+$labels['identityallowed'] = 'An identity here can only use an address that is yours: $allowed.';
+$labels['identityanyat'] = 'any address at $domain';
+$labels['identityor'] = 'or';
 EOT
 sub sso_plugin_contacts_php { return <<'EOT' }
 <?php
@@ -2384,6 +2500,120 @@ sub account_purge ($self, $email) {
     return ("removed Roundcube's rows for $email from the roundcube database (the user, preferences, identities, its own address book, caches)");
 }
 
+# ---- identities: Roundcube's identities filled in by Hearth (docs/webmail.md "Identities") ---------------------------
+# One identity for every address the account may write from (identity.from_addresses, schema identity 017: its own address
+# as the default, its aliases, <local>@<domain> for each catch-all of its; the masked addresses at its own domain are no row
+# each -- the plugin allows any of them typed by hand). The work is one function in the roundcube database, so the plugin's
+# sign-in hook and `hearth webmail sync-identities` do the same thing: hearth_sync_identities(username, rows) adds what is
+# missing (never a second row for an address the person has, live, made by anyone; never again one the person deleted),
+# tags what it made in hearth_identities, and drops (Roundcube's own soft delete) a tagged row whose address is no longer the
+# account's -- never the default, never a row the person made. Names, signatures and reply-tos are never written over.
+use constant IDENTITIES_VERSION => 1;
+sub roundcube_identities_sql { return <<'EOT' =~ s/\@VERSION\@/IDENTITIES_VERSION/ger }
+-- Managed by hearth (webmail feature): the identities Hearth makes in Roundcube, and the sync that makes them.
+CREATE TABLE IF NOT EXISTS hearth_identities (
+    identity_id integer     PRIMARY KEY REFERENCES identities (identity_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    user_id     integer     NOT NULL REFERENCES users (user_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    address     text        NOT NULL,
+    made_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS hearth_identities_user_idx ON hearth_identities (user_id);
+CREATE OR REPLACE FUNCTION hearth_sync_identities(p_username text, p_rows jsonb) RETURNS integer
+LANGUAGE plpgsql AS $fn$
+-- hearth-identities v@VERSION@
+DECLARE
+    v_uid  integer;
+    v_id   integer;
+    v_n    integer := 0;
+    r      record;
+    v_want text[];
+BEGIN
+    SELECT array_agg(DISTINCT lower(x->>'address')) INTO v_want FROM jsonb_array_elements(coalesce(p_rows, '[]'::jsonb)) x
+     WHERE coalesce(x->>'address', '') <> '';
+    IF v_want IS NULL THEN
+        RETURN 0;          -- nothing known of the account: nothing added, nothing dropped
+    END IF;
+    FOR v_uid IN SELECT u.user_id FROM users u WHERE lower(u.username) = lower(p_username) ORDER BY u.user_id FOR UPDATE LOOP
+        FOR r IN SELECT DISTINCT ON (lower(x->>'address')) lower(x->>'address') AS address, left(coalesce(x->>'name', ''), 128) AS name,
+                        coalesce((x->>'default')::boolean, false) AS dflt
+                   FROM jsonb_array_elements(p_rows) x WHERE coalesce(x->>'address', '') <> '' AND length(x->>'address') <= 128
+                  ORDER BY lower(x->>'address') LOOP
+            CONTINUE WHEN EXISTS (SELECT 1 FROM identities i WHERE i.user_id = v_uid AND i.del = 0 AND lower(i.email) = r.address);
+            CONTINUE WHEN EXISTS (SELECT 1 FROM hearth_identities h WHERE h.user_id = v_uid AND h.address = r.address);   -- made once, deleted by the person
+            INSERT INTO identities (user_id, changed, del, standard, name, email)
+                 VALUES (v_uid, now(), 0, CASE WHEN r.dflt AND NOT EXISTS (SELECT 1 FROM identities s WHERE s.user_id = v_uid AND s.del = 0 AND s.standard = 1) THEN 1 ELSE 0 END,
+                         r.name, r.address)
+              RETURNING identity_id INTO v_id;
+            INSERT INTO hearth_identities (identity_id, user_id, address) VALUES (v_id, v_uid, r.address);
+            v_n := v_n + 1;
+        END LOOP;
+        FOR v_id IN SELECT h.identity_id FROM hearth_identities h JOIN identities i ON i.identity_id = h.identity_id
+                     WHERE h.user_id = v_uid AND lower(i.email) = h.address AND NOT (h.address = ANY (v_want)) LOOP
+            UPDATE identities SET del = 1, changed = now() WHERE identity_id = v_id AND del = 0 AND standard = 0;
+            IF FOUND THEN v_n := v_n + 1; END IF;
+            DELETE FROM hearth_identities WHERE identity_id = v_id
+               AND EXISTS (SELECT 1 FROM identities i WHERE i.identity_id = v_id AND i.del = 1);
+        END LOOP;
+    END LOOP;
+    RETURN v_n;
+END
+$fn$;
+EOT
+# the query that says whether the roundcube database has this version of the function
+sub roundcube_identities_probe { return "SELECT count(*) FROM pg_proc WHERE proname = 'hearth_sync_identities' AND prosrc LIKE '%hearth-identities v" . IDENTITIES_VERSION . "\n%'" }
+
+# the rows hearth_sync_identities takes for one account: [ { address, name, default } ] from identity.from_addresses (the
+# suite's database), only the ones with an identity address; [] for an address that is no active account. No list of
+# mail domains is passed: the account's own domain counts as served, as in the plugin (a webmail node rarely carries the list)
+sub identity_rows ($self, $email) {
+    my $dbh = $self->identity->dbh;
+    my $rows = $dbh->selectall_arrayref('SELECT identity, name, is_default FROM identity.from_addresses(?)', { Slice => {} }, $email);
+    return [ map { { address => $_->{identity}, name => $_->{name} // '', default => ($_->{is_default} ? JSON::PP::true : JSON::PP::false) } } grep { defined $_->{identity} } @$rows ];
+}
+# prepare's part: hearth_sync_identities() of this version in the roundcube database (as the roundcube role, which owns it),
+# and EXECUTE on identity.from_addresses() and identity.may_send_from() for the roundcube role -- as the superuser, like the
+# Roundcube schema; without one here, said and not checked
+sub identities_prepare ($self, $db, $su, $cfg) {
+    return ('remote database: hearth_sync_identities() in database roundcube and EXECUTE on identity.from_addresses() and identity.may_send_from() for the roundcube role are made by a webmail node that reaches the superuser; not checked from here') unless $su;
+    my @c;
+    my $s = Hearth::DB::Client::settings($cfg);
+    unless (($db->superuser_value(roundcube_identities_probe(), 'roundcube') || 0) + 0) {
+        $db->superuser_sql("SET ROLE roundcube;\n" . roundcube_identities_sql(), 'roundcube') unless $self->dry_run;
+        push @c, "made hearth_sync_identities() in database roundcube (Roundcube's identities filled in from the account's addresses at each sign-in)";
+    }
+    my $fns = ($db->superuser_value("SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'identity' AND p.proname IN ('from_addresses', 'may_send_from')", $s->{name}) || 0) + 0;
+    if ($fns < 2) { push @c, 'identity.from_addresses() is not in the database yet (the identity feature migrates it on apply): Roundcube\'s identities are not filled in until then' }
+    elsif (!(($db->superuser_value("SELECT has_function_privilege('roundcube', 'identity.from_addresses(text, text[])', 'EXECUTE') AND has_function_privilege('roundcube', 'identity.may_send_from(text, text, text[])', 'EXECUTE')", $s->{name}) // '') =~ /^(t|1|true)$/)) {
+        $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.from_addresses(text, text[]) TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.may_send_from(text, text, text[]) TO roundcube;\n", $s->{name}) unless $self->dry_run;
+        push @c, 'let the roundcube role call identity.from_addresses() and identity.may_send_from()';
+    }
+    return @c;
+}
+# one account's identities in sync: how many rows were added or dropped
+sub sync_identities ($self, $email) {
+    my $rows = $self->identity_rows($email);
+    return 0 unless @$rows;
+    my ($n) = $self->roundcube_dbh->selectrow_array('SELECT hearth_sync_identities(?, ?::jsonb)', undef, $email, JSON::PP->new->canonical->encode($rows));
+    return $n // 0;
+}
+sub cmd_sync_identities ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth webmail sync-identities [<email>]\n" if @args > 1;
+    my $dbh = $self->roundcube_dbh or die "webmail is not set up here yet (no password for the roundcube role): sudo hearth apply\n";
+    die "the roundcube database has no hearth_sync_identities() of this version yet: sudo hearth apply on a webmail node that reaches the database's superuser\n"
+        unless ($dbh->selectrow_array(roundcube_identities_probe()))[0];
+    my @who = @args ? (lc $args[0]) : map { lc } @{ $dbh->selectcol_arrayref('SELECT DISTINCT lower(username) FROM users ORDER BY 1') };
+    my ($all, $bad) = (0, 0);
+    for my $email (@who) {
+        my $n = eval { $self->sync_identities($email) };
+        if (!defined $n) { $bad++; $self->say("$email: " . errmsg($@)); next }
+        $all += $n;
+        $self->say("$email: " . ($n ? "$n identit" . ($n == 1 ? 'y' : 'ies') . ' added or dropped' : 'in sync'));
+    }
+    $self->say(scalar(@who) . ' account' . (@who == 1 ? '' : 's') . ", $all change" . ($all == 1 ? '' : 's')) if @who != 1;
+    return $bad ? 1 : 0;
+}
+
 sub data ($self) {
     my @d;
     push @d, { what => "the roundcube role's password", path => $self->password_file } if -f $self->password_file;
@@ -2480,6 +2710,9 @@ sub prepare ($self) {
         unlink $pconf unless $self->dry_run;
         push @changed, "removed $pconf (features.webmail.password is off)";
     }
+    # the identities (docs/webmail.md "Identities"): the sync in the roundcube database, and the two identity functions the
+    # plugin asks -- with the suite's sign-in only (the plugin is there only then)
+    push @changed, $self->identities_prepare($db, $su, $cfg) if defined $oauth;
     push @changed, $self->php85_workaround;
     for my $d ($self->log_dir, $self->temp_dir) {
         next if -d $d || $self->dry_run;

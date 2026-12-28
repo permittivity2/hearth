@@ -840,6 +840,16 @@
       "who" : "signed-in"
     },
     {
+      "id" : "mail-identities",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/mail/identities",
+      "scope" : "read",
+      "summary" : "Every address you may write from: your own (the default), any address at your own domain, your aliases, and any address at a domain whose catch-all is yours.",
+      "title" : "List the addresses I may send from",
+      "who" : "signed-in"
+    },
+    {
       "id" : "mail-send",
       "method" : "POST",
       "params" : [

@@ -10,6 +10,8 @@ use Hearth::Util ();
 #   my @rows    = Hearth::Identity::Account::masked_addresses($store, $id, own_domain => $own, blocklinks => $bl);
 #   my @blocked = Hearth::Identity::Account::blocked_rows(@rows);
 #   my @domains = Hearth::Identity::Account::domains_of($store, $id, $own);
+#   my @from    = Hearth::Identity::Account::from_addresses($store, $me, \@mail_domains);   # what the account may write from
+#   my $words   = Hearth::Identity::Account::from_words(@from);                         # ...in a sentence
 #   my $on      = Hearth::Identity::Account::footer_link($bl, $id);                # 1 | 0, undef without the opt-out table
 #   Hearth::Identity::Account::set_footer_link($store, $bl, $id, $on, via => 'api');   # the opt-out row and the audit event
 
@@ -65,6 +67,45 @@ sub domains_of ($store, $id, $own) {
         push @out, { domain => $d, what => ($a->{enabled} // 1) ? 'everything at this domain reaches you: a catch-all set up by an administrator' : 'its catch-all is paused: nothing at it reaches you until it is unblocked', paused => (($a->{enabled} // 1) ? 0 : 1) };
     }
     return @out;
+}
+
+# The addresses the account may write from, as Roundcube's identities and the API's mail-identities list them (docs/webmail.md
+# "Identities"): its own address (the default), the pattern '*@<own domain>' (every masked address is its, no row each), the
+# exact aliases that deliver to it (not paused, no forward, not at its own domain), and one '*@<domain>' per catch-all of its
+# (not paused, no forward, not its own domain). Each { address, kind (own | own-domain-pattern | alias | catch-all-domain),
+# name (the account's display name), default (1 for its own address), note (in words), identity (the address an identity is
+# made for: the address itself; '<local>@<domain>' for a catch-all when no account and no alias row has that address, else
+# undef) }. identity.from_addresses() (schema identity 017) is the same list in SQL for Roundcube; t/80-identities.t keeps
+# the two equal. $me: { account_id, email, display_name }; $domains: the mail domains, as own_domain() takes them.
+sub from_addresses ($store, $me, $domains) {
+    my $email = lc $me->{email};
+    my ($local) = $email =~ /^([^@]+)@/;
+    my $name = $me->{display_name} // '';
+    my $own = own_domain($email, $domains);
+    my @out = ({ address => $email, kind => 'own', name => $name, default => 1, note => 'your address', identity => $email });
+    push @out, { address => "*\@$own", kind => 'own-domain-pattern', name => $name, default => 0, identity => undef,
+                 note => "any address at $own: every one reaches your mailbox (your masked addresses)" } if defined $own;
+    my @rows = grep { !$_->{forward_to} && ($_->{enabled} // 1) } eval { $store->aliases_of($me->{account_id}) };
+    for my $addr (sort map { lc $_->{address} } grep { $_->{address} !~ /^@/ } @rows) {
+        my ($d) = $addr =~ /@(.+)$/;
+        next if defined $own && $d eq $own;
+        push @out, { address => $addr, kind => 'alias', name => $name, default => 0, note => 'an alias of yours', identity => $addr };
+    }
+    for my $d (sort map { lc substr($_->{address}, 1) } grep { $_->{address} =~ /^@/ } @rows) {
+        next if defined $own && $d eq $own;
+        my $cand = "$local\@$d";
+        my $taken = eval { $store->find($cand) } || eval { $store->find_alias($cand) };
+        push @out, { address => "*\@$d", kind => 'catch-all-domain', name => $name, default => 0, identity => ($taken ? undef : $cand),
+                     note => "any address at $d: its catch-all is yours" };
+    }
+    return @out;
+}
+
+# ...and the same list in words, for a refusal: "ann@example.com, any address at ann.example.com, sales@example.net or any
+# address at example.org"
+sub from_words (@rows) {
+    my @w = map { $_->{address} =~ /^\*@(.+)$/ ? "any address at $1" : $_->{address} } @rows;
+    return @w <= 1 ? ($w[0] // '') : join(', ', @w[0 .. $#w - 1]) . ' or ' . $w[-1];
 }
 
 # the footer in the account's incoming mail (the block link and the reply line, docs/mail.md "The click-to-block link"):

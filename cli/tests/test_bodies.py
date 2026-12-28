@@ -22,7 +22,7 @@ def test_the_new_groups_are_named_as_the_contract_lists_them():
                                                                        "empty-trash", "shares", "share", "unshare", "grant", "revoke-grant", "shared", "zip"}
     assert {w[1] for i, w in by_id.items() if i.startswith("notes-") or i == "notebooks"} == {"ls", "new", "show", "edit", "rm", "restore", "versions", "notebooks", "export"}
     assert by_id["search"] == ("search",), "one command at the top of the tree"
-    assert {w[1] for i, w in by_id.items() if i.startswith("mail")} == {"boxes", "ls", "changes", "read", "attachment", "send", "mv", "flag", "rm", "usage", "drafts", "draft-save", "draft-rm"}
+    assert {w[1] for i, w in by_id.items() if i.startswith("mail")} == {"boxes", "ls", "changes", "read", "attachment", "send", "mv", "flag", "rm", "usage", "drafts", "draft-save", "draft-rm", "identities"}
     assert all(a["id"] in abilities.NAMES for a in PHASE2_ABILITIES), "every record of the contract is placed by hand"
 
 

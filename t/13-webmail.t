@@ -40,8 +40,8 @@ my $runner = sub (@cmd) {
     sub local_port ($self) { $self->{port} }
     sub role_exists ($self, $r) { $self->{roles}{$r} ? 1 : 0 }
     sub role_connect_error ($self, $role, $pw, $db = undef) { push @{ $self->{tried} }, [ $role, $pw ]; return $self->{connect_error} }
-    sub superuser_sql ($self, $sql, $db = 'postgres') { push @{ $self->{sql} }, [ $db, $sql ]; $self->{roles}{roundcube} = 1 if $sql =~ /CREATE ROLE roundcube/; $self->{dbs}{roundcube} = 1 if $sql =~ /CREATE DATABASE roundcube/; $self->{schema} = 1 if $sql =~ /CREATE TABLE users/; $self->{granted} = 1 if $sql =~ /GRANT EXECUTE ON FUNCTION identity\.set_password/; '' }
-    sub superuser_value ($self, $q, $db = 'postgres') { return $q =~ /pg_database WHERE datname = 'roundcube'/ ? ($self->{dbs}{roundcube} ? 1 : 0) : $q =~ /table_name = 'users'/ ? ($self->{schema} ? 1 : 0) : $q =~ /pg_proc/ ? ($self->{no_fn} ? 0 : 1) : $q =~ /has_function_privilege/ ? ($self->{granted} ? 't' : 'f') : '' }
+    sub superuser_sql ($self, $sql, $db = 'postgres') { push @{ $self->{sql} }, [ $db, $sql ]; $self->{roles}{roundcube} = 1 if $sql =~ /CREATE ROLE roundcube/; $self->{dbs}{roundcube} = 1 if $sql =~ /CREATE DATABASE roundcube/; $self->{schema} = 1 if $sql =~ /CREATE TABLE users/; $self->{granted} = 1 if $sql =~ /GRANT EXECUTE ON FUNCTION identity\.set_password/; $self->{granted_ids} = 1 if $sql =~ /GRANT EXECUTE ON FUNCTION identity\.from_addresses/; $self->{rc_ids} = 1 if $sql =~ /FUNCTION hearth_sync_identities/; '' }
+    sub superuser_value ($self, $q, $db = 'postgres') { return $q =~ /hearth-identities v/ ? ($self->{rc_ids} ? 1 : 0) : $q =~ /proname IN \('from_addresses'/ ? ($self->{no_fn} ? 0 : 2) : $q =~ /has_function_privilege\('roundcube', 'identity\.from_addresses/ ? ($self->{granted_ids} ? 't' : 'f') : $q =~ /pg_database WHERE datname = 'roundcube'/ ? ($self->{dbs}{roundcube} ? 1 : 0) : $q =~ /table_name = 'users'/ ? ($self->{schema} ? 1 : 0) : $q =~ /pg_proc/ ? ($self->{no_fn} ? 0 : 1) : $q =~ /has_function_privilege/ ? ($self->{granted} ? 't' : 'f') : '' }
 }
 my $fakedb = FakeDBModule->new;
 my %http;
@@ -189,6 +189,14 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like $conf, qr/^\$config\['oauth_token_uri'\] = 'http:\/\/login\.home\.test\/oauth\/token';$/m, 'login not here: Roundcube talks to the public address';
     like $conf, qr/^\$config\['oauth_login_redirect'\] = true;$/m, 'no form of its own: straight to the login';
     like $conf, qr/^\$config\['oauth_identity_fields'\] = \['email'\];$/m, 'the email is the identity';
+    # the identities (docs/webmail.md "Identities"): the sync in the roundcube database, the two functions granted, the suite's database for the plugin
+    like "@ch", qr/made hearth_sync_identities\(\) in database roundcube.*let the roundcube role call identity\.from_addresses\(\) and identity\.may_send_from\(\)/s, 'the sync made, the functions granted' or diag explain \@ch;
+    my ($ddl) = grep { $_->[1] =~ /hearth_sync_identities/ } @{ $fakedb->{sql} };
+    is $ddl->[0], 'roundcube', 'the sync in the roundcube database'; like $ddl->[1], qr/^SET ROLE roundcube;\n-- Managed by hearth.*CREATE TABLE IF NOT EXISTS hearth_identities.*-- hearth-identities v1\n/s, 'as the roundcube role, versioned';
+    my ($gr) = grep { $_->[1] =~ /identity\.from_addresses/ } @{ $fakedb->{sql} };
+    is $gr->[1], "GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.from_addresses(text, text[]) TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.may_send_from(text, text, text[]) TO roundcube;\n", 'EXECUTE on the two functions and nothing else';
+    my $rpw = slurp("$d/secrets/webmail.password") =~ s/\s+$//r;
+    like $conf, qr/^\$config\['hearth_identity_dsn'\] = 'pgsql:\/\/roundcube:\Q$rpw\E\@127\.0\.0\.1:5432\/hearth';$/m, 'the suite\'s database as the roundcube role, for the plugin';
     # hearth's own plugin (sign-out through the suite, the account menu behind the logo, dark by default), linked where Roundcube looks
     like "@ch", qr/wrote the hearth_sso plugin in \Q$d\E\/plugins\/hearth_sso \(hearth_contacts\.php, hearth_sso\.css, hearth_sso\.js, hearth_sso\.php, localization\/en_US\.inc\): sign-out through the suite, the account menu behind the logo, dark by default, the suite's address book.*linked \Q$d\E\/plugin-links\/hearth_sso/s, 'the plugin written and linked' or diag explain \@ch;
     my $php = slurp("$d/plugins/hearth_sso/hearth_sso.php");
@@ -403,9 +411,20 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like "@f", qr/removed \Q$d\E\/plugins\/hearth_sso \(the hearth_sso plugin\)/, 'forget: the plugin gone'; ok !-e "$d/plugins/hearth_sso" && !-l "$d/plugin-links/hearth_sso", 'really';
 }
 
-# the identity rule in the plugin: an identity may use the account's address or any address at its own domain, nothing else
+# the identity rule in the plugin: an identity may use an address the account may write from (identity.may_send_from in the
+# suite's database; without it, the account's address or any address at its own domain), nothing else; the identities filled in at
+# sign-in (docs/webmail.md "Identities"; the SQL itself is t/80-identities.t's)
 {
     my $php = Hearth::Webmail::sso_plugin_php();
+    like $php, qr/if \(\(\$db = \$this->suite_db\(\)\) !== null\) \{\n\s+\$res = \$db->query\('SELECT identity\.may_send_from\(\?, \?\) AS ok', \$me, \$email\);.*if \(self::truthy\(\$row\['ok'\]\)\) \{\n\s+return \$args;\n\s+\}\n\s+\$args\['abort'\] = true;\n\s+\$args\['message'\] = \$this->refusal\(\);/s, 'the suite\'s database decides, and a refusal names what is allowed';
+    like $php, qr/add_hook\('login_after', \[\$this, 'login_after'\]\);/, 'the sign-in fills in the identities';
+    like $php, qr/function login_after\(\$args\)\n\s+\{\n\s+try \{\n\s+\$this->sync_identities\(\);\n\s+\} catch \(\\Throwable \$e\) \{\n\s+rcube::raise_error\(.*\n\s+\}\n\s+return \$args;/, 'a failure is logged, never in the way of the sign-in';
+    like $php, qr/\$db = \$this->rc->get_dbh\(\);\n\s+\$db->query\('SELECT hearth_sync_identities\(\?, CAST\(\? AS jsonb\)\)', \$me, json_encode\(\$want\)\);.*FROM identity\.from_addresses\(\?\)'/s, 'the list from the suite, the sync in Roundcube\'s own database';
+    like $php, qr/config->get\('hearth_identity_dsn', ''\).*rcube_db::factory\(\$dsn, '', false\)/s, 'the suite\'s database through hearth_identity_dsn';
+    like $php, qr/gettext\(\['name' => 'identityanyat', 'vars' => \['domain' => substr\(\$a, 2\)\]\]\).*gettext\('identityor'\).*gettext\(\['name' => 'identityallowed', 'vars' => \['allowed' => \$list\]\]\)/s, 'the refusal: the addresses, "any address at" for a pattern, "or" before the last';
+    my $labels = Hearth::Webmail::sso_plugin_labels();
+    like $labels, qr/^\$labels\['identityallowed'\] = 'An identity here can only use an address that is yours: \$allowed\.';$/m, 'the refusal\'s label';
+    like $labels, qr/^\$labels\['identityanyat'\] = 'any address at \$domain';$/m, 'a pattern in words';
     like $php, qr/add_hook\('identity_create', \[\$this, 'identity_check'\]\);\n\s+\$this->add_hook\('identity_update', \[\$this, 'identity_check'\]\);/, 'identity_create and identity_update go through identity_check';
     like $php, qr/public function identity_check\(\$args\)\n\s+\{\n\s+if \(!empty\(\$args\['login'\]\)\) \{\n\s+return \$args;/, 'the first identity (login) is never questioned';
     like $php, qr/\$own = '\@' \. str_replace\('\@', '\.', \$me\);/, 'the own domain is the address with the @ made a dot (Hearth::Util::own_domain)';

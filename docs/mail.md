@@ -280,6 +280,8 @@ domains, `Hearth::Util::own_domain` is the same rule in Perl):
   are the account's when it refuses one (`docs/api.md`, "Mail"); it sends plain text, or `multipart/mixed` with files
   attached (uploaded with the call, or taken from the account's drive by id), up to 36 MB of files in one message -- what
   fits under the `message_size_limit` of 50 MB Hearth sets on Postfix once they are base64.
+  The same set, as a list (`mail-identities`; `identity.from_addresses` in SQL), fills the webmail's identities at sign-in
+  and is what Roundcube's Settings > Identities accepts (`docs/webmail.md`, "Writing from a masked address: identities").
 - **DKIM** -- the SigningTable gets `*@*.<domain>` next to `*@<domain>`, so mail from `shop@ann.example.com`
   is signed with example.com's key, `d=example.com`. DMARC's relaxed alignment (its default, and
   what Hearth publishes) counts that as aligned. No key per account.

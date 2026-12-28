@@ -161,6 +161,8 @@ my $mixed = join "\r\n",
     sub find ($self, $email) { return lc $email eq 'ann@example.com' ? { %ann, created_at => '2026-12-01 09:00:00+00' } : undef }
     sub create_oauth_token ($self, %t) { die "no database\n" if $self->{no_db}; push @{ $self->{minted} }, { %t }; 1 }
     sub delete_oauth_token ($self, $raw) { push @{ $self->{dropped} }, $raw; 1 }
+    sub aliases_of ($self, $id) { return map { { address => $_, enabled => $self->{aliases}{$_}{enabled}, forward_to => undef } } sort keys %{ $self->{aliases} } }
+    sub find_alias ($self, $address) { return undef }
     sub address_kind ($self, $id, $address, $domains = undef) {
         my $a = lc $address;
         return { kind => 'primary' } if $a eq 'ann@example.com';
@@ -241,7 +243,7 @@ my $W = { Authorization => 'Bearer ' . ('w' x 48) };
 
 # ---- the records are registered
 ok((grep { $_->{id} eq 'mail-send' && $_->{path} eq '/mail/send' && $_->{scope} eq 'write' && $_->{status} == 202 } @{ $app->abilities }), 'the mail abilities are registered from the contract');
-is scalar(grep { $_->{path} =~ m{^/mail/} } @{ $app->abilities }), 13, 'thirteen of them (what came since and the three of the drafts among them)';
+is scalar(grep { $_->{path} =~ m{^/mail/} } @{ $app->abilities }), 14, 'fourteen of them (what came since, the three of the drafts and the identities among them)';
 
 # ---- the mailboxes, and the token's life
 $t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(200)->json_is('/total', 4)->json_is('/items/0/name', 'INBOX')->json_is('/items/0/role', 'inbox')->json_is('/items/0/messages', 3)->json_is('/items/0/unseen', 1)
@@ -359,9 +361,18 @@ is $store->{audit}[-1]{event}, 'mail.sent', 'audited'; is_deeply [ @{ $store->{a
 $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', from => 'Shop@Ann.example.com', text => 'x' })->status_is(202)->json_is('/from', 'shop@ann.example.com');
 like $mail->{sent}[-1]{message} =~ s/\r\n/\n/gr, qr/^From: Ann <shop\@ann\.example\.com>$/m, 'a masked address at the own domain, lower-cased';
 $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', from => 'old@example.com', text => 'x' })->status_is(202, 'a blocked alias of hers may still be written from');
+# the addresses she may write from: from the store alone, no mailbox opened (t/80-identities.t has them against the database)
+{
+    my $made = @made;
+    $t->get_ok('/api/v1/mail/identities' => $R)->status_is(200)->json_is('/default', 'ann@example.com')->json_is('/own_domain', '*@ann.example.com')->json_is('/total', 4)
+      ->json_is('/items/0/kind', 'own')->json_is('/items/0/default', JSON::PP::true)->json_is('/items/1/address', '*@ann.example.com')->json_is('/items/2/address', 'news@example.com')
+      ->json_is('/items/3/address', '*@catch.example.com')->json_is('/items/3/identity', 'ann@catch.example.com')->json_is('/items/3/kind', 'catch-all-domain')
+      ->json_is('/rule', 'you may send from ann@example.com, any address at ann.example.com, news@example.com or any address at catch.example.com');
+    is scalar @made, $made, 'no mail client made for it';
+}
 $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', from => 'anything@catch.example.com', text => 'x' })->status_is(202, 'an address her catch-all takes');
-$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'ann@example.com', from => 'bob@example.com', text => 'x' })->status_is(400)->json_like('/error', qr/^you may send only from your own addresses: ann\@example\.com, anything\@ann\.example\.com, an alias or a catch-all of yours/);
-$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'ann@example.com', from => 'stranger@elsewhere.example.net', text => 'x' })->status_is(400)->json_like('/error', qr/your own addresses/);
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'ann@example.com', from => 'bob@example.com', text => 'x' })->status_is(400)->json_like('/error', qr/^'bob\@example\.com' is not one of your addresses: you may send only from ann\@example\.com, any address at ann\.example\.com, news\@example\.com or any address at catch\.example\.com \(mail-identities lists them\)$/);
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'ann@example.com', from => 'stranger@elsewhere.example.net', text => 'x' })->status_is(400)->json_like('/error', qr/^'stranger\@elsewhere\.example\.net' is not one of your addresses: you may send only from/);
 $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'ann@example.com', from => 'not an address', text => 'x' })->status_is(400)->json_is('/error', "from: 'not an address' is not an address");
 is scalar(grep { $_->{event} eq 'mail.sent' } @{ $store->{audit} }), 4, 'four sends audited, the refused ones not';
 # the body's shape
@@ -482,7 +493,7 @@ $app->relay(FakeRelay->new({}));     # the send's own relay stand-in is done wit
     ok !grep({ $_->{raw} =~ /Subject: x\r/ } values %{ $mail->{folders}{Drafts}{messages} }), 'nothing saved when the uid is no draft';
     $t->post_ok('/api/v1/mail/drafts' => $W => json => { uid => 'abc' })->status_is(400)->json_like('/error', qr/^uid is the whole number of a draft/);
     $t->post_ok('/api/v1/mail/drafts' => $W => json => { to => 'nope' })->status_is(400)->json_is('/error', "to: 'nope' is not an address");
-    $t->post_ok('/api/v1/mail/drafts' => $W => json => { from => 'bob@example.com', subject => 'x' })->status_is(400)->json_like('/error', qr/^you may send only from your own addresses/);
+    $t->post_ok('/api/v1/mail/drafts' => $W => json => { from => 'bob@example.com', subject => 'x' })->status_is(400)->json_like('/error', qr/is not one of your addresses: you may send only from ann\@example\.com/);
     $t->post_ok('/api/v1/mail/drafts' => $W => form => { subject => 'x', file => { content => 'abc', filename => 'a.txt' } })->status_is(400)->json_like('/error', qr/^a draft holds text only in this version/, 'a file part is refused with a sentence');
     $t->post_ok('/api/v1/mail/drafts' => $W => json => { subject => 'x', drive_id => 57 })->status_is(400)->json_like('/error', qr/^a draft holds text only/, 'so is a drive file');
     $t->post_ok('/api/v1/mail/drafts' => $W => form => { subject => 'From a form', to => 'bob@example.com' })->status_is(200, 'a form body is taken as well');
@@ -528,7 +539,7 @@ $app->relay(FakeRelay->new({}));     # the send's own relay stand-in is done wit
     my $pm = Hearth::Mail::Client::parse_message($mail->{sent}[-1]{message});
     is_deeply [ map { $_->{name} } @{ $pm->{attachments} } ], [ 'menu.pdf', 'logo.png' ], 'a draft webmail saved with files goes with them';
     $mail->{folders}{Drafts}{messages}{601} = { raw => "From: bob\@example.com\r\nTo: carol\@example.com\r\nSubject: s\r\n\r\nx\r\n", flags => ['\Draft'] };
-    $t->post_ok('/api/v1/mail/send' => $W => json => { draft_uid => 601 })->status_is(400)->json_like('/error', qr/^the draft's sender will not do: you may send only from your own addresses/);
+    $t->post_ok('/api/v1/mail/send' => $W => json => { draft_uid => 601 })->status_is(400)->json_like('/error', qr/^the draft's sender will not do: 'bob\@example\.com' is not one of your addresses/);
     $mail->{folders} = mailbox();
 }
 

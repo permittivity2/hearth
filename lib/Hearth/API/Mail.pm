@@ -25,6 +25,7 @@ use Mojo::Util ();
 #   GET    /api/v1/mail/changes?since=&mailboxes=      mail-changes     what came since a cursor of an earlier answer, per mailbox, with the counts (a phone's poll)
 #   GET    /api/v1/mail/messages/:uid?mailbox=&seen=1  mail-read        headers, the text (plain, else html stripped), the attachments' list; seen=1 marks it read too
 #   GET    /api/v1/mail/messages/:uid/attachments/:n   mail-attachment  the bytes, with their type and name
+#   GET    /api/v1/mail/identities                     mail-identities  the addresses the account may write from (own, the own-domain pattern, aliases, catch-all domains): no mail server asked
 #   POST   /api/v1/mail/send                           mail-send        {to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments: [{drive_id}]} -> 202; from must
 #                                                                       be the account's (Hearth::Identity::Store::address_kind: the rule Postfix enforces); or
 #                                                                       multipart/form-data with the same fields, `file` parts and `drive_id` fields -- the files
@@ -400,8 +401,22 @@ sub text_fields ($me, $b, %o) {
 sub not_own_sender ($c, $me, $from) {
     my $app = $c->app;
     return undef if eval { $app->identity->address_kind($me->{account_id}, $from, Hearth::API::Account::mail_domains($app)) };
-    my $own = Hearth::Identity::Account::own_domain($me->{email}, Hearth::API::Account::mail_domains($app));
-    return "you may send only from your own addresses: $me->{email}" . (defined $own ? ", anything\@$own" : '') . ', an alias or a catch-all of yours (see my-addresses)';
+    return "'$from' is not one of your addresses: you may send only from " . Hearth::Identity::Account::from_words(from_rows($c, $me)) . ' (mail-identities lists them)';
+}
+# the addresses the account may write from (Hearth::Identity::Account::from_addresses), with its display name as the store has it
+sub from_rows ($c, $me) {
+    my $app = $c->app;
+    my $acct = eval { $app->identity->find($me->{email}) } // {};
+    return Hearth::Identity::Account::from_addresses($app->identity, { account_id => $me->{account_id}, email => $me->{email}, display_name => $acct->{display_name} // $me->{display_name} },
+                                                     Hearth::API::Account::mail_domains($app));
+}
+# mail-identities: the list, from the suite's accounts (no mail server asked)
+sub mail_identities ($c) {
+    my $me = $c->api_current;
+    my @rows = from_rows($c, $me);
+    my ($pattern) = map { $_->{address} } grep { $_->{kind} eq 'own-domain-pattern' } @rows;
+    my @items = map { { address => $_->{address}, kind => $_->{kind}, name => $_->{name}, default => ($_->{default} ? JSON::PP::true : JSON::PP::false), note => $_->{note}, identity => $_->{identity} } } @rows;
+    return $c->render(json => { default => lc $me->{email}, own_domain => $pattern, items => \@items, total => scalar @items, rule => 'you may send from ' . Hearth::Identity::Account::from_words(@rows) });
 }
 # the From of a message: the address, with the account's display name
 sub from_of ($c, $me, $from) { my $acct = eval { $c->app->identity->find($me->{email}) } // {}; return { address => $from, name => ($acct->{display_name} // $me->{display_name}) } }

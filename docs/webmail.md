@@ -135,13 +135,46 @@ identity schema is older than 007 (no OAuth tables yet), the form stays too and 
 Every account owns a domain, `<local>.<domain>`, and any address at it is the account's (`docs/mail.md`, "Every
 account's own domain"). To write *from* one in Roundcube -- so the shop only ever sees `shop@ann.example.com`
 -- add it under Settings > Identities. The `hearth_sso` plugin checks every identity saved (`identity_create`,
-`identity_update`): its address must be the account's own or any address at the account's own domain, nothing
-else, and the save is refused with a message saying so. The same rule holds at the server: Postfix's submission
-accepts a sender only from the account that owns it (`smtpd_sender_login_maps`), so a client that lets you type
-any From address is told `554 5.7.1 Sender address rejected: not owned by user`. The identity Roundcube makes at
-the first sign-in carries the account's address and is never questioned. An administrator's exact aliases
-(`hearth account alias`) are the account's to send from at the server, but Roundcube cannot see them: an
-identity for one is refused there, a phone or desktop client may use it.
+`identity_update`): its address must be one the account may write from, by the rule Postfix's submission keeps
+(`smtpd_sender_login_maps`, `Hearth::Mail::sender_query`) -- the account's own address, any address at its own
+domain, an alias of its (an administrator's `hearth account alias` row, on any of the suite's mail domains), or any
+address at a domain whose catch-all is its. The plugin asks the suite's database (`identity.may_send_from`, schema
+identity 017) and a refusal names what is allowed in words: "An identity here can only use an address that is yours:
+ann@example.com, any address at ann.example.com, sales@example.net or any address at example.org." (A domain merely
+being one of the suite's is not enough: the account must hold an alias there or the domain's catch-all.) Without the
+suite's database at hand the plugin falls back to the old rule: the account's address or one at its own domain. The
+same rule holds at the server whatever a client sends: a From the account does not own is told `554 5.7.1 Sender
+address rejected: not owned by user`. The identity Roundcube makes at the first sign-in carries the account's
+address and is never questioned.
+
+### Identities filled in by Hearth
+
+At each sign-in (the plugin's `login_after` hook) Roundcube's identities are filled in: **one identity for every
+address the account may write from** -- its own address (the default, when it has no default yet), each alias of its
+that delivers to it (not paused, not a forward, not at its own domain), and `<local>@<domain>` for each domain whose
+catch-all is its (when nobody else holds that address). The masked addresses at its own domain get no row each:
+any of them may be added by hand, as above. The list is `identity.from_addresses(email)` in the suite's database
+(the same list the API's `mail-identities` answers, `Hearth::Identity::Account::from_addresses` in Perl; t/80 keeps
+the two equal), and the work is one function in the roundcube database, `hearth_sync_identities(username, rows)`:
+
+- an address that already has a live identity -- made by anyone, in any letter case -- gets no second one;
+- what Hearth makes is tagged in the table `hearth_identities` (identity id, user id, address); an identity the person
+  deleted stays deleted (its tag remembers it);
+- a tagged identity whose address is no longer the account's (the alias removed or paused, the catch-all gone) is
+  dropped the way Roundcube deletes (`del = 1`) -- never the default, never one whose address the person changed,
+  never an identity the person made;
+- names, signatures, reply-tos and Bcc are never written: a name or signature the person set on a Hearth identity
+  stays;
+- running it again changes nothing.
+
+`sudo hearth webmail sync-identities [<email>]` runs the same for one account or for every account Roundcube knows,
+from a webmail node (between sign-ins, after an administrator's alias change). `hearth apply` on a webmail node with
+the suite's superuser makes the function and its table (as the roundcube role, versioned: a newer hearthd replaces
+the function) and grants the roundcube role EXECUTE on `identity.from_addresses` and `identity.may_send_from` -- with
+`identity.set_password`, all it may do in the suite's database; config.inc.php carries the connection as
+`hearth_identity_dsn`. The plugin passes no list of mail domains: a webmail node rarely carries
+`features.mail.domains`, so the account's own domain is taken as served (as the plugin always did). A failure is
+written to Roundcube's errors log and never stands in the way of the sign-in.
 
 ## The suite's look
 
@@ -269,4 +302,6 @@ off with `oauth: false`, and with it this source.
 ```
 sudo hearth webmail status     answering behind nginx? which PHP; where the mail is, does it answer
 hearth webmail url             http://webmail.<base_domain>/
+sudo hearth webmail sync-identities [<email>]
+                               fill in Roundcube's identities from the addresses an account may write from
 ```

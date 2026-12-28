@@ -69,7 +69,7 @@ my %NAMES = (
     'search' => [qw(search)],
     'mailboxes' => [qw(mail boxes)], 'mail-list' => [qw(mail ls)], 'mail-changes' => [qw(mail changes)], 'mail-read' => [qw(mail read)], 'mail-attachment' => [qw(mail attachment)],
     'mail-send' => [qw(mail send)], 'mail-move' => [qw(mail mv)], 'mail-flag' => [qw(mail flag)], 'mail-delete' => [qw(mail rm)], 'mail-usage' => [qw(mail usage)],
-    'mail-drafts' => [qw(mail drafts)], 'mail-draft-save' => [qw(mail draft-save)], 'mail-draft-delete' => [qw(mail draft-rm)],
+    'mail-identities' => [qw(mail identities)], 'mail-drafts' => [qw(mail drafts)], 'mail-draft-save' => [qw(mail draft-save)], 'mail-draft-delete' => [qw(mail draft-rm)],
     'list-accounts' => [qw(admin accounts list)], 'show-account' => [qw(admin accounts show)], 'invite' => [qw(admin accounts invite)],
     'set-status' => [qw(admin accounts status)], 'set-password' => [qw(admin accounts password)],
     'grant-role' => [qw(admin accounts grant-role)], 'revoke-role' => [qw(admin accounts revoke-role)],

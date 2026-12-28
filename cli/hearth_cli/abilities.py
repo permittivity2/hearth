@@ -92,7 +92,7 @@ NAMES = {
     "mailboxes": ("mail", "boxes"), "mail-list": ("mail", "ls"), "mail-changes": ("mail", "changes"), "mail-read": ("mail", "read"), "mail-attachment": ("mail", "attachment"),
     "mail-send": ("mail", "send"), "mail-move": ("mail", "mv"), "mail-flag": ("mail", "flag"), "mail-delete": ("mail", "rm"), "mail-usage": ("mail", "usage"),
     # the drafts: the Drafts folder over IMAP; `mail send --draft <uid>` sends one
-    "mail-drafts": ("mail", "drafts"), "mail-draft-save": ("mail", "draft-save"), "mail-draft-delete": ("mail", "draft-rm"),
+    "mail-identities": ("mail", "identities"), "mail-drafts": ("mail", "drafts"), "mail-draft-save": ("mail", "draft-save"), "mail-draft-delete": ("mail", "draft-rm"),
     # the administrator's
     "list-accounts": ("admin", "accounts", "list"), "show-account": ("admin", "accounts", "show"), "invite": ("admin", "accounts", "invite"),
     "set-status": ("admin", "accounts", "status"), "set-password": ("admin", "accounts", "password"),
@@ -183,7 +183,7 @@ ONE_FILE = {"calendar-import"}
 # END calendar import
 # the columns of a list's table, where the whole record would be too wide for a terminal (-j has every field)
 TABLE_COLUMNS = {
-    "mail-list": ("uid", "date", "from", "subject"), "mail-drafts": ("uid", "date", "to", "subject"),
+    "mail-list": ("uid", "date", "from", "subject"), "mail-identities": ("address", "kind", "default", "identity"), "mail-drafts": ("uid", "date", "to", "subject"),
     "drive-list": ("id", "name", "kind", "size", "modified"), "drive-find": ("id", "name", "size", "kind"), "drive-trash": ("id", "name", "size", "kind", "deleted_at"),
     "notes-list": ("note_id", "title", "notebook", "folder", "pinned", "updated_at"),
     "calendars": ("slug", "name", "color"), "calendar-events": ("start", "end", "title", "calendar", "location", "recurrence_id"),
