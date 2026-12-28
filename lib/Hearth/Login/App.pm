@@ -881,6 +881,7 @@ sub login_factor_status ($c) {
 # until a factor is confirmed on it
 sub start_session ($c, $a, $next, %o) {
     my $store = $c->app->store;
+    $next = '/standing' if banned($a);     # a banned account (docs/invites.md) signs in to the page that says why, nothing else
     my $id = Hearth::Login::App::_random(48);
     my $grace = $c->any_factor($a->{account_id}) ? undef : Hearth::Identity::Store::second_factor_grace($a, $c->app->second_factor_grace_days);
     my $limited = ($grace && $grace->{over}) ? 1 : 0;

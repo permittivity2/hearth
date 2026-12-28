@@ -546,13 +546,15 @@ summary.no-marker::-webkit-details-marker { display: none; }
   .pop__close { display: inline-flex; align-self: flex-end; }
   /* the launcher panel hangs from the screen edge, not the button: under the button it ran off the left edge of a phone */
   .menu.launcher__panel { position: fixed; left: auto; right: var(--space-4); top: var(--topbar-height); }
+  /* the invite box gets a row of its own under the bar: beside the launcher and the account menu it had no room */
+  .topbar:has(.topbar__invite) { flex-wrap: wrap; height: auto; row-gap: 0; padding-bottom: var(--space-2); }
+  .topbar:has(.topbar__invite) .topbar__brand, .topbar:has(.topbar__invite) .topbar__actions { min-height: var(--topbar-height); }
+  .topbar__invite { order: 10; flex: 1 1 100%; }
   /* 16px inputs: iOS Safari zooms into anything smaller on focus */
   .form-input, .form-select, .form-textarea { font-size: var(--app-md); }
 }
 @media (max-width: 480px) {
   .topbar { gap: var(--space-2); }
-  .topbar__invite { flex-basis: 12rem; }
-  .invitebar__input { min-width: 3rem; padding: 2px 6px; }
   .topbar__app { display: none; }   /* the logo alone names the suite; the page's heading names the app */
 }
 /* fingers, not pointers: every small control grows to a thumb-sized target */

@@ -130,6 +130,10 @@ jobs:
           sudo hearth account list | grep "fromadmin@example.com" >/dev/null
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: https://evil.example" --data "address=bad@ann.example.test" http://127.0.0.1/account/block | grep 403 >/dev/null
           systemctl is-active hearth-identity-purge.timer
+          # invites and standing (docs/invites.md): the daily job's timer and a run by hand, the 14-day wait in the account's words
+          systemctl is-active hearth-identity-standing.timer
+          sudo hearth account credit run | grep "good day" >/dev/null
+          sudo hearth account invites ann@example.test | grep "Invites open in 14 days" >/dev/null
           # dns for real: PowerDNS on the suite database, zone derived from base_domain and the sites
           sudo hearth enable dns
           sudo hearth dns zones
@@ -244,7 +248,9 @@ jobs:
           sudo hearth enable monitor
           sudo hearth monitor run | grep -E "first run: recorded|unchanged" >/dev/null   # the timer may have run first
           sudo hearth monitor run | grep "unchanged" >/dev/null
-          echo "mon-password" | sudo hearth account add hostmaster@example.com --name Hostmaster >/dev/null
+          # hostmaster@<base_domain> is a reserved name (docs/invites.md): no account holds it, the mail reaches the administrators
+          if echo "mon-password" | sudo hearth account add hostmaster@example.com --name Hostmaster 2>/dev/null; then echo "a reserved name became an account"; exit 1; fi
+          echo "mon-password" | sudo hearth account add ops@example.com --name Ops >/dev/null      # the mailbox the submission test below writes to
           sudo hearth monitor test | grep "sent a test mail" >/dev/null
           sudo hearth monitor status
           hearth status
@@ -302,12 +308,12 @@ jobs:
           sudo hearth account alias list | grep "shop@mailbox.example.com" | grep paused >/dev/null
           if curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt shop@mailbox.example.com -T /tmp/od.eml; then echo "mail to a blocked own-domain address was accepted"; exit 1; fi
           curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt news@mailbox.example.com -T /tmp/od.eml     # a sibling address still delivers
-          printf 'From: shop@mailbox.example.com\nTo: hostmaster@example.com\nSubject: from a masked address\n\nhello from the shop address\n' > /tmp/from.eml
-          curl -sS --url smtp://127.0.0.1:587 --ssl-reqd --insecure --user mailbox@example.com:ci-password --mail-from shop@mailbox.example.com --mail-rcpt hostmaster@example.com -T /tmp/from.eml
-          out=""; for i in $(seq 1 20); do out=$(sudo sh -c 'grep -l "^Subject: from a masked address" /var/mail/vhosts/example.com/hostmaster/new/*' 2>/dev/null | head -1); test -n "$out" && break; sleep 1; done; test -n "$out"
+          printf 'From: shop@mailbox.example.com\nTo: ops@example.com\nSubject: from a masked address\n\nhello from the shop address\n' > /tmp/from.eml
+          curl -sS --url smtp://127.0.0.1:587 --ssl-reqd --insecure --user mailbox@example.com:ci-password --mail-from shop@mailbox.example.com --mail-rcpt ops@example.com -T /tmp/from.eml
+          out=""; for i in $(seq 1 20); do out=$(sudo sh -c 'grep -l "^Subject: from a masked address" /var/mail/vhosts/example.com/ops/new/*' 2>/dev/null | head -1); test -n "$out" && break; sleep 1; done; test -n "$out"
           sudo grep "^DKIM-Signature:" "$out" >/dev/null && sudo grep -A3 "^DKIM-Signature:" "$out" | grep "d=example.com" >/dev/null
           sudo grep "^From: shop@mailbox.example.com" "$out" >/dev/null
-          if curl -sS --url smtp://127.0.0.1:587 --ssl-reqd --insecure --user mailbox@example.com:ci-password --mail-from hostmaster@example.com --mail-rcpt hostmaster@example.com -T /tmp/from.eml; then echo "submission accepted a sender the account does not own"; exit 1; fi
+          if curl -sS --url smtp://127.0.0.1:587 --ssl-reqd --insecure --user mailbox@example.com:ci-password --mail-from ops@example.com --mail-rcpt ops@example.com -T /tmp/from.eml; then echo "submission accepted a sender the account does not own"; exit 1; fi
           sudo hearth doctor
           # the apps: notes, calendar (radicale), drive and search, all behind the login; ann's jar is still good; webdav is
           # Hearth's own WebDAV daemon over the drive (drive.<bd>/dav/ proxies to it; without it that door answers 503)
@@ -319,6 +325,7 @@ jobs:
           sudo hearth account check-schema | grep "notes.notes (CASCADE)" >/dev/null
           curl -fsS -o /dev/null -w "%{http_code}\n" -H "Host: notes.example.com" http://127.0.0.1/ | grep 302 >/dev/null                      # a stranger is sent to sign in
           curl -fsS -b /tmp/jar -H "Host: notes.example.com" http://127.0.0.1/ | grep "No notes yet" >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: notes.example.com" http://127.0.0.1/ | grep 'placeholder="Invites open in 14 days"' >/dev/null     # the invite box in an app's header, frozen
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: notes.example.com" -H "Origin: http://notes.example.com" --data "title=Groceries&body=milk+and+zucchini" http://127.0.0.1/new | grep 302 >/dev/null
           curl -fsS -b /tmp/jar -H "Host: notes.example.com" http://127.0.0.1/ | grep "Groceries" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: notes.example.com" "http://127.0.0.1/api/notes?q=zucchini" | grep '"title":"Groceries"' >/dev/null

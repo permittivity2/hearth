@@ -120,6 +120,10 @@ SKIP: {
     like Hearth::Identity::Credit::words({ kind => 'penalty', depth => 1, cause => 'limit', points => 0 }), qr/nothing taken/, 'its words say why';
     ok !grep({ $_->{to} eq 'b@example.com' && $_->{subject} =~ /went down/ } @mails[-3 .. -1]), 'and b gets no mail for 0 points';
     $st->set_standing($d, 'good', reason => 'A mistake.', by => $by);
+    # a review asked in between (b at -300) does not keep b from being reinstated by itself below
+    my $first = $st->daily;
+    is $first->{reviews}, 3, 'root, a and b at -100 or under: reviews asked of the administrators';
+    is $first->{good_days}, 7, 'seven days caught up for the one account in good standing all week (boss; the tree\'s accounts are limited)';
     # Reinstate c: every point it cost comes back; b and a, limited by their scores alone, are reinstated by themselves
     @mails = ();
     $out = $st->set_standing($c, 'good', reason => 'The appeal was granted.', by => $by);
@@ -142,7 +146,7 @@ SKIP: {
     # the daily job: good days, catching up a week, once per day across nodes
     my ($yday) = $dbh->selectrow_array('SELECT (current_date - 1)::text');
     my $n = $st->daily;
-    is $n->{good_days}, 7, 'seven days caught up for the one account in good standing all week (boss; the tree\'s accounts all went below 0 and back today)';
+    is $n->{good_days}, 0, 'the week was counted already';
     is $st->score_of($boss), 7, 'boss: 0.25 + 0.5 + ... + 1.75 = 7';
     is $st->score_of($root), 0, 'root: its standing changed today, its good days start tomorrow';
     is $st->daily->{good_days}, 0, 'a second run the same day adds nothing';
@@ -211,6 +215,10 @@ SKIP: {
     my $ask = sub ($sql, $key) { $sql =~ s/%s/$key/g; return [ sort @{ $mdbh->selectcol_arrayref($sql) } ] };
     my ($aq, $bq, $mq) = ($m->alias_query, $m->blocked_query, $m->mailbox_query);
     is_deeply $ask->($aq, 'whathappened@example.com'), [ 'boss@example.com' ], 'whathappened@<base_domain> reaches every administrator';
+    is_deeply $ask->($aq, 'postmaster@example.com'), [ 'boss@example.com' ], 'so do the role addresses (postmaster, hostmaster, abuse, ...)';
+    is_deeply $ask->($aq, 'noreply@example.com'), [], '...but not the suite\'s own sender';
+    $dbh->do("INSERT INTO identity.aliases (address, account_id) VALUES ('abuse\@example.com', ?)", undef, $root);
+    is_deeply $ask->($aq, 'abuse@example.com'), [ 'root@example.com' ], 'an alias row an administrator made for one wins';
     is_deeply $ask->($aq, 'c@example.com'), [], 'a banned account\'s address is unknown to the alias map';
     is_deeply $ask->($aq, '@c.example.com'), [], '...and its own domain too';
     is_deeply $ask->($mq, 'c@example.com'), [], '...and the mailbox map';

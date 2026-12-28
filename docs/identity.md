@@ -25,7 +25,15 @@ sudo hearth account alias disable|enable <address>          pause an alias (mail
 sudo hearth account alias add @<domain> <email>                 a catch-all: everything else at the domain reaches that account
 sudo hearth account import [--dry-run] < accounts.jsonl  accounts from another system, passwords and aliases kept (below)
 sudo hearth account check-schema                         the deletability rule, live
+sudo hearth account invites [<email>] | send <email> <address> [--link] | revoke <email> <id>   invites (docs/invites.md)
+sudo hearth account standing <email>                     standing (good, limited, banned), score, history, the invite tree
+sudo hearth account limit|ban <email> --reason <words> [--not-abuse]   limit or ban; for abuse the tree above loses points
+sudo hearth account reinstate <email> --reason <words>   good standing again, the points given back
+sudo hearth account credit run [--day <date>] | rules [<name> <value>]   the daily job; the score's constants
 ```
+
+A new account may not take a reserved name at a domain of the suite (`whathappened`, `postmaster`, `abuse`, `admin`,
+`root`, `hostmaster`, `webmaster`, `security` and a few more; `docs/invites.md`): `add` and `invite` refuse it.
 
 `invite --mail` sends the suite's welcome mail: the link to set the password, and the phone app's connect
 link with its QR attached (`docs/login.md`, "The phone app: the connect link and the QR"; the QR needs
@@ -77,6 +85,9 @@ kept as it is, and `restore` brings it back whole; it is for someone who has lef
 again. **deleted** is what `deprovision` leaves (below). The page shows an account's status and the stamp of its
 last change (`disabled_at`, `archived_at`, `deleted_at`).
 
+Standing (good, limited, banned) is apart from the status: `docs/invites.md`. Suspend stays the lock that stops
+sign-in altogether.
+
 ## Deprovisioning
 
 `deprovision` soft-deletes: status `deleted`, sessions and credentials removed, the row kept (grace
@@ -115,6 +126,11 @@ account's authenticator app: the key sealed under the suite's login secret, enro
 step of the last accepted code), `identity.recovery_codes` (ten one-time codes, hashed, each spent once),
 `identity.sessions.second_factor_at` (when the session last proved the factor), and `identity.oauth_tokens` takes the
 kind `admin` (the API's one-hour admin token); personal tokens of scope admin are revoked by it, each leaving an audit row.
+
+`015_invites_and_standing.sql`: invites and standing (`docs/invites.md`) -- `identity.accounts.invited_by` (the invite
+tree, SET NULL), `standing` with `standing_at` and `standing_reason`, `identity.invites` (CASCADE; one live or accepted
+invite per similar-address key), `identity.standing_events` (CASCADE), `identity.scs_events` (CASCADE; the score's log),
+`identity.scs_rules` (the constants), `identity.perks`, `identity.send_counts` (CASCADE) and `identity.send_check(text)`.
 
 ## The audit log
 Every sign-in, failure, throttle, password change, role change, alias change and status change is a row in

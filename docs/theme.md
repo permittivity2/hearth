@@ -12,7 +12,7 @@ the skin `default` (dark, no web fonts, nothing fetched from outside the suite) 
 | `logo.svg` | the logo in the top bar; the stock one says NEED LOGO |
 | `favicon.svg` | the tab icon |
 | `head.html.ep` | the `<head>` parts of a page (title, icon, stylesheet) |
-| `header.html.ep` | the top bar: logo, the app's name, the launcher (one tile per app of the suite; the admin tiles for an admin), the account menu (settings, account page, the admin entries, sign out) |
+| `header.html.ep` | the top bar: logo, the app's name, the invite box (`docs/invites.md`; on a phone a row of its own under the bar), the launcher (one tile per app of the suite; the admin tiles for an admin), the account menu (settings, account page, the admin entries, sign out) |
 | `footer.html.ep` | the footer line and the script tag |
 
 ## Changing the look
@@ -101,7 +101,7 @@ by component (every colour and size is a variable, so a skin's palette carries t
 | component | classes |
 |---|---|
 | the shell | `.app` on `<body>`, `.app__body` (the row of side nav and main), `.app__main`, `.container`, `.container--narrow` (a sign-in-style page) |
-| the top bar | `.topbar`, `.topbar__brand`, `.topbar__logo`, `.topbar__app`, `.topbar__spacer`, `.topbar__actions`; the launcher `.launcher`, `.launcher-btn`, `.launcher__panel`, `.launcher__grid`, `.launcher__group` (the caption over the admin tiles), `.launcher__tile`, `.launcher__icon`, `.launcher__label`; the account menu `.profile`, `.profile-btn`, `.avatar`, `.caret` |
+| the top bar | `.topbar`, `.topbar__brand`, `.topbar__logo`, `.topbar__app`, `.topbar__spacer`, `.topbar__actions`; the invite box `.topbar__invite` (+ `.is-closed`), `.invitebar__input`, `.invitebar__btn`; the launcher `.launcher`, `.launcher-btn`, `.launcher__panel`, `.launcher__grid`, `.launcher__group` (the caption over the admin tiles), `.launcher__tile`, `.launcher__icon`, `.launcher__label`; the account menu `.profile`, `.profile-btn`, `.avatar`, `.caret` |
 | menus | `.menu` (+ `.open`), `.menu--left`, `.menu-head`, `.menu-email`, `.menu-sub`, `.menu-group` (a caption over a group of entries), `.menu-item` (+ `.danger`), `.menu-sep`; a trigger carries `data-menu="<panel id>"` |
 | side nav | `.sidenav` (a column; a scrolling row under 860px, fading at its right edge to say so), `.sidenav__item` (+ `.is-active`), `.sidenav__group`, `.sidenav__foot` (pinned to the bottom, above a line), `.badge` (a count at the end of an item) |
 | side nav, tree variant | `.sidenav--tree` stays a column on narrow screens, hidden until the checkbox `.sidenav-toggle` before `.app__body` is ticked by a `.sidenav-btn` label in the page (the markup is in `theme.css`) |

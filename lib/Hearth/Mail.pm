@@ -5,6 +5,7 @@ use File::Path qw(make_path remove_tree);
 use File::Find ();
 use IO::Socket::INET;
 use IO::Select;
+use Hearth::Identity::Invites ();
 use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname errmsg bool bytes_text DEFAULT_QUOTA);
 use Hearth::DNS::Records ();
 use Hearth;
@@ -572,8 +573,16 @@ sub alias_query ($self) {
   . " UNION SELECT email FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'$nb"
   . " UNION SELECT email FROM identity.accounts WHERE status = 'active'$nb AND " . $self->_own_domain_arm("substr(lower('%s'), 2)") . " AND left('%s', 1) = '\@'"
   . " AND NOT EXISTS (SELECT 1 FROM identity.aliases x WHERE lower(x.address) = lower('%s') AND x.enabled)";
-    $q .= " UNION SELECT a.email FROM identity.accounts a WHERE lower('%s') = '" . $self->whathappened . "' AND a.status = 'active'$nba"
-        . " AND EXISTS (SELECT 1 FROM identity.account_roles r WHERE r.account_id = a.account_id AND r.role = 'admin')" if $self->standing_ready;
+    # whathappened@<base_domain> and the role addresses (postmaster, abuse, hostmaster, ...: Hearth::Identity::Invites::
+    # routed_names) reach every administrator -- unless an account or an alias row holds the address already
+    if ($self->standing_ready) {
+        my $bd = lc $self->base_domain;
+        my $in = join(', ', map { "'$_\@$bd'" } Hearth::Identity::Invites::routed_names());
+        $q .= " UNION SELECT a.email FROM identity.accounts a WHERE lower('%s') IN ($in) AND a.status = 'active'$nba"
+            . " AND EXISTS (SELECT 1 FROM identity.account_roles r WHERE r.account_id = a.account_id AND r.role = 'admin')"
+            . " AND NOT EXISTS (SELECT 1 FROM identity.accounts y WHERE lower(y.email) = lower('%s'))"
+            . " AND NOT EXISTS (SELECT 1 FROM identity.aliases x WHERE lower(x.address) = lower('%s'))";
+    }
     return $q;
 }
 # smtpd_sender_login_maps: who may send from an address (submission, reject_authenticated_sender_login_mismatch).

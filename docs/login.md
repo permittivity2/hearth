@@ -44,6 +44,9 @@ account with 1,600 masked addresses gets a page that is plain HTML with 1,600 ro
 a desktop, a drawer behind a Menu button on a phone) has one item per block with its count; choosing one opens
 that block and marks the item, and the address bar's `#blocked` does the same on arrival. The blocks:
 
+- **Standing** and **Invites** (`docs/invites.md`) -- the account's score with every change to it and what each band of
+  score unlocks; the invites sent with their state, *Withdraw* for one that is out, and how many are left. The box to
+  invite someone is at the top of every page.
 - **Your addresses** -- the account's **own domain** explained (`ann@example.com` owns `ann.example.com`: every
   address at it is hers and lands in her mailbox, nothing to set up; `docs/mail.md`, "Every account's own
   domain"), and its **masked addresses** mail has come to (recorded by the click-to-block link's milter, so
@@ -188,6 +191,26 @@ POST /admin/accounts/link     email, how=mail|show   a reset link (an invitation
 POST /admin/accounts/invite   email, name, admin, how=mailPOST /admin/accounts/limit    email, feature=mail|drive, size   the account's mailbox or drive limit: a size, 0, or default
 |show
 ```
+
+## Invites and standing
+
+`docs/invites.md` has the whole of it. The login's part:
+
+```
+POST /invites/send            address [, back]: the header's invite box, from any site of the suite (CORS with the cookie for the
+                              suite's origins; JSON for the box's script, a small page with a link back without it)
+GET  /invite/<token>          the invite's page: a name at base_domain, a display name, a password
+POST /invite/<token>          the account is made (invited_by the sender, the invited address its confirmed recovery address),
+                              signed in, sent to the account page; the link is spent
+POST /account/invites/revoke  invite_id: withdraw an invite that is out
+GET  /standing                a limited or banned account's page: why, since when, what it means, a box to write to the
+                              administrators; a banned account signs in to this page and every other page sends it here
+POST /standing/write          text: to whathappened@<base_domain>, three a day, answered at the recovery address
+POST /admin/accounts/standing email, standing=limited|banned|good, reason, abuse: Limit, Ban, Reinstate (the admin page)
+```
+
+A banned account: `/whoami` and `/auth` answer 401 (`this account is banned`), OAuth gives it no code, its tokens open
+nothing (Roundcube's and Dovecot's XOAUTH2 included), the sign-in form sends a signed-in one to `/standing`.
 
 ## OAuth2 for the suite's own apps: `/oauth/authorize`, `/oauth/token`, `/oauth/userinfo`, `/oauth/introspect`
 

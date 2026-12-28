@@ -10,6 +10,7 @@ use Hearth::Util ();
 #   reserved_names()                       the local parts no account may take, on every suite (whathappened first)
 #   is_reserved($local)                    is this local part (or address) one of them
 #   whathappened($bd)                      whathappened@<base_domain>: mail to it reaches every administrator
+#   routed_names()                         the reserved names at the base domain that reach every administrator
 #   managed_domains($cfg, @more)           base_domain, features.mail.domains, features.dns.zones and @more (the zones the
 #                                          suite's DNS serves, read from the database by the caller), lowercase, once each
 #   under_managed($domain, \@managed)      is the domain one of them or under one
@@ -47,6 +48,11 @@ sub settings ($cfg) {
 
 my @RESERVED = qw(whathappened postmaster abuse admin administrator root hostmaster webmaster security noreply no-reply mailer-daemon);
 sub reserved_names () { return @RESERVED }
+# the reserved names whose mail reaches every administrator, at the base domain: whathappened, and the role addresses
+# mail and DNS expect (RFC 2142) -- hostmaster is the monitor's and Let's Encrypt's default, postmaster DMARC's report
+# address. Not noreply, no-reply or mailer-daemon: a bounce to the suite's own sender must not land on the administrators.
+my @ROUTED = qw(whathappened postmaster abuse hostmaster webmaster security admin administrator root);
+sub routed_names () { return @ROUTED }
 sub is_reserved ($x) { my $l = lc($x // '') =~ s/@.*$//r; $l =~ s/\+.*$//; return (grep { $_ eq $l } @RESERVED) ? 1 : 0 }
 sub whathappened ($bd) { return 'whathappened@' . lc($bd // '') }
 

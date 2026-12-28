@@ -296,6 +296,27 @@ domains, `Hearth::Util::own_domain` is the same rule in Perl):
 - **Roundcube** (`docs/webmail.md`) -- an identity may use the account's address or any address at its own
   domain, nothing else; the `hearth_sso` plugin says so when one is saved.
 
+## Standing: banned and limited accounts, whathappened
+
+An account's standing (`docs/invites.md`) reaches the mail through the maps, once the mail role holds the grants
+(SELECT on `identity.accounts.standing` and `identity.account_roles`, EXECUTE on `identity.send_check`: the identity
+015 migration grants them when the role exists, `hearth apply` on a mail node with the superuser grants them too;
+until then the maps stay as they were, so no node ever renders a query its role may not run):
+
+- a **banned** account takes no mail: the blocked map refuses its address and every address at its own domain by name
+  (`554 5.1.1 This address is not accepting mail`), and the alias and mailbox maps no longer know it (a catch-all of
+  its delivers nowhere); Dovecot refuses its sign-in (the passdb asks for an account that is not banned);
+- **`whathappened@<base_domain>`** is every administrator's: the alias map answers it with the address of each active
+  account holding the admin role -- and the role addresses at the base domain too (postmaster, abuse, hostmaster,
+  webmaster, security, admin, administrator, root), unless an account or an alias row holds the address;
+- the submission services (587, and the edges' submission port) check every recipient of an authenticated sender with
+  the main.cf parameter `hearth_submission_recipient_restrictions`: `check_recipient_access
+  inline:{whathappened@<base_domain>=OK}` first (always allowed), then `check_sasl_access pgsql:hearth-standing.cf` --
+  `SELECT identity.send_check('<login>')`: DUNNO for a good account, REJECT for a banned one, and for a **limited** one a
+  count per day in `identity.send_counts`, REJECT (`This account is limited to 20 recipients a day; try again
+  tomorrow`) past `limited_daily_sends` (identity.scs_rules, 20) recipients. The count is per recipient at RCPT: a
+  transaction abandoned after RCPT still counts. Asked without proxymap (it writes the count).
+
 ## Aliases, catch-alls, paused aliases -- the administrator's tools
 The accounts' own domains cover the masked-address use. Exact aliases stay for what they are good at, and
 only an administrator makes them: `hearth account alias add sales@example.com ann@example.com` (an address at

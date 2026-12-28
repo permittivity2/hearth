@@ -347,7 +347,7 @@ SQL
         $self->_send($who->{email}, restore_mail($self->bd, $b->{depth}, $b->{points}, $b->{after}, $self->account_url), $b->{account_id}, 'standing') if $who->{standing} ne 'banned';
         # limited by the score alone, and the score is back: reinstated by itself
         if ($who->{standing} eq 'limited' && $b->{after} >= 0) {
-            my ($last) = $self->{dbh}->selectrow_array('SELECT action FROM identity.standing_events WHERE account_id = ? ORDER BY at DESC, event_id DESC LIMIT 1', undef, $b->{account_id});
+            my ($last) = $self->{dbh}->selectrow_array("SELECT action FROM identity.standing_events WHERE account_id = ? AND action <> 'review' ORDER BY at DESC, event_id DESC LIMIT 1", undef, $b->{account_id});
             eval { $self->set_standing($b->{account_id}, 'good', auto => 1, reason => 'The score is back at 0 or above.') } if ($last // '') eq 'auto-limit';
         }
     }
