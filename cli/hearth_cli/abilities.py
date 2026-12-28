@@ -98,7 +98,7 @@ NAMES = {
     "set-status": ("admin", "accounts", "status"), "set-password": ("admin", "accounts", "password"),
     "grant-role": ("admin", "accounts", "grant-role"), "revoke-role": ("admin", "accounts", "revoke-role"),
     "set-limits": ("admin", "accounts", "limits"), "delete-account": ("admin", "accounts", "delete"),
-    "set-standing": ("admin", "accounts", "standing"), "standing-history": ("admin", "accounts", "history"),
+    "set-standing": ("admin", "accounts", "standing"), "standing-history": ("admin", "accounts", "history"), "set-invite-allowance": ("admin", "accounts", "invites"),
     "fleet": ("admin", "fleet", "show"), "fleet-node": ("admin", "fleet", "node"), "fleet-problems": ("admin", "fleet", "problems"),
     "fleet-features": ("admin", "fleet", "features"), "fleet-certificates": ("admin", "fleet", "certificates"),
     "fleet-backups": ("admin", "fleet", "backups"), "fleet-mail": ("admin", "fleet", "mail"), "fleet-upgrades": ("admin", "fleet", "upgrades"),
@@ -127,7 +127,7 @@ GROUP_HELP = {
     ("cal",): "your calendar: the calendars, the events of a range of days, one event, new, edit, rm (a series or one occurrence), the settings, the AI's suggestions, an import of an .ics or a zip of them",
     ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import; Merge & fix (dups, merge, merge-all, not-dups, merge-suggest, ai-consent)",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
-    ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete, standing (limit, ban, reinstate) and its history",
+    ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete, standing (limit, ban, reinstate) and its history, invites (how many it has left)",
     ("admin", "fleet"): "the fleet: the overview, one node, problems, features, certificates, backups, mail, versions",
     ("admin", "requests"): "the requests the admin page's buttons make: list, add, cancel",
 }
@@ -141,7 +141,7 @@ GROUP_HELP = {
 # not carry is still a positional (drive put's local files are no parameter of the API).
 ARGUMENTS = {
     "search": [("q", "+")],
-    "invite-send": [("address", "1")], "set-standing": [("standing", "1")],
+    "invite-send": [("address", "1")], "set-standing": [("standing", "1")], "set-invite-allowance": [("left", "?")],
     "drive-list": [("path", "?")], "drive-tree": [("dir", "?")], "drive-find": [("q", "1")], "drive-item": [("path", "?")],
     "drive-download": [("path", "?")], "drive-upload": [("file", "+")], "drive-mkdir": [("name", "1")],
     "drive-move": [("paths", "*"), ("to", "1")], "drive-zip": [("paths", "*")], "drive-delete": [("path", "?")], "drive-restore": [("name", "?")],
@@ -168,7 +168,7 @@ BYTES = {"drive-download", "drive-zip", "mail-attachment", "notes-export", "cont
 MULTIPART = {"drive-upload", "calendar-import"}
 # BEGIN calendar import
 # a body field that is a switch on the command line: `--replace` with no value sends true; left out, nothing is sent
-FLAGS = {("calendar-import", "replace")}
+FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default")}
 # options of hearth-cli's own on a command, no field of the record's: (name, help) for a switch, (name, help, metavar) for one that
 # takes a value; `--wait` polls calendar-import-status until done, `--resume <upload_id>` goes on with an upload in parts that stopped
 EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],

@@ -3,14 +3,15 @@
 An account invites people from outside the suite; what the people it invited do -- and the people they invited, and
 so on down -- moves its **score**; an administrator can **limit** or **ban** an account, and the score below 0 limits
 one by itself. It is all part of the identity and login features: there is nothing to enable. The tables are schema
-identity 015 (`schema/identity/015_invites_and_standing.sql`), the code `Hearth::Identity::Invites` (the rules),
+identity 015 (`schema/identity/015_invites_and_standing.sql`) and 016 (`016_invite_quota.sql`, an account's own
+number), the code `Hearth::Identity::Invites` (the rules),
 `Hearth::Identity::Credit` (the arithmetic) and `Hearth::Identity::Standing` (the store, the mails, the daily job).
 
 ## The invite box
 
 Every page someone is signed in to -- the login's account and admin pages, notes, drive, the calendar's web view,
 contacts, search, the API's reference -- carries a box at the top: a text box and an **Invite** button. Its words say
-**"You have 5 invites left"**. While the account may not invite, the box is frozen (the box and the button disabled)
+**"You have 5 invites left"** (**"Invites: unlimited"** for an account an administrator made unlimited). While the account may not invite, the box is frozen (the box and the button disabled)
 and says why in a few words: **"Invites open in 12 days"** (an account invites from its 14th day), "No invites left",
 "Invites are paused" (the account is limited or banned); hovering shows the whole sentence. The box is in the skin's
 `header.html.ep` (`docs/theme.md`); an app gets it from `Hearth::Theme::install`'s `invite` callback, which asks the
@@ -53,6 +54,29 @@ invite tree, `identity.accounts.invited_by`), it is signed in and lands on its a
   Let's Encrypt's default address (hostmaster) and DMARC's reports (postmaster) reach the administrators. An account or
   an alias row that holds one of these addresses already keeps it. `noreply`, `no-reply` and `mailer-daemon` reach
   nobody.
+
+## An account's own number
+
+An administrator may set, for one account, how many invites it has **left**, in place of the rules above: on the
+admin page's account view (`login.<base_domain>/admin/accounts/show?email=...`, the **Invites** block under
+Standing), with `sudo hearth account invites <email> --set N` (or `--default`), or the API's `set-invite-allowance`.
+
+- **N** gives the account N invites from now. What is stored is its own total, `identity.accounts.invite_quota` =
+  the invites it has out or accepted + N, so one that runs out unused or is withdrawn still gives its place back.
+- **0 is unlimited** (stored as -1): the account never runs out. The header box says "Invites: unlimited"; the
+  API's `left` still answers a number (999) with `unlimited: true` beside it, for clients that read only `left`.
+- **Back to the default** (`--default`, `{"default": true}`) clears it (NULL): the suite's quota plus what the score
+  earns, as for every account.
+- The other rules still hold: a new account waits its 14 days (an administrator never waits), a limited or banned
+  account may not invite, and every address is checked as ever.
+- Every change is a row of the audit log (`invite.allowance`: from, to, what was set, by whom, by which door); the
+  account is not mailed.
+
+The block says, in words: the invites used (out or accepted); what is left (or "unlimited") and whether by the
+suite's rules or a number an administrator set; what the rules give by default (the suite's quota, plus the extra
+invites for the account's score); the 14-day wait (days to go, over, or "none: an administrator never waits"); and
+whether it may invite now, or why not. Then a number box (0 = unlimited) with **Set**, and **Back to the default**
+once a number is set.
 
 ## Standing: good, limited, banned
 
@@ -119,6 +143,7 @@ that healed, and asks for the reviews.
 sudo hearth account invites [<email>]                      the invites (one account's, or everyone's) and whether it may invite
 sudo hearth account invites send <email> <address> [--link]   invite as the account, under the same rules; --link prints the link
 sudo hearth account invites revoke <email> <invite_id>     withdraw one
+sudo hearth account invites <email> --set N | --default    its own number: N left from now (0 = unlimited), or the rules again
 sudo hearth account standing <email>                       standing, score, history, the tree, the changes (--json)
 sudo hearth account limit <email> --reason <words> [--not-abuse]
 sudo hearth account ban <email> --reason <words> [--not-abuse]
@@ -131,9 +156,13 @@ sudo hearth account credit rules [<name> <value>]          the constants, or set
 
 `invites` (GET /invites), `invite-send` (POST /invites), `invite-revoke` (DELETE /invites/{id}), `invite-accept` (POST
 /invites/accept, for anyone: the link's token, a name, a password), `standing` (GET /account/standing), and the
-administrator's `set-standing` (POST /admin/accounts/{id}/standing) and `standing-history` (GET
-/admin/accounts/{id}/standing). hearth-cli: `invites list|send|revoke`, `invitation join`, `account standing`,
-`admin accounts standing|history`.
+administrator's `set-standing` (POST /admin/accounts/{id}/standing), `standing-history` (GET
+/admin/accounts/{id}/standing) and `set-invite-allowance` (POST /admin/accounts/{id}/invites: `{"left": N}`, 0 =
+unlimited, or `{"default": true}`; audited). `invites`, `invite-send` and `standing` always answer `left` as a number
+(999 for an unlimited account) with `unlimited` beside it; `invites` and `standing` add `custom` (an administrator
+set the number) and `default_quota` (what the rules give). hearth-cli: `invites list|send|revoke`, `invitation join`,
+`account standing`, `admin accounts standing|history|invites` (`hearth-cli admin accounts invites <id> 3`, `... 0`
+for unlimited, `... --default`).
 
 ## Config
 

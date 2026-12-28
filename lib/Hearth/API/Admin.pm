@@ -196,6 +196,23 @@ sub standing_history ($c) {
                                 history => [ map { +{ event_id => $_->{event_id} + 0, action => $_->{action}, from_standing => $_->{from_standing}, to_standing => $_->{to_standing},
                                                       reason => $_->{reason}, abuse => jbool($_->{abuse}), by_email => $_->{by_email}, at => iso($_->{at}) } } @{ $v->{history} } ] });
 }
+# the admin page's Invites block (docs/invites.md "An account's own number"): {left: N} N left from now, 0 unlimited; {default: true}
+sub set_invite_allowance ($c) {
+    my $me = $c->api_current; my $a = target($c) or return;
+    my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
+    my $b = body($c) // return;
+    my $default = Hearth::Util::bool($b->{default});
+    my $left = ref $b->{left} ? '' : $b->{left};
+    return $c->api_error(400, 'give left (the invites left from now, 0 = unlimited) or default: true') unless $default || (defined $left && length $left);
+    my $r = eval { $st->set_invite_allowance($a->{account_id}, ($default ? undef : $left), by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') }
+        or return Hearth::API::Account::refused($c, $@);
+    my $i = $r->{state};
+    my $set = !defined $r->{to} ? 'default' : $i->{unlimited} ? 'unlimited' : "$i->{left} left";
+    my $said = !defined $r->{to} ? "$a->{email} invites by the suite's rules again: $i->{left} left of $i->{quota}." : $i->{unlimited} ? "$a->{email} has unlimited invites."
+             : "$a->{email} has $i->{left} invite" . ($i->{left} == 1 ? '' : 's') . ' left.';
+    return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, set => $set,
+                                invites => { %{ Hearth::API::Account::invites_json($i) }, wait_days_left => ($i->{wait_days_left} // 0) + 0, admin => jbool($i->{admin}) }, said => $said });
+}
 sub set_password ($c) {
     my $me = $c->api_current; my $app = $c->app; my $store = $app->identity; my $a = target($c) or return;
     my $b = body($c) // return;

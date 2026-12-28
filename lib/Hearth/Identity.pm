@@ -57,6 +57,7 @@ sub verbs ($self) {
         { name => 'invites', args => '[<email>]', summary => 'the invites an account sent (or every account\'s), with their state; and whether it may invite now', code => 'cmd_invites', root => 1, read => 1 },
         { name => 'invites', args => 'send <email> <address> [--link]', summary => 'send an invite as the account, under the same rules as its page (the 14-day wait, the quota, similar addresses, the suite\'s domains); --link prints the link too, to hand over by another way', code => 'cmd_invites', root => 1 },
         { name => 'invites', args => 'revoke <email> <invite_id>', summary => 'withdraw an invite the account has out', code => 'cmd_invites', root => 1 },
+        { name => 'invites', args => '<email> [--set <N>] [--default]', mcp_words => 'set', summary => 'the account\'s own number of invites: --set N gives it N left from now (0 = unlimited), --default puts it back to the suite\'s rules (the quota plus what its score earns); audited', code => 'cmd_invites', root => 1 },
         { name => 'standing', args => '<email>', summary => 'the account\'s standing (good, limited, banned), its score and changes, the history of limits, bans and reinstatements, who invited it and its tree', code => 'cmd_standing', root => 1, read => 1 },
         { name => 'limit', args => '<email> --reason <words> [--not-abuse]', summary => 'limit the account: mail out capped per day, shared links paused, no invites; for abuse (the default) the accounts above it in the invite tree lose points', code => 'cmd_limit', root => 1 },
         { name => 'ban', args => '<email> --reason <words> [--not-abuse]', summary => 'ban the account: no mail in, none out but to whathappened@<base_domain>, links off, sign-in shows why; the tree above loses points', code => 'cmd_ban', root => 1 },
@@ -495,9 +496,21 @@ sub _account_or_die ($self, $email) {
 sub _refusal ($e) { return 'identity: ' . lcfirst(Hearth::Identity::Standing::error_text($e)) =~ s/\.?\s*$//r . "\n" }
 
 sub cmd_invites ($self, @args) {
-    my $o = $self->getopts(\@args, 'link');
+    my $o = $self->getopts(\@args, 'link', 'set=s', 'default');
     my $st = $self->_standing_ready;
     my $sub = $args[0] // '';
+    if (defined $o->{set} || $o->{default}) {
+        die "usage: hearth account invites <email> --set <N> | --default   (N invites left from now; 0 = unlimited)\n" unless @args == 1 && (defined $o->{set} xor $o->{default});
+        my $a = $self->_account_or_die($args[0]);
+        my $what = $o->{default} ? "the suite's rules" : $o->{set} =~ /^\s*0+\s*$/ ? 'unlimited' : "$o->{set} left";
+        if ($self->dry_run) { $self->say("identity: would set the invites of $a->{email} to $what"); return 0 }
+        my $who = $ENV{SUDO_USER} // getpwuid($<) // 'root';
+        my $r = eval { $st->set_invite_allowance($a->{account_id}, ($o->{default} ? undef : $o->{set}), by => { email => "$who (hearth account)" }, via => 'cli') } or die _refusal($@);
+        my $i = $r->{state};
+        $self->say("identity: $a->{email}: " . (!defined $r->{to} ? "invites by the suite's rules again, $i->{left} left of $i->{quota}" : $i->{unlimited} ? 'unlimited invites' : "$i->{left} invite" . ($i->{left} == 1 ? '' : 's') . " left ($i->{quota} in all)")
+                   . ($i->{open} ? '' : " -- but now: $i->{reason}"));
+        return 0;
+    }
     if ($sub eq 'send') {
         my (undef, $email, $address) = @args;
         die "usage: hearth account invites send <email> <address> [--link]\n" unless defined $address && @args == 3;
@@ -525,7 +538,7 @@ sub cmd_invites ($self, @args) {
         $out{ $a->{email} } = { state => $s, invites => $inv };
         next if !@args && !@$inv;
         push @rows, [ $a->{email}, $_->{address}, $_->{status}, substr("$_->{created_at}", 0, 16), $_->{account} // '' ] for @$inv;
-        $self->say("$a->{email}: " . ($s->{open} ? "may invite, $s->{left} of $s->{quota} left" : $s->{reason})) if @args;
+        $self->say("$a->{email}: " . ($s->{open} ? ($s->{unlimited} ? 'may invite, unlimited' : "may invite, $s->{left} of $s->{quota} left") : $s->{reason}) . (defined $s->{own} ? ' (a number set by an administrator)' : '')) if @args;
     }
     if ($self->opt('json')) { $self->json(\%out); return 0 }
     $self->say(@rows ? table([ 'ACCOUNT', 'INVITED', 'STATE', 'SENT', 'BECAME' ], @rows) : 'no invites sent');
@@ -542,7 +555,7 @@ sub cmd_standing ($self, @args) {
     $self->say("$a->{email}: " . ($v->{standing} eq 'good' ? 'in good standing' : $v->{standing}) . (defined $v->{standing_reason} ? " -- $v->{standing_reason}" : '') . ", score $v->{score}",
                '  invited by ' . ($v->{invited_by} // 'nobody (an operator made it)') . "; it invited $v->{invited}, its tree below holds $v->{tree}",
                "  limited $v->{counts}{limited} times, banned $v->{counts}{banned}, reinstated $v->{counts}{reinstated}",
-               '  invites: ' . ($v->{invites}{open} ? "open, $v->{invites}{left} of $v->{invites}{quota} left" : $v->{invites}{reason}));
+               '  invites: ' . ($v->{invites}{open} ? ($v->{invites}{unlimited} ? 'open, unlimited' : "open, $v->{invites}{left} of $v->{invites}{quota} left") : $v->{invites}{reason}) . (defined $v->{invites}{own} ? ' (a number set by an administrator)' : ''));
     $self->say('', table([ 'WHEN', 'ACTION', 'FROM', 'TO', 'BY', 'WHY' ], map { [ substr("$_->{at}", 0, 16), $_->{action}, $_->{from_standing}, $_->{to_standing}, $_->{by_email}, $_->{reason} ] } @{ $v->{history} })) if @{ $v->{history} };
     my @ch = grep { $_->{kind} ne 'good-day' } @{ $v->{changes} };
     my ($days, $pts) = (0, 0); for (grep { $_->{kind} eq 'good-day' } @{ $v->{changes} }) { $days++; $pts += $_->{points} }

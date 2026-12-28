@@ -42,6 +42,7 @@ sub wants_json ($c) { return (($c->req->headers->accept // '') =~ m{application/
 sub box_words ($bar) {
     return 'No invites' unless ref $bar eq 'HASH';
     my $n = $bar->{left} // 0;
+    return 'Invites: unlimited' if $bar->{open} && $bar->{unlimited};
     return 'You have ' . $n . ' invite' . ($n == 1 ? '' : 's') . ' left' if $bar->{open};
     return 'Invites open in ' . $bar->{opens_in_days} . ' day' . ($bar->{opens_in_days} == 1 ? '' : 's') if defined $bar->{opens_in_days};
     return $n ? 'Invites are paused' : 'No invites left';
@@ -151,6 +152,19 @@ sub admin_standing ($c) {
     return $c->redirect_to(Hearth::Login::App::Controller::Main::account_url($a) . '#standing');
 }
 
+# POST /admin/accounts/invites: email, left=N (the invites left from now; 0 = unlimited) or default=1 (the suite's rules again)
+sub admin_invites ($c) {
+    my $s = $c->current;
+    my $a = Hearth::Login::App::Controller::Main::_admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
+    my $st = $c->standing_store or return $c->admin_account_page($a, error => 'The invite tables are not in the database yet (identity 015).');
+    my $left = $c->param('default') ? undef : $c->param('left') // '';
+    my $r = eval { $st->set_invite_allowance($a->{account_id}, $left, by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page') }
+        or return $c->admin_account_page($a, error => Hearth::Identity::Standing::error_text($@));
+    my $i = $r->{state};
+    $c->flash(notice => "$a->{email}: " . (!defined $r->{to} ? 'invites by the suite\'s rules again, ' . $i->{left} . ' left of ' . $i->{quota} . '.' : $i->{unlimited} ? 'unlimited invites.' : "$i->{left} invite" . ($i->{left} == 1 ? '' : 's') . ' left.'));
+    return $c->redirect_to(Hearth::Login::App::Controller::Main::account_url($a) . '#invites');
+}
+
 1;
 
 __DATA__
@@ -192,6 +206,28 @@ __DATA__
 % }
 </div></section>
 
+@@ admin_invites.html.ep
+%# the admin's view of one account's invites: used, left (or unlimited), the default the rules give, the wait; a number left or the default
+% my $i = stash('standing_view')->{invites};
+% my $perk = ($i->{default_quota} // 0) - ($i->{suite_quota} // 0);
+<section class="panel" id="invites"><div class="panel__head"><h2 class="panel__title">Invites</h2></div><div class="panel__body">
+<dl class="kv">
+  <dt>Used</dt><dd><%= $i->{used} %> out or accepted</dd>
+  <dt>Left</dt><dd><%= $i->{unlimited} ? 'unlimited' : "$i->{left} of $i->{quota}" %><%= !defined $i->{own} ? ' -- by the suite\'s rules' : ' -- set by an administrator' . ($i->{unlimited} ? '' : " ($i->{quota} in all)") %></dd>
+  <dt>By default</dt><dd><%= $i->{default_quota} %> in all (the suite's <%= $i->{suite_quota} %><%= $perk > 0 ? ", plus $perk for its score of " . (0 + sprintf('%.2f', $i->{score} // 0)) : '' %>)</dd>
+  <dt>The wait</dt><dd><%= $i->{admin} ? 'none: an administrator never waits' : $i->{wait_days_left} ? "$i->{wait_days_left} day" . ($i->{wait_days_left} == 1 ? '' : 's') . " to go (a new account waits $i->{wait_days} days)" : "over (a new account waits $i->{wait_days} days)" %></dd>
+  <dt>Now</dt><dd><%= $i->{open} ? 'may invite' : ($i->{reason} // 'may not invite') %></dd>
+</dl>
+<form method="post" action="/admin/accounts/invites" class="form-actions" style="flex-wrap:wrap;align-items:flex-end;margin-top:var(--space-4)">
+  <input type="hidden" name="email" value="<%= $a->{email} %>">
+  <div class="form-row" style="margin:0"><label class="form-label" for="invites-left">Invites left <small>(0 = unlimited)</small></label><input class="form-input" id="invites-left" name="left" type="number" min="0" max="100000" step="1" inputmode="numeric" value="<%= $i->{unlimited} ? 0 : $i->{left} %>" required style="max-width:8rem"></div>
+  <button type="submit" class="btn btn-primary">Set</button>
+% if (defined $i->{own}) {
+  <button type="submit" name="default" value="1" class="btn btn-ghost" formnovalidate>Back to the default</button>
+% }
+</form>
+<p class="form-hint">The number counts from now: the invites out or accepted stay counted, and one that runs out unused or is withdrawn gives its place back.</p>
+</div></section>
 
 @@ invite_result.html.ep
 % layout 'hearth', title => $title_text;
@@ -302,9 +338,9 @@ __DATA__
 %# the account page's Invites block: what is left, when it opens, every invite sent with its state, Withdraw
 % my $iv = $sum->{invites};
 <details class="panel block" id="invites" open>
-<summary><h2 class="panel__title">Invites <small>(<%= $iv->{left} %> left)</small></h2><span class="more"><span class="when-closed">Show</span><span class="when-open">Hide</span></span></summary>
+<summary><h2 class="panel__title">Invites <small>(<%= $iv->{unlimited} ? 'unlimited' : "$iv->{left} left" %>)</small></h2><span class="more"><span class="when-closed">Show</span><span class="when-open">Hide</span></span></summary>
 <div class="panel__body">
-<p>Invite someone with the box at the top of every page: they get a mail with a link to make an account here. You have <strong><%= $iv->{left} %></strong> of <%= $iv->{quota} %> left<%= $iv->{open} ? '.' : ' -- ' . lcfirst($iv->{reason} // '') %> An invite that runs out or that you withdraw gives its place back. What the people you invite do counts toward your score (above).</p>
+<p>Invite someone with the box at the top of every page: they get a mail with a link to make an account here. <% if ($iv->{unlimited}) { %>Your invites are <strong>unlimited</strong><% } else { %>You have <strong><%= $iv->{left} %></strong> of <%= $iv->{quota} %> left<% } %><%= $iv->{open} ? '.' : ' -- ' . lcfirst($iv->{reason} // '') %> An invite that runs out or that you withdraw gives its place back. What the people you invite do counts toward your score (above).</p>
 % if (@$invite_rows) {
 <div class="rows">
 % for my $i (@$invite_rows) {

@@ -74,7 +74,7 @@ my %NAMES = (
     'set-status' => [qw(admin accounts status)], 'set-password' => [qw(admin accounts password)],
     'grant-role' => [qw(admin accounts grant-role)], 'revoke-role' => [qw(admin accounts revoke-role)],
     'set-limits' => [qw(admin accounts limits)], 'delete-account' => [qw(admin accounts delete)],
-    'set-standing' => [qw(admin accounts standing)], 'standing-history' => [qw(admin accounts history)],
+    'set-standing' => [qw(admin accounts standing)], 'standing-history' => [qw(admin accounts history)], 'set-invite-allowance' => [qw(admin accounts invites)],
     'fleet' => [qw(admin fleet show)], 'fleet-node' => [qw(admin fleet node)], 'fleet-problems' => [qw(admin fleet problems)],
     'fleet-features' => [qw(admin fleet features)], 'fleet-certificates' => [qw(admin fleet certificates)],
     'fleet-backups' => [qw(admin fleet backups)], 'fleet-mail' => [qw(admin fleet mail)], 'fleet-upgrades' => [qw(admin fleet upgrades)],
@@ -87,7 +87,7 @@ my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token', '/auth/browse
 # ARGUMENTS: the positionals of the few commands the rule would spell badly, in order, with how many each takes
 my %ARGUMENTS = (
     'search' => [ [ q => '+' ] ],
-    'invite-send' => [ [ address => '1' ] ], 'set-standing' => [ [ standing => '1' ] ],
+    'invite-send' => [ [ address => '1' ] ], 'set-standing' => [ [ standing => '1' ] ], 'set-invite-allowance' => [ [ left => '?' ] ],
     'drive-list' => [ [ path => '?' ] ], 'drive-tree' => [ [ dir => '?' ] ], 'drive-find' => [ [ q => '1' ] ], 'drive-item' => [ [ path => '?' ] ],
     'drive-download' => [ [ path => '?' ] ], 'drive-upload' => [ [ file => '+' ] ], 'drive-mkdir' => [ [ name => '1' ] ],
     'drive-move' => [ [ paths => '*' ], [ to => '1' ] ], 'drive-zip' => [ [ paths => '*' ] ], 'drive-delete' => [ [ path => '?' ] ], 'drive-restore' => [ [ name => '?' ] ],
@@ -110,7 +110,7 @@ my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment notes-ex
 my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import);
 # BEGIN calendar import
 # FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)
-my %FLAGS = map { $_ => 1 } ('calendar-import replace');
+my %FLAGS = map { $_ => 1 } ('calendar-import replace', 'set-invite-allowance default');
 # EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
 my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],
              'drive-upload' => [ [ chunked => 'send every file in parts of part_size (drive-upload-start, -part, -finish); a file over 60 MB goes that way by itself' ],

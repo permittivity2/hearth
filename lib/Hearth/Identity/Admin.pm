@@ -125,6 +125,7 @@ sub event_words ($event, $d) {
         'recovery.confirmed' => 'recovery address confirmed', 'recovery_codes.renewed' => 'new recovery codes made',
         'browser.trusted' => 'a browser was trusted for 30 days', 'browser.forgotten' => 'a trusted browser was forgotten', 'browsers.forgotten' => 'every trusted browser was forgotten',
         'app.registered' => 'an app registered itself', 'app.connected' => 'an app was allowed in', 'app.revoked' => 'an app was disconnected', 'app.removed' => 'an app was removed by an administrator',
+        'invite.allowance' => 'number of invites set by an administrator',
         'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
     );
     my $w = $w{$event} // $event;
@@ -142,6 +143,7 @@ sub event_words ($event, $d) {
     $w .= ' with a recovery code' if $event eq 'admin.step_up' && ($d->{method} // '') eq 'recovery';
     $w =~ s/\(an operator\)$/($d->{reason})/ if $event eq 'second_factor.required' && defined $d->{reason};
     $w .= ' (a session that may only set up a second factor)' if $event eq 'login.ok' && $d->{enrol_only};
+    $w .= ': ' . ($d->{left} eq 'default' ? "back to the suite's rules" : $d->{left} eq 'unlimited' ? 'unlimited' : "$d->{left} left") . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'invite.allowance' && defined $d->{left};
     $w .= " ($d->{left} left)" if $event eq 'recovery_code.used' && defined $d->{left};
     $w = 'a mail could not be sent' . (defined $d->{what} ? " ($d->{what})" : '') . (defined $d->{error} ? ": $d->{error}" : '') if $event eq 'mail.failed';
     $w .= " through the API" . (defined $d->{token} ? " (token $d->{token})" : '') if ($d->{via} // '') eq 'api' && $event !~ /^alias\.blocked$/;

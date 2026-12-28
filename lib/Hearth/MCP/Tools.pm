@@ -136,7 +136,10 @@ sub _tools_for ($self, $command, $v, %o) {
     my @out;
     for my $variant (length $args ? split(/\s\|\s/, $args) : ('')) {
         my $p = _parse($variant);
-        my @fixed = map { $_->{word} } grep { $_->{kind} eq 'literal' } @{ $p->{items} };
+        # a verb entry whose form has no fixed word of its own beside another of the same name (`account invites <email>
+        # --set <N>` beside `account invites [<email>]`) names its tool with `mcp_words`: the name and the key, never the line
+        my @literal = map { $_->{word} } grep { $_->{kind} eq 'literal' } @{ $p->{items} };
+        my @fixed = (@literal, split(' ', $v->{mcp_words} // ''));
         my $key = $base . (@fixed ? ' ' . join(' ', @fixed) : '');
         my $name = join('_', $command, $v->{name}, @fixed) =~ s/[^A-Za-z0-9_-]/_/gr;
         my $never = $NEVER{$key} // ($p->{stdin} ? 'reads stdin, which is the protocol channel' : undef);
@@ -145,7 +148,7 @@ sub _tools_for ($self, $command, $v, %o) {
         my $usage = join(' ', @cmd, grep { length } $variant) =~ s/\s+/ /gr;
         my $allowed = $self->{allow}{ _norm($key) } || $self->{allow}{ _norm($name) };
         push @out, {
-            name => $name, key => $key, title => join(' ', @cmd, @fixed), usage => $usage,
+            name => $name, key => $key, title => join(' ', @cmd, @literal), usage => $usage,
             summary => $v->{summary} // '', read => $read, never => $never, json => $p->{json} ? 1 : 0, items => $p->{items},
             offered => (!$never && ($read || $self->{writes} || $allowed)) ? 1 : 0,
             top => $o{top} ? 1 : 0, feature => $o{feature}, command => $command, verb => $v->{name}, code => $v->{code} && ref $v->{code} eq 'CODE' ? $v->{code} : undef,
