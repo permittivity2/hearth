@@ -538,11 +538,17 @@ sub cmd_invites ($self, @args) {
         $out{ $a->{email} } = { state => $s, invites => $inv };
         next if !@args && !@$inv;
         push @rows, [ $a->{email}, $_->{address}, $_->{status}, substr("$_->{created_at}", 0, 16), $_->{account} // '' ] for @$inv;
-        $self->say("$a->{email}: " . ($s->{open} ? ($s->{unlimited} ? 'may invite, unlimited' : "may invite, $s->{left} of $s->{quota} left") : $s->{reason}) . (defined $s->{own} ? ' (a number set by an administrator)' : '')) if @args;
+        $self->say("$a->{email}: " . _invite_words($s, 'may invite')) if @args;
     }
     if ($self->opt('json')) { $self->json(\%out); return 0 }
     $self->say(@rows ? table([ 'ACCOUNT', 'INVITED', 'STATE', 'SENT', 'BECAME' ], @rows) : 'no invites sent');
     return 0;
+}
+
+# "may invite, 3 of 5 left", "Invites open in 8 days, unlimited (a number set by an administrator)"
+sub _invite_words ($s, $open) {
+    return ($s->{open} ? $open : ($s->{reason} // 'may not invite') =~ s/\.$//r) . ', ' . ($s->{unlimited} ? 'unlimited' : "$s->{left} of $s->{quota} left")
+         . (defined $s->{own} ? ' (a number set by an administrator)' : '');
 }
 
 sub cmd_standing ($self, @args) {
@@ -555,7 +561,7 @@ sub cmd_standing ($self, @args) {
     $self->say("$a->{email}: " . ($v->{standing} eq 'good' ? 'in good standing' : $v->{standing}) . (defined $v->{standing_reason} ? " -- $v->{standing_reason}" : '') . ", score $v->{score}",
                '  invited by ' . ($v->{invited_by} // 'nobody (an operator made it)') . "; it invited $v->{invited}, its tree below holds $v->{tree}",
                "  limited $v->{counts}{limited} times, banned $v->{counts}{banned}, reinstated $v->{counts}{reinstated}",
-               '  invites: ' . ($v->{invites}{open} ? ($v->{invites}{unlimited} ? 'open, unlimited' : "open, $v->{invites}{left} of $v->{invites}{quota} left") : $v->{invites}{reason}) . (defined $v->{invites}{own} ? ' (a number set by an administrator)' : ''));
+               '  invites: ' . _invite_words($v->{invites}, 'open'));
     $self->say('', table([ 'WHEN', 'ACTION', 'FROM', 'TO', 'BY', 'WHY' ], map { [ substr("$_->{at}", 0, 16), $_->{action}, $_->{from_standing}, $_->{to_standing}, $_->{by_email}, $_->{reason} ] } @{ $v->{history} })) if @{ $v->{history} };
     my @ch = grep { $_->{kind} ne 'good-day' } @{ $v->{changes} };
     my ($days, $pts) = (0, 0); for (grep { $_->{kind} eq 'good-day' } @{ $v->{changes} }) { $days++; $pts += $_->{points} }
