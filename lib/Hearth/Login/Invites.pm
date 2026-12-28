@@ -121,7 +121,7 @@ sub standing_page ($c, %o) {
     my $st = $c->standing_store;
     my $sum = ($st && $st->table_ok) ? eval { $st->summary($s->{account_id}) } : undef;
     return $c->redirect_to('/account#standing') unless $sum && $sum->{standing} ne 'good';
-    $c->stash(s => $s, sum => $sum, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'), text => $o{text} // '');
+    $c->stash(s => $s, sum => $sum, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'), written => $o{text} // '');   # (never `text`: that stash key is the renderer's)
     return $c->render('standing_page', status => $o{status} // 200);
 }
 sub standing_write ($c) {
@@ -134,9 +134,64 @@ sub standing_write ($c) {
     return $c->redirect_to('/standing');
 }
 
+# POST /admin/accounts/standing: email, standing=limited|banned|good, reason, abuse -- Limit, Ban, Reinstate (the admin page)
+sub admin_standing ($c) {
+    my $s = $c->current;
+    my $a = Hearth::Login::App::Controller::Main::_admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
+    my $to = $c->param('standing') // '';
+    return $c->admin_account_page($a, error => 'standing must be limited, banned or good.') unless $to =~ /^(?:limited|banned|good)$/;
+    return $c->admin_account_page($a, error => 'You cannot limit or ban your own account.') if $a->{account_id} == $s->{account_id} && $to ne 'good';
+    my $st = $c->standing_store or return $c->admin_account_page($a, error => 'The standing tables are not in the database yet (identity 015).');
+    my $r = eval { $st->set_standing($a->{account_id}, $to, reason => ($c->param('reason') // ''), abuse => ($to eq 'good' ? 0 : ($c->param('abuse') ? 1 : 0)), by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page') }
+        or return $c->admin_account_page($a, error => Hearth::Identity::Standing::error_text($@));
+    my $tree = @{ $r->{penalties} } ? ' ' . scalar(@{ $r->{penalties} }) . ' account' . (@{ $r->{penalties} } == 1 ? '' : 's') . ' above it in the invite tree lost points and were told.'
+             : @{ $r->{restored} } ? ' ' . scalar(@{ $r->{restored} }) . ' account' . (@{ $r->{restored} } == 1 ? '' : 's') . ' above it got their points back and were told.' : '';
+    my %said = (limited => 'is limited: mail out capped, its shared links paused, no invites.', banned => 'is banned: no mail in, none out but to the administrators, links off; a sign-in shows why.', good => 'is in good standing again.');
+    $c->flash(notice => "$a->{email} $said{$to}$tree");
+    return $c->redirect_to(Hearth::Login::App::Controller::Main::account_url($a) . '#standing');
+}
+
 1;
 
 __DATA__
+
+@@ admin_standing.html.ep
+%# the admin's view of one account's standing: the state, the score, the tree, the history, and Limit / Ban / Reinstate with a reason
+% my $v = stash('standing_view');
+% my $sw = { good => 'Good standing', limited => 'Limited', banned => 'Banned' }->{ $v->{standing} } // $v->{standing};
+<section class="panel" id="standing"><div class="panel__head"><h2 class="panel__title">Standing</h2></div><div class="panel__body">
+<dl class="kv">
+  <dt>Standing</dt><dd><span class="status status--<%= $v->{standing} eq 'good' ? 'active' : $v->{standing} eq 'limited' ? 'disabled' : 'deleted' %>"><%= $sw %></span><%= $v->{standing_at} && $v->{standing} ne 'good' ? ' since ' . when_text($v->{standing_at}) : '' %><%= defined $v->{standing_reason} ? " -- $v->{standing_reason}" : '' %></dd>
+  <dt>Score</dt><dd><%= $v->{score} %></dd>
+  <dt>Invited by</dt><dd><%= $v->{invited_by} // 'nobody (an operator made it)' %></dd>
+  <dt>Its invites</dt><dd><%= $v->{invited} %> joined; <%= $v->{tree} %> account<%= $v->{tree} == 1 ? '' : 's' %> in its tree below</dd>
+  <dt>Times</dt><dd>limited <%= $v->{counts}{limited} %>, banned <%= $v->{counts}{banned} %>, reinstated <%= $v->{counts}{reinstated} %></dd>
+</dl>
+% if (@{ $v->{history} }) {
+<div class="table-wrap" style="margin-top:var(--space-4)"><table class="table table--compact"><thead><tr><th>When</th><th>What</th><th>By</th><th>Why</th></tr></thead><tbody>
+%   for my $h (@{ $v->{history} }) {
+  <tr><td><%= when_text($h->{at}) %></td><td><%= { limit => 'limited', ban => 'banned', reinstate => 'reinstated', 'auto-limit' => 'limited by its score', review => 'review asked' }->{ $h->{action} } // $h->{action} %><%= $h->{abuse} && $h->{action} =~ /^(?:limit|ban)$/ ? ' (abuse)' : '' %></td><td><%= $h->{by_email} %></td><td><%= $h->{reason} %></td></tr>
+%   }
+</tbody></table></div>
+% }
+% unless ($me) {
+<div class="form-actions" style="flex-wrap:wrap;align-items:flex-start;margin-top:var(--space-4)">
+%   for my $to (grep { $_ ne $v->{standing} } qw(limited banned good)) {
+%     my $label = { limited => 'Limit', banned => 'Ban', good => 'Reinstate' }->{$to};
+<form method="post" action="/admin/accounts/standing" class="panel" style="flex:1 1 18rem"><div class="panel__body">
+  <input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="standing" value="<%= $to %>">
+  <p><strong><%= $label %></strong>: <%= $to eq 'limited' ? 'mail still comes in; at most ' . $v->{rules}{limited_daily_sends} . ' recipients a day go out, its shared links pause, no invites.' : $to eq 'banned' ? 'no mail in, none out but to ' . $v->{whathappened} . ', every link off; a sign-in shows why.' : 'good standing again; the points its limit or ban took from the accounts above it come back.' %></p>
+  <div class="form-row"><label class="form-label" for="reason-<%= $to %>">Why <small>(kept, and told to the account)</small></label><input class="form-input" id="reason-<%= $to %>" name="reason" required maxlength="500"></div>
+%     if ($to ne 'good') {
+  <label class="check"><input type="checkbox" name="abuse" value="1" checked> <span>For abuse: the accounts above it in the invite tree lose points</span></label>
+%     }
+  <div class="form-actions"><button type="submit" class="btn <%= $to eq 'good' ? 'btn-primary' : 'btn-danger' %>" onclick="return confirm('<%= $label %> <%= $a->{email} %>?')"><%= $label %></button></div>
+</div></form>
+%   }
+</div>
+% }
+</div></section>
+
 
 @@ invite_result.html.ep
 % layout 'hearth', title => $title_text;
@@ -208,7 +263,7 @@ __DATA__
 </div></div>
 <form method="post" action="/standing/write" class="panel"><div class="panel__body">
   <div class="form-row"><label class="form-label" for="text">To the administrators</label>
-  <textarea class="form-textarea" id="text" name="text" rows="6" maxlength="5000" required><%= $text %></textarea>
+  <textarea class="form-textarea" id="text" name="text" rows="6" maxlength="5000" required><%= $written %></textarea>
   <p class="form-hint">They answer at your recovery address when you have one.</p></div>
   <div class="form-actions"><button type="submit" class="btn btn-primary">Send</button><a class="btn btn-ghost" href="/logout">Sign out</a></div>
 </div></form>

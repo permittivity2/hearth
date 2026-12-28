@@ -1315,6 +1315,8 @@ sub shared ($c) {
     my $token = $c->stash('token');
     my $s = $c->app->schema_ok ? eval { store($c)->share($token) } : undef;
     return $c->gone unless $s;
+    # the owner's account is limited or banned (docs/invites.md): the link is paused, not gone
+    return $c->render('paused', status => 403) if $c->app->link_paused($s->{account_id});
     return $c->_serve_shared($s, "/s/$token", gone => sub { $c->gone }, count => sub { store($c)->count_download($token) }, token => $token);
 }
 # a shared thing (a link's or a grant's row: account_id, rel, item_id, kind) under <base> in the URL: a file is sent; a
@@ -2545,6 +2547,10 @@ html.qv-open { overflow: hidden; }
 @@ gone.html.ep
 % layout 'public', title => 'Not here';
 <div class="empty"><div class="empty__title">This link is not here.</div>It may have expired, or whoever shared it took it back. Ask them for a new one.</div>
+
+@@ paused.html.ep
+% layout 'public', title => 'Paused';
+<div class="empty"><div class="empty__title">This link is paused.</div>The account that shared it is limited for now, so its links do not open. It may work again later.</div>
 
 @@ sync.html.ep
 % layout 'drive', title => 'Sync to a device';

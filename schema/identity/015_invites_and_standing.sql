@@ -149,3 +149,17 @@ BEGIN
 END
 $fn$;
 REVOKE ALL ON FUNCTION identity.send_check(text) FROM PUBLIC;
+
+-- The mail feature's role reads the standing (a banned account takes no mail), the roles (whathappened@<base_domain>
+-- reaches every administrator) and asks send_check. Granted here when the role exists already -- the schema's owner may
+-- grant on its own objects -- so no mail node renders a query its role may not run; the mail feature grants the same on
+-- a node that makes the role later, and renders these queries only once the role holds them.
+DO $grant$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mail') THEN
+        GRANT SELECT (standing) ON identity.accounts TO mail;
+        GRANT SELECT (account_id, role) ON identity.account_roles TO mail;
+        GRANT EXECUTE ON FUNCTION identity.send_check(text) TO mail;
+    END IF;
+END
+$grant$;

@@ -424,6 +424,8 @@ sub shared ($c) {
     $h->header('X-Robots-Tag' => 'noindex');
     my $n = eval { $c->app->store->shared($c->param('token')) };
     return $c->render('gone', status => 404) unless $n;
+    # the owner's account is limited or banned (docs/invites.md): the link is paused, not gone
+    return $c->render('paused', status => 403) if $c->app->link_paused($n->{account_id});
     $c->stash(note => $n, html => Hearth::Notes::Render::render_note($n->{format}, $n->{body}, undef));
     return $c->render('shared');
 }
@@ -867,3 +869,8 @@ form#note textarea{min-height:60vh;font-family:var(--font-mono);font-size:var(--
 % layout 'public', title => 'No such note';
 <h1 class="note">This link does not work</h1>
 <p>The note behind it is no longer shared, the link has expired, or there never was one.</p>
+
+@@ paused.html.ep
+% layout 'public', title => 'Paused';
+<h1 class="note">This link is paused</h1>
+<p>The account that shared this note is limited for now, so its links do not open. It may work again later.</p>

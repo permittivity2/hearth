@@ -577,7 +577,7 @@ sub cmd_credit ($self, $action = '', @args) {
         my $n = $st->daily(defined $o->{day} ? (day => $o->{day}) : ());
         if ($self->opt('json')) { $self->json($n); return 0 }
         $self->say($n->{skipped} ? "identity: the daily job is running on another node: $n->{skipped}"
-            : "identity: $n->{good_days} good day" . ($n->{good_days} == 1 ? '' : 's') . " counted, $n->{expired} invite" . ($n->{expired} == 1 ? '' : 's') . " expired, $n->{limited} account" . ($n->{limited} == 1 ? '' : 's') . " limited by the score, $n->{reviews} review" . ($n->{reviews} == 1 ? '' : 's') . ' asked for');
+            : "identity: $n->{good_days} good day" . ($n->{good_days} == 1 ? '' : 's') . " counted, $n->{expired} invite" . ($n->{expired} == 1 ? '' : 's') . " expired, $n->{limited} account" . ($n->{limited} == 1 ? '' : 's') . " limited by the score, $n->{reinstated} back in good standing, $n->{reviews} review" . ($n->{reviews} == 1 ? '' : 's') . ' asked for');
         return 0;
     }
     if ($action eq 'rules') {

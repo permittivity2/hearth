@@ -98,6 +98,14 @@ sub standing ($self) {
     $s->{cfg} = sub { $self->hearth } if ref $s eq 'Hearth::Identity::Standing';
     return $s;
 }
+# a share link of this account's is paused while its standing is limited or banned (docs/invites.md); a store that cannot
+# say (a test's fake) pauses nothing
+sub link_paused ($self, $account_id) {
+    my $i = eval { $self->identity } or return 0;
+    return 0 unless $i->can('standing_of');
+    my $s = eval { $i->standing_of($account_id) } // 'good';
+    return $s eq 'good' ? 0 : 1;
+}
 # the page header's invite facts, or undef (nobody signed in, a database before identity 015, a fake store without it)
 # (a test's fake identity store has no handle: nothing is asked then)
 sub invite_bar ($self, $id) {

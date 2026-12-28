@@ -13,7 +13,8 @@ use POSIX ();
 #                                          halves per level, never below the action's floor
 #   recent_loss(\@events, $now, $r)        the points the tree took from this account in the last loss_cap_days
 #   capped($base, $recent, $r)             what a new penalty may take, under loss_cap
-#   value($event, $now, $r, \%undone)      what one row counts at $now: a good day or an adjustment its points, a penalty its
+#   value($event, $now, $r, \%undone)      what one row counts at $now: a good day its streak's points under today's constants,
+#                                          an adjustment its points, a penalty its
 #                                          points fading to nothing over heal_days (0 once undone), a restore nothing (it
 #                                          only shows the points given back)
 #   score(\@events, $now, $r)              the sum
@@ -76,7 +77,8 @@ sub capped ($base, $recent, $r = rules()) {
 sub value ($e, $now, $r = rules(), $undone = undef) {
     return 0 if $e->{at} > $now;
     my $k = $e->{kind};
-    return $e->{points} + 0 if $k eq 'good-day' || $k eq 'adjust';
+    return defined $e->{streak} ? day_points($e->{streak}, $r) : $e->{points} + 0 if $k eq 'good-day';     # replayed from the streak: a new day_step counts at once
+    return $e->{points} + 0 if $k eq 'adjust';
     return 0 unless $k eq 'penalty';
     if ($undone && defined $e->{event_id} && defined(my $at = $undone->{ $e->{event_id} })) { return 0 if $at <= $now }
     my $age = ($now - $e->{at}) / DAY;

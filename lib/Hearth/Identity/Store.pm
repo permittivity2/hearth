@@ -68,6 +68,13 @@ sub standing_col ($self) {
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'standing'") };
     return $self->{standing_col} = $ok ? 1 : 0;
 }
+# an account's standing by its id: good, limited or banned ('good' before identity 015, or for no such row) -- the share
+# links ask it, a limited or banned owner's links are paused
+sub standing_of ($self, $id) {
+    return 'good' unless defined $id && $self->standing_col;
+    my ($s) = $self->{dbh}->selectrow_array('SELECT standing FROM identity.accounts WHERE account_id = ?', undef, $id);
+    return $s // 'good';
+}
 # the second factor's columns a list row carries since identity 014: required, since when (as unix seconds), and the
 # confirmed kinds as 'totp,mail' -- the admin page marks an account that must enrol and has not
 sub _sf_list_cols ($self) {

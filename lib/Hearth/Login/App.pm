@@ -390,6 +390,7 @@ sub startup ($self) {
     $aact->post('/accounts/link')->to('main#admin_link');
     $aact->post('/accounts/invite')->to('main#admin_invite');
     $aact->post('/accounts/limit')->to('main#admin_limit');
+    $aact->post('/accounts/standing')->to('invites#admin_standing');
     $aact->post('/accounts/delete')->to('main#admin_delete');
     $aact->post('/requests')->to('main#admin_request_add');
     $aact->post('/requests/cancel')->to('main#admin_request_cancel');
@@ -1407,7 +1408,8 @@ sub admin_account_page ($c, $a, %o) {
                             limits => $c->limits, has_password => (eval { $store->password_hash($a->{account_id}) } ? 1 : 0), me => ($a->{account_id} == $s->{account_id} ? 1 : 0),
                             store_features => [ $c->store_features ], sf => $c->factor_of($a->{account_id}), mf => $c->mail_factor_of($a->{account_id}),
                             browsers => scalar(my @b = eval { $store->trusted_browsers_of($a->{account_id}) }), required => ($a->{second_factor_required} ? 1 : 0),
-                            grace => Hearth::Identity::Store::second_factor_grace($a, $c->app->second_factor_grace_days), %o);
+                            grace => Hearth::Identity::Store::second_factor_grace($a, $c->app->second_factor_grace_days),
+                            standing_view => do { my $st = $c->app->standing; ($st && $st->table_ok) ? scalar eval { $st->admin_view($a->{account_id}) } : undef }, %o);
 }
 
 # POST /admin/accounts: a new account with a password (the Invite page's second form)
@@ -3017,6 +3019,8 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <dt>Second factor</dt><dd><%= join('; ', ($sf && $sf->{confirmed} ? 'authenticator app since ' . when_text($sf->{enrolled_at}) . ($sf->{last_used_at} ? ', last used ' . when_text($sf->{last_used_at}) : '') : $sf ? 'an authenticator app enrolment was started, not confirmed' : ()), ($mf ? 'a code by mail to ' . $mf->{address} . ' since ' . when_text($mf->{enrolled_at}) : ())) || 'none' . ($has_admin ? ' -- the admin page and the API\'s admin abilities will ask for one' : '') %><%= $browsers ? "; $browsers trusted browser" . ($browsers == 1 ? '' : 's') : '' %><%= $required ? '; ' . (($grace && !$grace->{open}) ? Hearth::Identity::Admin::grace_words($grace) : 'required of this account by an operator') : '' %><% if (($sf || $mf) && !$me) { %> (<code>sudo hearth account 2fa reset <%= $a->{email} %></code> on the administrator box removes everything)<% } %></dd>
 </dl>
 </div></section>
+
+%= include 'admin_standing' if stash('standing_view');
 
 % if (@lf && $st ne 'archived') {
 <section class="panel" id="limits"><div class="panel__head"><h2 class="panel__title">Limits</h2></div><div class="panel__body">

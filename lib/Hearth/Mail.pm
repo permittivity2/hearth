@@ -93,6 +93,23 @@ sub quota_table_ok ($self) {
     my ($ok) = eval { $self->dbh->selectrow_array("SELECT to_regclass('mail.quotas') IS NOT NULL") };
     return $self->{quota_table_ok} = ($ok ? 1 : 0);
 }
+# the account's standing (identity 015, docs/invites.md) where the mail role may read it: a banned account takes no
+# mail, whathappened@<base_domain> reaches the administrators, a limited or banned sender is asked about (send_check).
+# Asked of the database once per run; until the role holds the grants the maps stay as they were (a query the role may
+# not run would refuse every message with a temporary error).
+sub standing_ready ($self) {
+    return $self->{standing_ready} if defined $self->{standing_ready};
+    my ($ok) = eval { $self->dbh->selectrow_array(<<'SQL') };
+SELECT has_column_privilege('mail', 'identity.accounts', 'standing', 'SELECT')
+   AND has_column_privilege('mail', 'identity.account_roles', 'role', 'SELECT')
+   AND has_function_privilege('mail', 'identity.send_check(text)', 'EXECUTE')
+SQL
+    return $self->{standing_ready} = $ok ? 1 : 0;
+}
+# is identity 015 in the database (the column and the function): the grants above are made once it is
+sub standing_table_ok ($self) { my ($ok) = eval { $self->dbh->selectrow_array("SELECT to_regprocedure('identity.send_check(text)') IS NOT NULL") }; return $ok ? 1 : 0 }
+sub _not_banned ($self, $p = '') { return $self->standing_ready ? " AND ${p}standing <> 'banned'" : '' }
+sub whathappened ($self) { return 'whathappened@' . lc $self->base_domain }
 # apply the mail schema's pending migrations when the database is reachable
 sub ensure_schema ($self) {
     my @done = eval { ($self->{migrate} // sub { Hearth::DB::Schema->new(dbh => $self->dbh, cfg => $self->config->load)->apply('mail') })->() };
@@ -528,7 +545,7 @@ sub pgsql_cf ($self, $pw, $query) {
     my $s = Hearth::DB::Client::settings($self->config->load);
     return "# Managed by hearth (mail feature) -- do not edit.\nhosts = $s->{host}:$s->{port}\nuser = mail\npassword = $pw\ndbname = $s->{name}\nquery = $query\n";
 }
-sub mailbox_query { "SELECT 1 FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'" }
+sub mailbox_query ($self = undef) { "SELECT 1 FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'" . ($self ? $self->_not_banned : '') }
 
 # Every account's own domain (docs/mail.md): ann@example.com owns ann.example.com, and any address at
 # it is hers -- the masked addresses she hands out. In SQL the domain is the address with the @ made a
@@ -547,11 +564,17 @@ sub domain_query ($self) { return "SELECT 1 FROM identity.accounts WHERE status 
 # account's own domain as an implicit catch-all -- Postfix asks for '@ann.example.com' once the full
 # address found nothing -- unless an explicit catch-all row for that domain exists (two answers would
 # deliver twice).
+# A banned account (identity 015) is in none of the arms, so its address, its own domain and its aliases are unknown
+# here and refused at RCPT; whathappened@<base_domain> is every administrator's (the last arm).
 sub alias_query ($self) {
-    "SELECT coalesce(l.forward_to, a.email) FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND l.enabled AND a.status = 'active'"
-  . " UNION SELECT email FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'"
-  . " UNION SELECT email FROM identity.accounts WHERE status = 'active' AND " . $self->_own_domain_arm("substr(lower('%s'), 2)") . " AND left('%s', 1) = '\@'"
-  . " AND NOT EXISTS (SELECT 1 FROM identity.aliases x WHERE lower(x.address) = lower('%s') AND x.enabled)"
+    my ($nb, $nba) = ($self->_not_banned, $self->_not_banned('a.'));
+    my $q = "SELECT coalesce(l.forward_to, a.email) FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND l.enabled AND a.status = 'active'$nba"
+  . " UNION SELECT email FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'$nb"
+  . " UNION SELECT email FROM identity.accounts WHERE status = 'active'$nb AND " . $self->_own_domain_arm("substr(lower('%s'), 2)") . " AND left('%s', 1) = '\@'"
+  . " AND NOT EXISTS (SELECT 1 FROM identity.aliases x WHERE lower(x.address) = lower('%s') AND x.enabled)";
+    $q .= " UNION SELECT a.email FROM identity.accounts a WHERE lower('%s') = '" . $self->whathappened . "' AND a.status = 'active'$nba"
+        . " AND EXISTS (SELECT 1 FROM identity.account_roles r WHERE r.account_id = a.account_id AND r.role = 'admin')" if $self->standing_ready;
+    return $q;
 }
 # smtpd_sender_login_maps: who may send from an address (submission, reject_authenticated_sender_login_mismatch).
 # The account itself, the account an alias belongs to (an exact one, or a catch-all when Postfix falls back to
@@ -566,7 +589,26 @@ sub sender_query ($self) {
 # map in front of the permits. (An alias absent from the alias map is merely unknown -- 550 by itself, but
 # with a catch-all at the domain the catch-all would deliver it; and an alias that maps to itself is a
 # listed recipient Postfix accepts and bounces afterwards: backscatter.)
-sub blocked_query { "SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.aliases WHERE lower(address) = lower('%s') AND NOT enabled" }
+# ...and a banned account's own address and the addresses at its own domain are refused here by name (the same words:
+# two rows of different words would be one broken answer)
+sub blocked_query ($self = undef) {
+    my $q = "SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.aliases WHERE lower(address) = lower('%s') AND NOT enabled";
+    $q .= " UNION SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.accounts WHERE standing = 'banned' AND status = 'active'"
+        . " AND (lower(email) = lower('%s') OR replace(lower(email), '\@', '.') = split_part(lower('%s'), '\@', 2))" if $self && $self->standing_ready;
+    return $q;
+}
+# the submission's question about the sender (check_sasl_access): DUNNO, or REJECT for a banned account and for a limited
+# one past its daily recipients (identity.send_check counts them). Asked without proxymap: it counts, and a table of a
+# service's own restrictions is not one proxymap would open.
+sub standing_query { "SELECT identity.send_check('%s')" }
+sub standing_cf ($self) { return $self->postfix_dir . '/hearth-standing.cf' }
+# what the submission services check per recipient: whathappened@<base_domain> always goes (a banned account may write to
+# it), then the sender's standing, then the usual. A main.cf parameter of its own that the services name, since the value
+# holds spaces and braces a master.cf -o cannot carry.
+sub submission_recipient_restrictions ($self) {
+    return 'permit_sasl_authenticated,reject' unless $self->standing_ready;
+    return 'check_recipient_access inline:{' . $self->whathappened . '=OK}, check_sasl_access pgsql:' . $self->standing_cf . ', permit_sasl_authenticated, reject';
+}
 
 # Dovecot's configuration language changed between 2.3 (Debian 12, Ubuntu 24.04)
 # and 2.4 (Debian 13, Ubuntu 26.04): certify, don't pin -- render for the one installed.
@@ -612,7 +654,7 @@ sub dovecot_sql_ext ($self, $pw) {
 driver = pgsql
 connect = host=$s->{host} port=$s->{port} dbname=$s->{name} user=mail password=$pw
 default_pass_scheme = SHA512-CRYPT
-password_query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'
+password_query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'@{[ $self->_not_banned('a.') ]}
 user_query = $userdb
 iterate_query = $iterate
 EOT
@@ -764,7 +806,7 @@ pgsql $s->{host} {
 }
 passdb sql {
   default_password_scheme = SHA512-CRYPT
-  query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%{user}') AND a.status = 'active'
+  query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%{user}') AND a.status = 'active'@{[ $self->_not_banned('a.') ]}
   result_success = return-ok
   result_failure = return-fail
 @{[ $self->oauth_on ? "  mechanisms_filter = plain login\n}\n# XOAUTH2: is the token live? Ask the login service\noauth2 {\n  introspection_url = " . $self->oauth_url . "/oauth/introspect\n  introspection_mode = auth\n  username_attribute = username\n  active_attribute = active\n  active_value = true\n}\npassdb oauth2 {\n  mechanisms_filter = xoauth2 oauthbearer\n" : '' ]}}
@@ -834,6 +876,8 @@ sub postfix_settings ($self) {
         smtpd_recipient_restrictions => 'check_recipient_access proxy:pgsql:' . $self->postfix_dir . '/hearth-blocked.cf, permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname',
         message_size_limit => '52428800',
     );
+    # the submission services' recipient checks (submission_params names it): the sender's standing, docs/invites.md
+    $s{hearth_submission_recipient_restrictions} = $self->submission_recipient_restrictions if $self->standing_ready;
     # milters: opendkim signs (inbound and locally submitted mail); other features
     # add theirs for mail arriving over SMTP (antispam: rspamd); the block-link milter
     # comes last, so opendkim's and rspamd's verification of inbound mail see the body
@@ -921,7 +965,8 @@ sub submission_params ($self = undef) {
         syslog_name => 'postfix/submission', smtpd_tls_security_level => 'encrypt', smtpd_sasl_auth_enable => 'yes',
         smtpd_tls_auth_only => 'yes', smtpd_reject_unlisted_recipient => 'no',
         smtpd_sender_restrictions => 'reject_authenticated_sender_login_mismatch',
-        smtpd_relay_restrictions => 'permit_sasl_authenticated,reject', smtpd_recipient_restrictions => 'permit_sasl_authenticated,reject',
+        smtpd_relay_restrictions => 'permit_sasl_authenticated,reject',
+        smtpd_recipient_restrictions => (($self && $self->standing_ready) ? '$hearth_submission_recipient_restrictions' : 'permit_sasl_authenticated,reject'),
         (defined $milters ? (smtpd_milters => $milters) : ()),
     );
 }
@@ -974,7 +1019,8 @@ sub prepare ($self) {
         my $s = Hearth::DB::Client::settings($cfg);
         push @changed, $self->ensure_schema unless $self->dry_run;
         my $grants = "GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\nGRANT SELECT (alias_id, address, account_id, forward_to, enabled) ON identity.aliases TO mail;\n"
-                  . ($self->quota_table_ok ? "GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail.quotas TO mail;\n" : '');
+                  . ($self->quota_table_ok ? "GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail.quotas TO mail;\n" : '')
+                  . ($self->standing_table_ok ? "GRANT SELECT (standing) ON identity.accounts TO mail;\nGRANT SELECT (account_id, role) ON identity.account_roles TO mail;\nGRANT EXECUTE ON FUNCTION identity.send_check(text) TO mail;\n" : '');
         $db->superuser_sql($grants, $s->{name}) unless $self->dry_run;
         # a grant that changed must reach Postfix's and Dovecot's open database connections:
         # their long-lived lookup processes kept failing after a new column was granted (seen
@@ -1045,11 +1091,15 @@ sub prepare ($self) {
     push @changed, $self->postfix_exporter_dropin;
     # postfix
     my $mcf = $self->postfix_dir . '/hearth-mailbox.cf';
-    if ($self->_write_if_changed($mcf, $self->pgsql_cf($pw, mailbox_query()), 0640, 'postfix')) { push @changed, "wrote $mcf"; $self->{postfix_changed} = 1 }
+    if ($self->_write_if_changed($mcf, $self->pgsql_cf($pw, $self->mailbox_query), 0640, 'postfix')) { push @changed, "wrote $mcf"; $self->{postfix_changed} = 1 }
     my $acf = $self->postfix_dir . '/hearth-alias.cf';
     if ($self->_write_if_changed($acf, $self->pgsql_cf($pw, $self->alias_query), 0640, 'postfix')) { push @changed, "wrote $acf"; $self->{postfix_changed} = 1 }
     my $bcf = $self->postfix_dir . '/hearth-blocked.cf';
-    if ($self->_write_if_changed($bcf, $self->pgsql_cf($pw, blocked_query()), 0640, 'postfix')) { push @changed, "wrote $bcf"; $self->{postfix_changed} = 1 }
+    if ($self->_write_if_changed($bcf, $self->pgsql_cf($pw, $self->blocked_query), 0640, 'postfix')) { push @changed, "wrote $bcf"; $self->{postfix_changed} = 1 }
+    if ($self->standing_ready) {
+        my $tcf = $self->standing_cf;
+        if ($self->_write_if_changed($tcf, $self->pgsql_cf($pw, standing_query()), 0640, 'postfix')) { push @changed, "wrote $tcf"; $self->{postfix_changed} = 1 }
+    }
     my $dcf = $self->postfix_dir . '/hearth-domain.cf';
     if ($self->_write_if_changed($dcf, $self->pgsql_cf($pw, $self->domain_query), 0640, 'postfix')) { push @changed, "wrote $dcf"; $self->{postfix_changed} = 1 }
     my $scf = $self->postfix_dir . '/hearth-sender.cf';

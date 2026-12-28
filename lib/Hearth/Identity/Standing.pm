@@ -35,7 +35,9 @@ sub new ($class, %o) { return bless { dbh => $o{dbh}, cfg => $o{cfg} // {}, mail
 sub dbh ($self) { $self->{dbh} }
 sub cfg ($self) { return ref $self->{cfg} eq 'CODE' ? $self->{cfg}->() : $self->{cfg} }
 sub bd ($self) { return lc($self->cfg->{base_domain} // 'localhost') }
-sub now ($self) { return $self->{now} ? $self->{now}->() : time }
+# the moment a score is read at: a minute ahead of this clock, so a row the database stamped a moment ago (its clock, its
+# fractions of a second) always counts
+sub now ($self) { return $self->{now} ? $self->{now}->() : time + 60 }
 sub login_base ($self) { return 'https://login.' . $self->bd }
 sub account_url ($self) { return 'https://account.' . $self->bd . '/' }
 sub mailer ($self) { return $self->{mailer} //= do { require Hearth::Mailer; Hearth::Mailer->for_suite($self->cfg) } }
@@ -394,7 +396,7 @@ sub daily ($self, %o) {
     my $dbh = $self->{dbh};
     my ($got) = $dbh->selectrow_array("SELECT pg_try_advisory_lock(hashtext('hearth.identity.standing'))");
     return { skipped => 'another node is running it' } unless $got;
-    my %n = (good_days => 0, expired => 0, limited => 0, reviews => 0);
+    my %n = (good_days => 0, expired => 0, limited => 0, reinstated => 0, reviews => 0);
     my $ok = eval {
         $n{expired} = $self->expire_invites;
         my $r = $self->rules;
@@ -431,7 +433,12 @@ SQL
                 eval { $self->set_standing($a->{account_id}, 'limited', auto => 1, abuse => 0, reason => 'The score is below 0.'); $n{limited}++ };
                 next;
             }
-            my $lim = $dbh->selectrow_hashref("SELECT event_id, extract(epoch FROM at)::float8 AS at FROM identity.standing_events WHERE account_id = ? AND to_standing = 'limited' ORDER BY at DESC, event_id DESC LIMIT 1", undef, $a->{account_id}) or next;
+            my $lim = $dbh->selectrow_hashref("SELECT event_id, action, extract(epoch FROM at)::float8 AS at FROM identity.standing_events WHERE account_id = ? AND to_standing = 'limited' AND action <> 'review' ORDER BY at DESC, event_id DESC LIMIT 1", undef, $a->{account_id}) or next;
+            # limited by the score alone and the score has healed back to 0: good standing again by itself
+            if ($lim->{action} eq 'auto-limit' && $score >= 0) {
+                eval { $self->set_standing($a->{account_id}, 'good', auto => 1, reason => 'The score is back at 0 or above.'); $n{reinstated}++ };
+                next;
+            }
             next unless $score <= $r->{review_score} || ($score < 0 && $now - $lim->{at} >= $r->{review_days} * DAY);
             my ($seen) = $dbh->selectrow_array("SELECT 1 FROM identity.standing_events WHERE account_id = ? AND action = 'review' AND event_id > ?", undef, $a->{account_id}, $lim->{event_id});
             next if $seen;

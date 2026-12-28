@@ -253,7 +253,7 @@ sub unshare_note ($self, $acct, $id) {
 sub shared ($self, $token) {
     return undef unless defined $token && $token =~ /^[A-Za-z0-9_-]{16,128}$/;
     return $self->{dbh}->selectrow_hashref(<<'SQL', undef, $token);
-SELECT n.note_id, n.title, n.body, n.format, n.updated_at, s.expires_at
+SELECT n.note_id, n.account_id, n.title, n.body, n.format, n.updated_at, s.expires_at
   FROM notes.shares s JOIN notes.notes n USING (note_id)
  WHERE s.token = ? AND (s.expires_at IS NULL OR s.expires_at > now()) AND n.deleted_at IS NULL
 SQL
