@@ -191,6 +191,12 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use |
 | admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed, standing -- Limit, Ban, Reinstate -- and its history), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below), the OAuth clients -- the registered apps, and removing one ("Apps and AI clients", below) |
 
+Reviewed and not in the API (each feature is reviewed for it; these have nothing to call):
+
+| Feature | Review |
+|---|---|
+| chat | `API: not (placeholder page, nothing to call)` -- `chat.<base_domain>` is one page that says when chat comes (`docs/chat.md`) |
+
 Phase 2 brought the person's data through the one address: mail as the person over IMAP and submission with
 XOAUTH2 ("Mail", below), the drive, notes and search relayed to their daemons with the token ("The relay",
 below). Phase 3 added the calendar and the contacts the same way (each app grew a JSON family beside its pages,

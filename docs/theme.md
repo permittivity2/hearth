@@ -37,10 +37,10 @@ theme:
   product: Blue Suite        # the name in page titles and the logo's alt text (default: base_domain)
   footer: "Blue Suite is run by Us - https://us.example/"   # the footer line; links written out are clickable
   sites:                     # the launcher's tiles instead of the derived ones (every enabled app, alphabetical)
-    - { href: "//drive.example.com/", label: Drive, icon: drive }      # icons: account calendar contacts drive mail notes search
+    - { href: "//drive.example.com/", label: Drive, icon: drive }      # icons: account calendar chat contacts drive mail notes search
 ```
 
-The derived tiles are the apps of the **suite**, alphabetical, scheme-relative: Calendar, Contacts, Drive,
+The derived tiles are the apps of the **suite**, alphabetical, scheme-relative: Calendar, Chat, Contacts, Drive,
 Email (webmail), Notes, Search, and **Account** (`account.<base_domain>`, the login's account page). In a
 fleet (`fleet.nodes` set) an app counts when it is enabled on **any** node that answered the last fleet
 overview (docs/fleet.md, "The fleet screen": the suite's database, else the file on this node; read at most
@@ -111,7 +111,7 @@ by component (every colour and size is a variable, so a skin's palette carries t
 | panels | `.panel`, `.panel__head`, `.panel__title`, `.panel__body`, `.panel__foot` |
 | tables | `.table-wrap` (scrolls sideways), `.table`, `.table--compact`, `.table--sticky` (a table outside a wrap: its head sticks under the top bar), `th.sortable` + `aria-sort`, `.num` (right-aligned, tabular figures) |
 | popover | `details.pop` (+ `.pop--right`: the panel hangs from the right edge), `.pop__panel`, `.pop__close` (shown on narrow screens, where the panel is a sheet at the bottom); `shell.js` keeps one open at a time and closes on Escape. `summary.no-marker` is a summary without the disclosure triangle |
-| icons | `theme_icon('drive')` draws a launcher icon (28px, `.launcher__icon`); `theme_icon('pdf', size => 18)` a file-type icon (`.icon .icon--pdf`; `.icon--folder` is the brighter one). Names: `account admin calendar contacts drive mail metrics notes search` and `folder file image video audio text document spreadsheet presentation archive pdf code`; an unknown name draws the generic one |
+| icons | `theme_icon('drive')` draws a launcher icon (28px, `.launcher__icon`); `theme_icon('pdf', size => 18)` a file-type icon (`.icon .icon--pdf`; `.icon--folder` is the brighter one). Names: `account admin calendar chat contacts drive mail metrics notes search` and `folder file image video audio text document spreadsheet presentation archive pdf code`; an unknown name draws the generic one |
 | chips, banners, toasts | `.pill` (+ `--ok --warn --error --info`), `.banner` (+ the same), `.toasts` / `.toast` (made by `HearthShell.toast(text, kind)`) |
 | modal | `.backdrop`, `.modal`, `.modal__head`, `.modal__body`, `.modal__foot`; `data-modal-open="<id>"` and `data-modal-close` on buttons |
 | small patterns | `.kv` (a definition list in two columns), `.progress` / `.progress__bar`, `.stat` / `.stat-grid`, `.breadcrumb` / `.breadcrumb__sep`, `.empty` / `.empty__title`, `.spinner`, `.toolbar` / `.toolbar__spacer`, `.appfoot` |
