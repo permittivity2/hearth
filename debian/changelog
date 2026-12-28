@@ -1,3 +1,19 @@
+hearthd (0.115.0) unstable; urgency=medium
+
+  * account page: a "Your space" block -- mailbox and drive used, limit,
+    a bar, when counted; the same numbers as `space` in the API's
+    account answer.
+  * quotas: the default mailbox and drive limit for new accounts is
+    100 GB (was 1 TB). Migrations mail/006 and drive/009 write 1 TB as
+    its own limit on every existing account once, so nobody shrinks.
+  * invites: an administrator sets an account's number of invites left
+    (0 = unlimited): the admin account page's Invites block, `hearth
+    account invites <email> --set N|--default`, the admin ability
+    set-invite-allowance; `left` stays a number (999 + `unlimited`).
+    schema identity/016.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 28 Dec 2026 14:32:09 -0600
+
 hearthd (0.114.0) unstable; urgency=medium
 
   * chat: a new web feature, chat.<base_domain> behind the suite login,
