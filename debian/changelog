@@ -1,3 +1,29 @@
+hearthd (0.113.0) unstable; urgency=medium
+
+  [ invites ]
+  * An invite box on every signed-in page: "You have N invites left", frozen
+    for the first 14 days. An address that is similar to one already invited
+    or accepted (+tag, gmail dots) is refused, as are the suite's own
+    domains and zones, the inviter's own address and the reserved names
+    (whathappened, postmaster, abuse, ...). The invite's page makes the
+    account and records who invited it; the account page lists the invites
+    with Withdraw. API: invites, invite-send, invite-revoke, invite-accept.
+  [ standing ]
+  * Two account states beside the admin's emergency lock: limited (mail
+    still arrives, 20 recipients a day out, share links paused, no invites)
+    and banned (no mail in or out but to the administrators, a page that
+    says why, every link and sign-in refused). The admin page's account view
+    has Limit, Ban and Reinstate with a reason and a history; the verbs are
+    hearth account limit|ban|reinstate|standing|invites|credit. API:
+    standing, set-standing, standing-history.
+  [ credit ]
+  * The credit score of an account follows the accounts in its invite tree
+    that are limited or banned, plus a daily good-standing streak; one
+    table of rules, an append-only log, penalties healing over 180 days,
+    a mail on every drop, an account below 0 limited until it heals. A daily
+    timer runs hearth account credit run on the identity nodes.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 27 Dec 2026 21:33:43 -0600
 hearthd (0.112.2) unstable; urgency=medium
 
   [ search ]
