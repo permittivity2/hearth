@@ -42,7 +42,7 @@ use Hearth::Drive::Crypt;
 #       max_file_mb: 2048                # the biggest single upload, either door
 #       max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
 #       page_rows: 200                   # the rows of a folder on one page (a pager and Previous/Next beyond; the quick view still steps through the whole folder)
-#       quota: 1T                        # everyone's folder limit (10G, 500M, 1T; 0 = unlimited; a terabyte unless set); drive.quotas overrides per account
+#       quota: 100G                      # everyone's folder limit (10G, 500M, 1T; 0 = unlimited; 100 GB unless set); drive.quotas overrides per account
 #       trash_days: 30                   # what was deleted is dropped from the trash after this many days
 #       upload_part_mb: 32               # a part of an upload in parts (the API's drive-upload-start: a file too big for one request)
 #       encrypt: false                   # true: new files are written encrypted at rest (docs/drive.md "Encryption at rest"); the
@@ -93,7 +93,7 @@ use constant ROOT_MODE => Hearth::Drive::Store::MODE_ROOT;     # 2750: the daemo
 sub root ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} // DEFAULT_ROOT }
 sub max_file_mb ($self) { return $self->fcfg->{max_file_mb} // 2048 }
 sub trash_days  ($self) { return $self->fcfg->{trash_days} // 30 }
-sub quota_mb ($self) { my $q = $self->fcfg->{quota} // DEFAULT_QUOTA; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // parse_size(DEFAULT_QUOTA) }   # a terabyte unless set
+sub quota_mb ($self) { my $q = $self->fcfg->{quota} // DEFAULT_QUOTA; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // parse_size(DEFAULT_QUOTA) }   # 100 GB unless set
 sub nginx_snippet { return $ENV{HEARTH_NGINX_CONFD} // '/etc/nginx/conf.d/hearth-drive.conf' }     # what 0.98 and before wrote (nginx's dav lock table); removed on apply
 sub dropin_path   { return ($ENV{HEARTH_SYSTEMD_DIR} // '/etc/systemd/system') . '/hearth-drive.service.d/hearth-root.conf' }
 

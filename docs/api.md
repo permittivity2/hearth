@@ -180,7 +180,7 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | Area | What |
 |---|---|
 | auth | sign-in, refresh, sign-out, check-token (introspection), change-password, sessions list/end/end-others, personal tokens list/create/revoke, the connected apps list/revoke (the apps allowed in through OAuth 2.1, "Apps and AI clients" below), accept-invitation, the admin step-up (admin-token) and the second factor (second-factor, enrol-totp, confirm-totp, remove-totp) |
-| account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive, `drive.webdav_url`, and `app` -- the phone app's connect link for this address with the store and source links, `docs/login.md` "The phone app"; absent when the suite turned the app off), set display name and recovery address, activity |
+| account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive, `space` ("Your space" below), `drive.webdav_url`, and `app` -- the phone app's connect link for this address with the store and source links, `docs/login.md` "The phone app"; absent when the suite turned the app off), set display name and recovery address, activity |
 | invites and standing | the invites (left, whether open, every one sent), send one, withdraw one, take one (for anyone: the link's token), the account's standing and score with its changes (`docs/invites.md`) |
 | addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the suite's setting, `features.mail.reply_identity`, with no switch per account) |
 | drive | the account's files, relayed to the drive app (below): list, tree, item, find, download, upload, mkdir, rename, move, trash (list, restore, destroy, empty), shares and grants, shared with me, zip |
@@ -190,6 +190,24 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | search | one search over everything the suite runs, relayed to the search app |
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use |
 | admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed, standing -- Limit, Ban, Reinstate -- and its history), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below), the OAuth clients -- the registered apps, and removing one ("Apps and AI clients", below) |
+
+**Your space.** The `account` ability's answer carries `space`, what the account page's *Your space* block shows
+(`docs/login.md`), ready for a phone to draw: for `mail` and `drive` each `used_bytes`, `used_mb`, `limit_mb` (the
+limit that holds: the account's own, else the suite's default -- 100 GB unless `features.<f>.quota` says otherwise; `0`
+with `unlimited: true` when there is none), `own_limit`, `percent` (one decimal under 10, whole above), `over`, the
+count of `messages` or `files`, and `counted_at` (the mailbox is counted every ten minutes on the mail vip's holder,
+the drive's use is summed live); the top-level `counted_at` is the older of the two. A used value, `percent` and
+`counted_at` are `null` until the first count; a feature the suite does not run is absent. `API: in (account)` --
+no ability of its own: the account answer is what an app reads at start anyway, and hearth-cli shows it with
+`hearth-cli account show`.
+
+```
+"space": {"mail":  {"used_bytes": 2362232012, "used_mb": 2253, "limit_mb": 102400, "unlimited": false, "own_limit": false,
+                    "percent": 2.2, "over": false, "messages": 4210, "counted_at": "2026-12-28T10:40:00Z"},
+          "drive": {"used_bytes": 1288490188, "used_mb": 1229, "limit_mb": 1048576, "unlimited": false, "own_limit": true,
+                    "percent": 0.1, "over": false, "files": 312, "counted_at": "2026-12-28T10:44:00Z"},
+          "counted_at": "2026-12-28T10:40:00Z"}
+```
 
 Reviewed and not in the API (each feature is reviewed for it; these have nothing to call):
 

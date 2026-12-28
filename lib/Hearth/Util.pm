@@ -263,7 +263,7 @@ sub close_listeners_on_exec ($server) {
     return;
 }
 
-use constant DEFAULT_QUOTA => '1T';
+use constant DEFAULT_QUOTA => '100G';   # every mailbox's and drive folder's limit unless features.<f>.quota says otherwise (a terabyte before; schema mail 006 / drive 009 kept it for the accounts of then)
 
 sub table ($head, @rows) {
     my @w = map { length } @$head;

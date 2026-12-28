@@ -23,7 +23,8 @@ use Hearth::Identity::Password ();
 # the page and the API never disagree.
 #
 #   GET    /api/v1/account                  account: who the token is -- address, name, roles, status, since, the recovery address,
-#                                           the own domain, the mailbox and drive limits and what they hold (Hearth::Quotas), the phone
+#                                           the own domain, the mailbox and drive limits and what they hold (Hearth::Quotas; `space`
+#                                           says both as the account page's "Your space" does: used, limit, percent, counted_at), the phone
 #                                           app's connect link and where to get the app (`app`; Hearth::Login::Connect), the token
 #   PATCH  /api/v1/account                  set-account: {display_name, recovery_email} -- a key given is set, one left out is kept,
 #                                           null or "" clears
@@ -106,6 +107,28 @@ sub limits_and_usage ($app, $id) {
     }
     return (limits => \%limits, usage => \%usage);
 }
+# the account's own space as the account page's "Your space" says it (Hearth::Quotas::space; docs/api.md "Your space"):
+# { mail => { used_bytes, used_mb, limit_mb (0 = unlimited), unlimited, own_limit, percent, over, messages, counted_at },
+#   drive => { ... files ... }, counted_at } -- a feature the suite's database has no tables for is absent; used_*, percent,
+# the count and counted_at are null for one never counted; the top counted_at is the older of the two counts (null: none)
+sub space_block ($app, $id) {
+    my $q = quotas($app);
+    my $sp = $q ? (eval { $q->space($id) } // {}) : {};
+    my (%out, @ages);
+    for my $f (grep { $sp->{$_} } Hearth::Quotas::features()) {
+        my $r = $sp->{$f};
+        my $counted = defined $r->{bytes};
+        push @ages, $r->{age} if $counted && defined $r->{age};
+        $out{$f} = { used_bytes => ($counted ? $r->{bytes} + 0 : undef), used_mb => ($counted ? int($r->{bytes} / 1048576 + 0.5) : undef),
+                     limit_mb => $r->{limit_mb} + 0, unlimited => jbool(!$r->{limit_mb}), own_limit => jbool($r->{own}),
+                     percent => (defined $r->{percent} ? $r->{percent} + 0 : undef), over => jbool($r->{over}),
+                     Hearth::Quotas::items_word($f) => ($counted && defined $r->{items} ? $r->{items} + 0 : undef),
+                     counted_at => ($counted && defined $r->{age} ? iso(time - $r->{age}) : undef) };
+    }
+    my ($oldest) = sort { $b <=> $a } @ages;
+    $out{counted_at} = defined $oldest ? iso(time - $oldest) : undef;
+    return \%out;
+}
 # one masked address for the list: address, kind, blocked, when and through what it was blocked, when mail last came
 sub address_item ($m) {
     return { address => $m->{address}, kind => $m->{kind}, blocked => jbool($m->{state} eq 'blocked'),
@@ -142,6 +165,7 @@ sub account ($c) {
         recovery_email_confirmed => jbool(defined $a->{recovery_email} && defined $a->{recovery_email_confirmed_at}),
         domain => Hearth::Identity::Account::own_domain($me->{email}, mail_domains($app)),
         limits_and_usage($app, $me->{account_id}),
+        space => space_block($app, $me->{account_id}),
         drive_block($app),
         app_block($app, $me->{email}),
         token => { kind => $me->{kind}, scope => $me->{scope}, name => $me->{name}, expires_at => iso($me->{expires_at}) },

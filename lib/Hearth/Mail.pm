@@ -28,7 +28,7 @@ use Hearth::VIP ();
 #       domains: [other.example]       # more mail domains (accounts with those emails)
 #       mailbox_root: /var/mail/vhosts
 #       submission: true               # port 587 (TLS required, then AUTH); default true
-#       quota: 1T                      # every mailbox's limit (500M, 2G, 1T; 0: unlimited; a terabyte unless set); hearth mail quota <email> <size> overrides one
+#       quota: 100G                    # every mailbox's limit (500M, 2G, 1T; 0: unlimited; 100 GB unless set); hearth mail quota <email> <size> overrides one
 #       block_link: off                # off | header | body | both: a click-to-block link in inbound mail to an alias
 #                                      # (a List-Unsubscribe header, a footer in the text parts, or both; Hearth::Mail::BlockLink)
 #       block_link_url: https://login.<base_domain>   # where the link points when the login runs on another node
@@ -353,7 +353,7 @@ sub blocklink_user  { return 'hearth-mail' }
 # runs it, the vip holder alone asks Dovecot)
 sub usage_timer { return 'hearth-mail-usage.timer' }
 sub units ($self) { return ($self->milter_on ? (blocklink_unit(), blocklink_timer()) : (), $self->fts ? (fts_timer()) : (), usage_timer()) }
-# the default mailbox quota in MB (0: unlimited); features.mail.quota like 500M, 2G, 1T, 0 -- a terabyte unless set (Hearth::Util DEFAULT_QUOTA)
+# the default mailbox quota in MB (0: unlimited); features.mail.quota like 500M, 2G, 1T, 0 -- 100 GB unless set (Hearth::Util DEFAULT_QUOTA)
 sub quota_mb ($self) {
     my $q = $self->fcfg->{quota} // DEFAULT_QUOTA;
     return 0 if $q =~ /^(0|unlimited|none)$/i;

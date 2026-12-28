@@ -520,7 +520,7 @@ been through a big mailbox a search waits for the indexing it triggers (`fts_sea
 (`doveadm fts optimize -u <user>` per account) on the vip holder.
 
 ## Quotas
-Every mailbox has a limit: `features.mail.quota` (default `1T`, a terabyte; `0` = unlimited) for everyone, and
+Every mailbox has a limit: `features.mail.quota` (default `100G`, 100 GB; `0` = unlimited) for everyone, and
 `hearth mail quota <email> <size>` for one account (`500M`, `3G`, `1T`, `1.5T`, `0`; K M G T P E, a B or iB after is fine; `default` goes back to the common
 limit). Per-account limits live in `mail.quotas` (the mail schema, migrated by `hearth apply`; owned by the
 account, so deprovision takes them along); Dovecot reads them through its userdb query, so a change applies
@@ -528,11 +528,22 @@ to the next IMAP login or delivery. Over the limit, LMTP refuses the message and
 account cannot move or copy mail either (a webmail client says "no free disk space"; the cause is the quota).
 
 ```
-sudo hearth mail quota ann@example.com          ann@example.com: limit 1 TB (the default), used 312 MB
+sudo hearth mail quota ann@example.com          ann@example.com: limit 100 GB (the default), used 312 MB
 sudo hearth mail quota ann@example.com 5G       raise one account
 sudo hearth mail quota ann@example.com default  back to features.mail.quota
 sudo hearth mail usage                           every mailbox: used, messages, limit (own or the default), OVER QUOTA
 ```
+
+**The default was a terabyte; it is 100 GB now, and nothing shrank.** Until this release a mailbox without a limit of
+its own had a terabyte. The built-in default is now `100G`. Schema migration mail 006 (run once per suite by the first
+mail node's `hearth apply` after the upgrade, under the mail schema's lock) writes the old terabyte as the **own**
+limit of every account that exists then and has none -- so those accounts keep exactly what they had, and show "your
+own limit" on the account page and `own_limit: true` in the API. It does this only when the suite's recorded default
+(`mail.settings` `default_quota_mb`, written by the mail nodes since 0.88.0) is still the old `1048576` MB: a suite
+that set `features.mail.quota` itself keeps following its setting, and a new suite has nobody to keep anything for.
+Deleted accounts are left out. An account made after the upgrade has no row and gets the 100 GB default. To give the
+old accounts the new default as well: `sudo hearth mail quota <email> default` per account; to keep a terabyte for
+everyone instead: `features.mail.quota: 1T`.
 
 **From the admin page.** `login.<base_domain>/admin` shows every account's mailbox use and limit (and the drive
 folder's) with an edit per row -- a size like `500M`, `2G`, `1T`, `0`, or `default` -- and the suite's default

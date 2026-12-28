@@ -516,22 +516,22 @@ sub count_dirs { my $n = 0; for my $dom (grep { -d && !m{/\.[^/]*$} } glob "$d/v
 
 # ---- quotas: the default from the config, a per-account row, the Dovecot bits for both versions, the verb
 {
-    is mail()->quota_mb, 1048576, 'default quota: a terabyte (Hearth::Util DEFAULT_QUOTA)'; is mail(quota => '1T')->quota_mb, 1048576, '1T'; is mail(quota => '1.5G')->quota_mb, 1536, '1.5G'; is mail(quota => '10GB')->quota_mb, 10240, '10GB'; is mail(quota => '500M')->quota_mb, 500, '500M'; is mail(quota => '3g')->quota_mb, 3072, '3g';
+    is mail()->quota_mb, 102400, 'default quota: 100 GB (Hearth::Util DEFAULT_QUOTA)'; is mail(quota => '1T')->quota_mb, 1048576, '1T'; is mail(quota => '1.5G')->quota_mb, 1536, '1.5G'; is mail(quota => '10GB')->quota_mb, 10240, '10GB'; is mail(quota => '500M')->quota_mb, 500, '500M'; is mail(quota => '3g')->quota_mb, 3072, '3g';
     is mail(quota => '0')->quota_mb, 0, '0 = unlimited'; is mail(quota => 'unlimited')->quota_mb, 0, 'unlimited';
     like join("\n", @{ mail(quota => 'lots')->check->{problems} }), qr/quota must be like 500M, 2G, 1T or 0/, 'bad quota';
     # without the mail schema: a plain userdb query; the quota plugin and the default are still rendered
     $fdbh->{quota_table} = 0;
     my $dc = mail()->dovecot_conf('pw');
-    like $dc, qr/^mail_plugins \{\n  quota = yes\n  fts = yes\n  fts_xapian = yes\n\}\nprotocol imap \{\n  mail_plugins \{\n    imap_quota = yes\n  \}\n\}\nquota_storage_size = 1048576M\nquota "User quota" \{\n\}\n/m, 'dovecot 2.4: quota plugin and the default' or diag $dc;
+    like $dc, qr/^mail_plugins \{\n  quota = yes\n  fts = yes\n  fts_xapian = yes\n\}\nprotocol imap \{\n  mail_plugins \{\n    imap_quota = yes\n  \}\n\}\nquota_storage_size = 102400M\nquota "User quota" \{\n\}\n/m, 'dovecot 2.4: quota plugin and the default' or diag $dc;
     unlike $dc, qr/LEFT JOIN mail\.quotas/, 'no join before the schema exists';
     like mail(quota => 0)->dovecot_conf('pw'), qr/^quota_storage_size = 0$/m, 'unlimited is 0';
     # with the schema: the join and the per-user field
     $fdbh->{quota_table} = 1;
     $dc = mail()->dovecot_conf('pw');
-    like $dc, qr/query = SELECT 'vmail' AS uid, 'vmail' AS gid, '\Q$d\E\/vhosts\/' \|\| split_part\(lower\(a\.email\), '\@', 2\) \|\| '\/' \|\| split_part\(lower\(a\.email\), '\@', 1\) AS home, coalesce\(q\.quota_mb::text \|\| 'M', '1048576M'\) AS quota_storage_size FROM identity\.accounts a LEFT JOIN mail\.quotas q USING \(account_id\) WHERE lower\(a\.email\) = lower\('%\{user\}'\) AND a\.status = 'active'/, 'userdb joins the quota (2.4)' or diag $dc;
+    like $dc, qr/query = SELECT 'vmail' AS uid, 'vmail' AS gid, '\Q$d\E\/vhosts\/' \|\| split_part\(lower\(a\.email\), '\@', 2\) \|\| '\/' \|\| split_part\(lower\(a\.email\), '\@', 1\) AS home, coalesce\(q\.quota_mb::text \|\| 'M', '102400M'\) AS quota_storage_size FROM identity\.accounts a LEFT JOIN mail\.quotas q USING \(account_id\) WHERE lower\(a\.email\) = lower\('%\{user\}'\) AND a\.status = 'active'/, 'userdb joins the quota (2.4)' or diag $dc;
     my $ext = mail()->dovecot_sql_ext('pw');
-    like $ext, qr/user_query = SELECT .* '\*:storage=' \|\| coalesce\(q\.quota_mb::text, '1048576'\) \|\| 'M' AS quota_rule FROM identity\.accounts a LEFT JOIN mail\.quotas q USING \(account_id\) WHERE lower\(a\.email\) = lower\('%u'\)/, 'userdb quota_rule (2.3)' or diag $ext;
-    like mail()->dovecot_conf_23, qr/^mail_plugins = \$mail_plugins quota\nprotocol imap \{\n  mail_plugins = \$mail_plugins imap_quota\n\}\nplugin \{\n  quota = maildir:User quota\n  quota_rule = \*:storage=1048576M\n\}\n/m, 'dovecot 2.3: quota plugin and the default';
+    like $ext, qr/user_query = SELECT .* '\*:storage=' \|\| coalesce\(q\.quota_mb::text, '102400'\) \|\| 'M' AS quota_rule FROM identity\.accounts a LEFT JOIN mail\.quotas q USING \(account_id\) WHERE lower\(a\.email\) = lower\('%u'\)/, 'userdb quota_rule (2.3)' or diag $ext;
+    like mail()->dovecot_conf_23, qr/^mail_plugins = \$mail_plugins quota\nprotocol imap \{\n  mail_plugins = \$mail_plugins imap_quota\n\}\nplugin \{\n  quota = maildir:User quota\n  quota_rule = \*:storage=102400M\n\}\n/m, 'dovecot 2.3: quota plugin and the default';
     # prepare: the migration is applied and the mail role may read the table
     { my $pm = mail(); $pm->{migrate} = sub { ({ version => 1, name => 'quotas' }) }; $fakedb->{sql} = []; my @ch = $pm->prepare;
       like "@ch", qr/mail schema migrated to 001/, 'migration reported'; ok((grep { $_->[1] =~ /GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail\.quotas TO mail;/ } @{ $fakedb->{sql} }), 'grants on the quota table') }
@@ -539,7 +539,7 @@ sub count_dirs { my $n = 0; for my $dom (grep { -d && !m{/\.[^/]*$} } glob "$d/v
     sub qv ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $err, $x) }
     %doveadm = ('ann@home.test' => "Quota name Type    Value   Limit                        %\nUser quota STORAGE  3072 2097152                        0\nUser quota MESSAGE    12       -                        0\n");
     my ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test');
-    is $rc, 0, 'quota show' or diag $x; like $out, qr/^ann\@home\.test: limit 1 TB \(the default\), used 3 MB$/m, 'the default and the use' or diag $out;
+    is $rc, 0, 'quota show' or diag $x; like $out, qr/^ann\@home\.test: limit 100 GB \(the default\), used 3 MB$/m, 'the default and the use' or diag $out;
     # a use under a megabyte reads in KB -- 13 KB had printed "used unlimited" (0 MB is a limit's word, 0.86.0 on the estate)
     $doveadm{'ann@home.test'} =~ s/STORAGE\s+3072/STORAGE    13/;
     ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test');
@@ -549,7 +549,7 @@ sub count_dirs { my $n = 0; for my $dom (grep { -d && !m{/\.[^/]*$} } glob "$d/v
     like $out, qr/ann\@home\.test: quota 500 MB\nann\@home\.test: limit 500 MB \(set for this account\)/, 'set'; is $fdbh->{quotas}{1}, 500, 'row written';
     ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', '3G'); is $fdbh->{quotas}{1}, 3072, '3G = 3072 MB'; like $out, qr/limit 3 GB/, 'in GB';
     ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', '0'); like $out, qr/quota unlimited/, 'unlimited';
-    ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', 'default'); like $out, qr/back to the default quota \(1 TB\)/, 'default again'; ok !exists $fdbh->{quotas}{1}, 'row gone';
+    ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', 'default'); like $out, qr/back to the default quota \(100 GB\)/, 'default again'; ok !exists $fdbh->{quotas}{1}, 'row gone';
     ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test', 'lots'); like $x, qr/size must be like/, 'bad size';
     ($rc, $out, $err, $x) = qv(mail(), 'quota', 'nobody@home.test'); like $x, qr/no account nobody/, 'unknown account';
     ($rc, $out, $err, $x) = qv(mail(), 'quota'); like $x, qr/^usage: hearth mail quota/, 'usage';
@@ -910,10 +910,10 @@ for my $v ('2.3', '2.4') {
     is $rc, 0, 'usage runs' or diag $x;
     is_deeply $fdbh->{usage}, { 1 => { bytes => 3145728, messages => 12 }, 2 => { bytes => 5242880, messages => 2 } }, 'one row per mailbox: bytes and messages';
     is scalar(grep { "@{ $_->{argv} }" eq 'doveadm -f tab quota get -A' } @cmds), 1, 'Dovecot asked once, for every user';
-    like $out, qr/^ACCOUNT\s+USED\s+MESSAGES\s+LIMIT\s+STATUS\nann\@home\.test\s+3 MB\s+12\s+2 MB \(own\)\s+OVER QUOTA\nbob\@home\.test\s+5 MB\s+2\s+1 TB\s+ok\nmail: recorded what 2 mailboxes hold; 1 over quota$/m, 'the list: use, limit (own or the default), the one over quota named' or diag $out;
+    like $out, qr/^ACCOUNT\s+USED\s+MESSAGES\s+LIMIT\s+STATUS\nann\@home\.test\s+3 MB\s+12\s+2 MB \(own\)\s+OVER QUOTA\nbob\@home\.test\s+5 MB\s+2\s+100 GB\s+ok\nmail: recorded what 2 mailboxes hold; 1 over quota$/m, 'the list: use, limit (own or the default), the one over quota named' or diag $out;
     # --json
     { local $Hearth::CLI::x; my $m = mail(); $m->{cli}{opt}{json} = 1; ($rc, $out) = qv($m, 'usage'); my $j = JSON::PP->new->decode($out);
-      is $j->{over}, 1, 'json: over count'; is $j->{default_mb}, 1048576, 'json: the default'; is $j->{mailboxes}[0]{email}, 'ann@home.test'; ok $j->{mailboxes}[0]{over}, 'json: ann over'; ok $j->{mailboxes}[0]{own}, 'json: her own limit'; is $j->{mailboxes}[1]{bytes}, 5242880, 'json: bob\'s bytes' }
+      is $j->{over}, 1, 'json: over count'; is $j->{default_mb}, 102400, 'json: the default'; is $j->{mailboxes}[0]{email}, 'ann@home.test'; ok $j->{mailboxes}[0]{over}, 'json: ann over'; ok $j->{mailboxes}[0]{own}, 'json: her own limit'; is $j->{mailboxes}[1]{bytes}, 5242880, 'json: bob\'s bytes' }
     # doveadm failing: the rows stay, the verb says so and exits 1
     { local $doveadm{_all}; ($rc, $out, $err, $x) = qv(mail(), 'usage'); is $rc, 1, 'doveadm failed: exit 1' or diag $x; like $out, qr/^mail: doveadm quota get -A failed: doveadm: Error: cmd quota get: Failed to iterate/m, 'and says why'; is $fdbh->{usage}{1}{bytes}, 3145728, 'the rows are kept' }
     # the doctor names the mailbox over its limit; under it, quiet; no rows yet with mailboxes here, a note
@@ -950,7 +950,7 @@ for my $v ('2.3', '2.4') {
     my @argv; my $pm = mail(vip => '198.51.100.240'); $pm->{runner} = sub (@c) { push @argv, [@c] if $c[0] eq 'doveadm'; return $runner->(@c) };
     $fdbh->{usage} = {};
     ($rc, $out) = qv($pm, 'usage'); is $rc, 0; is_deeply \@argv, [], 'not the holder: doveadm is not asked'; is_deeply $fdbh->{usage}, {}, 'no rows written';
-    like $out, qr/^ann\@home\.test\s+\?\s+\?\s+1 TB\s+not recorded\n.*\nmail: this node does not hold the mail vip 198\.51\.100\.240; the node that does records the usage$/m, 'the list says what is not recorded, and who records' or diag $out;
+    like $out, qr/^ann\@home\.test\s+\?\s+\?\s+100 GB\s+not recorded\n.*\nmail: this node does not hold the mail vip 198\.51\.100\.240; the node that does records the usage$/m, 'the list says what is not recorded, and who records' or diag $out;
     ok !-e "$d/textfile/mail.prom", 'and writes no mail.prom';
     # dry run asks nothing
     { my $m = mail(); $m->{cli}{opt}{'dry-run'} = 1; @cmds = (); ($rc, $out) = qv($m, 'usage'); like $out, qr/would ask Dovecot what 2 mailboxes hold/, 'dry run says what it would do'; ok !(grep { "@{ $_->{argv} }" =~ /quota get -A/ } @cmds), 'and asks nothing' }
@@ -958,7 +958,7 @@ for my $v ('2.3', '2.4') {
     $fdbh->{usage_table} = 0; ($rc, $out, $err, $x) = qv(mail(), 'usage'); like $x, qr/mail schema is not in place yet/, 'needs the schema'; $fdbh->{usage_table} = undef;
     # the default is recorded in mail.settings at prepare, once
     $fdbh->{settings} = {};
-    my @ch = mail()->prepare; like "@ch", qr/recorded the default mailbox quota \(1 TB\) in the suite's database/, 'prepare records the default'; is $fdbh->{settings}{default_quota_mb}, 1048576, 'in MB';
+    my @ch = mail()->prepare; like "@ch", qr/recorded the default mailbox quota \(100 GB\) in the suite's database/, 'prepare records the default'; is $fdbh->{settings}{default_quota_mb}, 102400, 'in MB';
     @ch = mail()->prepare; unlike "@ch", qr/recorded the default/, 'said once';
     @ch = mail(quota => '500G')->prepare; like "@ch", qr/recorded the default mailbox quota \(500 GB\)/, 'a changed default is recorded again'; is $fdbh->{settings}{default_quota_mb}, 512000;
     @ch = mail(quota => 0)->prepare; is $fdbh->{settings}{default_quota_mb}, 0, 'unlimited is recorded as 0';

@@ -517,7 +517,8 @@ sub account_data ($c) {
     my $sum = ($st && $st->table_ok) ? eval { $st->summary($s->{account_id}) } : undef;
     my $inv = $sum ? (eval { $st->invites_of($s->{account_id}) } // []) : [];
     return (delivering => \@delivering, blocked => [ blocked_rows(@masked) ], domains => [ $c->domains_of ], sessions => \@sessions, tokens => $tokens, apps => $apps,
-            blocklink => (defined $footer ? { on => $footer } : undef), standing_sum => $sum, invite_rows => $inv);
+            blocklink => (defined $footer ? { on => $footer } : undef), standing_sum => $sum, invite_rows => $inv,
+            space => $c->space_rows($s->{account_id}));
 }
 # the menu at the left: one item per block, with its count. On the account page itself the items are anchors and the first
 # is marked -- the page's script moves the mark to the block chosen and opens it (the layout draws the menu from `nav`, as
@@ -525,7 +526,8 @@ sub account_data ($c) {
 # API item shows when the suite runs the api feature.
 sub account_nav ($c, $d, $active = 'addresses') {
     my $to = sub ($id) { $active eq 'api' ? "/account#$id" : "#$id" };
-    my @nav = (($d->{standing_sum} ? ({ key => 'standing', href => $to->('standing'), label => 'Standing', badge => $d->{standing_sum}{score} },
+    my @nav = ((@{ $d->{space} // [] } ? { key => 'space', href => $to->('space'), label => 'Your space', badge => space_badge($d->{space}) } : ()),
+               ($d->{standing_sum} ? ({ key => 'standing', href => $to->('standing'), label => 'Standing', badge => $d->{standing_sum}{score} },
                                        { key => 'invites', href => $to->('invites'), label => 'Invites', badge => $d->{standing_sum}{invites}{left} }) : ()),
                { key => 'addresses',  href => $to->('addresses'),   label => 'Your addresses', badge => scalar @{ $d->{delivering} } },
                { key => 'blocked',    href => $to->('blocked'),     label => 'Blocked addresses', badge => scalar @{ $d->{blocked} } },
@@ -1297,6 +1299,53 @@ sub limit_words ($row, $default_mb) {
     my $limit = $row->{limit_mb} // $default_mb // 0;
     my $used = defined $row->{bytes} ? Hearth::Util::bytes_text($row->{bytes}) : 'use not recorded';
     return $used . ' of ' . Hearth::Util::size_text($limit) . ($row->{over} ? ' -- OVER' : '');
+}
+
+# ---- your space: the account's own mailbox and drive folder, used and limit (the account page's "Your space" block;
+# docs/login.md "Your space"; the API's account answer says the same in `space`) -----------------------------------------
+
+# [ { feature, name, used, limit, unlimited, own, percent, width, over, counted, line, note } ] for mail then drive, as far as
+# the suite's database has their tables (Hearth::Quotas::space); [] without the quotas or either table. Every read in an eval.
+sub space_rows ($c, $id) {
+    my $q = $c->app->quotas or return [];
+    my $sp = eval { $q->space($id) } // {};
+    return [ map { space_words($_, $sp->{$_}) } grep { $sp->{$_} } qw(mail drive) ];
+}
+# the words of one feature's row for the block: "2.2 GB of 100 GB (2.2 %)", "your own limit" or "the suite's default
+# limit", "counted 4 minutes ago", and what over the limit means for it
+my %SPACE_NAME = (mail => 'Mailbox', drive => 'Drive');
+my %SPACE_OVER = (mail => 'Over the limit: your mailbox cannot take new mail, or move or copy what it has, until you make room (empty the Trash and Junk folders, delete large messages).',
+                  drive => 'Over the limit: the drive refuses uploads until you make room (the trash counts too: empty it).');
+sub space_words ($f, $r) {
+    my $items = Hearth::Quotas::items_word($f);
+    my $unlimited = $r->{limit_mb} ? 0 : 1;
+    my $limit = $unlimited ? 'no limit' : Hearth::Util::size_text($r->{limit_mb});
+    my $counted = defined $r->{bytes};
+    my $used = $counted ? Hearth::Util::bytes_text($r->{bytes}) : undef;
+    my $n = $counted && defined $r->{items} ? $r->{items} : undef;
+    my $nf = $n // ''; 1 while $nf =~ s/^(\d+)(\d{3})/$1,$2/;
+    my $in = defined $n ? " in $nf " . ($n == 1 ? ($items =~ s/s$//r) : $items) : '';
+    my $line = !$counted ? ($unlimited ? "not counted yet; no limit" : "not counted yet; the limit is $limit")
+             : $unlimited ? "$used used$in; no limit"
+             : "$used of $limit used$in (" . (defined $r->{percent} ? $r->{percent} : 0) . ' %)';
+    my $note = $unlimited ? ($r->{own} ? 'unlimited, set for your account' : "unlimited, the suite's default") : $r->{own} ? 'your own limit' : "the suite's default limit";
+    $note .= " \x{b7} counted " . counted_words($r->{age}) if $counted;
+    my $width = !$counted || $unlimited ? 0 : $r->{over} ? 100 : ($r->{percent} // 0);
+    $width = 1 if $width > 0 && $width < 1;       # a sliver shows something is there
+    return { feature => $f, name => $SPACE_NAME{$f}, used => $used, limit => $limit, unlimited => $unlimited, own => $r->{own}, percent => $r->{percent},
+             width => $width, over => $r->{over} ? 1 : 0, counted => $counted ? 1 : 0, line => $line, note => $note, over_words => ($r->{over} ? $SPACE_OVER{$f} : undef) };
+}
+# "just now", "4 minutes ago", "2 hours ago", "3 days ago"
+sub counted_words ($age) {
+    return 'just now' if !defined $age || $age < 60;
+    my ($n, $u) = $age < 3600 ? (int($age / 60), 'minute') : $age < 86400 ? (int($age / 3600), 'hour') : (int($age / 86400), 'day');
+    return "$n $u" . ($n == 1 ? '' : 's') . ' ago';
+}
+# the menu item's badge: the fuller of the two in percent ("2%"), "over" when one is over, none when neither has a limit and a count
+sub space_badge ($rows) {
+    return 'over' if grep { $_->{over} } @$rows;
+    my @p = sort { $b <=> $a } map { $_->{percent} } grep { defined $_->{percent} && !$_->{unlimited} } @$rows;
+    return @p ? "$p[0]%" : undef;
 }
 # the accounts over a limit, with their addresses (Hearth::Quotas::over_quota joins the accounts): [ { account_id, email,
 # feature, bytes, limit_mb } ] by address -- the Accounts page's shortcut and its list
@@ -2103,6 +2152,10 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .limits{display:flex;flex-wrap:wrap;gap:var(--space-2) var(--space-6);font-size:var(--app-sm);color:var(--text-secondary)}
 .limits form.limit{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}.limits .limit__words{min-width:14rem}.limits .form-input{width:12rem;min-height:32px;padding:2px 8px}
 .limits form.limit--over .limit__words{color:var(--error);font-weight:var(--weight-semibold)}.item.over .addr{color:var(--error)}
+/* your space (the account page): one row per feature -- the words, the skin's progress bar, the note; over a limit in --error */
+.space{display:flex;flex-direction:column;gap:var(--space-4);max-width:40rem}.space__line{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:baseline;margin-bottom:var(--space-2);overflow-wrap:anywhere}
+.space__words{color:var(--text-secondary)}.space__note{display:block;color:var(--text-muted);margin-top:var(--space-1)}
+.space__row--over .space__words,.space__over{color:var(--error)}.space__row--over .progress__bar{background:var(--error)}.space__over{margin:var(--space-2) 0 0}
 /* the admin shell: the menu's sub-items (the Features pages) sit in from the left; the Features cards; an account's key/value
    list and its action panels in a grid; the shortcut row; a status or a request's state in the skin's colours, never alone */
 .sidenav__item--sub{padding-left:calc(var(--space-3) + 1.25rem);font-size:var(--app-sm)}.sidenav--tree .sidenav__item--sub{min-height:34px}
@@ -2557,7 +2610,7 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 %# The account page in blocks (<details>): Your addresses, Blocked addresses, Your domains, Block an address, The footer
 %# link in your mail -- each open when it has a few rows, closed with "Show all N" past that; the two lists carry a
 %# filter box. Password and Sessions are plain panels. Stash from account(): delivering, blocked, domains, own_domain,
-%# blocklink, sessions, tokens (the API's personal tokens).
+%# blocklink, sessions, tokens (the API's personal tokens), space (Your space: the mailbox and the drive, used and limit; space_rows).
 % layout 'hearth', title => 'Your account', app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Admin' } ] : []);
 % my $few = 8;
 % my $fmt = sub { my $x = "$_[0]"; 1 while $x =~ s/^(\d+)(\d{3})/$1,$2/; $x };
@@ -2575,6 +2628,26 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 % }
 <p class="lead"><strong><%= $s->{display_name} // $s->{email} %></strong> &lt;<%= $s->{email} %>&gt;<br>
 <small>roles: <%= $s->{roles} || 'none' %> · this session until <%= substr("$s->{expires_at}", 0, 16) %></small></p>
+
+% if (@{ stash('space') // [] }) {
+<section class="panel block" id="space"><div class="panel__head"><h2 class="panel__title">Your space</h2></div><div class="panel__body">
+<p>What your mailbox and your drive hold, and how much each may hold. An administrator can raise a limit.</p>
+<div class="space">
+% for my $r (@{ stash('space') }) {
+<div class="space__row<%= $r->{over} ? ' space__row--over' : '' %>" data-feature="<%= $r->{feature} %>">
+<div class="space__line"><strong><%= $r->{name} %></strong> <span class="space__words"><%= $r->{line} %></span></div>
+%   unless ($r->{unlimited} || !$r->{counted}) {
+<div class="progress" role="progressbar" aria-label="<%= $r->{name} %> used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="<%= $r->{over} ? 100 : $r->{percent} // 0 %>"><div class="progress__bar" style="width:<%= $r->{width} %>%"></div></div>
+%   }
+<small class="space__note"><%= $r->{note} %></small>
+%   if ($r->{over_words}) {
+<p class="space__over"><%= $r->{over_words} %></p>
+%   }
+</div>
+% }
+</div>
+</div></section>
+% }
 
 % if (my $sum = stash('standing_sum')) {
 %= include 'account_standing', sum => $sum

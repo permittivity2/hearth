@@ -123,7 +123,7 @@ $t->get_ok('/trash')->status_is(302); $t->get_ok('/shares')->status_is(302); $t-
 # ---- Ann: an empty folder, made on first visit (in blobs-v1: the marker, the key, the root row)
 my $ann = fresh(as => 'a' x 48);
 $ann->get_ok('/')->status_is(200)->text_like('title' => qr/^My Drive [^ ]{1,2} home\.test$/)->content_like(qr/This folder is empty/)->content_like(qr{<div class="storage__text">0 B used</div>})->content_like(qr/Files up to 1 MB each/)->header_is('Cache-Control' => 'no-store');
-fresh(as => 'a' x 48, fcfg => { quota => undef })->get_ok('/')->status_is(200)->content_like(qr{<div class="storage__text">0 B of 1 TB used</div>}, 'with nothing set, everyone\'s quota is a terabyte (the daemon tests above and below run with quota 0: no common limit)');
+fresh(as => 'a' x 48, fcfg => { quota => undef })->get_ok('/')->status_is(200)->content_like(qr{<div class="storage__text">0 B of 100 GB used</div>}, 'with nothing set, everyone\'s quota is 100 GB (the daemon tests above and below run with quota 0: no common limit)');
 ok -d "$root/$ANN", 'the folder is made on first use'; is((stat "$root/$ANN")[2] & 07777, 02750, 'setgid from the root, the daemon\'s, read by nginx\'s group, written by nobody else');
 is slurp("$root/$ANN/.hearth-layout"), "blobs-v1\n", 'born in blobs-v1'; ok $S->has_root_row($ANN), 'with its root row'; is $S->layout_of($ANN), 'blobs-v1';
 ok $ids->{touched}{ 'a' x 48 }, 'the session was touched';
@@ -400,7 +400,7 @@ like((mod(fcfg => { max_file_mb => 100 })->http_sites)[0]{extra}, qr/client_max_
 is_deeply [ $m->firewall_ports ], [], 'nothing on the firewall';
 is_deeply [ $m->backup_paths ], [$root], 'backed up'; is_deeply [ $m->data ], [ { what => "the files (every account's folder)", path => $root } ], 'forget --data';
 is_deeply $m->check->{problems}, [], 'no problems' or diag explain $m->check; like join("\n", @{ mod(fcfg => { max_zip_mb => '2G' })->check->{problems} }), qr/^max_zip_mb must be a whole number$/, 'max_zip_mb is checked'; like join("\n", @{ mod(fcfg => { max_file_mb => 'lots', trash_days => 'soon', quota => 'big' })->check->{problems} }), qr/max_file_mb must be a whole number\ntrash_days must be a whole number\nquota must be like 10G, 500M, 1T or 0/;
-is mod(fcfg => { quota => '10G' })->quota_mb, 10240, 'quota from config'; is $m->quota_mb, 1048576, 'a terabyte by default (Hearth::Util DEFAULT_QUOTA)'; is mod(fcfg => { quota => 0 })->quota_mb, 0, '0 = unlimited'; is mod(fcfg => { quota => '2T' })->quota_mb, 2097152, '2T'; is $m->trash_days, 30; is mod(fcfg => { trash_days => 7 })->trash_days, 7;
+is mod(fcfg => { quota => '10G' })->quota_mb, 10240, 'quota from config'; is $m->quota_mb, 102400, '100 GB by default (Hearth::Util DEFAULT_QUOTA)'; is mod(fcfg => { quota => 0 })->quota_mb, 0, '0 = unlimited'; is mod(fcfg => { quota => '2T' })->quota_mb, 2097152, '2T'; is $m->trash_days, 30; is mod(fcfg => { trash_days => 7 })->trash_days, 7;
 { local $ENV{HEARTH_DRIVE_ROOT}; like join("\n", @{ mod(fcfg => { root => 'relative' })->check->{problems} }), qr/root must be an absolute path/; is mod()->root, '/srv/hearth/drive', 'default root' }
 # prepare: the schema, the root's mode, the old snippet gone (and nginx reloaded once), the drop-in only for a non-default root
 @cmds = (); @migrated = ();
@@ -436,13 +436,13 @@ unlike "@rc", qr/created the folder|reloaded nginx/, 'no folders are made on app
 # accounts: from the rows (never a name)
 put($S->root_of($BOB), 'a.txt', 'x' x 1000); put($S->root_of($BOB), 'b.txt', 'y' x 1000);
 ($rc, $out, my $x) = run_verb($m, 'accounts'); is $rc, 0, 'accounts ok' or diag $x;
-like $out, qr/^ACCOUNT\s+FILES\s+SIZE\s+QUOTA\s+TRASH\s+LAYOUT\s+STATUS\nann\@home\.test\s+3\s+0\.0 MB\s+1 TB\s+0\s+blobs-v1\s+active\nbob\@home\.test\s+2\s+0\.0 MB\s+1 TB\s+0\s+blobs-v1\s+active\n$/, 'accounts table (the accounts with a folder)' or diag $out; unlike $out, qr/notes\.txt|a\.txt/, 'no names';
+like $out, qr/^ACCOUNT\s+FILES\s+SIZE\s+QUOTA\s+TRASH\s+LAYOUT\s+STATUS\nann\@home\.test\s+3\s+0\.0 MB\s+100 GB\s+0\s+blobs-v1\s+active\nbob\@home\.test\s+2\s+0\.0 MB\s+100 GB\s+0\s+blobs-v1\s+active\n$/, 'accounts table (the accounts with a folder)' or diag $out; unlike $out, qr/notes\.txt|a\.txt/, 'no names';
 # the quota verb
 ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', '5G'); is $rc, 0, 'quota set' or diag $x; is $out, "bob\@home.test: quota 5 GB\nbob\@home.test: limit 5 GB (set for this account), used 0.0 MB in 2 files\n", 'set and shown';
 is $S->quota_for($BOB), 5120, 'stored in MB';
 ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+5 GB\s+0\s+/, 'accounts shows it';
 ($rc, $out) = run_verb(mod(fcfg => { quota => '500M' }), 'quota', 'ann@home.test'); is $out, "ann\@home.test: limit 500 MB (the default), used 0.0 MB in 3 files\n", 'the default when none is set';
-($rc, $out) = run_verb($m, 'quota', 'bob@home.test', 'default'); like $out, qr/^bob\@home\.test: back to the default quota \(1 TB\)\nbob\@home\.test: limit 1 TB \(the default\)/, 'back to the default'; ok !defined $S->quota_for($BOB);
+($rc, $out) = run_verb($m, 'quota', 'bob@home.test', 'default'); like $out, qr/^bob\@home\.test: back to the default quota \(100 GB\)\nbob\@home\.test: limit 100 GB \(the default\)/, 'back to the default'; ok !defined $S->quota_for($BOB);
 ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', 'lots'); like $x, qr/size must be like 10G, 500M or 0/, 'a bad size';
 ($rc, $out, $x) = run_verb($m, 'quota', 'nobody@home.test'); like $x, qr/no account nobody/, 'unknown account';
 $cli->{opt}{json} = 1; ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/"files" : 2/, 'json'; like $out, qr/"layout" : "blobs-v1"/; delete $cli->{opt}{json};

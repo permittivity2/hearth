@@ -111,7 +111,7 @@ sub page_rows   ($self) { my $n = $self->fcfg->{page_rows}; return defined $n &&
 use constant SHOW_ALL_MAX => 2000;      # a folder up to this many entries may be shown whole (Show all)
 use constant LIST_CAP => 20000;         # the most files /api/list names
 use constant LAYOUT_TTL => 5;           # seconds an account's layout is remembered (one SELECT otherwise, per request)
-sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // DEFAULT_QUOTA; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // parse_size(DEFAULT_QUOTA) }   # a terabyte unless set (Hearth::Util)
+sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // DEFAULT_QUOTA; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // parse_size(DEFAULT_QUOTA) }   # 100 GB unless set (Hearth::Util)
 sub store ($self, @set) {
     return $self->store_for('store', 'Hearth::Drive::Store', @set) if @set;
     my $s = $self->store_for('store', 'Hearth::Drive::Store');

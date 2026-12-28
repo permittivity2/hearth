@@ -44,6 +44,16 @@ account with 1,600 masked addresses gets a page that is plain HTML with 1,600 ro
 a desktop, a drawer behind a Menu button on a phone) has one item per block with its count; choosing one opens
 that block and marks the item, and the address bar's `#blocked` does the same on arrival. The blocks:
 
+- **Your space** (first, `#space`) -- what the account's **mailbox** and **drive** hold and may hold, one row each:
+  "2.2 GB of 100 GB used in 4,210 messages (2.2 %)", the skin's progress bar, and under it whether the limit is
+  *your own limit* (set by an administrator, or kept from before the default changed -- `docs/mail.md`, "Quotas") or
+  *the suite's default limit*, and when the use was counted ("counted 4 minutes ago": the mailbox every ten minutes on
+  the mail vip's holder, the drive live from its rows). No limit reads "no limit" with no bar; a mailbox never counted
+  yet reads "not counted yet; the limit is 100 GB"; over a limit the row turns the error colour and says what that
+  means (no new mail / no uploads until room is made). The bar's item carries the fuller percentage ("2%", or "over").
+  A feature the suite does not run is left out; a suite with neither has no block. Read from the suite's database
+  (`Hearth::Quotas::space`, the same tables as the admin page's Limits); the API's `account` answer says the same in
+  `space` (`docs/api.md`, "Your space").
 - **Standing** and **Invites** (`docs/invites.md`) -- the account's score with every change to it and what each band of
   score unlocks; the invites sent with their state, *Withdraw* for one that is out, and how many are left. The box to
   invite someone is at the top of every page.

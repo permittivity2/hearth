@@ -25,5 +25,5 @@ my %bytes = (0 => '0 B', 13 => '13 B', 1023 => '1023 B', 1024 => '1 KB', 13312 =
 is bytes_text($_), $bytes{$_}, "$_ bytes read $bytes{$_}" for sort { $a <=> $b } keys %bytes;
 is bytes_text(undef), '?', 'never counted is a question mark';
 
-is DEFAULT_QUOTA, '1T', 'the default quota is a terabyte'; is parse_size(DEFAULT_QUOTA), 1048576, 'and parses'; is size_text(parse_size(DEFAULT_QUOTA)), '1 TB', 'and reads 1 TB';
+is DEFAULT_QUOTA, '100G', 'the default quota is 100 GB (a terabyte before; t/78)'; is parse_size(DEFAULT_QUOTA), 102400, 'and parses'; is size_text(parse_size(DEFAULT_QUOTA)), '100 GB', 'and reads 100 GB';
 done_testing;

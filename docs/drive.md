@@ -35,7 +35,7 @@ features:
     max_file_mb: 2048                # the biggest single upload, either door (nginx's client_max_body_size)
     max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
     page_rows: 200                   # the rows of a folder on one page ("Large folders")
-    quota: 1T                        # everyone's folder limit: 10G, 500M, 1T (the default), 0 = unlimited
+    quota: 100G                      # everyone's folder limit: 10G, 500M, 100G (the default), 1T, 0 = unlimited
     trash_days: 30                   # what the page deleted is dropped from the trash after this many days
     upload_part_mb: 32               # a part of an upload in parts (the API's drive-upload-start; "Large files")
     storage: auto                    # local | shared | auto: is the root on storage other nodes share ("Several drive nodes")
@@ -432,12 +432,19 @@ is refused) and from the search. A WebDAV `DELETE` (`docs/webdav.md`) goes to th
 
 ## Quotas
 
-`features.drive.quota` is everyone's limit (a terabyte, `1T`, unless set -- the same default as a mailbox's); `hearth drive quota <email> <size>` sets one account's
+`features.drive.quota` is everyone's limit (100 GB, `100G`, unless set -- the same default as a mailbox's; a terabyte before, see below); `hearth drive quota <email> <size>` sets one account's
 (`10G`, `500M`, `1T`, `0` for unlimited -- K M G T P E, a B after is fine; `default` goes back to the common one), stored in `drive.quotas`
 (schema `drive`, migration 001, owned by the account). It holds for **both doors**: the page refuses
 an upload that would take the folder over (and says so; the others in the same batch still go), and the
 webdav daemon refuses a `PUT` that would not fit with **507 Insufficient Storage** before its bytes are kept
 (`docs/webdav.md`). Replacing a file counts its old size first. The page shows "Using 1.2 GB of 10 GB".
+
+**The default was a terabyte; it is 100 GB now, and nothing shrank.** Schema migration drive 009 (once per suite, the
+first drive node's `hearth apply` after the upgrade) writes the old terabyte as the own limit of every account that
+exists then and has none, when the suite's recorded default (`drive.settings` `default_quota_mb`) is still the old
+`1048576` MB -- the same rule as the mailbox's (`docs/mail.md`, "Quotas"). Accounts made after it get 100 GB.
+`sudo hearth drive quota <email> default` moves one of the old accounts to the new default; `features.drive.quota: 1T`
+keeps a terabyte for everyone.
 
 ```
 sudo hearth drive quota ann@example.com          ann@example.com: limit 10 GB (the default), used 1.2 GB in 312 files

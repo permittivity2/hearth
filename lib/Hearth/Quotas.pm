@@ -12,7 +12,7 @@ use v5.36;
 #                                              file rows (usage_source below; drive.usage, 003, is the old tree
 #                                              layout's running total and is read only for a folder not converted yet)
 #   <f>.settings  key, value                   default_quota_mb: the feature's effective default
-#                                              (features.<f>.quota, a terabyte unless set), recorded by the
+#                                              (features.<f>.quota, 100 GB unless set), recorded by the
 #                                              feature's node at every apply so a node without its config can
 #                                              show it (mail 004, drive 006)
 #
@@ -116,6 +116,31 @@ sub set_usage ($self, $f, $id, $bytes, $items) {
 sub limit_mb ($self, $own, $default) { return $own // $default // 0 }
 # over the limit? (a limit of 0 is no limit)
 sub over ($limit_mb, $bytes) { return ($limit_mb && defined $bytes && $bytes > $limit_mb * 1048576) ? 1 : 0 }
+# how full a limit is, in percent: one decimal under 10 (0.4), whole above (37); undef for no limit (0) or no count
+sub percent ($limit_mb, $bytes) {
+    return undef unless $limit_mb && defined $bytes;
+    my $p = $bytes / ($limit_mb * 1048576) * 100;
+    return $p >= 10 ? int($p + 0.5) : int($p * 10 + 0.5) / 10;
+}
+
+# one account's own space -- what the account page's "Your space" block and the API's account answer say (docs/login.md,
+# "Your space"): { mail => { bytes, items, age, limit_mb, own (1: a limit of its own, 0: the suite's default), default_mb,
+# percent, over }, drive => { ... } }. A feature whose tables are not in the database is absent; bytes, items and age are
+# undef for one never counted; limit_mb 0 is unlimited (also when no node of the feature has recorded its default yet).
+sub space ($self, $id) {
+    my %out;
+    for my $f (features()) {
+        next unless eval { $self->table_ok($f) };
+        my $own = eval { $self->quota_for($f, $id) };
+        my $default = eval { $self->default_mb($f) };
+        my $u = eval { $self->usage_for($f, $id) };
+        my $limit = $self->limit_mb($own, $default);
+        my $bytes = $u ? $u->{bytes} : undef;
+        $out{$f} = { bytes => $bytes, items => ($u ? $u->{items} : undef), age => ($u ? $u->{age} : undef), limit_mb => $limit + 0,
+                     own => defined $own ? 1 : 0, default_mb => $default, percent => percent($limit, $bytes), over => over($limit, $bytes) };
+    }
+    return \%out;
+}
 
 # everything the admin page shows for a feature, or undef when the feature's schema is not in the database:
 # { default_mb (undef until a node of the feature applied since 0.88.0), rows => { account_id => { quota_mb (the account's
