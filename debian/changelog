@@ -1,3 +1,16 @@
+hearthd (0.116.0) unstable; urgency=medium
+
+  * webmail: Roundcube's identities are filled in by Hearth at sign-in --
+    the own address (default), the aliases and the catch-all domains the
+    account holds (up to 50); a person's own edits are kept. `hearth
+    webmail sync-identities [<email>]`. The refusal names what is
+    allowed. schema identity/017.
+  * API: the ability mail-identities lists the addresses to send from;
+    mail-send and mail-draft-save refuse a `from` with a sentence naming
+    them.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 28 Dec 2026 17:13:57 -0600
+
 hearthd (0.115.0) unstable; urgency=medium
 
   * account page: a "Your space" block -- mailbox and drive used, limit,
