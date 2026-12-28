@@ -38,6 +38,7 @@ SKIP: {
     $store->add_alias($ann, 'fwd@example.net', 'someone@elsewhere.example');             # a forward: not her mailbox
     $store->add_alias($ann, 'shop@ann.example.com');                                     # a masked address with a row
     $store->add_alias($ann, '@ann.example.com');                                         # her own domain as a catch-all row
+    $store->add_alias($ann, 'info@example.org');                                       # an alias her catch-all covers: no identity of its own
     $store->add_alias($bob, 'team@example.net');
     my $domains = [ 'example.com', 'example.net' ];
 
@@ -46,6 +47,7 @@ SKIP: {
     is_deeply [ map { [ @$_{qw(address kind default identity)} ] } @perl ], [
         [ 'ann@example.com', 'own', 1, 'ann@example.com' ],
         [ '*@ann.example.com', 'own-domain-pattern', 0, undef ],
+        [ 'info@example.org', 'alias', 0, undef ],
         [ 'news@example.com', 'alias', 0, 'news@example.com' ],
         [ 'sales@example.net', 'alias', 0, 'sales@example.net' ],
         [ '*@example.edu', 'catch-all-domain', 0, undef ],
@@ -160,22 +162,31 @@ SQL
     $dbh->do("DELETE FROM identity.aliases WHERE lower(address) = 'sales\@example.net'");
     $store->set_alias_enabled('@example.org', 0);
     $store->add_alias($ann, 'help@example.net');
-    is $wm->sync_identities('ann@example.com'), 3, 'one added, two dropped';
+    is $wm->sync_identities('ann@example.com'), 4, 'two added (the new alias; the alias the paused catch-all covered until now), two dropped';
     %by = map { ($_->{email} . ($_->{name} eq 'Twice' ? '#2' : '')) => $_ } @{ $live->() };
     ok !$by{'sales@example.net'}, 'the gone alias\'s row is dropped (Roundcube\'s soft delete), edits or not';
     ok !$by{'ann@example.org'}, 'the paused catch-all\'s row too';
     ok $by{'ann@example.org#2'}, '...but not the row of the same address she made';
     ok $by{'help@example.net'}, 'the new alias gets one';
     ok $by{'shop@ann.example.com'} && $by{'ann@example.com'}, 'her own rows stay';
-    is_deeply $tagged->(), [ 'help@example.net', 'news@example.com' ], 'the tags of dropped rows go; the one she deleted stays (so it is not made again)';
+    is_deeply $tagged->(), [ 'help@example.net', 'info@example.org', 'news@example.com' ], 'the tags of dropped rows go; the one she deleted stays (so it is not made again)';
     my ($soft) = $rc->selectrow_array("SELECT count(*) FROM identities WHERE user_id = ? AND del = 1 AND lower(email) IN ('sales\@example.net', 'ann\@example.org')", undef, $uid);
     is $soft, 2, 'dropped the way Roundcube deletes: del = 1';
     $store->set_alias_enabled('@example.org', 1);
-    is $wm->sync_identities('ann@example.com'), 0, 'the catch-all back: no row made, since she has one of that address herself';
+    is $wm->sync_identities('ann@example.com'), 1, 'the catch-all back: no row made for it (she has one of that address herself), and the alias it covers again loses its own';
     # an account with no identity yet (its Roundcube rows made some other way): the own address becomes the default
     my ($bu) = $rc->selectrow_array("INSERT INTO users (username, mail_host) VALUES ('bob\@example.com', 'tls://203.0.113.41') RETURNING user_id");
     is $wm->sync_identities('Bob@Example.com'), 3, 'bob: his own and his two aliases';
     is_deeply $rc->selectall_arrayref('SELECT email, standard FROM identities WHERE user_id = ? ORDER BY email', undef, $bu), [ [ 'ann@example.edu', 0 ], [ 'bob@example.com', 1 ], [ 'team@example.net', 0 ] ], 'his own address is the default when he has none';
+    # many aliases: at most IDENTITIES_CAP made by Hearth (the rest typed by hand, or picked through the API)
+    my $dan = $store->create(email => 'dan@example.com', roles => ['user']);
+    $store->add_alias($dan, sprintf('a%02d@example.net', $_)) for 1 .. 60;
+    my ($du) = $rc->selectrow_array("INSERT INTO users (username, mail_host) VALUES ('dan\@example.com', 'tls://203.0.113.41') RETURNING user_id");
+    is Hearth::Webmail::IDENTITIES_CAP(), 50, 'the cap is 50';
+    is $wm->sync_identities('dan@example.com'), 50, 'sixty aliases: fifty identities made';
+    is +($rc->selectrow_array('SELECT count(*) FROM identities WHERE user_id = ? AND del = 0', undef, $du))[0], 50, '...and no more';
+    is $wm->sync_identities('dan@example.com'), 0, 'again: nothing';
+    is scalar(Hearth::Identity::Account::from_addresses($store, { account_id => $dan, email => 'dan@example.com' }, $domains)), 62, 'the list (the API\'s) still has every one';
     is $wm->sync_identities('nobody@example.com'), 0, 'no such account: nothing';
     my ($none) = $rc->selectrow_array("SELECT hearth_sync_identities('ann\@example.com', '[]'::jsonb)");
     is $none, 0, 'an empty list drops nothing';
@@ -196,16 +207,17 @@ SQL
     $t->app->identity(RealStoreApi->new(dbh => $dbh));
     my $R = { Authorization => 'Bearer ' . ('r' x 48) };
     $t->get_ok('/api/v1/mail/identities' => $R)->status_is(200)
-      ->json_is('/default', 'ann@example.com')->json_is('/own_domain', '*@ann.example.com')->json_is('/total', 6)
+      ->json_is('/default', 'ann@example.com')->json_is('/own_domain', '*@ann.example.com')->json_is('/total', 7)
       ->json_is('/items/0', { address => 'ann@example.com', kind => 'own', name => 'Ann', default => JSON::PP::true, note => 'your address', identity => 'ann@example.com' })
       ->json_is('/items/1/kind', 'own-domain-pattern')->json_is('/items/1/identity', undef)->json_is('/items/1/default', JSON::PP::false)
       ->json_is('/items/2/address', 'help@example.net')->json_is('/items/2/kind', 'alias')
-      ->json_is('/items/5/address', '*@example.org')->json_is('/items/5/kind', 'catch-all-domain')->json_is('/items/5/identity', 'ann@example.org')
-      ->json_is('/rule', 'you may send from ann@example.com, any address at ann.example.com, help@example.net, news@example.com, any address at example.edu or any address at example.org');
+      ->json_is('/items/3/address', 'info@example.org')->json_is('/items/3/identity', undef)->json_like('/items/3/note', qr/your catch-all at example.org covers it/)
+      ->json_is('/items/6/address', '*@example.org')->json_is('/items/6/kind', 'catch-all-domain')->json_is('/items/6/identity', 'ann@example.org')
+      ->json_is('/rule', 'you may send from ann@example.com, any address at ann.example.com, help@example.net, info@example.org, news@example.com, any address at example.edu or any address at example.org');
     $t->get_ok('/api/v1/mail/identities')->status_is(401);
     my $c = $t->app->build_controller;
     my $no = Hearth::API::Mail::not_own_sender($c, { account_id => $ann, email => 'ann@example.com', display_name => 'Ann' }, 'fuqoph@example.info');
-    is $no, "'fuqoph\@example.info' is not one of your addresses: you may send only from ann\@example.com, any address at ann.example.com, help\@example.net, news\@example.com, any address at example.edu or any address at example.org (mail-identities lists them)", 'mail-send\'s refusal names what is allowed';
+    is $no, "'fuqoph\@example.info' is not one of your addresses: you may send only from ann\@example.com, any address at ann.example.com, help\@example.net, info\@example.org, news\@example.com, any address at example.edu or any address at example.org (mail-identities lists them)", 'mail-send\'s refusal names what is allowed';
     is Hearth::API::Mail::not_own_sender($c, { account_id => $ann, email => 'ann@example.com' }, 'fuqoph@example.org'), undef, 'an address her catch-all takes is hers';
     is Hearth::API::Mail::not_own_sender($c, { account_id => $ann, email => 'ann@example.com' }, 'deals@ann.example.com'), undef, 'a masked address is always hers';
     $rc->disconnect;

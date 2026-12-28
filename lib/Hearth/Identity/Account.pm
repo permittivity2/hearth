@@ -71,7 +71,8 @@ sub domains_of ($store, $id, $own) {
 
 # The addresses the account may write from, as Roundcube's identities and the API's mail-identities list them (docs/webmail.md
 # "Identities"): its own address (the default), the pattern '*@<own domain>' (every masked address is its, no row each), the
-# exact aliases that deliver to it (not paused, no forward, not at its own domain), and one '*@<domain>' per catch-all of its
+# exact aliases that deliver to it (not paused, no forward, not at its own domain; no identity of their own where its catch-all
+# covers the domain), and one '*@<domain>' per catch-all of its
 # (not paused, no forward, not its own domain). Each { address, kind (own | own-domain-pattern | alias | catch-all-domain),
 # name (the account's display name), default (1 for its own address), note (in words), identity (the address an identity is
 # made for: the address itself; '<local>@<domain>' for a catch-all when no account and no alias row has that address, else
@@ -86,10 +87,13 @@ sub from_addresses ($store, $me, $domains) {
     push @out, { address => "*\@$own", kind => 'own-domain-pattern', name => $name, default => 0, identity => undef,
                  note => "any address at $own: every one reaches your mailbox (your masked addresses)" } if defined $own;
     my @rows = grep { !$_->{forward_to} && ($_->{enabled} // 1) } eval { $store->aliases_of($me->{account_id}) };
+    my %caught = map { (lc substr($_->{address}, 1) => 1) } grep { $_->{address} =~ /^@/ } @rows;   # its catch-all domains
     for my $addr (sort map { lc $_->{address} } grep { $_->{address} !~ /^@/ } @rows) {
         my ($d) = $addr =~ /@(.+)$/;
         next if defined $own && $d eq $own;
-        push @out, { address => $addr, kind => 'alias', name => $name, default => 0, note => 'an alias of yours', identity => $addr };
+        # an alias at a domain whose catch-all is the account's: listed, but no identity of its own -- the domain's one stands for it
+        push @out, { address => $addr, kind => 'alias', name => $name, default => 0, identity => ($caught{$d} ? undef : $addr),
+                     note => $caught{$d} ? "an alias of yours (your catch-all at $d covers it)" : 'an alias of yours' };
     }
     for my $d (sort map { lc substr($_->{address}, 1) } grep { $_->{address} =~ /^@/ } @rows) {
         next if defined $own && $d eq $own;

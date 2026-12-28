@@ -10,7 +10,8 @@
 --                       account's domain is one of `domains` (the mail domains; NULL: taken as one), identity NULL
 --                       (no identity per masked address: Roundcube allows any of them typed by hand)
 --   alias               an exact alias row of the account that delivers to it (no forward), not paused, not at its own
---                       domain (those are masked addresses, covered by the pattern), identity = the address
+--                       domain (those are masked addresses, covered by the pattern), identity = the address -- NULL
+--                       when the account's own catch-all covers its domain (that domain's one identity stands for it)
 --   catch-all-domain    '*@<domain>' for a catch-all row of the account (not paused, no forward, not its own domain),
 --                       identity = '<local>@<domain>' when no account and no alias row has that address, else NULL
 -- Nothing for an address that is not an active account.
@@ -47,7 +48,10 @@ BEGIN
               WHERE l.account_id = v_id AND l.address NOT LIKE '@%' AND l.forward_to IS NULL AND l.enabled
                 AND split_part(lower(l.address), '@', 2) IS DISTINCT FROM v_own
               ORDER BY 1 LOOP
-        address := r.a; kind := 'alias'; identity := r.a;
+        address := r.a; kind := 'alias';
+        identity := CASE WHEN EXISTS (SELECT 1 FROM identity.aliases c WHERE c.account_id = v_id AND lower(c.address) = '@' || split_part(r.a, '@', 2)
+                                         AND c.enabled AND c.forward_to IS NULL)
+                         THEN NULL ELSE r.a END;
         RETURN NEXT;
     END LOOP;
     FOR r IN SELECT substr(lower(l.address), 2) AS d FROM identity.aliases l

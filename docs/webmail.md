@@ -151,8 +151,10 @@ address and is never questioned.
 
 At each sign-in (the plugin's `login_after` hook) Roundcube's identities are filled in: **one identity for every
 address the account may write from** -- its own address (the default, when it has no default yet), each alias of its
-that delivers to it (not paused, not a forward, not at its own domain), and `<local>@<domain>` for each domain whose
-catch-all is its (when nobody else holds that address). The masked addresses at its own domain get no row each:
+that delivers to it (not paused, not a forward, not at its own domain, and not at a domain whose catch-all is its: that
+domain's one identity stands for it), and `<local>@<domain>` for each domain whose catch-all is its (when nobody else
+holds that address) -- at most 50 made by Hearth per account (an account with hundreds of aliases gets the first 50 by
+address; the rest may be added by hand, and the API lists them all). The masked addresses at its own domain get no row each:
 any of them may be added by hand, as above. The list is `identity.from_addresses(email)` in the suite's database
 (the same list the API's `mail-identities` answers, `Hearth::Identity::Account::from_addresses` in Perl; t/80 keeps
 the two equal), and the work is one function in the roundcube database, `hearth_sync_identities(username, rows)`:

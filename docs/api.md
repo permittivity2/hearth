@@ -518,7 +518,8 @@ What a client sees:
   as `from`; `identity` null), `alias` (an exact alias row that delivers to it: not paused, not a forward, not at its own
   domain), `catch-all-domain` (`*@<domain>` for a catch-all of its: any address there may be `from`; `identity` suggests
   `<local>@<domain>`, null when that address is someone else's). `identity` is the one address to put in a menu for
-  the item; `own_domain` repeats the pattern (null when the account's address is under no mail domain); `rule` says it
+  the item (null for an alias at a domain whose catch-all is the account's: the domain's item stands for it);
+  `own_domain` repeats the pattern (null when the account's address is under no mail domain); `rule` says it
   all in a sentence. A paused alias or catch-all is left out (a blocked address may still be written from). The same
   list fills the webmail's identities (`docs/webmail.md`, "Identities filled in by Hearth"); the code is
   `Hearth::Identity::Account::from_addresses`, and `identity.from_addresses` the same in SQL. hearth-cli: `mail

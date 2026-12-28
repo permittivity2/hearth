@@ -2509,7 +2509,8 @@ sub account_purge ($self, $email) {
 # tags what it made in hearth_identities, and drops (Roundcube's own soft delete) a tagged row whose address is no longer the
 # account's -- never the default, never a row the person made. Names, signatures and reply-tos are never written over.
 use constant IDENTITIES_VERSION => 1;
-sub roundcube_identities_sql { return <<'EOT' =~ s/\@VERSION\@/IDENTITIES_VERSION/ger }
+use constant IDENTITIES_CAP     => 50;      # Hearth-made identities per user at most (the rest typed by hand, or picked through the API)
+sub roundcube_identities_sql { return <<'EOT' =~ s/\@VERSION\@/IDENTITIES_VERSION/ger =~ s/\@CAP\@/IDENTITIES_CAP/ger }
 -- Managed by hearth (webmail feature): the identities Hearth makes in Roundcube, and the sync that makes them.
 CREATE TABLE IF NOT EXISTS hearth_identities (
     identity_id integer     PRIMARY KEY REFERENCES identities (identity_id) ON DELETE CASCADE ON UPDATE CASCADE,
@@ -2527,6 +2528,7 @@ DECLARE
     v_n    integer := 0;
     r      record;
     v_want text[];
+    v_cap  integer := @CAP@;   -- at most this many live identities made by Hearth per user: a long list is the API's, not a menu's
 BEGIN
     SELECT array_agg(DISTINCT lower(x->>'address')) INTO v_want FROM jsonb_array_elements(coalesce(p_rows, '[]'::jsonb)) x
      WHERE coalesce(x->>'address', '') <> '';
@@ -2540,6 +2542,7 @@ BEGIN
                   ORDER BY lower(x->>'address') LOOP
             CONTINUE WHEN EXISTS (SELECT 1 FROM identities i WHERE i.user_id = v_uid AND i.del = 0 AND lower(i.email) = r.address);
             CONTINUE WHEN EXISTS (SELECT 1 FROM hearth_identities h WHERE h.user_id = v_uid AND h.address = r.address);   -- made once, deleted by the person
+            EXIT WHEN (SELECT count(*) FROM hearth_identities h JOIN identities i ON i.identity_id = h.identity_id WHERE h.user_id = v_uid AND i.del = 0) >= v_cap;
             INSERT INTO identities (user_id, changed, del, standard, name, email)
                  VALUES (v_uid, now(), 0, CASE WHEN r.dflt AND NOT EXISTS (SELECT 1 FROM identities s WHERE s.user_id = v_uid AND s.del = 0 AND s.standard = 1) THEN 1 ELSE 0 END,
                          r.name, r.address)
