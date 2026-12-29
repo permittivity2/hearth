@@ -1,7 +1,7 @@
-# db -- PostgreSQL for the suite
+# db -- PostgreSQL for the realm
 
 `hearth enable db` installs PostgreSQL, gates its unit under `hearth.target`, and -- once the
-cluster is online -- provisions what the suite needs: a `hearth` role with a random password
+cluster is online -- provisions what the realm needs: a `hearth` role with a random password
 (stored in `/etc/hearth/secrets/db.password`, root-only), a password for the cluster's superuser
 (`/etc/hearth/secrets/db.superuser.password`; "Roles of the features on a shared database", below), a `hearth` database, the
 `schema_migrations` bookkeeping table, and every module's pending schema migrations. It then
@@ -28,18 +28,18 @@ features:
     max_connections: 200     # PostgreSQL's connection limit (default 200; PostgreSQL's own default is 100)
 ```
 
-**Every Hearth daemon holds one idle connection** to the suite's database for its whole life: the login
+**Every Hearth daemon holds one idle connection** to the realm's database for its whole life: the login
 daemon and the API on a login node, five on a search node, a PowerDNS backend per dns node, Postfix and
 Dovecot's lookups on the mail pool, bad-ips on every node, the exporters. The rule of thumb is **about three
-per node of the suite, plus the roles' own** (pdns, badips, mail, roundcube) and a handful for `hearth`
-itself, backups and `psql` sessions -- a suite of thirty nodes sits near a hundred before anyone signs in.
+per node of the realm, plus the roles' own** (pdns, badips, mail, roundcube) and a handful for `hearth`
+itself, backups and `psql` sessions -- a realm of thirty nodes sits near a hundred before anyone signs in.
 PostgreSQL's own default of 100 is what the daemons ran out of in production: past the limit the next
 sign-in and the next mail lookup are refused (`remaining connection slots are reserved for roles with the
 SUPERUSER attribute`) and a fleet upgrade stops half way. So the feature sets **`max_connections`, default
-200**: room for a suite of that size, and no higher by default because every connection, idle or not, costs
-a few MB of RAM on the database node (a slot's backend process) -- raise it when the suite grows, on a node
+200**: room for a realm of that size, and no higher by default because every connection, idle or not, costs
+a few MB of RAM on the database node (a slot's backend process) -- raise it when the realm grows, on a node
 with the memory for it. The last `superuser_reserved_connections` of the slots (PostgreSQL's 3; Hearth does
-not change it) are the superuser's, so `hearth db psql --superuser` still gets in when the suite has filled
+not change it) are the superuser's, so `hearth db psql --superuser` still gets in when the realm has filled
 the rest.
 
 Where it lands: on a **single node**, in the cluster's `conf.d/hearth.conf` beside `listen_addresses`,
@@ -62,7 +62,7 @@ PostgreSQL over the socket, as root): the client backends in `pg_stat_activity` 
 a problem, each naming the five biggest holders so the fix is plain: `database connections: 165 of 200 in
 use (82 %; the last 3 are the superuser's): hearth from 203.0.113.5: 60, pdns from 203.0.113.7: 40, badips
 from 203.0.113.8: 30, ... and 5 more -- features.db.max_connections raises the limit (about three per node of
-the suite, plus the roles)`. The same numbers go to the metrics server as `db.prom` (`hearth_db_connections_used`,
+the realm, plus the roles)`. The same numbers go to the metrics server as `db.prom` (`hearth_db_connections_used`,
 `hearth_db_max_connections`, `hearth_db_max_connections_configured`, `hearth_db_connections{role,client}`;
 `docs/metrics-exposed.md`), where the **Database** dashboard graphs them and the alert
 `DatabaseConnectionsNearLimit` mails at four fifths of the limit for ten minutes (`docs/metrics.md`). A
@@ -79,7 +79,7 @@ Patroni member reports its own copy: the leader's numbers are the ones that matt
 - **patroni**: a member of a database cluster of two to seven nodes. Patroni runs postgres on every
   member and keeps its state in an etcd cluster of the same members; one member is the leader
   (read-write), the others stream from it; a leader that goes away is replaced within the ttl (30 s).
-  Only the leader ever holds the cluster's **vip**, so every client of the suite keeps one address
+  Only the leader ever holds the cluster's **vip**, so every client of the realm keeps one address
   (`database.host`); between leaders nobody holds it and a client's connection waits rather than
   landing on a replica. The stock `postgresql.service` and `postgresql@<ver>-<name>.service` are masked:
   Patroni starts postgres, nobody else.
@@ -104,11 +104,11 @@ noted when missing); a cluster block under manager systemd is a problem.
 
 ### Standing a cluster up
 
-1. **The secrets first.** Every member must know the same three passwords: the suite's role
+1. **The secrets first.** Every member must know the same three passwords: the realm's role
    (`db.password`), the cluster's superuser (`db.superuser.password`) and replication
    (`db.replication.password`). `hearth export | hearth import` carries them (together with the CA,
-   the DKIM keys, the fleet). On a fresh suite enable the first member alone, then export from it to
-   the others **before** enabling db there; in a suite that exists already, join every node the usual
+   the DKIM keys, the fleet). On a fresh realm enable the first member alone, then export from it to
+   the others **before** enabling db there; in a realm that exists already, join every node the usual
    way first. A member that finds no secrets makes its own -- fine for the first one, wrong for the
    others.
 2. **`hearth enable db` on each member**, the same `cluster` block on all. On each:
@@ -129,7 +129,7 @@ noted when missing); a cluster block under manager systemd is a problem.
      version and cluster from it), data in `/var/lib/postgresql/<ver>/main`, config in
      `/etc/postgresql/<ver>/main` --, the etcd3 hosts, the REST API on `0.0.0.0:8008` (the loopback
      for the leader check, the fleet address for the other members), the passwords from the secrets,
-     `pg_hba` for the socket (peer), the loopback, the fleet network (the suite's role, and
+     `pg_hba` for the socket (peer), the loopback, the fleet network (the realm's role, and
      `features.db.allow` if set) and replication from each member, `use_pg_rewind`, slots, the
      parameters every member shares (`bootstrap.dcs.postgresql.parameters`: `max_connections` from
      `features.db.max_connections`, "Connections" above), and
@@ -223,11 +223,11 @@ acts as the cluster's superuser **over the network**: `psql -h <host> -U postgre
 `/etc/hearth/secrets/db.superuser.password` in that one child's environment, never on a command line and
 never in a message. A Patroni member has that file from its setup; a systemd-managed cluster writes it on
 its first reconcile (`ALTER ROLE postgres PASSWORD`; the socket keeps peer authentication, nothing on the
-node itself needs it); **`hearth export | hearth import` carries it** to every other node of the suite, and
+node itself needs it); **`hearth export | hearth import` carries it** to every other node of the realm, and
 the cluster's `pg_hba` admits the fleet network (`features.db.allow` on a single node) with scram. `psql`
 comes with each of the four features (`postgresql-client` is among their packages).
 
-**The rule for a role's password: it is the suite's, not the node's.** Every node that uses a role carries
+**The rule for a role's password: it is the realm's, not the node's.** Every node that uses a role carries
 the same secret file -- `export | import` carries the four -- and only the node that hosts the cluster sets
 passwords: there a file that was just made sets the role's password (as always), and the other nodes import
 from it. A node that does not host the cluster **never changes a role's password**. When the role exists
@@ -240,7 +240,7 @@ made there with this node's file, as it would be locally.
 Without the superuser's password a node can still tell: the role must exist and open with the file, else the
 apply stops with `the pdns role cannot connect to the database on 203.0.113.30:5432 (FATAL: password
 authentication failed for user "pdns"); this node cannot make or fix it: no password for the superuser of the
-database on 203.0.113.30 here: hearth import from a node of the suite brings
+database on 203.0.113.30 here: hearth import from a node of the realm brings
 /etc/hearth/secrets/db.superuser.password`; the schema, grants or database are then said to be the business
 of the node that made the role (`remote database: ... must exist already ...; not checked from here`). The
 doctor of each of the four features (`hearth status`, `hearth doctor`, the monitor) tries its role against a
@@ -261,7 +261,7 @@ PostgreSQL advisory locks, both held for one transaction.
   transaction that first takes `pg_advisory_xact_lock(hashtext('hearth.catalog'))`, one key, so ten nodes applying at
   once queue for seconds instead of racing. An advisory lock lives in the database the session is connected to, which
   is the database whose catalog the statements change: roles and their memberships (the cluster's shared catalogs)
-  run connected to `postgres`, a schema's grants and tables connected to the suite's database, so every node changing
+  run connected to `postgres`, a schema's grants and tables connected to the realm's database, so every node changing
   the same rows waits at the same lock. (`CREATE DATABASE` cannot run inside a transaction and is run after it,
   unlocked: a database is made once, by one node.)
 - **The migration lock.** Each schema migration runs in a transaction that first takes
@@ -297,7 +297,7 @@ again`). Nothing else is retried; a wait that ran its deadline out is not a race
 
 ```
 sudo hearth db status            clusters on this machine + a live connection probe (exit 1 if it fails)
-sudo hearth db psql [args]       psql as the suite's role (password from the secret file, never on argv)
+sudo hearth db psql [args]       psql as the realm's role (password from the secret file, never on argv)
 sudo hearth db psql --superuser  psql as postgres: the local cluster, or the configured database over the network
 sudo hearth db init              what enable does: role, database, config block, migrations (idempotent)
 sudo hearth db migrate [module]  apply pending schema migrations
@@ -319,9 +319,9 @@ Modules are applied with `identity` first, then the rest in name order: every ot
 may reference `identity.accounts` (the §K rule), so on a fresh database it has to be there already.
 The schemas today: `identity` (accounts, roles, credentials, sessions, aliases, tokens, OAuth clients),
 `mail` (quotas, block links), `notes`, `drive` (quotas, shares, grants) -- what belongs to an account
-cascades from it -- and `fleet` (the one row of the fleet overview, `docs/fleet.md`: suite state, nobody's).
+cascades from it -- and `fleet` (the one row of the fleet overview, `docs/fleet.md`: realm state, nobody's).
 A module on a node without the db feature (pointed at a remote cluster) applies its own pending
-migrations on `hearth apply` too, so a node that joins the suite later brings what it needs.
+migrations on `hearth apply` too, so a node that joins the realm later brings what it needs.
 
 ## Footprint
 

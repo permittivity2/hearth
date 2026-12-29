@@ -5,7 +5,7 @@ our $VERSION = '0.122.0';
 
 =head1 NAME
 
-Hearth - one config-gated package for a self-hosted suite
+Hearth - one config-gated package for a self-hosted home server
 
 =head1 DESCRIPTION
 

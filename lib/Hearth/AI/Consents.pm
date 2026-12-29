@@ -6,7 +6,7 @@ use Hearth::Calendar::MailLinks ();
 use Hearth::Contacts::AI::Consent ();
 use Hearth::Util ();
 
-# Every agreement an account gives to the suite's AI, in one place (docs/ai.md "Your AI approvals"): what the API's
+# Every agreement an account gives to the realm's AI, in one place (docs/ai.md "Your AI approvals"): what the API's
 # ai-consents | ai-consent-agree | ai-consent-withdraw and the account page's "AI approvals" read and change -- the
 # apps show it in their Settings. Each use keeps its own record where it always has, written through its own class, so
 # the page of the feature and this list never disagree:
@@ -85,8 +85,8 @@ sub list ($self, $id) { return [ map { $self->item($id, $_) } uses() ] }
 
 sub agree ($self, $id, $use, $sha) {
     $USE{$use} or fail(404, "no such use of the AI: $use (they are " . join(', ', uses()) . ')');
-    fail(503, 'This suite has no AI service: there is nothing to agree to.') unless $self->{available};
-    fail(404, "The $USE{$use}{where} feature is not set up in this suite: there is nothing to agree to.") unless $self->_table_ok($use);
+    fail(503, 'This realm has no AI service: there is nothing to agree to.') unless $self->{available};
+    fail(404, "The $USE{$use}{where} feature is not set up in this realm: there is nothing to agree to.") unless $self->_table_ok($use);
     fail(400, 'The notice has changed since you read it: read it again (ai-consents) and send its sha.') unless defined $sha && !ref $sha && lc $sha eq sha($use);
     my $dbh = $self->{dbh};
     if ($use eq 'search') { Hearth::Search::AI::Store->new(dbh => $dbh)->agree($id, Hearth::Search::AI::consent_tag()) }
@@ -107,7 +107,7 @@ sub withdraw ($self, $id, $use) {
     return $self->item($id, $use);
 }
 
-# is there an AI service in the suite: the ai feature here, fleet.ai naming its nodes, or a node of the fleet overview running it
+# is there an AI service in the realm: the ai feature here, fleet.ai naming its nodes, or a node of the fleet overview running it
 sub in_suite ($cfg, $ov = undef) {
     my $f = ref $cfg->{features} eq 'HASH' ? $cfg->{features}{ai} : undef;
     return 1 if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});

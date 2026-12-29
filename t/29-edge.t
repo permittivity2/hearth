@@ -329,11 +329,11 @@ $e = edge(); $e->ask_nodes; $r = $e->routes;
 ok !$r->{mail_vip}, 'no vip in force';
 like join("\n", @{ $r->{notes} }), qr/^the mail nodes report different mail vips \(203\.0\.113\.140 from 10\.50\.2\.11, 203\.0\.113\.141 from 10\.50\.2\.12\): 143 and 993 go to the nodes, active\/passive$/m, 'noted';
 like $e->render_stream, qr/server 10\.50\.2\.12:143 max_fails=2 fail_timeout=10s backup;/, 'active-passive again';
-# mail nodes of two suites in one pool: round robin would mix their mail -- noted, with the way out
+# mail nodes of two realms in one pool: round robin would mix their mail -- noted, with the way out
 $answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1, base_domain => 'home.test');
 $answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test'], mail => 1, dns => 1, base_domain => 'Other.test');
 $e = edge(); $e->ask_nodes;
-like join("\n", @{ $e->routes->{notes} }), qr/^the mail nodes belong to different suites \(home\.test: 10\.50\.2\.11; other\.test: 10\.50\.2\.12\) -- pin routes\.mail to one suite's nodes$/m, 'two suites noted';
+like join("\n", @{ $e->routes->{notes} }), qr/^the mail nodes belong to different realms \(home\.test: 10\.50\.2\.11; other\.test: 10\.50\.2\.12\) -- pin routes\.mail to one realm's nodes$/m, 'two realms noted';
 is_deeply [ grep { /suites/ } @{ edge(fcfg => { routes => { mail => '10.50.2.11' } })->routes->{notes} } ], [], 'pinned by hand: no note';
 $answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test'], dns => 1);
 $answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1);

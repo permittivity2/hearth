@@ -1,6 +1,6 @@
 """From the ability index to a command tree: the framework.
 
-`GET https://api.<bd>/api/v1` lists every ability of the suite as {id, title, method, path, who, scope, summary,
+`GET https://api.<bd>/api/v1` lists every ability of the realm as {id, title, method, path, who, scope, summary,
 params}. Each becomes one subcommand here, placed in a group: `hearth-cli blocks add deals@you.example.com` is the
 ability `block-address`, `hearth-cli admin fleet show` is `fleet`, `hearth-cli drive put --dir Photos a.jpg` is
 `drive-upload`. NAMES below says where the ids that would read badly as commands go; an id it does not know is
@@ -118,7 +118,7 @@ NAMES = {
     "list-requests": ("admin", "requests", "list"), "add-request": ("admin", "requests", "add"), "cancel-request": ("admin", "requests", "cancel"),
     "admin-activity": ("admin", "activity"),
     "second-factor-lifetime": ("admin", "2fa-lifetime", "show"), "set-second-factor-lifetime": ("admin", "2fa-lifetime", "set"),
-    # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the suite's domains (docs/domains.md)
+    # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     "list-domains": ("admin", "domains", "mail"), "show-domain": ("admin", "domain"),
     "domains-list": ("admin", "domains", "ls"), "domain-status": ("admin", "domains", "status"), "my-domains": ("account", "domains"),
     "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"),
@@ -144,12 +144,12 @@ GROUP_HELP = {
     ("cal",): "your calendar: the calendars (make, rename, recolour, delete), the events of a range of days, one event, new, edit, rm (a series or one occurrence), guests and reminders, invitations sent and received, the settings, the AI's suggestions, an import of an .ics or a zip of them",
     ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import; Merge & fix (dups, merge, merge-all, not-dups, merge-suggest, ai-consent)",
     ("identities",): "your identities, the webmail's From lines: list, show, new, edit (name, reply-to, Bcc, signature, the default), rm",
-    ("ai",): "your AI approvals: what each use of the suite's AI sends, whether you agreed; ai consent <use> --agree or --withdraw",
+    ("ai",): "your AI approvals: what each use of the realm's AI sends, whether you agreed; ai consent <use> --agree or --withdraw",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
     ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete, standing (limit, ban, reinstate) and its history, invites (how many it has left)",
     ("admin", "fleet"): "the fleet: the overview, one node, problems, features, certificates, backups, mail, versions",
     ("admin", "requests"): "the requests the admin page's buttons make: list, add, cancel",
-    ("admin", "domains"): "the suite's domains: ls (owner, registrar, state, glue, expiry), status <domain> [--fresh], add, assign, set-glue, remove; mail (the mail domains' counts and DKIM keys)",
+    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry), status <domain> [--fresh], add, assign, set-glue, remove; mail (the mail domains' counts and DKIM keys)",
 }
 
 # How a few commands take their arguments, where the record's rule (a required body field is a positional, the

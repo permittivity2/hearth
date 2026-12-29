@@ -2,7 +2,7 @@ package Hearth::Chat::App;
 use Mojo::Base 'Hearth::App', -signatures;
 use Hearth;
 
-# The chat page: for now a placeholder in the suite's look, behind the login (chat.<base_domain>,
+# The chat page: for now a placeholder in the realm's look, behind the login (chat.<base_domain>,
 # a web site with auth); reads the session cookie itself and sends strangers to sign in.
 #
 #   GET /          the page: "Coming end of Q1 2027 or before"

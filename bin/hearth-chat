@@ -28,7 +28,7 @@ hearth-chat - Hearth's chat page
 =head1 DESCRIPTION
 
 A small Mojolicious application at C<chat.E<lt>base_domainE<gt>>, behind the
-login, in the suite's look. For now it serves one page that says when chat
+login, in the realm's look. For now it serves one page that says when chat
 comes. It is normally run by B<hearth-chat.service> as the user B<hearth-chat>
 (group hearth), listening where C<features.chat.listen> says, fronted by the web
 feature. Enable it with C<hearth enable chat>.

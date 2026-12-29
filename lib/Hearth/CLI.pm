@@ -450,7 +450,7 @@ sub cmd_security ($self, $what = 'facts', @args) {
     return $sec->cmd_facts(@args) // 0;
 }
 
-# a node joins the suite: `ssh a 'sudo hearth export' | ssh b 'sudo hearth import'` (Hearth::Join)
+# a node joins the realm: `ssh a 'sudo hearth export' | ssh b 'sudo hearth import'` (Hearth::Join)
 sub cmd_export ($self, @rest) {
     die "usage: hearth export\n" if @rest;
     $self->need_root('export');
@@ -460,12 +460,12 @@ sub cmd_export ($self, @rest) {
 }
 sub cmd_import ($self, @rest) {
     my $move = grep { $_ eq '--move' } @rest; @rest = grep { $_ ne '--move' } @rest;
-    die "usage: hearth import [--move] < bundle   (what hearth export printed on another node; --move takes a node that serves another suite into this one)\n" if @rest;
+    die "usage: hearth import [--move] < bundle   (what hearth export printed on another node; --move takes a node that serves another realm into this one)\n" if @rest;
     $self->need_root('import');
     require Hearth::Join;
     my $text = do { local $/; my $in = $self->{in} // \*STDIN; <$in> } // '';
     my @c = Hearth::Join->new(cli => $self, move => $move)->import_bundle($text);
-    $self->say(@c ? ((map { "  $_" } @c), 'this node is part of the suite now: sudo hearth enable identity login web ... as needed') : 'nothing to change: this node already has the suite\'s identity');
+    $self->say(@c ? ((map { "  $_" } @c), 'this node is part of the realm now: sudo hearth enable identity login web ... as needed') : 'nothing to change: this node already has the realm\'s identity');
     return 0;
 }
 
@@ -671,7 +671,7 @@ usage: hearth <command> [options]
   fleet [status|doctor] [<node>...]   the same, for every node in fleet.nodes, through its fleet listener
   fleet overview [--json|--cached]   the fleet grid: every node, every feature, ok/PROBLEM/down (what the admin page shows;
                          --write is what hearth-fleet-refresh.timer runs every minute on a master: it keeps the
-                         overview in the suite's database and in a file; --cached, or a node that asks no nodes, reads that)
+                         overview in the realm's database and in a file; --cached, or a node that asks no nodes, reads that)
   fleet upgrade [--serial] [--parallel <n>] [--canary <node>] [<node>...]
                          the hearthd upgrade on every node as a job: one node first (the canary), then waves of one node
                          per pool at once, the masters after, this node last; stops at a failed upgrade (--serial: one
@@ -685,15 +685,15 @@ usage: hearth <command> [options]
   fleet ask <node> status|doctor|features|security   a node's hearth --json <verb> through its listener (signed)
   fleet run <node> apply|upgrade   start the job on the node through its listener and follow it (job <node> <id>)
   fleet exec <node> <verb> [<arg>...]   run hearth <verb> on that node through its listener (root there, no stdin)
-  fleet trust <node> <name>   pin a node's certificate name by hand (a node of another suite); forget <node> clears a pin
-  fleet requests [list|add <kind> [<json>]|run|cancel <id>]   the admin page's requests in the suite's database: list, queue,
+  fleet trust <node> <name>   pin a node's certificate name by hand (a node of another realm); forget <node> clears a pin
+  fleet requests [list|add <kind> [<json>]|run|cancel <id>]   the admin page's requests in the realm's database: list, queue,
                          cancel; run is what hearth-fleet-requests.timer does every minute (the features' facts, then the queue)
   security facts [--json] [--section <a,b>] [--fresh]
                          this node's security facts as one JSON document (os, packages, users, persistence, network,
                          files, access, app): hashes, fingerprints, modes and counts, never a secret; the slow parts are
                          cached a day (--fresh ignores that); without --json one line per section (docs/security.md)
-  export                 the suite's identity as a bundle (secrets inside: pipe it) for another node's import
-  import                 join the suite described by a bundle on stdin: ssh a 'sudo hearth export' | ssh b 'sudo hearth import'
+  export                 the realm's identity as a bundle (secrets inside: pipe it) for another node's import
+  import                 join the realm described by a bundle on stdin: ssh a 'sudo hearth export' | ssh b 'sudo hearth import'
   mcp [--list]           serve the Model Context Protocol on stdin/stdout: every verb here as a tool for an
                          MCP client (claude mcp add <name> -- ssh <node> sudo hearth mcp); --list shows the tools
   <feature> <verb>       a feature's own commands, e.g. hearth registrar domains,

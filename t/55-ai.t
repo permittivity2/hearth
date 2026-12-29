@@ -108,7 +108,7 @@ is $seen[0]{headers}{'x-api-key'}, 'sk-test-0123456789', 'the key is added by th
 is $seen[0]{headers}{'anthropic-version'}, '2026-10-21', 'the API version is pinned';
 is $seen[0]{headers}{'anthropic-beta'}, 'server-side-fallback-2026-07-01', 'and the beta';
 is $seen[0]{headers}{'content-type'}, 'application/json';
-ok !exists $seen[0]{headers}{authorization}, 'the suite token never goes to Anthropic';
+ok !exists $seen[0]{headers}{authorization}, 'the realm token never goes to Anthropic';
 ok !grep({ /hearth/ } keys %{ $seen[0]{headers} }), 'nor does any X-Hearth header';
 is $r->json->{id}, 'msg_1', 'the upstream answer comes back'; is $r->json->{model}, 'claude-served-1';
 like $r->headers->content_type, qr{^application/json}; like $r->headers->header('X-Hearth-AI-Latency-Ms'), qr/^\d+$/, 'with the latency';

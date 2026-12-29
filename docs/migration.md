@@ -23,9 +23,9 @@ twice (every importer leaves what already exists alone, so a run can be repeated
 4. Mailboxes: a full copy ahead of time, a short freeze, the delta, then the DNS/edge change that sends mail here.
 5. `hearth doctor`, a sign-in with an **imported** password, a mail in and out.
 
-## Joining nodes to the suite
+## Joining nodes to the realm
 
-A suite is several Hearth nodes sharing one database, one CA and one `fleet` block; Hearth never uses ssh
+A realm is several Hearth nodes sharing one database, one CA and one `fleet` block; Hearth never uses ssh
 between them (`docs/fleet.md`). To bring a node in:
 
 1. On the node you administer from (the **master**): `sudo hearth fleet key` -- made once, prints its public line.
@@ -33,7 +33,7 @@ between them (`docs/fleet.md`). To bring a node in:
    the CA, the DKIM keys, `fleet.nodes`, the skin (`/etc/hearth/theme/` and the `theme:` block, `docs/theme.md`),
    and the trust: the master's line (and every master the exporting node answers to) is allowed on the node as
    `hearth fleet allow` would. Add the node to `fleet.nodes` on the master.
-   A node that already serves another suite (features enabled under another base_domain) refuses the bundle;
+   A node that already serves another realm (features enabled under another base_domain) refuses the bundle;
    `hearth import --move` takes it over on purpose.
 3. On the node: `sudo hearth enable fleet` (with the features it is for). From the master: `sudo hearth fleet
    status` lists it.
@@ -42,7 +42,7 @@ Without `export | import` (a node that is not joining the database, or a master 
 the metrics server): `sudo hearth fleet key` on the master, `sudo hearth fleet allow "<that line>" --from <the
 master's fleet address>` on each node it asks, by hand.
 
-**The edge, and any node without the dns feature, on a Let's Encrypt suite:** set `fleet.dns: <a dns node's fleet
+**The edge, and any node without the dns feature, on a Let's Encrypt realm:** set `fleet.dns: <a dns node's fleet
 address>` (or a list of them, tried in order) beside `features.certificates.manager: letsencrypt` (`export | import` carries `fleet.dns` when the
 master has it). Its certificate's DNS-01 proofs then go through that dns node's listener, signed with the
 node's own master key -- so the dns node allows that key (`hearth fleet allow` there; an edge is usually allowed
@@ -64,10 +64,10 @@ reported), `notes --email`, `calendar --email --out`, `drive --email --out` (the
 [--base-domain] [--json]` (the domain's records as that fleet's PowerDNS holds them -- its own `powerdns` database -- in
 `features.dns.records` form: the mirror a Hearth dns node serves before a nameserver moves, and what the diff against it
 is read with. The SOA is left out, Hearth derives it; so are, with `--base-domain`, the apex NS rows that name the
-suite's own nameservers (`ns1.<base>`, `ns2.<base>`), which Hearth derives too -- every other NS row stays, with its glue
+realm's own nameservers (`ns1.<base>`, `ns2.<base>`), which Hearth derives too -- every other NS row stays, with its glue
 A/AAAA rows: an apex that names other nameservers (pasted, it displaces the derived apex NS) and a delegation inside the
 zone; without `--base-domain` every NS row stays and the header comment says so. The old zone's `LUA` `ifportup` records
 come out as comments -- they are what `features.dns.health_aware: true` derives, `docs/dns.md`) and `roundcube-contacts --email` (the account's Roundcube address book as one vCard 3.0 file, its groups
-as labels, for `hearth contacts import`, which puts it in the suite's address book). Run it on a node of the
+as labels, for `hearth contacts import`, which puts it in the realm's address book). Run it on a node of the
 old fleet, read-only, and pipe or copy the output to the Hearth node. Another system gets another exporter; the
 formats are the contract.

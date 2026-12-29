@@ -8,9 +8,9 @@ use Crypt::PRNG qw(random_bytes);
 
 # The drive's blobs encrypted at rest (docs/drive.md, "Encryption at rest"; the tracker item
 # 2026-12-26_feature_drive-blob-encryption-at-rest, plan.md). Three keys, one stored on the disk of the node:
-#   the suite key    /etc/hearth/secrets/drive.key: 32 random bytes written as 64 hex characters (a secret file is
+#   the realm key    /etc/hearth/secrets/drive.key: 32 random bytes written as 64 hex characters (a secret file is
 #                    text: hearth export | import reads and writes it as such), 0640 root:hearth-drive
-#   an account key   32 random bytes per account, kept in drive.keys (schema drive 008) wrapped by the suite key with
+#   an account key   32 random bytes per account, kept in drive.keys (schema drive 008) wrapped by the realm key with
 #                    AES-256-GCM, the account id as the associated data: a row moved to another account does not open
 #   a blob key       HKDF-SHA256(account key, info = the blob's uuid), never stored
 # A blob on the disk is a header and chunks:
@@ -26,7 +26,7 @@ use Crypt::PRNG qw(random_bytes);
 use constant { MAGIC => 'HEARTHBLOB1', HEADER_LEN => 23, CHUNK => 65536, TAG => 16, KEY_LEN => 32, NONCE_LEN => 12 };
 
 sub random_key () { return random_bytes(KEY_LEN) }
-# the suite key as its file holds it (64 hex characters) and back
+# the realm key as its file holds it (64 hex characters) and back
 sub key_to_text ($key) { return unpack 'H*', $key }
 sub key_from_text ($text) {
     my $t = ($text // '') =~ s/\s+//gr;
@@ -34,18 +34,18 @@ sub key_from_text ($text) {
     return pack 'H*', $t;
 }
 
-# ---- the account keys, wrapped by the suite key -----------------------------------------------------------------------
+# ---- the account keys, wrapped by the realm key -----------------------------------------------------------------------
 sub wrap ($suite_key, $account_id, $account_key) {
     my $nonce = random_bytes(NONCE_LEN);
     my ($ct, $tag) = gcm_encrypt_authenticate('AES', $suite_key, $nonce, "hearth-drive-account:$account_id", $account_key);
     return $nonce . $ct . $tag;
 }
-# the account key, or a death that says the suite key is not the one it was wrapped with (or the row was altered)
+# the account key, or a death that says the realm key is not the one it was wrapped with (or the row was altered)
 sub unwrap ($suite_key, $account_id, $wrapped) {
     die "the key of account $account_id is damaged\n" unless defined $wrapped && length($wrapped) == NONCE_LEN + KEY_LEN + TAG;
     my ($nonce, $ct, $tag) = (substr($wrapped, 0, NONCE_LEN), substr($wrapped, NONCE_LEN, KEY_LEN), substr($wrapped, NONCE_LEN + KEY_LEN));
     my $k = gcm_decrypt_verify('AES', $suite_key, $nonce, "hearth-drive-account:$account_id", $ct, $tag);
-    die "the key of account $account_id does not open with this suite's drive key (the wrong drive.key, or the row was altered)\n" unless defined $k;
+    die "the key of account $account_id does not open with this realm's drive key (the wrong drive.key, or the row was altered)\n" unless defined $k;
     return $k;
 }
 sub blob_key ($account_key, $uuid) { return hkdf($account_key, '', 'SHA256', KEY_LEN, $uuid) }
@@ -127,7 +127,7 @@ package Hearth::Drive::Crypt::Reader {
         }
         my ($ct, $tag) = (substr($buf, 0, $len), substr($buf, $len));     # plain scalars: the XS reads a substr() argument wrongly
         my $pt = Crypt::AuthEnc::GCM::gcm_decrypt_verify('AES', $self->{key}, Hearth::Drive::Crypt::_nonce($self->{h}, $i), Hearth::Drive::Crypt::_ad($self->{h}, $i), $ct, $tag);
-        die "the file $self->{name} cannot be read: chunk $i fails its check (damaged, or not this suite's key)\n" unless defined $pt;
+        die "the file $self->{name} cannot be read: chunk $i fails its check (damaged, or not this realm's key)\n" unless defined $pt;
         @$self{qw(ci cbuf)} = ($i, $pt);
         return $pt;
     }

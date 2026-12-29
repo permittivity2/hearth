@@ -126,7 +126,7 @@ ok $store->tables_ok, 'the schema is there';
 is_deeply $store->resolve('BOB@home.test'), { account_id => $id{'bob@home.test'}, email => 'bob@home.test' }, 'an account\'s own address';
 is $store->resolve('shop.bob@home.test')->{account_id}, $id{'bob@home.test'}, 'an alias';
 is $store->resolve('anything@bob.home.test')->{account_id}, $id{'bob@home.test'}, 'the account\'s own domain';
-is $store->resolve('carol@example.net'), undef, 'outside the suite';
+is $store->resolve('carol@example.net'), undef, 'outside the realm';
 $store->sent($id{'ann@home.test'}, uid => 'u1', cal_slug => 'family', file => 'u1.ics', sequence => 2, summary => 'Lunch', guests => 2, ends_at => time + 3600);
 is_deeply [ map { $_->{email} } @{ $store->open_organizers } ], [ 'ann@home.test' ], 'an organizer with an open event';
 $store->sent($id{'ann@home.test'}, uid => 'u1', cal_slug => 'family', file => 'u1.ics', sequence => 1, summary => 'Lunch', guests => 2, ends_at => time - 30 * 86400);
@@ -257,7 +257,7 @@ is_deeply $m->{to}, [ 'bob@home.test', 'carol@example.net' ]; is $m->{method}, '
 like $m->{subject}, qr/^Invitation: Lunch \@ Wednesday 10 February 2027, 12:00 to 13:00 \(Europe\/Berlin\)$/;
 unlike $m->{ics}, qr/VALARM/, 'the reminders are the organizer\'s own';
 like $m->{text}, qr/Where: Main St 3/;
-# bob, an account of this suite, finds it under his invitations
+# bob, an account of this realm, finds it under his invitations
 $bob->get_ok('/app/api/invitations')->status_is(200)->json_is('/total' => 1)->json_is('/waiting' => 1)->json_is('/items/0/title' => 'Lunch')->json_is('/items/0/state' => 'new')
     ->json_is('/items/0/organizer/email' => 'ann@home.test')->json_is('/items/0/start' => '2027-02-10T12:00:00+01:00')->json_is('/items/0/address' => 'bob@home.test');
 my $iid = $bob->tx->res->json->{items}[0]{invitation_id};
@@ -344,7 +344,7 @@ like unfold($dav->text('ann@home.test', 'family', 'phone.ics')), qr/PARTSTAT=ACC
 $ann->post_ok('/app/api/events/family/phone.ics/invite' => json => {})->status_is(200);
 $dav->{acct}{'ann@home.test'}{family}{items}{'phone.ics'} = undef; delete $dav->{acct}{'ann@home.test'}{family}{items}{'phone.ics'};
 
-# a guest's side for an organizer outside the suite: the answer goes back by mail from the guest's address
+# a guest's side for an organizer outside the realm: the answer goes back by mail from the guest's address
 $dav->add('bob@home.test', 'bobcal', 'ext.ics', ev('UID:ext-1', 'DTSTAMP:20260101T000000Z', 'SEQUENCE:1', 'DTSTART:20260301T100000Z', 'DTEND:20260301T110000Z', 'SUMMARY:Board meeting',
     organizer_line('chair@example.org', 'Chair'), attendee_line({ email => 'shop.bob@home.test' }), attendee_line({ email => 'x@example.org' })));
 $bob->get_ok('/app/api/events/bobcal/ext.ics')->json_is('/is_organizer' => Mojo::JSON->false)->json_is('/organizer/email' => 'chair@example.org');

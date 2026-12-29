@@ -63,7 +63,7 @@ sub metrics_node ($cfg) {
 }
 
 # does a certificate's list of DNS names (its subjectAltName, lower-cased) cover a host: the name itself, or a wildcard *.x whose one label
-# is the host's -- what a bundle of the suite scope carries (docs/certificates.md): the node's own name is under *.base_domain
+# is the host's -- what a bundle of scope suite carries (docs/certificates.md): the node's own name is under *.base_domain
 sub cert_covers ($names, $host) {
     $host = lc($host // '');
     for my $n (@{ $names // [] }) {

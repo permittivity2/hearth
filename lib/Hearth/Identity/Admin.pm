@@ -53,7 +53,7 @@ sub days_text ($d) { return 'unknown' unless defined $d; $d = int $d; return $d 
 
 # ---- the second factor's requirement (docs/login.md "The second factor"), as every door reads it from the config ----
 
-# does the suite ask its administrators for the factor (features.login.admin_second_factor; on unless it says false)
+# does the realm ask its administrators for the factor (features.login.admin_second_factor; on unless it says false)
 sub admin_second_factor ($cfg) { my $f = ref $cfg eq 'HASH' && ref $cfg->{features} eq 'HASH' ? $cfg->{features}{login} : undef; my $v = ref $f eq 'HASH' ? $f->{admin_second_factor} : undef; return defined $v ? Hearth::Util::bool($v) : 1 }
 # the days an account that must have a factor has to enrol one before its sign-in may do nothing else
 # (features.login.second_factor_grace_days; 7; 0 = none)
@@ -81,7 +81,7 @@ my %KIND = (
     'calendar.purge-account' => { words => "remove a deleted account's calendars and contacts" },
     'webmail.purge-account'  => { words => "remove a deleted account's webmail rows (identities, settings)" },
     'domains.check'          => { words => 'check a domain now (its glue and its registration)' },     # the Domains page's Check now (docs/domains.md)
-    'domains.set-glue'       => { words => 'point a domain\'s nameservers at the suite or back at the registrar' },     # Add / Set glue / Remove (docs/domains.md)
+    'domains.set-glue'       => { words => 'point a domain\'s nameservers at the realm or back at the registrar' },     # Add / Set glue / Remove (docs/domains.md)
 );
 sub kinds () { return { map { $_ => { %{ $KIND{$_} } } } keys %KIND } }
 sub button_kinds () { return sort grep { $KIND{$_}{button} } keys %KIND }
@@ -93,7 +93,7 @@ sub request_words ($kind, $args = {}, $target = undef) {
     return 'back up ' . ($target // 'a node') . ' now' if $kind eq 'backup.run';
     return 'upgrade the fleet' . ($target ? " from $target" : '') if $kind eq 'fleet.upgrade';
     return 'check the domain ' . ($args->{domain} // '?') . ' now (glue and registration)' if $kind eq 'domains.check';
-    return 'set the nameservers of ' . ($args->{domain} // '?') . (($args->{to} // 'suite') eq 'registrar' ? ' back to the registrar\'s own DNS' : ' to the suite\'s') if $kind eq 'domains.set-glue';
+    return 'set the nameservers of ' . ($args->{domain} // '?') . (($args->{to} // 'suite') eq 'registrar' ? ' back to the registrar\'s own DNS' : ' to the realm\'s') if $kind eq 'domains.set-glue';
     if ($kind =~ /^(\w+)\.purge-account$/) {
         my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts', webmail => 'webmail identities and settings');
         return 'remove the ' . ($what{$1} // "$1 data") . ' of ' . ($args->{email} // ('account ' . ($args->{account_id} // '?')));
@@ -130,7 +130,7 @@ sub event_words ($event, $d) {
         'recovery.confirmed' => 'recovery address confirmed', 'recovery_codes.renewed' => 'new recovery codes made',
         'browser.trusted' => 'a browser was trusted for 30 days', 'browser.forgotten' => 'a trusted browser was forgotten', 'browsers.forgotten' => 'every trusted browser was forgotten',
         'app.registered' => 'an app registered itself', 'app.connected' => 'an app was allowed in', 'app.revoked' => 'an app was disconnected', 'app.removed' => 'an app was removed by an administrator',
-        'invite.allowance' => 'number of invites set by an administrator', 'invite.settings' => 'the suite\'s invite numbers set by an administrator', 'settings.changed' => 'a suite setting was changed', 'send.limit' => 'mail out while limited set by an administrator',
+        'invite.allowance' => 'number of invites set by an administrator', 'invite.settings' => 'the realm\'s invite numbers set by an administrator', 'settings.changed' => 'a realm setting was changed', 'send.limit' => 'mail out while limited set by an administrator',
         'domain.added' => 'domain added', 'domain.assigned' => 'domain assigned', 'domain.glue' => 'domain\'s nameservers to be changed', 'domain.glue-set' => 'domain\'s nameservers changed at the registrar',
         'domain.glue-refused' => 'registrar write refused', 'domain.removing' => 'domain removal started', 'domain.removed' => 'domain removed',
         'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
@@ -141,7 +141,7 @@ sub event_words ($event, $d) {
     $w .= ' (' . join(', ', @{ $d->{roles} }) . ')' if $event eq 'account.created' && ref $d->{roles} eq 'ARRAY' && @{ $d->{roles} };
     $w .= " via $d->{via}" if $event eq 'alias.blocked' && defined $d->{via} && $d->{via} ne 'cli';
     $w .= $d->{kind} eq 'mail' ? ': the code by mail' : ': the authenticator app' if $event =~ /^second_factor\.(?:enrolled|removed)$/ && defined $d->{kind};
-    $w .= " ($d->{feature}: " . ($d->{limit} eq 'default' ? "the suite's default" : Hearth::Util::size_text($d->{limit})) . ')' if $event eq 'limit.set' && defined $d->{feature} && defined $d->{limit};
+    $w .= " ($d->{feature}: " . ($d->{limit} eq 'default' ? "the realm's default" : Hearth::Util::size_text($d->{limit})) . ')' if $event eq 'limit.set' && defined $d->{feature} && defined $d->{limit};
     $w .= " ($d->{kind}" . (defined $d->{request_id} ? " #$d->{request_id}" : '') . ')' if $event =~ /^request\./ && defined $d->{kind};
     $w .= " ($d->{name})" if $event =~ /^token\.(created|revoked)$/ && defined $d->{name};
     $w .= ': ' . ($d->{name} // $d->{client}) . (($event eq 'app.connected' && defined $d->{scope}) ? " ($d->{scope})" : '') if $event =~ /^app\./ && (defined $d->{name} || defined $d->{client});
@@ -162,17 +162,17 @@ sub event_words ($event, $d) {
     if ($event eq 'invite.allowance' && defined $d->{left}) {
         # the count per window (identity 018; before it the number was the invites left) and the window when it was set
         my $both_default = $d->{left} eq 'default' && (!defined $d->{days} || $d->{days} eq 'default');
-        my @p = $both_default ? ("back to the suite's numbers")
-              : (($d->{left} eq 'default' ? "the suite's number" : $d->{left} eq 'unlimited' ? 'unlimited' : "$d->{left} invite" . ($d->{left} eq '1' ? '' : 's')),
-                 (defined $d->{days} ? ($d->{days} eq 'default' ? "the suite's window" : "in any $d->{days} days") : ()));
-        $w .= ': ' . join(' ', @p) =~ s/(\S) (the suite's window)/$1, $2/r . (defined $d->{by} ? " (by $d->{by})" : '');
+        my @p = $both_default ? ("back to the realm's numbers")
+              : (($d->{left} eq 'default' ? "the realm's number" : $d->{left} eq 'unlimited' ? 'unlimited' : "$d->{left} invite" . ($d->{left} eq '1' ? '' : 's')),
+                 (defined $d->{days} ? ($d->{days} eq 'default' ? "the realm's window" : "in any $d->{days} days") : ()));
+        $w .= ': ' . join(' ', @p) =~ s/(\S) (the realm's window)/$1, $2/r . (defined $d->{by} ? " (by $d->{by})" : '');
     }
     $w .= ': ' . join(', ', map { $_ eq 'quota' ? ($d->{quota} eq 'config' ? "the config's number" : "$d->{quota} invites") : ($d->{window_days} eq 'config' ? "the config's window" : "in any $d->{window_days} days") } grep { defined $d->{$_} } qw(quota window_days))
           . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'invite.settings';
     $w .= " ($d->{left} left)" if $event eq 'recovery_code.used' && defined $d->{left};
     $w = "the second factor's lifetime set to $d->{to} minutes" . ($d->{default} ? " (the default)" : '') . (defined $d->{from} ? " (was $d->{from})" : '') if $event eq 'settings.changed' && ($d->{name} // '') eq 'second_factor_minutes' && defined $d->{to};
     $w = "a limited account's mail out set to $d->{to} recipients a day" . ($d->{default} ? ' (the default)' : '') . (defined $d->{from} ? " (was $d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'settings.changed' && ($d->{name} // '') eq 'limited_daily_sends' && defined $d->{to};
-    $w .= ': ' . ($d->{to} eq 'default' ? "the suite's number" : $d->{to} eq 'unlimited' ? 'no limit even while limited' : "$d->{to} recipients a day") . (defined $d->{from} ? " (was $d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'send.limit' && defined $d->{to};
+    $w .= ': ' . ($d->{to} eq 'default' ? "the realm's number" : $d->{to} eq 'unlimited' ? 'no limit even while limited' : "$d->{to} recipients a day") . (defined $d->{from} ? " (was $d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'send.limit' && defined $d->{to};
     $w = 'a mail could not be sent' . (defined $d->{what} ? " ($d->{what})" : '') . (defined $d->{error} ? ": $d->{error}" : '') if $event eq 'mail.failed';
     $w .= " through the API" . (defined $d->{token} ? " (token $d->{token})" : '') if ($d->{via} // '') eq 'api' && $event !~ /^alias\.blocked$/;
     return $w;
@@ -193,8 +193,8 @@ sub target ($store, $email) {
     return $a && $a->{status} ne 'deleted' ? $a : undef;
 }
 
-# the limits of one account: for each feature whose tables are in the suite's database (Hearth::Quotas, docs/login.md
-# "Limits"), its own limit (quota_mb, undef for the default), the suite's default (default_mb, undef until a node of the
+# the limits of one account: for each feature whose tables are in the realm's database (Hearth::Quotas, docs/login.md
+# "Limits"), its own limit (quota_mb, undef for the default), the realm's default (default_mb, undef until a node of the
 # feature applied since 0.88.0), the limit that holds (limit_mb, 0 = unlimited), and what it holds (bytes, items,
 # counted_ago in seconds; undef when never counted) with `over`. A feature without tables is absent. $quotas undef: {}.
 sub account_limits ($quotas, $id) {
@@ -212,24 +212,24 @@ sub account_limits ($quotas, $id) {
     return \%out;
 }
 # set an account's mailbox or drive limit from the words a person types ("500M", "2G", "1.5T", "0" or "unlimited",
-# "default" for the suite's): { mb => N } when set, { default => 1, default_mb => N | undef } when cleared. Dies in plain
+# "default" for the realm's): { mb => N } when set, { default => 1, default_mb => N | undef } when cleared. Dies in plain
 # words for a feature that is not mail or drive, a feature whose tables are not in the database, a size that is not one.
 sub set_limit ($quotas, $f, $id, $size) {
     $f //= '';
     die "feature must be mail or drive.\n" unless grep { $_ eq $f } Hearth::Quotas::features();
-    die "The $f feature's tables are not in this suite's database: nothing to set.\n" unless $quotas && eval { $quotas->table_ok($f) };
+    die "The $f feature's tables are not in this realm's database: nothing to set.\n" unless $quotas && eval { $quotas->table_ok($f) };
     $size //= ''; $size =~ s/^\s+|\s+$//g;
     if (lc $size eq 'default') {
         eval { $quotas->clear_quota($f, $id); 1 } or die 'Could not change the limit: ' . Hearth::Util::errmsg($@) . "\n";     # no row to remove is fine: it was the default already
         return { default => 1, default_mb => scalar eval { $quotas->default_mb($f) } };
     }
     my $mb = $size =~ /^(0|unlimited|none)$/i ? 0 : Hearth::Util::parse_size($size);
-    die "A limit looks like 500M, 2G or 1T (0 for unlimited, default for the suite's); '$size' is not one.\n" unless defined $mb;
+    die "A limit looks like 500M, 2G or 1T (0 for unlimited, default for the realm's); '$size' is not one.\n" unless defined $mb;
     eval { $quotas->set_quota($f, $id, $mb); 1 } or die 'Could not set the limit: ' . Hearth::Util::errmsg($@) . "\n";
     return { mb => $mb };
 }
 
-# the features that keep something of an account outside identity, as far as the suite has them: the overview's columns,
+# the features that keep something of an account outside identity, as far as the realm has them: the overview's columns,
 # else (no overview yet) the features whose quota tables are in the database, else all four -- the webmail's Roundcube
 # rows (the user, its identities) among them
 sub store_features ($ov, $quotas) {
@@ -267,7 +267,7 @@ sub delete_words ($a, $r, $features, $has_queue) {
     my $notice = "$a->{email} is deleted: the account, its addresses, roles and sessions are gone now.";
     if (@queued)  { $notice .= ' The ' . $list->(@queued) . ' ' . (@queued == 1 && $queued[0] !~ /^(?:calendar|webmail)$/ ? 'is' : 'are') . ' removed by the nodes within a minute: see Requests.' }
     if (@failed)  { $notice .= ' Could not queue the removal of: ' . join('; ', @failed) . '.' }
-    if (!$has_queue && @$features) { $notice .= ' The ' . $list->(@$features) . ' stay on the nodes (the request queue is not set up on this suite yet): run sudo hearth account deprovision ' . lc($a->{email}) . ' --purge there.' }
+    if (!$has_queue && @$features) { $notice .= ' The ' . $list->(@$features) . ' stay on the nodes (the request queue is not set up on this realm yet): run sudo hearth account deprovision ' . lc($a->{email}) . ' --purge there.' }
     return $notice;
 }
 

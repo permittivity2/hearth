@@ -168,7 +168,7 @@ SKIP: {
     is scalar(() = $mail->{sent}[-1]{message} =~ /^X-Hearth-From-Chosen:/mg), 1, 'once';
     unlike $sent_copy->(), qr/X-Hearth-From-Chosen/, 'never on the copy in Sent';
     $send->({ from => 'ann@example.com', from_chosen => JSON::PP::false, in_reply_to => '<orig-1@example.net>' })->status_is(202)->json_is('/from_chosen', JSON::PP::false);
-    unlike $mail->{sent}[-1]{message}, qr/X-Hearth-From-Chosen/, 'from_chosen false: no marker (the suite decides)';
+    unlike $mail->{sent}[-1]{message}, qr/X-Hearth-From-Chosen/, 'from_chosen false: no marker (the realm decides)';
     $send->({ in_reply_to => '<orig-1@example.net>' })->status_is(202)->json_is('/from_chosen', JSON::PP::false);
     unlike $mail->{sent}[-1]{message}, qr/X-Hearth-From-Chosen/, 'no from: no marker (today\'s behaviour)';
     $send->({ in_reply_to => '<orig-1@example.net>', from_chosen => 'true' })->status_is(202)->json_is('/from_chosen', JSON::PP::true);

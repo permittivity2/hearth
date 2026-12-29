@@ -30,19 +30,19 @@ use JSON::PP ();
 #                                  # one, else this node's Dovecot and Postfix)
 #       mail_name: mail.example.com      # the name the mail server's certificate carries (default: imap.<base_domain>
 #                                        # for IMAP, smtp.<base_domain> for submission, when mail_host is an address)
-#       carddav: http://127.0.0.1:5232   # Radicale, for the suite's address book in Roundcube (default: the
+#       carddav: http://127.0.0.1:5232   # Radicale, for the realm's address book in Roundcube (default: the
 #                                        # calendar feature's listen when calendar runs here; false: off)
 #
-# Roundcube wears the suite's look: the theme's logo and tab icon (skin_logo, a supported Roundcube
-# option), the logo opens the suite's account menu, dark by default -- the last two through hearth's
-# own plugin hearth_sso (sso_plugin_files), which also sends Roundcube's sign-out on to the suite's,
-# and shows the suite's address book (the contacts app's cards in Radicale) as a Roundcube source
+# Roundcube wears the realm's look: the theme's logo and tab icon (skin_logo, a supported Roundcube
+# option), the logo opens the realm's account menu, dark by default -- the last two through hearth's
+# own plugin hearth_sso (sso_plugin_files), which also sends Roundcube's sign-out on to the realm's,
+# and shows the realm's address book (the contacts app's cards in Radicale) as a Roundcube source
 # (carddav_url, hearth_contacts.php).
 
 sub secrets_dir ($self) { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub password_file ($self) { return $self->secrets_dir . '/webmail.password' }
 sub des_key_file ($self) { return $self->secrets_dir . '/webmail.des_key' }
-# Signing in: Roundcube is an OAuth client of the login service (one sign-in for the whole suite, and
+# Signing in: Roundcube is an OAuth client of the login service (one sign-in for the whole realm, and
 # XOAUTH2 to Dovecot, which asks the login about the token). The client secret lives here; the login
 # keeps its hash (identity.oauth_clients). features.webmail.oauth: false keeps Roundcube's own form.
 sub oauth_secret_file ($self) { return $self->secrets_dir . '/webmail.oauth_secret' }
@@ -109,9 +109,9 @@ sub password_conf_path ($self) { return $self->roundcube_dir . '/plugins/passwor
 sub plugins_dir        ($self) { return $self->{plugins_dir} // $ENV{HEARTH_ROUNDCUBE_PLUGINS} // '/usr/share/roundcube/plugins' }
 # where Roundcube itself looks for plugins (Debian: a directory of links into plugins_dir)
 sub plugins_link_dir   ($self) { return $ENV{HEARTH_ROUNDCUBE_PLUGIN_LINKS} // '/var/lib/roundcube/plugins' }
-# hearth's own plugin, hearth_sso: signing out of Roundcube signs the person out of the suite (Roundcube
+# hearth's own plugin, hearth_sso: signing out of Roundcube signs the person out of the realm (Roundcube
 # 1.6 ends only its own session; its logout_after hook is where the browser is sent on to the login's
-# /logout), the suite's account menu behind the logo, dark by default. Four files (sso_plugin_files).
+# /logout), the realm's account menu behind the logo, dark by default. Four files (sso_plugin_files).
 sub sso_plugin_dir     ($self) { return $self->plugins_dir . '/hearth_sso' }
 sub sso_plugin_path    ($self) { return $self->sso_plugin_dir . '/hearth_sso.php' }
 sub sso_plugin_ready   ($self) { return -f $self->sso_plugin_path ? 1 : 0 }
@@ -124,7 +124,7 @@ sub password_plugin_ready ($self) { return $self->password_plugin && -d $self->p
 sub host ($self) { my $h = lc($self->fcfg->{host} // 'webmail'); return $h =~ /\./ ? $h : "$h." . $self->base_domain }
 sub title ($self) { return $self->fcfg->{title} // 'Mail' }
 
-# The suite's address book in Roundcube (hearth_contacts.php, in the hearth_sso plugin) reads the account's
+# The realm's address book in Roundcube (hearth_contacts.php, in the hearth_sso plugin) reads the account's
 # address books from Radicale as the account -- the X-Remote-User header Radicale trusts from this machine,
 # the contacts app's way -- so Roundcube lists, searches and completes addresses from the same cards the
 # contacts page and a phone show. Radicale's address is the calendar feature's `listen` when calendar runs
@@ -276,7 +276,7 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
     my $bd = $self->base_domain;
     my $title = $self->title =~ s/'/\\'/gr;
     my ($imap_host, $imap_opts, $smtp_host, $smtp_opts) = $self->mail_settings;   # this node's Dovecot and Postfix, or mail_host
-    # the suite's address book, with the plugin: where Radicale is (hearth_contacts.php reads the account's cards
+    # the realm's address book, with the plugin: where Radicale is (hearth_contacts.php reads the account's cards
     # there), its name in the list, and Roundcube's autocomplete asked to draw on it next to its own address book
     my $dav = $self->carddav_url;
     my @dav_conf = defined $dav && $self->sso_plugin_ready
@@ -293,10 +293,10 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
         [ hearth_account_url => _php_q($self->account_url) ],
         [ hearth_sites => '[' . join(', ', map { "['href' => " . _php_q($_->{href}) . ", 'label' => " . _php_q($_->{label}) . ']' } @{ $self->menu_sites }) . ']' ],
         [ hearth_dark_default => ($self->dark_default ? 'true' : 'false') ],
-        # the suite's database as the roundcube role, for the identities (identity.from_addresses / may_send_from: EXECUTE on
+        # the realm's database as the roundcube role, for the identities (identity.from_addresses / may_send_from: EXECUTE on
         # those two and identity.set_password is all the role may do there)
         [ hearth_identity_dsn => _php_q("pgsql://roundcube:$pw\@$s->{host}:$s->{port}/$s->{name}") ], @dav_conf);
-    # the suite's logo and tab icon, the files every app shows (nginx serves the merged theme at /_theme/
+    # the realm's logo and tab icon, the files every app shows (nginx serves the merged theme at /_theme/
     # on this site too). Full URLs on purpose: Roundcube rewrites a bare absolute path into its skin
     # directory (rcmail_output_html::fix_paths); a URL with a scheme it leaves alone.
     my $theme = $self->url . '_theme/';
@@ -335,7 +335,7 @@ sub password_plugin_conf ($self, $pw) {
     return <<"EOT";
 <?php
 // Managed by hearth (webmail feature) -- do not edit; change features.webmail and run `hearth apply`.
-// Settings > Password changes the account's password in the suite's identity schema through
+// Settings > Password changes the account's password in the realm's identity schema through
 // identity.set_password(); the hash is made here the way hearth makes it (SHA-512 crypt, 100000 rounds).
 \$config['password_driver'] = 'sql';
 \$config['password_confirm_current'] = true;
@@ -366,7 +366,7 @@ sub forget ($self) {
 
 # a PHP single-quoted string
 sub _php_q ($s) { $s //= ''; $s =~ s/\\/\\\\/g; $s =~ s/'/\\'/g; return "'$s'" }
-# the account menu's links to the suite's other apps: the theme's launcher list (docs/theme.md) less this
+# the account menu's links to the realm's other apps: the theme's launcher list (docs/theme.md) less this
 # webmail and the account page, which the menu names itself
 sub menu_sites ($self) {
     my $me = lc $self->host;
@@ -390,19 +390,19 @@ sub sso_plugin_files { return { 'hearth_sso.php' => sso_plugin_php(), 'hearth_co
 sub sso_plugin_php { return <<'EOT' }
 <?php
 // Managed by hearth (webmail feature) -- do not edit.
-// Roundcube as a member of the suite, with no edit to a skin or a template (an upgrade of Roundcube
+// Roundcube as a member of the realm, with no edit to a skin or a template (an upgrade of Roundcube
 // cannot undo any of it):
-//  - signing out of Roundcube signs the person out of the suite: once Roundcube has ended its own
+//  - signing out of Roundcube signs the person out of the realm: once Roundcube has ended its own
 //    session (the logout_after hook) the browser goes on to the login service's /logout
 //    (hearth_logout_uri in config.inc.php);
-//  - the logo (the suite's, skin_logo in config.inc.php) opens the suite's account menu: the signed-in
-//    address, the account page (hearth_account_url), the suite's other apps (hearth_sites), and sign out
+//  - the logo (the realm's, skin_logo in config.inc.php) opens the realm's account menu: the signed-in
+//    address, the account page (hearth_account_url), the realm's other apps (hearth_sites), and sign out
 //    through Roundcube's own logout command, which the first point sends on. The menu's markup goes into
 //    the page footer here; hearth_sso.js wraps the skin's #logo in a button that opens it;
 //  - dark by default (hearth_dark_default): the elastic skin reads its colorMode cookie (dark|light)
 //    before the browser's preference, so a browser without the cookie is given one saying dark. The
 //    skin's own Light/Dark mode button in the rail changes it from then on (and keeps that for a year);
-//  - the suite's address book (hearth_contacts.php) as an address-book source, when hearth_carddav_url
+//  - the realm's address book (hearth_contacts.php) as an address-book source, when hearth_carddav_url
 //    says where Radicale is: listed next to Roundcube's own, searched, and drawn on by the compose
 //    window's autocomplete (autocomplete_addressbooks in config.inc.php); its contact form makes, changes
 //    and deletes cards in it, and its groups on it are the contacts app's labels, the contacts app's way
@@ -412,8 +412,8 @@ class hearth_sso extends rcube_plugin
     public $task = '';   // app-wide: on every task, not only mail
 
     private $rc;
-    private $contacts;   // the suite's address book, made once per request
-    private $suite;      // the suite's database (identity.from_addresses, may_send_from): null not asked yet, false not at hand
+    private $contacts;   // the realm's address book, made once per request
+    private $suite;      // the realm's database (identity.from_addresses, may_send_from): null not asked yet, false not at hand
 
     public function init()
     {
@@ -422,16 +422,16 @@ class hearth_sso extends rcube_plugin
         // Settings > Identities: an identity's address is one the account may write from -- its own, any address at
         // its own domain (shop@ann.example.com for ann@example.com: the masked addresses she may write from), an
         // alias of hers, any address at a domain whose catch-all is hers -- nothing else. The rule Postfix's
-        // submission applies (Hearth::Mail's sender map), asked of the suite's database (identity.may_send_from);
+        // submission applies (Hearth::Mail's sender map), asked of the realm's database (identity.may_send_from);
         // checked here so the person learns it when saving, not from a bounce.
         $this->add_hook('identity_create', [$this, 'identity_check']);
         $this->add_hook('identity_update', [$this, 'identity_check']);
         // at each sign-in Roundcube's identities are filled in: one for each address the account may write from
-        // (identity.from_addresses in the suite's database, hearth_sync_identities in Roundcube's -- the work is in
+        // (identity.from_addresses in the realm's database, hearth_sync_identities in Roundcube's -- the work is in
         // those two functions, the same `hearth webmail sync-identities` runs; docs/webmail.md "Identities")
         $this->add_hook('login_after', [$this, 'login_after']);
 
-        // the suite's address book, for every kind of request: the compose autocomplete and the contacts
+        // the realm's address book, for every kind of request: the compose autocomplete and the contacts
         // list are JSON answers, not pages
         if ($this->rc->config->get('hearth_carddav_url')) {
             require_once __DIR__ . '/hearth_contacts.php';
@@ -461,7 +461,7 @@ class hearth_sso extends rcube_plugin
         return $args;
     }
 
-    // the identity being made or changed: its address must be one the account may write from, as the suite's database
+    // the identity being made or changed: its address must be one the account may write from, as the realm's database
     // says (identity.may_send_from); refused, the message names what is allowed. Without the database at hand, the rule
     // without it: the account's address, or one at its own domain (the address with the @ made a dot:
     // Hearth::Util::own_domain). The identity Roundcube makes at the first sign-in (login => true) carries the account's
@@ -515,7 +515,7 @@ class hearth_sso extends rcube_plugin
         $me = strtolower($this->signed_in_as());
         $rows = $this->from_addresses();
         if ($me === '' || !$rows) {
-            return;   // the suite's database not at hand, or no such account: nothing added, nothing dropped
+            return;   // the realm's database not at hand, or no such account: nothing added, nothing dropped
         }
         $want = [];
         foreach ($rows as $r) {
@@ -528,7 +528,7 @@ class hearth_sso extends rcube_plugin
     }
 
     // the addresses the account may write from (identity.from_addresses: address, kind, name, is_default, identity), or
-    // null when the suite's database cannot be asked
+    // null when the realm's database cannot be asked
     private function from_addresses()
     {
         if (($db = $this->suite_db()) === null) {
@@ -563,7 +563,7 @@ class hearth_sso extends rcube_plugin
         return $this->gettext(['name' => 'identityallowed', 'vars' => ['allowed' => $list]]);
     }
 
-    // the suite's database as the roundcube role (hearth_identity_dsn in config.inc.php), once per request; null without it
+    // the realm's database as the roundcube role (hearth_identity_dsn in config.inc.php), once per request; null without it
     private function suite_db()
     {
         if ($this->suite === null) {
@@ -625,7 +625,7 @@ class hearth_sso extends rcube_plugin
         return html::tag('li', ['role' => 'menuitem'], html::a(['href' => $href, 'class' => $class . ' active'], rcube::Q($label)));
     }
 
-    // the suite's address book in Roundcube's list of sources, after its own
+    // the realm's address book in Roundcube's list of sources, after its own
     public function addressbooks_list($args)
     {
         $args['sources'][hearth_contacts::ID] = [
@@ -664,7 +664,7 @@ class hearth_sso extends rcube_plugin
         return $this->contacts;
     }
 
-    // the account signed in: with the suite's login that is the address (the OAuth identity)
+    // the account signed in: with the realm's login that is the address (the OAuth identity)
     private function signed_in_as()
     {
         if (!empty($_SESSION['username'])) {
@@ -681,7 +681,7 @@ class hearth_sso extends rcube_plugin
 EOT
 sub sso_plugin_js { return <<'EOT' }
 // Managed by hearth (webmail feature) -- do not edit.
-// The suite's account menu behind the logo. The logo is in the elastic skin's own template, out of the
+// The realm's account menu behind the logo. The logo is in the elastic skin's own template, out of the
 // plugin API's reach from PHP, so it is wrapped here, at start-up, in a button that opens the menu
 // hearth_sso.php put in the page footer -- through UI.popup_init(), the skin's public way of making an
 // element open a popup menu: the same popover, outside-click close, Esc and aria wiring as its own.
@@ -718,7 +718,7 @@ rcmail.addEventListener('init', function () {
 });
 EOT
 sub sso_plugin_css { return <<'EOT' }
-/* Managed by hearth (webmail feature) -- do not edit. The suite's account menu, and the logo button that opens it. */
+/* Managed by hearth (webmail feature) -- do not edit. The realm's account menu, and the logo button that opens it. */
 #hearth-account-menu { min-width: 15rem; }
 #hearth-account-menu .hearth-menu-card { display: block; padding: .7rem 1rem; border-bottom: 1px solid rgba(128, 128, 128, .25); cursor: default; white-space: normal; }
 #hearth-account-menu .hearth-menu-who { display: block; font-size: .72rem; opacity: .7; margin-bottom: .1rem; }
@@ -752,7 +752,7 @@ EOT
 sub sso_plugin_contacts_php { return <<'EOT' }
 <?php
 // Managed by hearth (webmail feature) -- do not edit.
-// The suite's address book as a Roundcube address-book source: the cards the contacts app keeps in
+// The realm's address book as a Roundcube address-book source: the cards the contacts app keeps in
 // Radicale (CardDAV, the calendar feature), read and written as the signed-in account. Roundcube lists
 // it next to its own "Personal Addresses", searches it, the compose window's autocomplete draws on it
 // (autocomplete_addressbooks in config.inc.php), and its contact form makes, changes and deletes cards
@@ -1607,7 +1607,7 @@ class hearth_contacts extends rcube_addressbook
         }
     }
 
-    // to the suite's trash, as the contacts app does: the card, stamped X-HEARTH-TRASHED, goes into the "Trash"
+    // to the realm's trash, as the contacts app does: the card, stamped X-HEARTH-TRASHED, goes into the "Trash"
     // address book (made the first time), then leaves its own with If-Match. How many went; false with the
     // error set when none did. $force is Roundcube's "no undo wanted": there is none here either way.
     public function delete($ids, $force = true)
@@ -2456,7 +2456,7 @@ sub sso_plugin_apply ($self, $on) {
             unless ($self->dry_run) { make_path($path =~ s{/[^/]+$}{}r, { mode => 0755 }); spew_atomic($path, $files->{$name}, 0644) }
             push @wrote, $name;
         }
-        push @changed, "wrote the hearth_sso plugin in $dir (" . join(', ', @wrote) . "): sign-out through the suite, the account menu behind the logo, dark by default, the suite's address book" if @wrote;
+        push @changed, "wrote the hearth_sso plugin in $dir (" . join(', ', @wrote) . "): sign-out through the realm, the account menu behind the logo, dark by default, the realm's address book" if @wrote;
         if (-d $self->plugins_link_dir && $self->plugins_link_dir ne $self->plugins_dir && !-e $link) {
             symlink $dir, $link unless $self->dry_run;
             push @changed, "linked $link";
@@ -2474,7 +2474,7 @@ sub sso_plugin_apply ($self, $on) {
 }
 
 # hearth account deprovision: Roundcube's rows for the account in the roundcube database -- its user row, and
-# by cascade its preferences, identities, Roundcube's own address book and the caches (the suite's address-book
+# by cascade its preferences, identities, Roundcube's own address book and the caches (the realm's address-book
 # cache among them). Through the roundcube role over the network, as Roundcube itself connects, so it works
 # where the database is on another node. Nothing to say before webmail was first prepared (no password yet).
 sub roundcube_dbh ($self) {
@@ -2502,7 +2502,7 @@ sub account_purge ($self, $email, %o) {
 # the admin page's Delete and `hearth account deprovision --purge` on a node without the webmail (docs/fleet.md "Admin
 # requests"; the worker is hearth fleet requests): webmail.purge-account { email, account_id } -- the account's Roundcube
 # user row and, by cascade, its identities, preferences, address book and caches. Any webmail node takes it: the rows are
-# in the suite's one roundcube database.
+# in the realm's one roundcube database.
 sub admin_requests ($self) {
     return ('webmail.purge-account' => { summary => "remove a deleted account's Roundcube rows (its user, identities, preferences, address book, caches) from the roundcube database", code => 'request_purge_account' });
 }
@@ -2590,7 +2590,7 @@ EOT
 sub roundcube_identities_probe { return "SELECT count(*) FROM pg_proc WHERE proname = 'hearth_sync_identities' AND prosrc LIKE '%hearth-identities v" . IDENTITIES_VERSION . "\n%'" }
 
 # the rows hearth_sync_identities takes for one account: [ { address, name, default } ] from identity.from_addresses (the
-# suite's database), only the ones with an identity address; [] for an address that is no active account. No list of
+# realm's database), only the ones with an identity address; [] for an address that is no active account. No list of
 # mail domains is passed: the account's own domain counts as served, as in the plugin (a webmail node rarely carries the list)
 sub identity_rows ($self, $email) {
     require Hearth::Webmail::Identities;
@@ -2613,12 +2613,12 @@ sub identities_prepare ($self, $db, $su, $cfg) {
         $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.from_addresses(text, text[]) TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.may_send_from(text, text, text[]) TO roundcube;\n", $s->{name}) unless $self->dry_run;
         push @c, 'let the roundcube role call identity.from_addresses() and identity.may_send_from()';
     }
-    # the suite's own role (the one every daemon connects as) on Roundcube's users and identities, for the API's mail-identity-*
+    # the realm's own role (the one every daemon connects as) on Roundcube's users and identities, for the API's mail-identity-*
     # abilities and the account page's "Your identities" (Hearth::Webmail::Identities): read, add, change -- never delete a row
     push @c, $self->identities_grant($db, $s);
     return @c;
 }
-# the grants of the suite's role in database roundcube (docs/webmail.md "Your identities, over the API and on the account page");
+# the grants of the realm's role in database roundcube (docs/webmail.md "Your identities, over the API and on the account page");
 # each privilege asked on its own (has_table_privilege with a list answers true when ANY is held)
 sub identities_grant_sql ($role) {
     return "GRANT CONNECT ON DATABASE roundcube TO $role;\nGRANT SELECT, INSERT, UPDATE ON users, identities TO $role;\n"
@@ -2636,7 +2636,7 @@ sub identities_grant ($self, $db, $s) {
     return () unless $role =~ /^[a-z_][a-z0-9_]*$/ && $role ne 'roundcube';
     return () if (($db->superuser_value(identities_grant_probe($role), 'roundcube') // '') =~ /^(t|1|true)$/);
     $db->superuser_sql(identities_grant_sql($role), 'roundcube') unless $self->dry_run;
-    return ("let the suite's role $role read and change Roundcube's identities (the API's mail-identity-* abilities, the account page's Your identities)");
+    return ("let the realm's role $role read and change Roundcube's identities (the API's mail-identity-* abilities, the account page's Your identities)");
 }
 # one account's identities in sync: how many rows were added or dropped
 sub sync_identities ($self, $email) {
@@ -2695,17 +2695,17 @@ sub prepare ($self) {
             my $want = { name => $self->title, secret_hash => sha256_hex($secret), redirect_uri => $self->oauth_redirect_uri };
             if (!$have || grep { ($have->{$_} // '') ne $want->{$_} } keys %$want) {
                 $id->set_oauth_client(client_id => $self->oauth_client_id, name => $want->{name}, secret => $secret, redirect_uri => $want->{redirect_uri}) unless $self->dry_run;
-                push @changed, ($have ? 'updated' : 'registered') . ' Roundcube as an OAuth client of the login service (sign in once for the suite)';
+                push @changed, ($have ? 'updated' : 'registered') . ' Roundcube as an OAuth client of the login service (sign in once for the realm)';
             }
             $oauth = $secret;
         }
         elsif (!defined $tables && $self->sso_plugin_ready) {
             $oauth = $secret;   # the database could not be asked: the plugin stays as it is (check() reports the database)
-            push @changed, 'the database could not be asked about the login\'s OAuth tables: Roundcube keeps signing in through the suite as before';
+            push @changed, 'the database could not be asked about the login\'s OAuth tables: Roundcube keeps signing in through the realm as before';
         }
         # else: no OAuth tables yet (an older identity schema) -- check() says so, Roundcube keeps its own form
     }
-    # the roundcube role, database and schema, on the suite's cluster wherever it is (Hearth::DB, "for other
+    # the roundcube role, database and schema, on the realm's cluster wherever it is (Hearth::DB, "for other
     # modules"; docs/db.md "Roles of the features on a shared database"): the role with this node's password
     # (the same on every webmail node: export | import), the rest as the superuser when this node reaches one
     my $db = $self->{db} // $self->cli->module('db');
@@ -2760,7 +2760,7 @@ sub prepare ($self) {
         push @changed, "removed $pconf (features.webmail.password is off)";
     }
     # the identities (docs/webmail.md "Identities"): the sync in the roundcube database, and the two identity functions the
-    # plugin asks -- with the suite's sign-in only (the plugin is there only then)
+    # plugin asks -- with the realm's sign-in only (the plugin is there only then)
     push @changed, $self->identities_prepare($db, $su, $cfg) if defined $oauth;
     push @changed, $self->php85_workaround;
     for my $d ($self->log_dir, $self->temp_dir) {
@@ -2788,7 +2788,7 @@ sub write_conf ($self, $pw, $des, $oauth) {
 }
 
 # config.inc.php names what other features bring -- the account menu's apps, Radicale's address for the
-# suite's address book -- so after a partial apply (hearth enable calendar) it is rendered again from what
+# realm's address book -- so after a partial apply (hearth enable calendar) it is rendered again from what
 # prepare left on disk, and webmail follows without a hand on it. Nothing of the database here: prepare's.
 sub reconcile_after_others { 1 }
 sub reconcile ($self) {

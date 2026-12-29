@@ -42,7 +42,7 @@ use Hearth::Identity::Password ();
 #   GET    /api/v1/account/standing         standing: the standing, the score, its changes, the bands
 #
 # The reply identity (a reply to mail that came to a masked address goes out from it) has no switch of its own: it is
-# on for the whole suite (features.mail.reply_identity, docs/mail.md "Reply from the alias"), and the footer switch above
+# on for the whole realm (features.mail.reply_identity, docs/mail.md "Reply from the alias"), and the footer switch above
 # turns its line in the footer off with the block link -- so there is no /settings/reply-identity here.
 #
 # Shared by Hearth::API::Admin: the stores on the app's one database handle (Hearth::App::store_for -- a fake in tests),
@@ -57,7 +57,7 @@ sub blocklinks ($app) { return scalar eval { $app->store_for('blocklinks', 'Hear
 sub quotas     ($app) { return scalar eval { $app->store_for('quotas', 'Hearth::Quotas') } }
 sub requests   ($app) { my $rq = scalar eval { $app->store_for('requests', 'Hearth::Fleet::Requests') }; return $rq && eval { $rq->table_ok } ? $rq : undef }
 sub fleet_store ($app) { return scalar eval { $app->store_for('fleet', 'Hearth::Fleet::Store') } }
-# the suite's domains (identity.domains, schema identity 021; docs/domains.md), or undef before that table is there
+# the realm's domains (identity.domains, schema identity 021; docs/domains.md), or undef before that table is there
 sub domains_store ($app) { my $s = scalar eval { require Hearth::Domains::Store; $app->store_for('domains', 'Hearth::Domains::Store') }; return $s && eval { $s->table_ok } ? $s : undef }
 # the mail domains: base_domain and features.mail.domains -- an account under one owns <local>.<domain>
 # -- and the domains table's mail domains (Hearth::Domains::Source; at most once a minute through the identity store's handle)
@@ -88,7 +88,7 @@ sub limit_param ($c, $default, $cap) { my $n = $c->param('limit') // ''; $n = $n
 # ---- the answers' shapes ---------------------------------------------------------------------------------------------
 
 # the drive's own block of the account answer: where a device mounts the folder (webdav.<base_domain>, the webdav feature's
-# site -- the plan's address; docs/drive.md "The layout on disk"); absent for a suite whose database has no drive tables
+# site -- the plan's address; docs/drive.md "The layout on disk"); absent for a realm whose database has no drive tables
 sub drive_block ($app) {
     my $q = quotas($app);
     return () unless $q && eval { $q->table_ok('drive') };
@@ -118,7 +118,7 @@ sub limits_and_usage ($app, $id) {
 }
 # the account's own space as the account page's "Your space" says it (Hearth::Quotas::space; docs/api.md "Your space"):
 # { mail => { used_bytes, used_mb, limit_mb (0 = unlimited), unlimited, own_limit, percent, over, messages, counted_at },
-#   drive => { ... files ... }, counted_at } -- a feature the suite's database has no tables for is absent; used_*, percent,
+#   drive => { ... files ... }, counted_at } -- a feature the realm's database has no tables for is absent; used_*, percent,
 # the count and counted_at are null for one never counted; the top counted_at is the older of the two counts (null: none)
 sub space_block ($app, $id) {
     my $q = quotas($app);
@@ -306,7 +306,7 @@ sub unblock_address ($c) {
 sub block_link ($c) {
     my $me = $c->api_current;
     my $on = Hearth::Identity::Account::footer_link(blocklinks($c->app), $me->{account_id});
-    return $c->api_error(404, 'the block link is not set up in this suite') unless defined $on;
+    return $c->api_error(404, 'the block link is not set up in this realm') unless defined $on;
     return $c->render(json => { enabled => jbool($on) });
 }
 sub set_block_link ($c) {
@@ -322,7 +322,7 @@ sub set_block_link ($c) {
 # ---- invites and standing (docs/invites.md; Hearth::Identity::Standing, the same store the page and the header use) ----
 
 sub standing_store ($c) { my $st = eval { $c->app->standing }; return ($st && $st->can('table_ok') && $st->table_ok) ? $st : undef }
-sub no_invites ($c) { return $c->api_error(404, 'invites are not set up in this suite yet (identity 015)') }
+sub no_invites ($c) { return $c->api_error(404, 'invites are not set up in this realm yet (identity 015)') }
 # a refusal of the store ({ status, error }) as the API's answer
 sub refused ($c, $e) { return $c->api_error(ref $e eq 'HASH' ? ($e->{status} // 400) : 500, Hearth::Identity::Standing::error_text($e)) }
 sub invite_item ($r) {
@@ -332,11 +332,11 @@ sub invite_item ($r) {
 
 # the invites facts as JSON: `left` stays a number -- an unlimited account reads 999 there (UNLIMITED_LEFT), so a client
 # that knows only `left` (the phone apps) shows an open box -- `unlimited` says the truth, `custom` that an administrator
-# set the account's own number (identity 016), `default_quota` what the rules give (the suite's quota plus the score's)
+# set the account's own number (identity 016), `default_quota` what the rules give (the realm's quota plus the score's)
 # -- and since identity 018 the rolling window, as fields added beside them (the apps built on the ones above keep
 # working): `limit` invites (null when unlimited) in any `window_days` days, `used` the ones sent in that window,
 # `next_free_in_days`/`next_free_at` when the oldest of them leaves it (null unless none is left), `custom_window` that
-# the window is the account's own, `default_window_days` the suite's
+# the window is the account's own, `default_window_days` the realm's
 sub invites_json ($s) {
     return { open => jbool($s->{open}), left => ($s->{left} // 0) + 0, quota => ($s->{quota} // 0) + 0, used => ($s->{used} // 0) + 0, unlimited => jbool($s->{unlimited}),
              custom => jbool(defined $s->{own}), default_quota => ($s->{default_quota} // 0) + 0, opens_in_days => $s->{opens_in_days}, reason => $s->{reason},

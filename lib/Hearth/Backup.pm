@@ -11,7 +11,7 @@ use Hearth::DB::Client;
 use Hearth::Storage;
 
 # Feature module `backup`: borg. Every night (hearth-backup.timer) `hearth backup
-# run` dumps the suite's database, then sends the dump, /etc/hearth (config,
+# run` dumps the realm's database, then sends the dump, /etc/hearth (config,
 # secrets, TLS and DKIM keys) and the stores (the mailboxes, the drive, the
 # collections) to the repository, prunes to the keep policy and compacts. The
 # repository is a local path or ssh://; the passphrase lives in

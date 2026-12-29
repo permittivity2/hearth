@@ -27,7 +27,7 @@ use File::Path qw(remove_tree);
 #   forget()      `hearth forget`: the config the module wrote on the host goes; the
 #                 packages are still installed at this point, the units stopped
 #   data()        what forget keeps unless --data: { what => 'the mailboxes', path => '/var/mail/vhosts' },
-#                 or { what => 'the mail schema', db => 1 } for things in the suite's database
+#                 or { what => 'the mail schema', db => 1 } for things in the realm's database
 #   forget_data() `hearth forget --data`: the default below removes every path entry of
 #                 data() (a file, or a whole directory). db entries are the database's:
 #                 `hearth forget db --data` drops it, a node sharing the database never does.
@@ -40,7 +40,7 @@ use File::Path qw(remove_tree);
 #                     lines (a list); it dies on failure, and the message is the result the page shows
 #   serves_requests() 1 when THIS node runs the kinds above (default: the feature is enabled here). A
 #                     feature that runs them on some nodes only says so (certificates: where it orders the
-#                     suite's bundles; fleet: a master) -- a request of its kind is left for such a node
+#                     realm's bundles; fleet: a master) -- a request of its kind is left for such a node
 # and the verb methods, which get the remaining command-line words. Options a
 # verb takes are parsed with $self->getopts(\@args, spec...). Output goes through
 # $self->say / $self->json; errors are plain `die "...\n"` (exit 1), or

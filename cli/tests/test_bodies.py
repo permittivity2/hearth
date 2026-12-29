@@ -184,10 +184,10 @@ def test_a_big_file_goes_up_in_parts(signed_in, run, tmp_path, monkeypatch):
     api.part_size = 10
     api.accounts["ann@example.com"]["break_part"] = 2
     monkeypatch.setattr(cli, "CHUNKED_OVER_BYTES", 10)
-    # a suite whose API has no upload in parts: --chunked is refused in words, a big file goes whole in one request
+    # a realm whose API has no upload in parts: --chunked is refused in words, a big file goes whole in one request
     monkeypatch.setattr(cli, "upload_doors", lambda ctx: None)
     code, out, err = run("drive", "put", "--chunked", str(big))
-    assert code == 1 and "this suite's API has no upload in parts" in err
+    assert code == 1 and "this realm's API has no upload in parts" in err
     code, out, err = run("drive", "put", str(big))
     assert code == 0 and api.log[-1][1] == "/api/v1/drive/upload" and api.log[-1][3]["files"][0]["filename"] == "big.bin"
 

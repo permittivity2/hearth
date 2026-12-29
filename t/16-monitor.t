@@ -1,6 +1,6 @@
 # The monitor feature: doctor on a timer; the first run records, later runs mail
 # when the problem set changes (broke, changed, recovered), through a fake
-# the suite's mailer; fleet mode watches every node; state, status, verbs.
+# the realm's mailer; fleet mode watches every node; state, status, verbs.
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -94,7 +94,7 @@ ok $r->{changed} && $r->{mailed}, 'changed -> mailed';
 is scalar @mails, 1, 'one mail';
 like $mails[0], qr/^From: hearth\@home\.test\nTo: hostmaster\@home\.test\nSubject: \[hearth\] 2 problems on ct\n/, 'headers' or diag $mails[0];
 like $mails[0], qr/Problems at .*:\n\n  - ct: mail: postfix\.service inactive\n  - ct: disk: 512 MB free on \/\n\nBefore:\n  - ct: mail: postfix\.service inactive\n/, 'body with before/after';
-like $mails[0], qr/^From: hearth\@home\.test\nTo: hostmaster\@home\.test\n/, 'through the suite mailer, from mail_from';
+like $mails[0], qr/^From: hearth\@home\.test\nTo: hostmaster\@home\.test\n/, 'through the realm mailer, from mail_from';
 is $m->state->{since}, $st->{since}, 'since is from the first problem'; is $m->state->{last_alert_subject}, '[hearth] 2 problems on ct', 'alert recorded'; ok $m->state->{last_alert_sent}, 'marked sent';
 
 # ---- recovered: all clear

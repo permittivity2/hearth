@@ -80,7 +80,7 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
                                         { audit_id => 2, at => '2026-12-07 02:30:00-06', event => 'login.ok', account_id => 1, details => '{"client":"203.0.113.9"}', email => 'ann@example.test' },
                                         { audit_id => 1, at => '2026-12-06 23:00:00-06', event => 'account.created', account_id => 2, details => '{"email":"bob@example.test","roles":[]}', email => 'bob@example.test' });
                                  @r = grep { ($_->{email} // '') eq lc $o{email} || $_->{details} =~ /"email":"\Q$o{email}\E"/ } @r if defined $o{email}; $self->_rec('audit_rows', %o); my $lim = $o{limit} // 50; return @r[0 .. ($lim - 1 < $#r ? $lim - 1 : $#r)] }
-    # grant takes the suite's admin_second_factor (identity 014): recorded, so the verb's call is checked; the mark itself is the store's business
+    # grant takes the realm's admin_second_factor (identity 014): recorded, so the verb's call is checked; the mark itself is the store's business
     sub grant ($self, $id, $r, %o) { push @{ $self->{accounts}{$id}{roles} }, $r; $self->_rec('grant', $id, $r, { %o }); 1 }
     sub revoke ($self, $id, $r, %o) { $self->{accounts}{$id}{roles} = [ grep { $_ ne $r } @{ $self->{accounts}{$id}{roles} } ]; $self->_rec('revoke', $id, $r); 1 }
     sub purge_sessions ($self) { $self->_rec('purge_sessions'); return $self->{sessions_purged} }
@@ -165,7 +165,7 @@ is $rc, 1, 'unknown account'; like $err, qr/no account with the email zed/, 'say
 
 ($rc, $out, $err) = run('account', 'role', 'bob@example.test', 'grant', 'user');
 is $rc, 0, 'grant'; is_deeply $store->{accounts}{2}{roles}, ['user'], 'role granted';
-is_deeply $store->{calls}[-1], [ 'grant', 2, 'user', { admin_second_factor => 1 } ], 'the verb tells the store the suite asks its administrators for the factor (on unless the config says no)';
+is_deeply $store->{calls}[-1], [ 'grant', 2, 'user', { admin_second_factor => 1 } ], 'the verb tells the store the realm asks its administrators for the factor (on unless the config says no)';
 ($rc, $out, $err) = run('account', 'role', 'bob@example.test', 'revoke', 'user');
 is_deeply $store->{accounts}{2}{roles}, [], 'role revoked';
 ($rc, $out, $err) = run('account', 'role', 'bob@example.test', 'grant', 'king');
@@ -219,8 +219,8 @@ ok exists $store->{accounts}{2}, 'still there';
 ($rc, $out, $err) = run('account', 'deprovision', 'bob@example.test', '--purge');
 like $out, qr/bob\@example\.test purged/, 'purged'; ok !exists $store->{accounts}{2}, 'gone';
 like $out, qr/^holder: removed \/m\/bob\@example\.test \(3 MB\)$/m, 'the other feature removed its object'; is_deeply \@Hearth::Module::Holder::purged, ['bob@example.test'], 'while the account row was still there (drive names its folder by the id)';
-like $out, qr/^mail: the account's things stay on the nodes that run mail \(the request queue is not in the suite's database\): run this command there too$/m, 'no request queue: what stays on the nodes, said';
-# with the suite's request queue: the store features not on this node get the requests the admin page's Delete queues
+like $out, qr/^mail: the account's things stay on the nodes that run mail \(the request queue is not in the realm's database\): run this command there too$/m, 'no request queue: what stays on the nodes, said';
+# with the realm's request queue: the store features not on this node get the requests the admin page's Delete queues
 {
     package FakeRequests;
     sub new { bless { rows => [] }, shift }
@@ -317,7 +317,7 @@ our $mailer = Hearth::Mailer->new(from => 'noreply@example.test', transport => s
     is scalar @mails, 1, 'one mail'; is $mails[0]{to}, 'dog@example.test', 'to them'; like $mails[0]{msg}, qr/^Subject: Your account at home\.test\r$/m, 'subject (base_domain)'; like $mails[0]{msg}, qr{https://login\.example\.test/reset/tokinvite\d+x+}, 'the link in the body';
     like $mails[0]{msg}, qr/^From: noreply\@example\.test\r$/m, 'from noreply'; like $mails[0]{msg}, qr/^Auto-Submitted: auto-generated\r$/m, 'auto-submitted';
     # the phone app's connect link in the welcome mail, its QR attached where the module is installed (Hearth::Login::Connect; docs/login.md "The phone app")
-    like $mails[0]{msg}, qr{^  https://account\.home\.test/app/connect\?u=dog%40example\.test\r$}m, 'the connect link, on the suite\'s account site'; like $mails[0]{msg}, qr/your password is typed on this suite's own sign-in page, never in the app/, 'and what the app is';
+    like $mails[0]{msg}, qr{^  https://account\.home\.test/app/connect\?u=dog%40example\.test\r$}m, 'the connect link, on the realm\'s account site'; like $mails[0]{msg}, qr/your password is typed on this realm's own sign-in page, never in the app/, 'and what the app is';
     require Hearth::Login::Connect;
     if (Hearth::Login::Connect::qr_available()) { like $mails[0]{msg}, qr{^Content-Type: multipart/mixed; boundary=}m, 'multipart: the QR attached'; like $mails[0]{msg}, qr{^Content-Disposition: inline; filename="hearth-connect\.png"\r\nContent-ID: <hearth-connect\@home\.test>\r$}m, 'inline, with a Content-ID'; like $mails[0]{msg}, qr/scan the QR code attached \(hearth-connect\.png\)/, 'named in the text' }
     else { like $mails[0]{msg}, qr{^Content-Type: text/plain; charset=utf-8\r$}m, 'no Imager::QRCode here: the link alone, plain text'; unlike $mails[0]{msg}, qr/QR code attached/, 'and the text does not promise one' }
@@ -380,7 +380,7 @@ our $mailer = Hearth::Mailer->new(from => 'noreply@example.test', transport => s
     like $out, qr/^ann\@example\.test: exists, left as it is$/m, 'existing account skipped';
     like $out, qr/^off\@example\.test: would create \(roles user\), password kept \(bcrypt\), disabled$/m, 'disabled account (role user by default)';
     like $out, qr/^nohash\@example\.test: would create \(roles user\), no password$/m, 'a null hash is fine (invite later)';
-    like $err, qr/^line 6: email 'bad' is not an email address; password_hash is not a hash this suite can check.*; status 'gone' is not active, disabled or archived; unknown role 'king'.*; alias address 'x' is not an address/m, 'every fault of a line named';
+    like $err, qr/^line 6: email 'bad' is not an email address; password_hash is not a hash this realm can check.*; status 'gone' is not active, disabled or archived; unknown role 'king'.*; alias address 'x' is not an address/m, 'every fault of a line named';
     like $err, qr/^line 7: not a JSON object$/m, 'junk named';
     like $out, qr/^ann\@example\.test: exists \(aliases only\)\n  alias \@other\.example would be added\n  alias blink\@other\.example \(paused\) would be added$/m, 'a line without password_hash: aliases for the account that is here';
     like $err, qr/^line 9: ghost\@example\.test: no such account here and no password_hash: import the account first \(an account without a password takes "password_hash": null\)$/m, 'aliases for an account that is not here: the line\'s fault, said plainly';

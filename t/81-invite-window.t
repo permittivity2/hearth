@@ -1,9 +1,9 @@
 # Invites per rolling window (docs/invites.md "How many"; schema identity 018): an account may send at most N invites
 # within any trailing D days (5 in 30 by default). The migration (idempotent, its checks), the store with the clock
 # moved by backdating the invites (5 in 30 days, the 6th refused with the day the next frees up, an invite 31 days old
-# no longer counts, a withdrawn one gives its place back, an account's own count and window, the suite's numbers set
+# no longer counts, a withdrawn one gives its place back, an account's own count and window, the realm's numbers set
 # by an administrator over the config, an administrator made unlimited), the header's words, the admin page (the
-# account's Invites block with its days box, the suite's numbers on Invite), the API (the additive fields of
+# account's Invites block with its days box, the realm's numbers on Invite), the API (the additive fields of
 # `invites`, set-invite-allowance with days, invite-settings / set-invite-settings) and `hearth account
 # invite-settings` -- on a throwaway PostgreSQL, skipped where none can be made.
 use v5.36;
@@ -90,15 +90,15 @@ is $st->invite_state($bob)->{left}, 2, 'bob: 3 of 5 in 30 days, 2 left';
 my $r = $st->set_invite_limit($bob, limit => 2, days => 7, by => $by, via => 'test');
 is $r->{to}, 2, 'its own count: 2'; is $r->{to_days}, 7, 'its own window: 7 days';
 $s = $r->{state}; is $s->{window_days}, 7, 'in any 7 days'; is $s->{used}, 2, 'two of them in the last 7 days'; is $s->{left}, 0, 'none left';
-is $s->{own_window_days}, 7, 'own_window_days'; is $s->{default_window_days}, 30, 'the suite\'s window said'; is $s->{next_free_in_days}, 1, 'the one of 6 days ago frees up tomorrow';
+is $s->{own_window_days}, 7, 'own_window_days'; is $s->{default_window_days}, 30, 'the realm\'s window said'; is $s->{next_free_in_days}, 1, 'the one of 6 days ago frees up tomorrow';
 $r = $st->set_invite_limit($bob, days => 0, by => $by);
-ok !defined $r->{to_days}, 'days 0: the suite\'s window again'; is $r->{to}, 2, 'the count left as it was'; is $r->{state}{used}, 3, '3 in 30 days'; is $r->{state}{left}, 0, '0 left of 2';
+ok !defined $r->{to_days}, 'days 0: the realm\'s window again'; is $r->{to}, 2, 'the count left as it was'; is $r->{state}{used}, 3, '3 in 30 days'; is $r->{state}{left}, 0, '0 left of 2';
 $r = $st->set_invite_limit($bob, limit => '', by => $by);
-ok !defined $r->{to}, 'an empty count: the suite\'s'; is $r->{state}{left}, 2, '2 left of 5';
+ok !defined $r->{to}, 'an empty count: the realm\'s'; is $r->{state}{left}, 2, '2 left of 5';
 $r = $st->set_invite_allowance($bob, 4, days => 10, by => $by);
 is $r->{to}, 4, 'the older call takes days beside the count'; is $r->{to_days}, 10, 'its window 10';
 $r = $st->set_invite_allowance($bob, undef, by => $by);
-ok !defined $r->{to} && !defined $r->{to_days}, 'undef: both back to the suite\'s';
+ok !defined $r->{to} && !defined $r->{to_days}, 'undef: both back to the realm\'s';
 my $refused = sub (@a) { my $ok = eval { $st->set_invite_limit(@a); 1 }; return $ok ? 'no refusal' : "$@->{status} $@->{error}" };
 like $refused->($bob, days => 'week'), qr/^400 The window is a whole number of days/, 'a word for days is refused';
 like $refused->($bob, days => 3651), qr/^400 The window/, 'more than ten years is refused';
@@ -106,28 +106,28 @@ like $refused->($bob), qr/^400 Give the number of invites/, 'neither is refused'
 my @aud = map { JSON::PP->new->decode($_->[0]) } @{ $dbh->selectall_arrayref("SELECT details FROM identity.audit WHERE account_id = ? AND event = 'invite.allowance' ORDER BY audit_id", undef, $bob) };
 is scalar @aud, 5, 'every change audited';
 is Hearth::Identity::Admin::event_words('invite.allowance', $aud[0]), 'number of invites set by an administrator: 2 invites in any 7 days (by boss@example.com)', 'the activity words';
-is Hearth::Identity::Admin::event_words('invite.allowance', $aud[1]), 'number of invites set by an administrator: 2 invites, the suite\'s window (by boss@example.com)', 'the window back';
-is Hearth::Identity::Admin::event_words('invite.allowance', $aud[4]), 'number of invites set by an administrator: back to the suite\'s numbers (by boss@example.com)', 'both back';
+is Hearth::Identity::Admin::event_words('invite.allowance', $aud[1]), 'number of invites set by an administrator: 2 invites, the realm\'s window (by boss@example.com)', 'the window back';
+is Hearth::Identity::Admin::event_words('invite.allowance', $aud[4]), 'number of invites set by an administrator: back to the realm\'s numbers (by boss@example.com)', 'both back';
 
-# ---- the suite's numbers ----------------------------------------------------------------------------------------------
+# ---- the realm's numbers ----------------------------------------------------------------------------------------------
 my $is = $st->invite_settings;
-is $is->{quota}, 5, 'the suite: 5'; is $is->{window_days}, 30, 'in 30 days'; ok !$is->{quota_set} && !$is->{window_days_set}, 'from the config (its defaults)'; ok $is->{settings_ok}, 'editable';
+is $is->{quota}, 5, 'the realm: 5'; is $is->{window_days}, 30, 'in 30 days'; ok !$is->{quota_set} && !$is->{window_days_set}, 'from the config (its defaults)'; ok $is->{settings_ok}, 'editable';
 my $cst = Hearth::Identity::Standing->new(dbh => $dbh, cfg => { %$cfg, features => { %{ $cfg->{features} }, login => { invites => { quota => 4, window_days => 60 } } } }, mailer => FakeMailer81->new, now => sub { time });
 is $cst->invite_settings->{quota}, 4, 'the config\'s quota'; is $cst->invite_settings->{window_days}, 60, 'and window';
 $is = $st->set_invite_settings(quota => 3, window_days => 10, by => $by, via => 'test');
 is $is->{quota}, 3, 'set: 3'; is $is->{window_days}, 10, 'in 10 days'; ok $is->{quota_set} && $is->{window_days_set}, 'set by an administrator'; is $is->{config_quota}, 5, 'the config\'s still said';
 is $cst->invite_settings->{quota}, 3, 'the database\'s number holds over the config\'s';
 $s = $st->invite_state($cat);
-is $s->{quota}, 3, 'cat goes by the suite\'s 3'; is $s->{window_days}, 10, 'in 10 days'; is $s->{suite_quota}, 3, 'suite_quota';
+is $s->{quota}, 3, 'cat goes by the realm\'s 3'; is $s->{window_days}, 10, 'in 10 days'; is $s->{suite_quota}, 3, 'suite_quota';
 $past->($cat, $_) for 1, 2, 12;
 $s = $st->invite_state($cat); is $s->{used}, 2, 'two in the last 10 days'; is $s->{left}, 1, '1 left';
 $st->set_invite_limit($bob, limit => 7, by => $by);
-$s = $st->invite_state($bob); is $s->{quota}, 7, 'an account\'s own count stays over the suite\'s'; is $s->{window_days}, 10, 'its window is the suite\'s 10';
-like((eval { $st->set_invite_settings(quota => 0); 1 } ? '' : "$@->{status} $@->{error}"), qr/^400 The number of invites per window is a whole number of invites, 1 to 100000/, 'a suite quota of 0 is refused');
+$s = $st->invite_state($bob); is $s->{quota}, 7, 'an account\'s own count stays over the realm\'s'; is $s->{window_days}, 10, 'its window is the realm\'s 10';
+like((eval { $st->set_invite_settings(quota => 0); 1 } ? '' : "$@->{status} $@->{error}"), qr/^400 The number of invites per window is a whole number of invites, 1 to 100000/, 'a realm quota of 0 is refused');
 like((eval { $st->set_invite_settings(window_days => 'x'); 1 } ? '' : "$@->{status} $@->{error}"), qr/^400 The window is a whole number of days, 1 to 3650/, 'a word for the window is refused');
 like((eval { $st->set_invite_settings(); 1 } ? '' : "$@->{status} $@->{error}"), qr/^400 Give/, 'nothing given is refused');
 my ($sa) = $dbh->selectrow_array("SELECT details FROM identity.audit WHERE account_id = ? AND event = 'invite.settings' ORDER BY audit_id DESC LIMIT 1", undef, $boss);
-is Hearth::Identity::Admin::event_words('invite.settings', JSON::PP->new->decode($sa)), 'the suite\'s invite numbers set by an administrator: 3 invites, in any 10 days (by boss@example.com)', 'audited, in words';
+is Hearth::Identity::Admin::event_words('invite.settings', JSON::PP->new->decode($sa)), 'the realm\'s invite numbers set by an administrator: 3 invites, in any 10 days (by boss@example.com)', 'audited, in words';
 $is = $st->set_invite_settings(quota => '', by => $by);
 is $is->{quota}, 5, 'empty: the config\'s again'; is $is->{window_days}, 10, 'the window left as it was';
 $st->set_invite_settings(window_days => undef, by => $by);
@@ -145,7 +145,7 @@ $dbh->do('ALTER TABLE identity.accounts DROP COLUMN invite_window_days'); $dbh->
 my $old = Hearth::Identity::Standing->new(dbh => $dbh, cfg => $cfg, mailer => FakeMailer81->new, now => sub { time });
 $s = $old->invite_state($cat); is $s->{window_days}, 30, 'the config\'s window'; ok !defined $s->{own_window_days}, 'no own window'; is $s->{left}, 2, '5 - 3 in 30 days';
 ok !$old->invite_settings->{settings_ok}, 'not editable';
-like((eval { $old->set_invite_settings(quota => 3); 1 } ? '' : "$@->{status} $@->{error}"), qr/^503 .*identity 018/, 'the suite setter names the migration');
+like((eval { $old->set_invite_settings(quota => 3); 1 } ? '' : "$@->{status} $@->{error}"), qr/^503 .*identity 018/, 'the realm setter names the migration');
 like((eval { $old->set_invite_limit($cat, days => 7); 1 } ? '' : "$@->{status} $@->{error}"), qr/^503 .*identity 018/, 'so does an account\'s window');
 ok eval { $old->set_invite_allowance($cat, undef, by => $by); 1 }, 'back to the default still works (the count alone)' or diag explain $@;
 $dbh->do(slurp($file));
@@ -164,9 +164,9 @@ $ta->get_ok('/admin/accounts/show?email=ann@example.com' => $H)->text_like('.ban
   ->element_exists('#invites input[name=left][value=2]')->element_exists('#invites input[name=days][value=7]');
 all_like($ta, '#invites dl', qr/Used\s*2 sent in the last 7 days.*Left\s*0 of 2 per 7 days -- the next frees up in 2 days -- set by an administrator/s, 'the window in the block');
 $ta->post_ok('/admin/accounts/invites' => \%post => form => { email => 'ann@example.com', left => '', days => '' })->status_is(302);
-ok !defined $st->invite_override($ann) && !defined $st->invite_window_override($ann), 'both boxes empty: the suite\'s numbers';
+ok !defined $st->invite_override($ann) && !defined $st->invite_window_override($ann), 'both boxes empty: the realm\'s numbers';
 $ta->get_ok('/admin/invite' => $H)->status_is(200)->element_exists('#limits a[href="/admin/limits#invites"]', 'Invite points to Limits');
-$ta->get_ok('/admin/limits' => $H)->status_is(200)->element_exists('section#invites form[action="/admin/invites/settings"] input[name=limit][placeholder=5]', 'the suite\'s numbers on Limits');
+$ta->get_ok('/admin/limits' => $H)->status_is(200)->element_exists('section#invites form[action="/admin/invites/settings"] input[name=limit][placeholder=5]', 'the realm\'s numbers on Limits');
 all_like($ta, 'section#invites', qr/at most 5 invites in any 30 days/, 'in words');
 $ta->post_ok('/admin/invites/settings' => \%post => form => { limit => 4, days => 14 })->status_is(302)->header_like(Location => qr{/admin/limits#invites$});
 $ta->get_ok('/admin/limits' => $H)->text_like('.banner--ok' => qr/^Every account: at most 4 invites in any 14 days/)->element_exists('#invites input[name=limit][value=4]')->element_exists('#invites input[name=days][value=14]');
@@ -188,7 +188,7 @@ my $token = sub ($email) { $tx->post_ok('/api/v1/auth/login' => json => { email 
 my $AT = $token->('ann@example.com'); my $BT = $token->('boss@example.com');
 $tx->get_ok('/api/v1/invites' => { Authorization => $AT })->status_is(200)->json_is('/left' => 1)->json_is('/quota' => 5)->json_is('/limit' => 5)->json_is('/used' => 4)
   ->json_is('/window_days' => 30)->json_is('/custom_window' => JSON::PP::false)->json_is('/next_free_in_days' => undef)->json_is('/open' => JSON::PP::true);
-$tx->get_ok('/api/v1/admin/invite-settings' => { Authorization => $AT })->status_is(403, 'a plain account may not read the suite\'s numbers');
+$tx->get_ok('/api/v1/admin/invite-settings' => { Authorization => $AT })->status_is(403, 'a plain account may not read the realm\'s numbers');
 { no warnings 'redefine'; my $orig = \&Hearth::Identity::Store::api_token_resolve; local *Hearth::Identity::Store::api_token_resolve = sub { my $r = $orig->(@_); if ($r) { $r->{kind} = 'admin'; $r->{scope} = 'admin' } return $r };
   $tx->post_ok('/api/v1/admin/accounts/ann@example.com/invites' => { Authorization => $BT } => json => { days => 7 })->status_is(200)
     ->json_is('/invites/window_days' => 7)->json_is('/invites/custom_window' => JSON::PP::true)->json_is('/invites/custom' => JSON::PP::false)->json_is('/invites/left' => 3)->json_is('/set' => '5 per 7 days');
@@ -229,7 +229,7 @@ ok $ids{'invite-settings'} && $ids{'set-invite-settings'}, 'both new abilities a
         return ($rc, $out, $err);
     };
     my ($rc, $out, $err) = $run->('account', 'invite-settings');
-    is $rc, 0, 'invite-settings' or diag $err; like $out, qr/^identity: every account may send 5 invites in any 30 days \(plus what its score earns\), from its 14th day$/m, 'the suite\'s numbers';
+    is $rc, 0, 'invite-settings' or diag $err; like $out, qr/^identity: every account may send 5 invites in any 30 days \(plus what its score earns\), from its 14th day$/m, 'the realm\'s numbers';
     ($rc, $out, $err) = $run->('account', 'invite-settings', '--limit', '8', '--days', '15');
     is $rc, 0, '--limit 8 --days 15' or diag $err; like $out, qr/8 invites in any 15 days/, 'set'; like $out, qr/the number set by an administrator \(config: 5\)/, 'says whose';
     ($rc, $out, $err) = $run->('account', 'invite-settings', '--limit', '0');
@@ -241,7 +241,7 @@ ok $ids{'invite-settings'} && $ids{'set-invite-settings'}, 'both new abilities a
     ($rc, $out, $err) = $run->('account', 'invites', 'ann@example.com');
     like $out, qr/^ann\@example\.com: may invite, 1 of 3 left in any 7 days \(numbers set by an administrator\)$/m, 'the listing';
     ($rc, $out, $err) = $run->('account', 'invites', 'ann@example.com', '--days', '0');
-    is $rc, 0, '--days 0'; like $out, qr/\(3 per 30 days\)/, 'the suite\'s window again';
+    is $rc, 0, '--days 0'; like $out, qr/\(3 per 30 days\)/, 'the realm\'s window again';
     ($rc, $out, $err) = $run->('account', 'invites', 'ann@example.com', '--days', '7', '--default');
     isnt $rc, 0, '--days with --default refused';
     require Hearth::MCP::Tools;

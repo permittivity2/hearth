@@ -1,6 +1,6 @@
 # hearth-cli
 
-The command-line client of a Hearth suite's API (`docs/api.md`, "hearth-cli"): sign in once, then every ability of
+The command-line client of a Hearth realm's API (`docs/api.md`, "hearth-cli"): sign in once, then every ability of
 `https://api.<base_domain>/api/v1` is a command, with a table by default and `-j` for the JSON. The one part of
 Hearth that is Python, on purpose: a Linux user can read it, change it or take it apart for a tool of their own;
 nothing here is a privileged client, it calls the same API anyone may.
@@ -21,7 +21,7 @@ hearth-cli mail send --to ann@example.com --subject "The plan" --text @plan.txt
 hearth-cli admin fleet show                 # an administrator: the authenticator code is asked for, once an hour
 ```
 
-The command tree is built from the suite's ability index at run time (`hearth_cli/abilities.py`), so an ability a
+The command tree is built from the realm's ability index at run time (`hearth_cli/abilities.py`), so an ability a
 newer hearthd adds appears without a change here; `abilities.json` is the copy the package ships for the man page
 and for tab completion before the first sign-in, kept equal to the server's by `t/64-cli-abilities.t`. The few
 commands whose arguments the record's rule would spell badly are listed in `ARGUMENTS` there (`search <words>`,

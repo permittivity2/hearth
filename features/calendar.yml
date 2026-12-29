@@ -17,5 +17,5 @@ metrics:
 #   features:
 #     calendar:
 #       ai: {enabled: true, model: claude-sonnet-5-5, research_model: claude-opus-5-5}
-# it needs the suite's AI service (fleet.ai, docs/ai.md) and the account's agreement to the notice; the schema
+# it needs the realm's AI service (fleet.ai, docs/ai.md) and the account's agreement to the notice; the schema
 # calendar (calendar.ai_consent) is migrated by hearth apply.

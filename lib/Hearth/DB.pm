@@ -9,7 +9,7 @@ use Hearth::DB::Schema;
 use Hearth::Exporters ();
 use Hearth::DB::Cluster ();
 
-# Feature module `db`: PostgreSQL for the suite. The manifest gates the
+# Feature module `db`: PostgreSQL for the realm. The manifest gates the
 # distribution's postgresql.service (manager systemd, the default: one node, the pool
 # of one) or, with manager patroni, etcd and Patroni's unit on every member of a
 # cluster (Hearth::DB::Cluster, docs/db.md "Managers"); the stock units stay masked there.
@@ -24,14 +24,14 @@ use Hearth::DB::Cluster ();
 #     vip; the role's password and the migrations are the leader's alone.
 #   hearth db status   clusters on this machine (pg_lsclusters) + a live probe
 #                      (+ the Patroni cluster's members, roles and lag)
-#   hearth db psql     psql as the suite's role (or --superuser for postgres)
+#   hearth db psql     psql as the realm's role (or --superuser for postgres)
 #   hearth db migrate  apply pending schema migrations
 #   hearth db init     what reconcile does, by hand
 #   hearth db restart  restart PostgreSQL for a setting that needs one (max_connections): a Patroni cluster's
 #                      replicas first, its leader last; --pending only where a restart is pending
 #
-# The connection limit (docs/db.md, "Connections"): every Hearth daemon holds one idle connection to the suite's
-# database, so a suite of thirty nodes with three daemons each sits at ninety before anyone signs in, and
+# The connection limit (docs/db.md, "Connections"): every Hearth daemon holds one idle connection to the realm's
+# database, so a realm of thirty nodes with three daemons each sits at ninety before anyone signs in, and
 # PostgreSQL's own default of 100 ran out in production (sign-ins and mail lookups refused with "remaining
 # connection slots are reserved"). features.db.max_connections, default 200, goes into the single node's
 # conf.d file and into the Patroni cluster's shared configuration; the doctor counts the connections in use
@@ -43,7 +43,7 @@ use Hearth::DB::Cluster ();
 # seconds instead of racing on a catalog row (the retry below stays, as the belt to the braces). An advisory lock
 # lives in the database the session is connected to, which here is the database whose catalog the statements
 # change: roles and their grants (the cluster's shared catalogs) run connected to postgres, a schema's grants and
-# tables connected to the suite's database -- every node that changes the same rows waits at the same lock.
+# tables connected to the realm's database -- every node that changes the same rows waits at the same lock.
 # The lock is the transaction's: COMMIT releases it, psql's exit on an error rolls it back, and PostgreSQL drops
 # every advisory lock when the holder's connection ends, so a hearth that crashed or was killed holds nothing.
 # No wait is open-ended: features.db.lock_wait_seconds (default 60, at least 5) is set on the transaction as
@@ -52,8 +52,8 @@ use Hearth::DB::Cluster ();
 sub secrets_dir { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub password_file { return secrets_dir() . '/db.password' }
 
-use constant MAX_CONNECTIONS_DEFAULT => 200;    # PostgreSQL's own is 100; about 3 per node of the suite plus the roles, with room (a few MB each)
-use constant MAX_CONNECTIONS_MIN     => 10;     # below that nothing of the suite fits (the superuser keeps 3 of them)
+use constant MAX_CONNECTIONS_DEFAULT => 200;    # PostgreSQL's own is 100; about 3 per node of the realm plus the roles, with room (a few MB each)
+use constant MAX_CONNECTIONS_MIN     => 10;     # below that nothing of the realm fits (the superuser keeps 3 of them)
 use constant CONNECTIONS_NOTE_AT     => 0.80;   # in use / running limit: the doctor notes from here ...
 use constant CONNECTIONS_PROBLEM_AT  => 0.95;   # ... and calls it a problem from here
 use constant CONNECTIONS_TOP         => 5;      # how many holders ("hearth from 203.0.113.5: 5") the doctor names
@@ -70,7 +70,7 @@ sub init ($self, %o) {
 sub verbs ($self) {
     return (
         { name => 'status',  summary => 'the clusters on this machine and a live connection probe', code => 'cmd_status', root => 1, read => 1 },
-        { name => 'psql',    args => '[--superuser] [psql args]', summary => "a psql session as the suite's role (or as postgres)", code => 'cmd_psql', root => 1 },
+        { name => 'psql',    args => '[--superuser] [psql args]', summary => "a psql session as the realm's role (or as postgres)", code => 'cmd_psql', root => 1 },
         { name => 'init',    summary => 'create the role, database and schema bookkeeping (what enable does)', code => 'cmd_init', root => 1 },
         { name => 'migrate', args => '[<module>]', summary => 'apply pending schema migrations', code => 'cmd_migrate', root => 1 },
         { name => 'restart', args => '[--pending]', summary => 'restart PostgreSQL for a setting that needs it (a cluster: the replicas first, the leader last; --pending: only where one is pending)', code => 'cmd_restart', root => 1 },
@@ -142,7 +142,7 @@ sub check ($self) {
     push @problems, "listen address '$_' is not an IPv4 address" for grep { !Hearth::Util::valid_ipv4($_) } $self->listen_addrs;
     push @problems, "allow network '$_' must be like 203.0.113.0/24" for grep { !/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/ } $self->allow_nets;
     push @problems, 'allow lists networks but listen names no address: nobody can reach the cluster from outside' if scalar($self->allow_nets) && !scalar($self->listen_addrs) && !$self->patroni;
-    push @problems, 'max_connections must be a whole number of connections, at least ' . MAX_CONNECTIONS_MIN . ' (the default is ' . MAX_CONNECTIONS_DEFAULT . ': about three per node of the suite, plus the roles)'
+    push @problems, 'max_connections must be a whole number of connections, at least ' . MAX_CONNECTIONS_MIN . ' (the default is ' . MAX_CONNECTIONS_DEFAULT . ': about three per node of the realm, plus the roles)'
         if defined $self->fcfg->{max_connections} && ($self->fcfg->{max_connections} !~ /^\d+$/ || $self->fcfg->{max_connections} < MAX_CONNECTIONS_MIN);
     push @problems, 'lock_wait_seconds must be a whole number of seconds, at least ' . Hearth::DB::Schema::LOCK_WAIT_MIN . ' (the default is ' . Hearth::DB::Schema::LOCK_WAIT_DEFAULT . ': how long an apply waits at a database lock that another node holds)'
         if defined $self->fcfg->{lock_wait_seconds} && ($self->fcfg->{lock_wait_seconds} !~ /^\d+$/ || $self->fcfg->{lock_wait_seconds} < Hearth::DB::Schema::LOCK_WAIT_MIN);
@@ -160,7 +160,7 @@ sub check ($self) {
         if ($arc == 0) {
             my $c = $self->clusters;
             push @problems, 'postgresql is running but no cluster is online (pg_lsclusters)' unless grep { $_->{status} =~ /online/ } @$c;
-            if (defined $db && !@problems && Hearth::DB::Client::secret_readable($cfg)) { eval { $self->connect->selectrow_array('SELECT 1'); 1 } or push @problems, 'cannot connect to the database as the suite role: ' . errmsg($@) }
+            if (defined $db && !@problems && Hearth::DB::Client::secret_readable($cfg)) { eval { $self->connect->selectrow_array('SELECT 1'); 1 } or push @problems, 'cannot connect to the database as the realm role: ' . errmsg($@) }
         }
     }
     elsif ($self->patroni && !@problems) {                # etcd, patroni, this member's role and lag, the vip in database.host
@@ -171,7 +171,7 @@ sub check ($self) {
             unless (eval { $self->connect->selectrow_array('SELECT 1'); 1 }) {
                 my $err = errmsg($@);
                 my ($p, $n) = $self->role_password_mismatch($err);        # the leader names the fix; a replica points at the leader
-                push @problems, $p // "cannot connect to the database as the suite role: $err";
+                push @problems, $p // "cannot connect to the database as the realm role: $err";
                 push @notes, $n if defined $n;
             }
         }
@@ -233,7 +233,7 @@ sub connection_lines ($self, $s) {
         my @top = map { ($_->{client} eq 'local' ? "$_->{role} over the socket" : "$_->{role} from $_->{client}") . ": $_->{n}" } splice(@rows, 0, CONNECTIONS_TOP);
         my $more = 0; $more += $_->{n} for @rows;
         push @{ $share >= CONNECTIONS_PROBLEM_AT ? \@p : \@n },
-            sprintf('database connections: %d of %d in use (%.0f %%; the last %d are the superuser\'s): %s%s -- features.db.max_connections raises the limit (about three per node of the suite, plus the roles)',
+            sprintf('database connections: %d of %d in use (%.0f %%; the last %d are the superuser\'s): %s%s -- features.db.max_connections raises the limit (about three per node of the realm, plus the roles)',
                     $s->{used}, $s->{max}, 100 * $share, $s->{reserved}, join(', ', @top), ($more ? " and $more more" : ''));
     }
     return (\@p, \@n);
@@ -257,7 +257,7 @@ sub write_metrics ($self, $s) {
     return eval { spew_atomic($self->metrics_file, $self->metrics_text($s), 0644); 1 } ? 1 : 0;
 }
 
-# The suite's role cannot authenticate while the superuser opens this node's postgres over the socket: the role's
+# The realm's role cannot authenticate while the superuser opens this node's postgres over the socket: the role's
 # password in the database is not the file's. How it happens on a Patroni cluster: the members enabled with secrets
 # of their own, one won the bootstrap and set the role's password from its file, the secrets aligned by export|import
 # afterwards -- the role kept the first one; every node then says "password authentication failed for user hearth"
@@ -293,7 +293,7 @@ sub exporter_role { return 'prometheus' }
 sub exporter_env_text ($self) {
     my $s = Hearth::DB::Client::settings($self->config->load);
     return "# Managed by hearth (db feature, metrics) -- do not edit. The postgres exporter's connection: the OS user prometheus\n"
-         . "# over the cluster's socket (peer authentication), the suite's database. No password: pg_hba trusts the socket's user.\n"
+         . "# over the cluster's socket (peer authentication), the realm's database. No password: pg_hba trusts the socket's user.\n"
          . "DATA_SOURCE_NAME=postgresql://" . exporter_role() . "\@/$s->{name}?host=/var/run/postgresql&sslmode=disable\n";
 }
 # the role on the local cluster (on a Patroni node: post_init made it; the leader makes it good if not) and the
@@ -341,7 +341,7 @@ sub cluster_access_conf ($self) {
     my @l = ('localhost', $self->listen_addrs);
     return "# Managed by hearth (db feature) -- do not edit; change features.db.listen or features.db.max_connections and run `hearth apply`.\n"
          . "listen_addresses = '" . join(', ', @l) . "'\n"
-         . "# every Hearth daemon holds one idle connection: about three per node of the suite, plus the roles (docs/db.md, Connections)\n"
+         . "# every Hearth daemon holds one idle connection: about three per node of the realm, plus the roles (docs/db.md, Connections)\n"
          . 'max_connections = ' . $self->max_connections . "\n";
 }
 
@@ -385,7 +385,7 @@ sub forget ($self) {
     if ($self->patroni) {
         push @changed, Hearth::DB::Cluster::forget($self);
         my $db = $self->db_cfg;
-        push @changed, "config.d/database.yml still points at $db->{host} -- edit it if the suite's database lives elsewhere now" if ref $db eq 'HASH' && defined $db->{host};
+        push @changed, "config.d/database.yml still points at $db->{host} -- edit it if the realm's database lives elsewhere now" if ref $db eq 'HASH' && defined $db->{host};
         return @changed;
     }
     return @changed if $self->manager ne 'systemd';
@@ -401,17 +401,17 @@ sub forget ($self) {
         }
     }
     my $db = $self->db_cfg;
-    push @changed, "config.d/database.yml still points at $db->{host} -- edit it if the suite's database lives elsewhere now"
+    push @changed, "config.d/database.yml still points at $db->{host} -- edit it if the realm's database lives elsewhere now"
         if ref $db eq 'HASH' && ($db->{host} // '') =~ /^(127\.0\.0\.1|localhost)$/;
     return @changed;
 }
 
-# the cluster holds the suite's whole database: every feature's schema (a Patroni member's is one copy of it)
+# the cluster holds the realm's whole database: every feature's schema (a Patroni member's is one copy of it)
 sub data ($self) {
     my @d;
     if ($self->manager eq 'systemd') {
         my $clusters = eval { $self->clusters } // [];
-        push @d, { what => "the PostgreSQL cluster $_->{version}/$_->{cluster}: the suite's whole database, every feature's schema", path => $_->{data_dir}, cluster => $_ } for @$clusters;
+        push @d, { what => "the PostgreSQL cluster $_->{version}/$_->{cluster}: the realm's whole database, every feature's schema", path => $_->{data_dir}, cluster => $_ } for @$clusters;
     }
     elsif ($self->patroni) {
         my $clusters = eval { $self->clusters } // [];
@@ -471,7 +471,7 @@ sub reconcile ($self) {
     my %want = (host => '127.0.0.1', port => $online->{port} + 0, name => 'hearth', user => 'hearth', password_file => $pwf);
     if (!$db || grep { ($db->{$_} // '') ne $want{$_} } keys %want) {
         $self->config->update_dropin('database', sub ($doc) { $doc->{database} = \%want },
-            "# The suite's database connection. `hearth db init` wrote it for the local cluster;\n# point it at a remote cluster or pgbouncer by hand if that is where the data lives.\n")
+            "# The realm's database connection. `hearth db init` wrote it for the local cluster;\n# point it at a remote cluster or pgbouncer by hand if that is where the data lives.\n")
             unless $self->dry_run;
         push @changed, 'database: block written (config.d/database.yml)';
     }
@@ -493,7 +493,7 @@ sub reconcile_patroni ($self) {
     my %want = (host => $host, port => Hearth::DB::Cluster::PG_PORT, name => 'hearth', user => 'hearth', password_file => $pwf);
     if (!$db || grep { ($db->{$_} // '') ne $want{$_} } keys %want) {
         $self->config->update_dropin('database', sub ($doc) { $doc->{database} = \%want },
-            "# The suite's database connection. `hearth db init` wrote it for the Patroni cluster (features.db.cluster):\n# the cluster's vip, or this member's own address while there is none.\n")
+            "# The realm's database connection. `hearth db init` wrote it for the Patroni cluster (features.db.cluster):\n# the cluster's vip, or this member's own address while there is none.\n")
             unless $self->dry_run;
         push @changed, "database: block written (config.d/database.yml): $host";
     }
@@ -509,7 +509,7 @@ sub reconcile_patroni ($self) {
     return @changed;
 }
 
-# the suite's connection settings, pointed at this node's own postgres (the leader provisioning itself)
+# the realm's connection settings, pointed at this node's own postgres (the leader provisioning itself)
 sub connect_local ($self) {
     my $cfg = $self->config->load;
     my $local = { %$cfg, database => { %{ $cfg->{database} // {} }, host => '127.0.0.1' } };
@@ -517,7 +517,7 @@ sub connect_local ($self) {
 }
 
 # The cluster's superuser gets a password, kept in db.superuser.password, as a Patroni cluster has from its
-# setup: a node of the suite whose database: block points here acts as the superuser with it over the network
+# setup: a node of the realm whose database: block points here acts as the superuser with it over the network
 # (the features' roles and schemas, "for other modules" below); hearth export | hearth import carries it. The
 # socket keeps peer authentication, nothing on this node needs the password. Once: the file's presence says so.
 sub _ensure_superuser_password ($self, $port) {
@@ -548,7 +548,7 @@ sub _ensure_role_and_db ($self, $port, $pw, $new_pw) {
     my @sql;
     push @sql, "CREATE ROLE hearth LOGIN;" unless $have_role;
     push @sql, "ALTER ROLE hearth WITH LOGIN PASSWORD '$pw';" if !$have_role || $new_pw;
-    # the suite's role reads every schema, the ones other roles own too (pdns, badips): a backup from another node
+    # the realm's role reads every schema, the ones other roles own too (pdns, badips): a backup from another node
     # dumps as this role, and a dump that cannot LOCK a table it does not own fails as a whole
     push @sql, "GRANT pg_read_all_data TO hearth;" unless $reads_all;
     push @sql, "CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';" unless $have_db;
@@ -560,7 +560,7 @@ sub _ensure_role_and_db ($self, $port, $pw, $new_pw) {
     return ($have_role, @changed);
 }
 
-# connect as the suite's role (through $connect), make the stored password fit the role if it no longer
+# connect as the realm's role (through $connect), make the stored password fit the role if it no longer
 # does, and apply every module's pending migrations. Returns @changed.
 sub _migrate ($self, $port, $pw, $new_pw, $have_role, $connect) {
     my @changed;
@@ -587,7 +587,7 @@ sub _migrate ($self, $port, $pw, $new_pw, $have_role, $connect) {
 #   remote  the configured database over the network as postgres, with the cluster's superuser password
 #           from /etc/hearth/secrets/db.superuser.password -- which a Patroni member wrote at its setup, a
 #           systemd-managed cluster writes on its first reconcile, and `hearth import` brings to every
-#           other node of the suite. psql gets it in the environment of that one child: never on a
+#           other node of the realm. psql gets it in the environment of that one child: never on a
 #           command line, never in a message.
 # Neither possible: the reason says what brings it (docs/db.md, "Roles of the features on a shared database").
 
@@ -614,16 +614,16 @@ sub superuser_access ($self) {
     my $port = $self->local_port;
     if (defined $port) {
         return ({ via => 'local', port => $port }, undef) unless $self->patroni && !Hearth::DB::Cluster::is_leader($self);
-        # a replica: the leader is behind the vip, reached like any other node of the suite reaches it
+        # a replica: the leader is behind the vip, reached like any other node of the realm reaches it
         return (undef, 'this node is a replica of the Patroni cluster: run this on the leader (hearth db status names it)') unless defined Hearth::DB::Cluster::vip($self);
     }
     my $cfg = eval { $self->config->load };
     my $db = $cfg ? $cfg->{database} : undef;
-    return (undef, 'no database: block here (hearth enable db provisions a cluster; hearth import points this node at the suite\'s)') unless ref $db eq 'HASH' && %$db;
+    return (undef, 'no database: block here (hearth enable db provisions a cluster; hearth import points this node at the realm\'s)') unless ref $db eq 'HASH' && %$db;
     my $s = Hearth::DB::Client::settings($cfg);
     return (undef, "no postgresql cluster is online here (database.host is $s->{host})") if _local_host($s->{host}) && !defined $port;
     my $f = superuser_password_file();
-    return (undef, "no password for the superuser of the database on $s->{host} here: hearth import from a node of the suite brings $f") unless -f $f;
+    return (undef, "no password for the superuser of the database on $s->{host} here: hearth import from a node of the realm brings $f") unless -f $f;
     return ({ via => 'remote', host => $s->{host}, port => $s->{port}, password_file => $f }, undef);
 }
 
@@ -708,7 +708,7 @@ sub role_connect_error ($self, $role, $pw, $dbname = undef) {
     return Hearth::DB::Client::clean_error($@ || $DBI::errstr // 'unknown error');
 }
 
-# A feature's own role on the suite's database (docs/db.md, "Roles of the features on a shared database"):
+# A feature's own role on the realm's database (docs/db.md, "Roles of the features on a shared database"):
 #   $db->ensure_role('pdns', password => $pw, new => $new_pw, file => $pwf, sql => "ALTER ROLE pdns SET search_path = pdns;\n")
 # Made with this node's password when it is missing, wherever the database is. When it exists already, the
 # rule: the node that hosts the cluster sets passwords; every other node carries the same secret file
@@ -768,7 +768,7 @@ sub _exists ($self, $port) {
     return ($v[0] // 0, $v[1] // 0, $v[2] // 0);   # (role exists, database exists, role is in pg_read_all_data)
 }
 
-# the local cluster's superuser over the socket (provisioning the suite's own role and database): the same catalog lock
+# the local cluster's superuser over the socket (provisioning the realm's own role and database): the same catalog lock
 sub _superuser_sql ($self, $port, $sql) {
     my $wait = $self->lock_wait_seconds;
     my ($rc, $out, $err) = $self->_retry_sql(sub { $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $port, '-d', 'postgres', '-f', '-', { stdin => _under_catalog_lock($sql, $wait) }) });

@@ -1,6 +1,6 @@
 # identity -- accounts, roles and sessions
 
-`hearth enable identity` applies the identity schema to the suite's database (so `db` must be
+`hearth enable identity` applies the identity schema to the realm's database (so `db` must be
 enabled, or a `database:` block must point at a cluster) and gives you the `hearth account` verbs.
 There is no daemon yet; the login service will sit on this schema.
 
@@ -32,10 +32,10 @@ sudo hearth account reinstate <email> --reason <words>   good standing again, th
 sudo hearth account credit run [--day <date>] | rules [<name> <value>]   the daily job; the score's constants
 ```
 
-A new account may not take a reserved name at a domain of the suite (`whathappened`, `postmaster`, `abuse`, `admin`,
+A new account may not take a reserved name at a domain of the realm (`whathappened`, `postmaster`, `abuse`, `admin`,
 `root`, `hostmaster`, `webmaster`, `security` and a few more; `docs/invites.md`): `add` and `invite` refuse it.
 
-`invite --mail` sends the suite's welcome mail: the link to set the password, and the phone app's connect
+`invite --mail` sends the realm's welcome mail: the link to set the password, and the phone app's connect
 link with its QR attached (`docs/login.md`, "The phone app: the connect link and the QR"; the QR needs
 `libimager-qrcode-perl`, a dependency of hearthd, and is left out where it is missing). `reset-link --mail`
 sends the link alone.
@@ -103,12 +103,12 @@ implement `account_objects($email, %o)` (describe them) and `account_purge($emai
 feature does, for the mailbox (the maildir and its index, removed as vmail -- `docs/mail.md`, "Deleting an account"),
 the drive feature for the account's folder, the calendar feature for the calendars and address books. They are
 listed with the rows (`mail: mailbox   DELETE   /var/mail/vhosts/example.com/ann (12 MB)`) and `--purge` removes them
-before the database rows go. A store feature of the suite that does **not** run on the node where the command runs (the
+before the database rows go. A store feature of the realm that does **not** run on the node where the command runs (the
 fleet overview's columns; mail, drive, calendar and webmail) gets the same request the admin page's Delete queues --
 `<feature>.purge-account { email, account_id }` in `fleet.requests`, taken by a node that runs it within a minute
 (`docs/fleet.md`, "Admin requests"; `--dry-run` lists them as `REQUEST`), so the maildir, the drive folder, the Radicale
 collections and the Roundcube user with its identities go wherever the command is run; a local hook that fails is queued
-the same way. Without the request queue in the suite's database it says what stays and where to run the command too. The
+the same way. Without the request queue in the realm's database it says what stays and where to run the command too. The
 hooks are handed `account_id` too: a store that names its things by the id (the
 drive) can still find them when the admin page's Delete has already removed the account row and the nodes remove the
 files afterwards by request (`docs/login.md`, "The admin page").
@@ -123,12 +123,12 @@ active|disabled|deleted -- `009_archived.sql` adds archived and `archived_at`, t
 `identity.credentials` (kind password), `identity.sessions`, `identity.audit` (every change
 to an account leaves an event; SET NULL on purge). `002_aliases.sql`: `identity.aliases` (an extra address
 that delivers to the account or forwards to an outside address; CASCADE). `006_tokens.sql`: the one-time links
-(`identity.tokens`). `007_oauth.sql`: the suite's OAuth clients, codes and tokens. `010_api_tokens.sql`: the API's
+(`identity.tokens`). `007_oauth.sql`: the realm's OAuth clients, codes and tokens. `010_api_tokens.sql`: the API's
 tokens (`docs/api.md`) -- `identity.oauth_tokens` takes the kind `personal` (no session; `name`, `scope`,
 `last_used_at`) and the refresh rotation's memory (`successor_hash`, `rotated_at`); `identity.accounts.recovery_email`
 (where a forgot-password link goes when set); `identity.sessions.via` and `user_agent` (a session the API made).
 `011_second_factor.sql`: the second factor (`docs/login.md`, "The second factor") -- `identity.second_factors` (an
-account's authenticator app: the key sealed under the suite's login secret, enrolled, confirmed, last used, the time
+account's authenticator app: the key sealed under the realm's login secret, enrolled, confirmed, last used, the time
 step of the last accepted code), `identity.recovery_codes` (ten one-time codes, hashed, each spent once),
 `identity.sessions.second_factor_at` (when the session last proved the factor), and `identity.oauth_tokens` takes the
 kind `admin` (the API's one-hour admin token); personal tokens of scope admin are revoked by it, each leaving an audit row.
@@ -188,7 +188,7 @@ themselves are marked by the login feature's apply (it reads `features.login.adm
 every account holding the admin role and not marked yet, once, audited `second_factor.required` with the reason `the
 admin role`. A sign-in the API refused for want of a factor is the audit row `login.refused`.
 
-`019_suite_settings.sql`: the suite's settings an administrator changes (`docs/login.md`, "The second factor") --
+`019_suite_settings.sql`: the realm's settings an administrator changes (`docs/login.md`, "The second factor") --
 `identity.settings` (name, value, updated_at, updated_by; a name missing is the code's default), the first being
 `second_factor_minutes` (the step-up's lifetime, 60 by default, 5 to 1440), and `identity.sessions.second_factor_until`:
 when a session's proof runs out, written at the step-up from the setting of that moment, so a change moves only the

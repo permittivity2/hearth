@@ -48,7 +48,7 @@ use Hearth::Domains::Store ();
 #   GET    /api/v1/admin/activity                     admin-activity: the audit log in words (?q= one address, ?limit=, ?before=)
 #   GET    /api/v1/admin/domains[?check=1]            list-domains: the mail domains with their counts and DKIM keys (the facts); check=1 asks DNS
 #   GET    /api/v1/admin/domains/<domain>             show-domain: one domain, DNS asked (MX, SPF, DMARC, each selector's key)
-#   GET    /api/v1/admin/managed-domains              domains-list: the suite's domains (identity.domains): owner, registrar, state, glue, registration
+#   GET    /api/v1/admin/managed-domains              domains-list: the realm's domains (identity.domains): owner, registrar, state, glue, registration
 #   GET    /api/v1/admin/managed-domains/<domain>     domain-status: one of them in words; ?fresh=1 asks the resolvers now and queues domains.check
 #   POST   /api/v1/admin/managed-domains              domain-add: {domain, registrar?, owner?, dry_run?} -- the row, then domains.set-glue for the registrar's node
 #   PUT    /api/v1/admin/managed-domains/<d>/owner    domain-assign: {owner: address | id | none}: the owner and the catch-all in one step
@@ -57,13 +57,13 @@ use Hearth::Domains::Store ();
 #   GET    /api/v1/admin/oauth-clients                oauth-clients: the apps registered with the login service (OAuth 2.1), each with how
 #                                                     many accounts allowed it (docs/api.md "Apps and AI clients")
 #   POST   /api/v1/admin/accounts/<id>/invites        set-invite-allowance: {left: N} invites per window (0 unlimited), {days: D}, {default: true}
-#   GET    /api/v1/admin/invite-settings              invite-settings: the suite's invite numbers (N in any D days), and the config's
+#   GET    /api/v1/admin/invite-settings              invite-settings: the realm's invite numbers (N in any D days), and the config's
 #   PUT    /api/v1/admin/invite-settings              set-invite-settings: {limit: N, days: D}, null = the config's
 #   GET    /api/v1/admin/send-limit                   send-limit-settings: recipients a day for a LIMITED account (good standing: none)
 #   PUT    /api/v1/admin/send-limit                   set-send-limit-settings: {per_day: 0..100000} or {default: true}
-#   GET    /api/v1/admin/accounts/<id>/send-limit     send-limit: the account's own number, the suite's, what holds
+#   GET    /api/v1/admin/accounts/<id>/send-limit     send-limit: the account's own number, the realm's, what holds
 #   POST   /api/v1/admin/accounts/<id>/send-limit     set-send-limit: {per_day: N}, {unlimited: true} (no limit even while limited), {default: true}
-#   DELETE /api/v1/admin/oauth-clients/<client_id>    delete-oauth-client: the app goes, with every consent and token of its (409 for a suite client)
+#   DELETE /api/v1/admin/oauth-clients/<client_id>    delete-oauth-client: the app goes, with every consent and token of its (409 for a realm client)
 #   GET    /api/v1/admin/settings/second-factor-lifetime   second-factor-lifetime: how long a step-up holds, in minutes (identity 019)
 #   PUT    /api/v1/admin/settings/second-factor-lifetime   set-second-factor-lifetime: {minutes: 5..1440} or {default: true}; new step-ups only
 #
@@ -72,15 +72,15 @@ use Hearth::Domains::Store ();
 *blocklinks = \&Hearth::API::Account::blocklinks; *quotas = \&Hearth::API::Account::quotas; *requests = \&Hearth::API::Account::requests;
 *body = \&Hearth::API::Account::body; *iso = \&Hearth::API::Account::iso; *jbool = \&Hearth::API::Account::jbool; *limit_param = \&Hearth::API::Account::limit_param;
 
-use constant NO_QUEUE => 'the request queue is not set up on this suite yet (it needs hearthd 0.89.0 on the nodes and the fleet feature with a database)';
+use constant NO_QUEUE => 'the request queue is not set up on this realm yet (it needs hearthd 0.89.0 on the nodes and the fleet feature with a database)';
 my $ADDRESS = qr/^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 my %STATUS_IN = (active => 'active', suspended => 'disabled', disabled => 'disabled', archived => 'archived');
 
-# the fleet overview as the page reads it: the suite's database, else the file here (Hearth::Fleet::Overview::load)
+# the fleet overview as the page reads it: the realm's database, else the file here (Hearth::Fleet::Overview::load)
 sub overview ($app) { return scalar Hearth::Fleet::Overview::load(store => Hearth::API::Account::fleet_store($app), path => Hearth::Fleet::Overview::file()) }
 # the facts the nodes wrote, or none without the requests table
 sub facts ($app) { my $rq = requests($app); return [ $rq ? eval { $rq->facts } : () ] }
-# the suite's mailer (invitations, reset links); a test sets $app->{api_mailer}
+# the realm's mailer (invitations, reset links); a test sets $app->{api_mailer}
 sub mailer ($app) { return $app->{api_mailer} //= do { require Hearth::Mailer; Hearth::Mailer->for_suite($app->hearth) } }
 sub login_base ($app) { return 'https://login.' . $app->base_domain }
 
@@ -93,7 +93,7 @@ sub target ($c) {
     return $a // $c->api_error(404, 'no such account');
 }
 # an account row for a list: the page's columns, and the second factor's state (identity 014: a list row carries whether a
-# factor is required, since when and the confirmed kinds; $days = the suite's grace)
+# factor is required, since when and the confirmed kinds; $days = the realm's grace)
 sub account_item ($a, $days = 7) {
     return { account_id => $a->{account_id} + 0, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, status_word => Hearth::Identity::Admin::status_word($a->{status}),
              roles => [ ref $a->{roles} eq 'ARRAY' ? @{ $a->{roles} } : grep { length } split /,/, ($a->{roles} // '') ], created_at => iso($a->{created_at}), second_factor => second_factor_item($a, $days) };
@@ -126,7 +126,7 @@ sub request_item ($r) {
     my $row = Hearth::Identity::Admin::request_row($r);
     return { map { $_ => ($_ =~ /_at$/ ? iso($row->{$_}) : $row->{$_}) } grep { $_ ne 'args_text' } keys %$row };
 }
-sub no_overview ($c) { return $c->api_error(404, 'no fleet overview yet: no master of this suite has refreshed it (on a master -- sudo hearth fleet key, fleet.nodes in the config -- hearth-fleet-refresh.timer keeps it every minute in the suite\'s database, where every login node reads it)') }
+sub no_overview ($c) { return $c->api_error(404, 'no fleet overview yet: no master of this realm has refreshed it (on a master -- sudo hearth fleet key, fleet.nodes in the config -- hearth-fleet-refresh.timer keeps it every minute in the realm\'s database, where every login node reads it)') }
 
 sub register ($class, $app) {
     # the records are Hearth::API::Abilities' (the contract); the handler of each is the sub here named after its id
@@ -136,7 +136,7 @@ sub register ($class, $app) {
 
 # ---- the handlers, one per ability, named after the ids ----------------------------------------------------------------
 
-# ---- the suite's settings ------------------------------------------------------------------------------------------
+# ---- the realm's settings ------------------------------------------------------------------------------------------
 sub lifetime_json ($st) {
     return { minutes => $st->{minutes} + 0, default => $st->{default} + 0, min => $st->{min} + 0, max => $st->{max} + 0, custom => jbool($st->{custom}),
              updated_at => $st->{updated_at}, updated_by => (defined $st->{updated_by} && length $st->{updated_by} ? $st->{updated_by} : undef) };
@@ -149,7 +149,7 @@ sub set_second_factor_lifetime ($c) {
     my $default = Hearth::Util::bool($b->{default});
     my $m = ref $b->{minutes} ? '' : $b->{minutes};
     return $c->api_error(400, 'give minutes (5 to 1440) or default: true') unless $default || (defined $m && length $m);
-    return $c->api_error(503, 'the suite\'s settings are not in the database yet (identity 019): sudo hearth apply on an identity node') unless $store->settings_cols;
+    return $c->api_error(503, 'the realm\'s settings are not in the database yet (identity 019): sudo hearth apply on an identity node') unless $store->settings_cols;
     my $r = eval { $store->set_step_up_minutes($default ? undef : $m, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') }
         or return $c->api_error(400, Hearth::Util::errmsg($@));
     return $c->render(json => { %{ lifetime_json($r) }, said => "A step-up now holds for $r->{minutes} minutes" . ($r->{custom} ? '.' : ' (the default).') });
@@ -234,8 +234,8 @@ sub standing_history ($c) {
                                                       reason => $_->{reason}, abuse => jbool($_->{abuse}), by_email => $_->{by_email}, at => iso($_->{at}) } } @{ $v->{history} } ] });
 }
 # the admin page's Invites block (docs/invites.md "An account's own numbers"): {left: N} N invites per window (0 unlimited;
-# `limit` is the same field by its new name), {days: D} the account's own window (0 = the suite's), {default: true} both
-# the suite's again
+# `limit` is the same field by its new name), {days: D} the account's own window (0 = the realm's), {default: true} both
+# the realm's again
 sub set_invite_allowance ($c) {
     my $me = $c->api_current; my $a = target($c) or return;
     my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
@@ -244,7 +244,7 @@ sub set_invite_allowance ($c) {
     my $left = exists $b->{left} ? $b->{left} : $b->{limit}; $left = '' if ref $left;
     my $days = ref $b->{days} ? '' : $b->{days};
     my $has_left = defined $left && length $left; my $has_days = defined $days && length $days;
-    return $c->api_error(400, 'give left (the invites per window, 0 = unlimited), days (the window, 0 = the suite\'s), or default: true') unless $default || $has_left || $has_days;
+    return $c->api_error(400, 'give left (the invites per window, 0 = unlimited), days (the window, 0 = the realm\'s), or default: true') unless $default || $has_left || $has_days;
     my $by = { account_id => $me->{account_id}, email => $me->{email} };
     my $r = eval { $default ? $st->set_invite_allowance($a->{account_id}, undef, by => $by, via => 'api')
                             : $st->set_invite_limit($a->{account_id}, ($has_left ? (limit => $left) : ()), ($has_days ? (days => $days) : ()), by => $by, via => 'api') }
@@ -252,11 +252,11 @@ sub set_invite_allowance ($c) {
     my $i = $r->{state};
     my $back = !defined $r->{to} && !defined $r->{to_days};
     my $set = $back ? 'default' : $i->{unlimited} ? 'unlimited' : "$i->{quota} per $i->{window_days} days";
-    my $said = "$a->{email}: " . ($back ? 'invites by the suite\'s numbers again, ' : '') . Hearth::Identity::Standing::allowance_words($i) . '.';
+    my $said = "$a->{email}: " . ($back ? 'invites by the realm\'s numbers again, ' : '') . Hearth::Identity::Standing::allowance_words($i) . '.';
     return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, set => $set,
                                 invites => { %{ Hearth::API::Account::invites_json($i) }, wait_days_left => ($i->{wait_days_left} // 0) + 0, admin => jbool($i->{admin}) }, said => $said });
 }
-# the suite's invite numbers (docs/invites.md "How many"): what holds, and what the config alone gives
+# the realm's invite numbers (docs/invites.md "How many"): what holds, and what the config alone gives
 sub invite_settings_json ($s) {
     return { limit => $s->{quota} + 0, window_days => $s->{window_days} + 0, wait_days => $s->{wait_days} + 0, link_days => $s->{days} + 0, enabled => jbool($s->{enabled}),
              limit_set => jbool($s->{quota_set}), window_days_set => jbool($s->{window_days_set}), config_limit => $s->{config_quota} + 0, config_window_days => $s->{config_window_days} + 0,
@@ -524,8 +524,8 @@ sub show_domain ($c) {
     return $c->render(json => domain_item($c, $d, facts($app), domain_counts($app), 1));
 }
 
-# ---- the suite's domains (docs/domains.md) ---------------------------------------------------------------------------------
-use constant NO_DOMAINS => 'the domains table is not in the suite\'s database yet (identity 021: hearthd with the domains release on an identity node, then hearth apply)';
+# ---- the realm's domains (docs/domains.md) ---------------------------------------------------------------------------------
+use constant NO_DOMAINS => 'the domains table is not in the realm\'s database yet (identity 021: hearthd with the domains release on an identity node, then hearth apply)';
 sub domains_list ($c) {
     my $app = $c->app;
     my $st = Hearth::API::Account::domains_store($app) or return $c->api_error(503, NO_DOMAINS);
@@ -548,7 +548,7 @@ sub domain_status ($c) {
     my $app = $c->app;
     my $st = Hearth::API::Account::domains_store($app) or return $c->api_error(503, NO_DOMAINS);
     my $d = lc($c->param('domain') // '');
-    my $row = $st->get($d) or return $c->api_error(404, 'no such domain: it is not one of the suite\'s domains');
+    my $row = $st->get($d) or return $c->api_error(404, 'no such domain: it is not one of the realm\'s domains');
     my $fresh = ($c->param('fresh') // '') =~ /^(?:1|true|yes)$/i ? 1 : 0;
     my $rid;
     if ($fresh) {
@@ -570,7 +570,7 @@ sub manage_ctx ($c, $st) {
     return { store => $st, identity => $app->identity, requests => requests($app), cfg => $app->hearth, facts => facts($app), by => $me->{email}, by_id => $me->{account_id}, via => 'api' };
 }
 sub _flag ($v) { return (defined $v && !ref $v && $v =~ /^(?:1|true|yes|on)$/i) || (ref $v && JSON::PP::is_bool($v) && $v) ? 1 : 0 }
-sub _refused ($c, $e) { my $m = Hearth::Util::errmsg($e) =~ s/^domains: //r; return $c->api_error(($m =~ /^\S+ is not one of the suite's domains$/ ? 404 : 400), $m) }
+sub _refused ($c, $e) { my $m = Hearth::Util::errmsg($e) =~ s/^domains: //r; return $c->api_error(($m =~ /^\S+ is not one of the realm's domains$/ ? 404 : 400), $m) }
 sub domain_add ($c) {
     my $st = Hearth::API::Account::domains_store($c->app) or return $c->api_error(503, NO_DOMAINS);
     return $c->api_error(503, 'the domains table has no columns of identity 022 yet: hearth apply on an identity node after the upgrade') unless $st->has_022;
@@ -605,7 +605,7 @@ sub domain_remove ($c) {
     my $r = eval { Hearth::Domains::Manage::remove(manage_ctx($c, $st), $c->param('domain'), confirm => (ref $b->{confirm} ? '' : $b->{confirm}), force => _flag($b->{force}), restore_registrar_dns => _flag($b->{restore_registrar_dns})) } or return _refused($c, $@);
     return $c->render(status => 202, json => { domain => $r->{domain}, state => 'removing', aliases => $r->{aliases}, request_id => (defined $r->{request_id} ? $r->{request_id} + 0 : undef), force => jbool($r->{force}), restore_registrar_dns => jbool($r->{restore_registrar_dns}), said => $r->{said} });
 }
-# the public resolvers the suite asks (features.domains.resolvers here, else 8.8.8.8 and 1.1.1.1)
+# the public resolvers the realm asks (features.domains.resolvers here, else 8.8.8.8 and 1.1.1.1)
 sub resolvers_of ($app) { my $r = $app->feature('domains')->{resolvers}; return ref $r eq 'ARRAY' && @$r ? [ @$r ] : [ Hearth::Domains::Check::RESOLVERS ] }
 
 # ---- the OAuth clients (the apps; docs/api.md "Apps and AI clients") ---------------------------------------------------------
@@ -624,7 +624,7 @@ sub delete_oauth_client ($c) {
     my $id = $c->param('client_id') // '';
     my $k = $id =~ /^[A-Za-z0-9_.-]{1,128}$/ ? eval { $store->oauth_client($id) } : undef;
     return $c->api_error(404, 'no such OAuth client') unless $k;
-    return $c->api_error(409, 'this client is one of the suite\'s own (a feature registered it), not an app: it is not removed here') unless ($k->{kind} // 'suite') eq 'app';
+    return $c->api_error(409, 'this client is one of the realm\'s own (a feature registered it), not an app: it is not removed here') unless ($k->{kind} // 'suite') eq 'app';
     my ($n) = grep { $_->{client_id} eq $id } @{ $store->oauth_apps // [] };
     $store->remove_oauth_app($id, via => 'api');
     $c->audit('app.removed', client => $id, name => $k->{name});

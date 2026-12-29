@@ -14,7 +14,7 @@ sub dbh  ($self) { $self->{dbh} }
 sub days ($self) { $self->{days} }
 
 # is the table there? (the mail schema is migrated by the mail feature; a login node without
-# mail anywhere in the suite never has it)
+# mail anywhere in the realm never has it)
 sub table_ok ($self) {
     my ($ok) = $self->{dbh}->selectrow_array("SELECT to_regclass('mail.block_links') IS NOT NULL");
     return $ok ? 1 : 0;

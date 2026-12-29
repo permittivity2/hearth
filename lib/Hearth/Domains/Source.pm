@@ -3,10 +3,10 @@ use v5.36;
 use JSON::PP ();
 use Hearth::Util qw(slurp spew_atomic);
 
-# The domains table as the other features read it (docs/domains.md "The table is the source"): the suite's domain list
+# The domains table as the other features read it (docs/domains.md "The table is the source"): the realm's domain list
 # is the config (features.mail.domains, features.dns.zones) PLUS the rows of identity.domains (schema identity 021/022).
-# A row says what the suite does for its domain in `serves`: 'mail' (a mail domain: Postfix takes it, a DKIM key, MX,
-# SPF, DMARC), 'dns' (a zone the suite's nameservers serve), 'names' (mail.<domain> at the edges in that zone). Which
+# A row says what the realm does for its domain in `serves`: 'mail' (a mail domain: Postfix takes it, a DKIM key, MX,
+# SPF, DMARC), 'dns' (a zone the realm's nameservers serve), 'names' (mail.<domain> at the edges in that zone). Which
 # states count:
 #
 #   mail     added, glue-pending, active          (removing: mail to it is refused from the moment the removal starts)

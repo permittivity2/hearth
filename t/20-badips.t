@@ -1,6 +1,6 @@
 # The badips feature: bad-ips driven by hearth -- the role file before the package
 # (no standalone badips.conf), the never-block list from the firewall feature, the
-# fleet and the database host, the login + schema on the suite database, the
+# fleet and the database host, the login + schema on the realm database, the
 # db/rules files, --test-config gating, restart on change, disable, check, status,
 # the pass-through verbs.
 use v5.36;
@@ -156,9 +156,9 @@ is_deeply [ bi()->pre_install('bad-ips') ], [], 'already there: nothing';
 @cmds = (); $fakedb = FakeDB->new;
 @c = bi()->prepare;
 like "@c", qr/wrote \Q$d\E\/secrets\/badips\.password/, 'secret made'; ok -f "$d/secrets/badips.password", 'file';
-like "@c", qr/created database role badips/, 'role'; like "@c", qr/created the badips schema in the suite database/, 'schema';
+like "@c", qr/created database role badips/, 'role'; like "@c", qr/created the badips schema in the realm database/, 'schema';
 like $fakedb->{sql}[0][1], qr/^CREATE ROLE badips LOGIN PASSWORD '.{32}';\nALTER ROLE badips SET search_path = badips;\n$/, 'role sql';
-is $fakedb->{sql}[1][0], 'hearth', 'schema loaded into the suite database';
+is $fakedb->{sql}[1][0], 'hearth', 'schema loaded into the realm database';
 like $fakedb->{sql}[1][1], qr/^CREATE SCHEMA IF NOT EXISTS badips AUTHORIZATION badips;\nSET ROLE badips;\nSET search_path TO badips;\nCREATE TABLE IF NOT EXISTS jailed_ips/, 'schema sql: as badips, in its schema, the shipped file';
 like "@c", qr/wrote \Q$d\E\/badips\.d\/95-hearth-never-block\.conf/, 'never-block written'; like "@c", qr/wrote \Q$d\E\/badips\.d\/96-hearth-db\.conf/, 'db written'; like "@c", qr/wrote \Q$d\E\/badips\.d\/97-hearth-rules\.conf/, 'rules written';
 unlike "@c", qr/94-role/, 'the role file was already right';
@@ -181,7 +181,7 @@ is slurp("$d/secrets/badips.password") =~ s/\n\z//r, $pw, 'same password';
 # the database on another node and no superuser password here: this node's secret must open the role there (every node
 # that uses the role carries the same one, by export | import); a password made here that does not is the error, with the fix
 unlink "$d/secrets/badips.password"; $fakedb = FakeDB->new(local => 0, roles => { badips => 1 }, tables => 1, connect_error => 'FATAL: password authentication failed for user "badips"');
-eval { bi()->prepare }; like $@, qr/^the badips role cannot connect to the database on 10\.50\.0\.5:5432 \(FATAL: password authentication failed for user "badips"\); this node cannot make or fix it: no password for the superuser of the database on 10\.50\.0\.5 here: hearth import from a node of the suite brings \Q$d\E\/secrets\/db\.superuser\.password$/, 'remote database, a password of its own, no superuser: the import is the fix';
+eval { bi()->prepare }; like $@, qr/^the badips role cannot connect to the database on 10\.50\.0\.5:5432 \(FATAL: password authentication failed for user "badips"\); this node cannot make or fix it: no password for the superuser of the database on 10\.50\.0\.5 here: hearth import from a node of the realm brings \Q$d\E\/secrets\/db\.superuser\.password$/, 'remote database, a password of its own, no superuser: the import is the fix';
 is scalar @{ $fakedb->{sql} }, 0, 'no sql without the superuser';
 spew_atomic("$d/secrets/badips.password", "fromnode1", 0600); delete $fakedb->{connect_error};
 @c = bi()->prepare; like "@c", qr/updated .*96-hearth-db\.conf/, 'remote database with the secret that opens the role: just the file'; like slurp("$d/badips.d/96-hearth-db.conf"), qr/db_password = fromnode1/, 'carried password';
@@ -191,7 +191,7 @@ is scalar @{ $fakedb->{sql} }, 0, 'no sql on a remote database without its super
 spew_atomic("$d/secrets/db.superuser.password", "su-secret\n", 0600);
 $fakedb = FakeDB->new(local => 0);
 @c = bi()->prepare;
-like "@c", qr/created database role badips on 10\.50\.0\.5.*created the badips schema in the suite database on 10\.50\.0\.5/, 'made through the superuser on the other node' or diag explain \@c;
+like "@c", qr/created database role badips on 10\.50\.0\.5.*created the badips schema in the realm database on 10\.50\.0\.5/, 'made through the superuser on the other node' or diag explain \@c;
 like $fakedb->{sql}[0][1], qr/^CREATE ROLE badips LOGIN PASSWORD 'fromnode1';\nALTER ROLE badips SET search_path = badips;\n$/, 'the same SQL as locally, this node\'s password';
 # the role exists there with another password: refused, never ALTERed; the doctor says so, and is quiet once it connects
 $fakedb->{connect_error} = 'FATAL: password authentication failed for user "badips"';

@@ -12,7 +12,7 @@ use Hearth::Identity::Credit ();
 # The login's half of invites and standing (docs/invites.md, docs/login.md "Invites"):
 #
 #   POST /invites/send            address [, back]: the invite box in every page's header posts here, from any site of the
-#                                 suite -- the answer is JSON for the box's script (CORS for the suite's own sites, with the
+#                                 realm -- the answer is JSON for the box's script (CORS for the realm's own sites, with the
 #                                 cookie), a small page with a link back for a browser without it
 #   GET  /invite/<token>          the page the invite's mail links to: choose a name at <base_domain> and a password
 #   POST /invite/<token>          the account is made (invited by the sender, the invited address its recovery address), signed
@@ -26,7 +26,7 @@ use Hearth::Identity::Credit ();
 
 sub standing_store ($c) { return $c->app->standing }
 
-# CORS for the invite box on another site of the suite: the Origin must be a host under base_domain
+# CORS for the invite box on another site of the realm: the Origin must be a host under base_domain
 sub cors ($c) {
     my $o = $c->req->headers->origin // '';
     my ($host) = $o =~ m{^https?://([^/:]+)(?::\d+)?$} ? lc $1 : ('');
@@ -58,7 +58,7 @@ sub send_invite ($c) {
         $c->stash(title_text => 'Invite not sent', message => $msg, ok => 0, back => $c->_safe_next($c->param('back')));
         return $c->render('invite_result', status => $status);
     };
-    # from a page of the suite (on top of the SameSite cookie)
+    # from a page of the realm (on top of the SameSite cookie)
     my $src = $c->req->headers->origin // $c->req->headers->referrer // '';
     my ($host) = $src =~ m{^https?://([^/:]+)} ? lc $1 : ('');
     my $bd = $c->app->base_domain;
@@ -66,8 +66,8 @@ sub send_invite ($c) {
     my $s = $c->current;
     return $fail->(401, 'Sign in first.') unless $s && !$s->{enrol_only};
     return $fail->(403, Hearth::App::READ_ONLY_TOKEN) if Hearth::App::token_may_only_read($c, $s);
-    my $st = $c->standing_store or return $fail->(503, 'Invites are not set up on this suite yet.');
-    return $fail->(503, 'Invites are not set up on this suite yet.') unless $st->table_ok;
+    my $st = $c->standing_store or return $fail->(503, 'Invites are not set up on this realm yet.');
+    return $fail->(503, 'Invites are not set up on this realm yet.') unless $st->table_ok;
     my $address = $c->param('address') // '';
     my $r = eval { $st->send_invite($s->{account_id}, $address, via => 'page') };
     return $fail->(ref $@ eq 'HASH' ? $@->{status} // 400 : 500, Hearth::Identity::Standing::error_text($@)) unless $r;
@@ -153,8 +153,8 @@ sub admin_standing ($c) {
     return $c->redirect_to(Hearth::Login::App::Controller::Main::account_url($a) . '#standing');
 }
 
-# POST /admin/accounts/invites: email, left=N (the invites per window; 0 = unlimited; empty = the suite's) and days=D (the
-# account's own window; empty or 0 = the suite's), or default=1 (both the suite's again)
+# POST /admin/accounts/invites: email, left=N (the invites per window; 0 = unlimited; empty = the realm's) and days=D (the
+# account's own window; empty or 0 = the realm's), or default=1 (both the realm's again)
 sub admin_invites ($c) {
     my $s = $c->current;
     my $a = Hearth::Login::App::Controller::Main::_admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
@@ -166,7 +166,7 @@ sub admin_invites ($c) {
     } or return $c->admin_account_page($a, error => Hearth::Identity::Standing::error_text($@));
     my $i = $r->{state};
     my $back = !defined $r->{to} && !defined $r->{to_days};
-    $c->flash(notice => "$a->{email}: " . ($back ? 'invites by the suite\'s numbers again, ' : '') . Hearth::Identity::Standing::allowance_words($i) . '.');
+    $c->flash(notice => "$a->{email}: " . ($back ? 'invites by the realm\'s numbers again, ' : '') . Hearth::Identity::Standing::allowance_words($i) . '.');
     return $c->redirect_to(Hearth::Login::App::Controller::Main::account_url($a) . '#invites');
 }
 
@@ -182,7 +182,7 @@ sub admin_invite_settings ($c) {
 }
 
 sub sends_said ($r) { return Hearth::Identity::Standing::sends_said($r) }
-# POST /admin/limits/sends: per_day=N (0..100000) or default=1 -- the suite's number of recipients a day for a limited
+# POST /admin/limits/sends: per_day=N (0..100000) or default=1 -- the realm's number of recipients a day for a limited
 # account (identity 020); the admin page's Limits
 sub admin_send_settings ($c) {
     my $s = $c->current;
@@ -193,7 +193,7 @@ sub admin_send_settings ($c) {
     return $c->redirect_to('/admin/limits#sends');
 }
 
-# POST /admin/accounts/send-limit: email, and per_day=N (0..100000; empty = the suite's), or unlimited=1 (no limit even
+# POST /admin/accounts/send-limit: email, and per_day=N (0..100000; empty = the realm's), or unlimited=1 (no limit even
 # while limited), or default=1 -- the account page's "Mail out per day while limited"
 sub admin_send_limit ($c) {
     my $s = $c->current;
@@ -248,24 +248,24 @@ __DATA__
 </div></section>
 
 @@ admin_invites.html.ep
-%# the admin's view of one account's invites: used in the window, left (or unlimited), the suite's numbers, the wait;
-%# its own count per window and its own window (each empty = the suite's), or both back to the suite's
+%# the admin's view of one account's invites: used in the window, left (or unlimited), the realm's numbers, the wait;
+%# its own count per window and its own window (each empty = the realm's), or both back to the realm's
 % my $v = stash('standing_view'); my $i = $v->{invites};
 % my $perk = ($i->{default_quota} // 0) - ($i->{suite_quota} // 0);
 % my $dw = sub { my $d = shift // 0; "$d day" . ($d == 1 ? '' : 's') };
 <section class="panel" id="invites"><div class="panel__head"><h2 class="panel__title">Invites</h2></div><div class="panel__body">
 <dl class="kv">
   <dt>Used</dt><dd><%= $i->{used} %> sent in the last <%= $dw->($i->{window_days}) %>, out or accepted</dd>
-  <dt>Left</dt><dd><%= $i->{unlimited} ? 'unlimited' : "$i->{left} of $i->{quota} per " . $dw->($i->{window_days}) %><%= defined $i->{next_free_in_days} ? ' -- the next frees up in ' . $dw->($i->{next_free_in_days}) : '' %><%= (defined $i->{own} || defined $i->{own_window_days}) ? ' -- set by an administrator' : ' -- by the suite\'s numbers' %></dd>
-  <dt>By default</dt><dd><%= $i->{default_quota} %> per <%= $dw->($i->{default_window_days}) %> (the suite's <%= $i->{suite_quota} %><%= $perk > 0 ? ", plus $perk for its score of " . (0 + sprintf('%.2f', $i->{score} // 0)) : '' %>; <a href="/admin/limits#invites">change it for everyone</a>)</dd>
+  <dt>Left</dt><dd><%= $i->{unlimited} ? 'unlimited' : "$i->{left} of $i->{quota} per " . $dw->($i->{window_days}) %><%= defined $i->{next_free_in_days} ? ' -- the next frees up in ' . $dw->($i->{next_free_in_days}) : '' %><%= (defined $i->{own} || defined $i->{own_window_days}) ? ' -- set by an administrator' : ' -- by the realm\'s numbers' %></dd>
+  <dt>By default</dt><dd><%= $i->{default_quota} %> per <%= $dw->($i->{default_window_days}) %> (the realm's <%= $i->{suite_quota} %><%= $perk > 0 ? ", plus $perk for its score of " . (0 + sprintf('%.2f', $i->{score} // 0)) : '' %>; <a href="/admin/limits#invites">change it for everyone</a>)</dd>
   <dt>The wait</dt><dd><%= $i->{admin} ? 'none: an administrator never waits' : $i->{wait_days_left} ? "$i->{wait_days_left} day" . ($i->{wait_days_left} == 1 ? '' : 's') . " to go (a new account waits $i->{wait_days} days)" : "over (a new account waits $i->{wait_days} days)" %></dd>
   <dt>Now</dt><dd><%= $i->{open} ? 'may invite' : ($i->{reason} // 'may not invite') %></dd>
 </dl>
 <form method="post" action="/admin/accounts/invites" class="form-actions" style="flex-wrap:wrap;align-items:flex-end;margin-top:var(--space-4)">
   <input type="hidden" name="email" value="<%= $a->{email} %>">
-  <div class="form-row" style="margin:0"><label class="form-label" for="invites-left">Invites <small>(0 = unlimited; empty = the suite's)</small></label><input class="form-input" id="invites-left" name="left" type="number" min="0" max="100000" step="1" inputmode="numeric" value="<%= !defined $i->{own} ? '' : $i->{unlimited} ? 0 : $i->{own} %>" placeholder="<%= $i->{default_quota} %>" style="max-width:8rem"></div>
+  <div class="form-row" style="margin:0"><label class="form-label" for="invites-left">Invites <small>(0 = unlimited; empty = the realm's)</small></label><input class="form-input" id="invites-left" name="left" type="number" min="0" max="100000" step="1" inputmode="numeric" value="<%= !defined $i->{own} ? '' : $i->{unlimited} ? 0 : $i->{own} %>" placeholder="<%= $i->{default_quota} %>" style="max-width:8rem"></div>
 % if ($v->{window_ok}) {
-  <div class="form-row" style="margin:0"><label class="form-label" for="invites-days">In any this many days <small>(empty = the suite's)</small></label><input class="form-input" id="invites-days" name="days" type="number" min="0" max="3650" step="1" inputmode="numeric" value="<%= $i->{own_window_days} // '' %>" placeholder="<%= $i->{default_window_days} %>" style="max-width:8rem"></div>
+  <div class="form-row" style="margin:0"><label class="form-label" for="invites-days">In any this many days <small>(empty = the realm's)</small></label><input class="form-input" id="invites-days" name="days" type="number" min="0" max="3650" step="1" inputmode="numeric" value="<%= $i->{own_window_days} // '' %>" placeholder="<%= $i->{default_window_days} %>" style="max-width:8rem"></div>
 % }
   <button type="submit" class="btn btn-primary">Set</button>
 % if (defined $i->{own} || defined $i->{own_window_days}) {
@@ -277,22 +277,22 @@ __DATA__
 
 @@ admin_sends.html.ep
 %# the admin's view of one account's mail out (identity 020): no limit in good standing; while limited its own number,
-%# the suite's, or no limit even while limited -- each audited (send.limit)
+%# the realm's, or no limit even while limited -- each audited (send.limit)
 % my $v = stash('standing_view'); my $m = $v->{sends};
 <section class="panel" id="sends"><div class="panel__head"><h2 class="panel__title">Mail out per day while limited</h2></div><div class="panel__body">
 <p>In good standing this account sends as much mail as it likes: there is no limit. The number here applies only while it is <strong>limited</strong>.</p>
 <dl class="kv">
   <dt>Now</dt><dd><%= $m->{standing} eq 'limited' ? ($m->{unlimited} ? 'limited, but no limit on mail out (set by an administrator)' : !$m->{per_day} ? 'limited: nothing goes out (but to ' . $v->{whathappened} . ')' : "limited: $m->{sent_today} of $m->{per_day} recipients today") : $m->{standing} eq 'banned' ? 'banned: nothing goes out but to ' . $v->{whathappened} : 'good standing: no limit' %></dd>
-  <dt>While limited</dt><dd><%= $m->{unlimited} ? 'no limit (set by an administrator)' : (!$m->{per_day} ? 'nothing goes out' : "at most $m->{per_day} recipient" . ($m->{per_day} == 1 ? '' : 's') . ' a day') . ($m->{custom} ? ' -- its own number' : ' -- the suite\'s number') %> (the suite's: <%= $m->{suite} %>; <a href="/admin/limits#sends">change it for everyone</a>)</dd>
+  <dt>While limited</dt><dd><%= $m->{unlimited} ? 'no limit (set by an administrator)' : (!$m->{per_day} ? 'nothing goes out' : "at most $m->{per_day} recipient" . ($m->{per_day} == 1 ? '' : 's') . ' a day') . ($m->{custom} ? ' -- its own number' : ' -- the realm\'s number') %> (the realm's: <%= $m->{suite} %>; <a href="/admin/limits#sends">change it for everyone</a>)</dd>
 </dl>
 % if ($m->{editable}) {
 <form method="post" action="/admin/accounts/send-limit" class="form-actions" style="flex-wrap:wrap;align-items:flex-end;margin-top:var(--space-4)">
   <input type="hidden" name="email" value="<%= $a->{email} %>">
-  <div class="form-row" style="margin:0"><label class="form-label" for="sends-n">Recipients a day <small>(empty = the suite's; 0 = nothing goes out)</small></label><input class="form-input" id="sends-n" name="per_day" type="number" min="0" max="100000" step="1" inputmode="numeric" value="<%= (defined $m->{own} && !$m->{unlimited}) ? $m->{own} : '' %>" placeholder="<%= $m->{suite} %>" style="max-width:8rem"></div>
+  <div class="form-row" style="margin:0"><label class="form-label" for="sends-n">Recipients a day <small>(empty = the realm's; 0 = nothing goes out)</small></label><input class="form-input" id="sends-n" name="per_day" type="number" min="0" max="100000" step="1" inputmode="numeric" value="<%= (defined $m->{own} && !$m->{unlimited}) ? $m->{own} : '' %>" placeholder="<%= $m->{suite} %>" style="max-width:8rem"></div>
   <label class="check"><input type="checkbox" name="unlimited" value="1"<%== $m->{unlimited} ? ' checked' : '' %>> <span>No limit even while limited</span></label>
   <button type="submit" class="btn btn-primary">Set</button>
 %   if (defined $m->{own}) {
-  <button type="submit" name="default" value="1" class="btn btn-ghost" formnovalidate>Back to the suite's number</button>
+  <button type="submit" name="default" value="1" class="btn btn-ghost" formnovalidate>Back to the realm's number</button>
 %   }
 </form>
 <p class="form-hint">Counted per recipient, per day, when the mail is handed in. Mail to <%= $v->{whathappened} %> always goes.</p>

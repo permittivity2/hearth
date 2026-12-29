@@ -10,10 +10,10 @@ use Hearth::Exporters ();
 # in the logs, the addresses dropped with nftables and shared between nodes
 # through one database) -- on this node, driven by Hearth. The package is its
 # own project (it is in the Hearth apt repo, next to hearthd):
-# Hearth installs it, writes its role-mode configuration from the suite's
-# config and the enabled features, gives it a login and a schema on the suite
+# Hearth installs it, writes its role-mode configuration from the realm's
+# config and the enabled features, gives it a login and a schema on the realm
 # database, and gates its daemon like every other feature. Every Hearth node
-# that points at the same suite database shares one ban list.
+# that points at the same realm database shares one ban list.
 #
 #   features:
 #     badips:
@@ -178,7 +178,7 @@ sub never_text ($self) {
 sub db_text ($self, $pw) {
     require Hearth::DB::Client;
     my $s = Hearth::DB::Client::settings($self->config->load);
-    return HDR . "# The shared ban list: the suite database, schema badips, as the badips login.\n[global]\n"
+    return HDR . "# The shared ban list: the realm database, schema badips, as the badips login.\n[global]\n"
          . "db_host = $s->{host}\ndb_port = $s->{port}\ndb_name = $s->{name}\ndb_user = badips\ndb_password = $pw\ndb_schema = badips\ndb_ssl_mode = prefer\n";
 }
 # ---- the rules -------------------------------------------------------------------------------
@@ -359,7 +359,7 @@ sub prepare ($self) {
         my $new_pw;
         if (-f $pwf) { $pw = read_secret($pwf) }
         else { $pw = _random(32); write_secret($pwf, $pw) unless $self->dry_run; push @changed, "wrote $pwf"; $new_pw = 1 }
-        # the badips role and schema, on the suite's database wherever it is (Hearth::DB, "for other modules";
+        # the badips role and schema, on the realm's database wherever it is (Hearth::DB, "for other modules";
         # docs/db.md "Roles of the features on a shared database"): the role with this node's password -- the
         # same on every node that uses it, so a node without the superuser proves its file opens the role
         # rather than guessing --, the schema as the superuser when this node reaches one
@@ -374,7 +374,7 @@ sub prepare ($self) {
                 my $file = $self->schema_file;
                 die "badips: the bad-ips schema file $file is missing (is bad-ips installed?)\n" unless -f $file;
                 $db->superuser_sql("CREATE SCHEMA IF NOT EXISTS badips AUTHORIZATION badips;\nSET ROLE badips;\nSET search_path TO badips;\n" . slurp($file), $s->{name}) unless $self->dry_run;
-                push @changed, 'created the badips schema in the suite database' . ($su->{via} eq 'remote' ? " on $su->{host}" : '');
+                push @changed, 'created the badips schema in the realm database' . ($su->{via} eq 'remote' ? " on $su->{host}" : '');
             }
         }
         else { push @changed, "remote database: the badips schema must exist already (the node that made the badips role made it); not checked from here: $why" }

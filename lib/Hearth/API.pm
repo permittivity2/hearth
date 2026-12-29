@@ -36,7 +36,7 @@ use Hearth::Util qw(table slurp spew_atomic random_token errmsg);
 #       listen: http://127.0.0.1:8087   # where the daemon listens (loopback; nginx proxies to it)
 #       token_seconds: 86400            # how long a sign-in token lives (a day); the refresh token lives with the session
 #       apt_source: "deb [signed-by=/etc/apt/keyrings/<name>.asc] https://<where>/apt unstable main"
-#                                       # the suite's apt line hearth-cli installs from, shown on the account page and in
+#                                       # the realm's apt line hearth-cli installs from, shown on the account page and in
 #                                       # getting-started; when unset, the line this node installed hearthd from
 #       apt_key_url: https://<where>/apt/<name>.asc   # where the key that line names is published (the page shows the download)
 #       mail_host: 198.51.100.141       # the mail server the mail abilities open as the person (IMAP 993, submission 587). Unset, the
@@ -181,7 +181,7 @@ sub write_docs ($self, $dir = undef) {
             . (@removed ? ', ' . scalar(@removed) . ' stale removed' : '') . ')');
 }
 
-# the writer for a list of records, with what the suite's config says of hearth-cli's apt source and the certificates
+# the writer for a list of records, with what the realm's config says of hearth-cli's apt source and the certificates
 # (Hearth::API::Reference: getting-started's install block, the skill)
 sub reference ($self, $abilities) {
     require Hearth::API::Reference;
@@ -206,7 +206,7 @@ sub check ($self) {
     my $name_ok = sub ($v) { return Hearth::Util::valid_hostname($v) || Hearth::Util::valid_ipv4($v) };
     push @{ $r->{problems} }, "features.api.mail_host '$f->{mail_host}' is not an IPv4 address or a host name" if defined $f->{mail_host} && (ref $f->{mail_host} || !$name_ok->($f->{mail_host}));
     push @{ $r->{problems} }, "features.api.$_ '$f->{$_}' is not a host name" for grep { defined $f->{$_} && (ref $f->{$_} || !Hearth::Util::valid_hostname($f->{$_})) } qw(mail_name smtp_name);
-    # the second factor's app keys are sealed under the suite's login secret (docs/login.md "The second factor"): without it here
+    # the second factor's app keys are sealed under the realm's login secret (docs/login.md "The second factor"): without it here
     # no step-up can be checked on this node
     push @{ $r->{notes} }, 'no login secret here (' . Hearth::Daemon::secrets_dir() . '/login.secret): the second factor and the admin step-up cannot be checked on this node until hearth export | import brings it' unless -f Hearth::Daemon::secrets_dir() . '/login.secret';
     # the client the sign-in tokens need: asked only where the database can be reached from here (status runs unprivileged)
@@ -235,7 +235,7 @@ sub mail_settings ($self, $cfg) {
     require Hearth::API::Mail;
     return Hearth::API::Mail::settings({ %$cfg, features => { %{ $cfg->{features} // {} }, api => $self->fcfg } }, overview => sub { $self->fleet_overview($cfg) });
 }
-# the fleet overview (Hearth::Fleet::Overview::load): the row in the suite's database when this node has a database block
+# the fleet overview (Hearth::Fleet::Overview::load): the row in the realm's database when this node has a database block
 # whose secret this user can read, else the file a master keeps here; {} when there is none to be had
 sub fleet_overview ($self, $cfg) {
     require Hearth::Fleet::Overview;

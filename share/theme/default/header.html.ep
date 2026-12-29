@@ -1,5 +1,5 @@
 %# The shared top bar of every Hearth app: the logo (to the app's home), the app's
-%# name, the app launcher (one tile per app of the suite) and the account menu.
+%# name, the app launcher (one tile per app of the realm) and the account menu.
 %# Variables: theme_base, theme_home, theme_app, theme_email (empty: nobody signed
 %# in, no launcher, no menu), theme_links ([{href,label}] buttons of the page),
 %# theme_sites ([{href,label,icon}]), theme_admin_sites (the same shape plus
@@ -18,7 +18,7 @@
     % }
   </div>
   <div class="topbar__spacer"></div>
-  % if (ref $theme_invite eq 'HASH' && ($theme_invite->{reason} // '') !~ /off on this suite/) {
+  % if (ref $theme_invite eq 'HASH' && ($theme_invite->{reason} // '') !~ /off on this realm/) {
   %   my $i = $theme_invite;
   %   my $n = $i->{left} // 0;
   %   my $words = ($i->{open} && $i->{unlimited}) ? 'Invites: unlimited' : $i->{open} ? ('You have ' . $n . ' invite' . ($n == 1 ? '' : 's') . ' left') : defined $i->{opens_in_days} ? ('Invites open in ' . $i->{opens_in_days} . ' day' . ($i->{opens_in_days} == 1 ? '' : 's')) : (!$n && defined $i->{next_free_in_days} && ($i->{standing} // 'good') eq 'good') ? ('Next invite in ' . $i->{next_free_in_days} . ' day' . ($i->{next_free_in_days} == 1 ? '' : 's')) : !$n ? 'No invites left' : 'Invites are paused';

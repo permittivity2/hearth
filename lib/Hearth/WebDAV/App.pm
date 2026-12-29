@@ -16,7 +16,7 @@ use Hearth::Util qw(parse_size DEFAULT_QUOTA one_line);
 # WebDAV at webdav.<base_domain>, served by Hearth over the drive's row model (docs/webdav.md): what Finder, Explorer,
 # GNOME Files, Dolphin and the phones' file managers mount. RFC 4918 class 1 and 2 -- OPTIONS, PROPFIND (depth 0 and
 # 1), PROPPATCH, MKCOL, GET/HEAD, PUT, DELETE, COPY, MOVE, LOCK and UNLOCK -- over Hearth::Drive::Store: the rows in
-# the suite's database are the names and the tree, the bytes are blobs under <root>/<account id>/ (plan.md of the
+# the realm's database are the names and the tree, the bytes are blobs under <root>/<account id>/ (plan.md of the
 # tracker item 2026-12-25_feature_drive-blobs-and-webdav, sections 1, 2 and 5). Runs as hearth-drive (it reads and
 # writes the blobs) behind nginx on 127.0.0.1:8088, and the drive site's /dav/ is proxied here too, so what people
 # mounted before keeps working (the X-Hearth-Prefix header nginx sets there puts /dav back on every href).
@@ -128,7 +128,7 @@ sub who ($self, $req, $client) {
     if (lc $scheme eq 'basic') { ($user, $secret) = split /:/, (b64_decode($cred) // ''), 2; $user //= ''; $secret //= '' }
     else { $secret = $cred }
     my $who;
-    # (a) an API token as the password (or a bearer): the suite's token model, a `read` token read-only
+    # (a) an API token as the password (or a bearer): the realm's token model, a `read` token read-only
     if ($secret =~ /^[A-Za-z0-9]{32,128}$/) {
         if (my $t = Hearth::App::current_from_token($self->identity, $secret)) {
             $who = { account_id => $t->{account_id} + 0, email => $t->{email}, scope => (($t->{scope} // 'write') eq 'read' ? 'read' : 'write'), via => 'token', kind => $t->{kind} };
@@ -172,7 +172,7 @@ sub maintenance ($self) {
 sub unconverted ($self) {
     my $u = $self->{unconverted};
     return $u->{n} if $u && $u->{until} > time;
-    # an account without a folder has nothing to convert (its folder is born in the suite's layout): only real tree folders count
+    # an account without a folder has nothing to convert (its folder is born in the realm's layout): only real tree folders count
     my $n = eval { scalar grep { $self->store->layout_of($_->{account_id}) eq 'tree' && (!$self->store->can('has_home') || $self->store->has_home($_->{account_id})) } grep { ($_->{status} // '') eq 'active' } @{ $self->identity->list } } // 0;
     $self->{unconverted} = { n => $n, until => time + 15 };
     return $n;

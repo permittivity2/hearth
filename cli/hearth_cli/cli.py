@@ -5,7 +5,7 @@
                                                                             account has one: a code, or --mail for one mailed; --trust keeps this
                                                                             device trusted for 30 days)
     hearth-cli logout | whoami | update                                     sign out; who the token is; refresh the ability index
-    hearth-cli profile list | use <bd> | remove <bd>                        the suites this box knows
+    hearth-cli profile list | use <bd> | remove <bd>                        the realms this box knows
     hearth-cli admin status                                                 how long the admin token has left
     hearth-cli 2fa status | enrol | confirm [<code>] | disable              the second factor: the authenticator app
     hearth-cli 2fa mail on | off | send | recovery-codes | confirm-address  the code by mail, a mailed code for this session, new recovery codes
@@ -15,7 +15,7 @@
     hearth-cli ai consent <use> [--agree|--withdraw]                          one use of the AI (search, calendar, calendar-auto, contacts):
                                                                             its notice read, agreed to after a yes, or withdrawn
     hearth-cli <group> <command> [<arguments>] [--<field> <value>] [--body <json>] [--body-file <path>] [-o <file>] [--attach <path>]
-                                                                            every ability of the suite, from its index (--attach: a local file
+                                                                            every ability of the realm, from its index (--attach: a local file
                                                                             on an ability that takes one, mail send; the call goes up as multipart)
 
 The groups and commands come from the ability index (hearth_cli/abilities.py) as the account sees it: GET /api/v1
@@ -167,7 +167,7 @@ def fetch_index(session):
     return body
 
 
-SIGN_IN_FIRST = "sign in first: hearth-cli login <email> (the suite's commands appear once its index is fetched, which needs the token)"
+SIGN_IN_FIRST = "sign in first: hearth-cli login <email> (the realm's commands appear once its index is fetched, which needs the token)"
 
 
 # ---- the built-in commands -------------------------------------------------------------------------------------------------
@@ -493,7 +493,7 @@ def cmd_contacts_ai_consent(args, ctx):
         if ctx.json:
             ctx.emit(state)
             return 0
-        raise ApiError(1, "no AI here: this suite has no AI service for the contacts" if state.get("mode") in ("off", "unconfigured") else "the AI is not available right now (the database that keeps your agreement did not answer)")
+        raise ApiError(1, "no AI here: this realm has no AI service for the contacts" if state.get("mode") in ("off", "unconfigured") else "the AI is not available right now (the database that keeps your agreement did not answer)")
     if state.get("agreed"):
         if ctx.json:
             ctx.emit(state)
@@ -533,7 +533,7 @@ def cmd_ai_consent(args, ctx):
         if ctx.json:
             ctx.emit(item)
             return 0
-        raise ApiError(1, f"{item.get('name') or use}: not available in this suite (no AI service, or the feature is not set up)")
+        raise ApiError(1, f"{item.get('name') or use}: not available in this realm (no AI service, or the feature is not set up)")
     if item.get("agreed") or (ctx.json and not args.agree):
         if ctx.json:
             ctx.emit(item)
@@ -686,11 +686,11 @@ def run_upload(cmd, args, ctx):
     if not files and not folders:
         raise ApiError(1, "nothing to upload")
     # a file over CHUNKED_OVER_BYTES (every file with --chunked) goes up in parts, after the batches -- which make the folders a
-    # tree puts it in (its folder is named as an empty one to make); a suite whose API has no upload in parts sends it whole
+    # tree puts it in (its folder is named as an empty one to make); a realm whose API has no upload in parts sends it whole
     chunked_doors = upload_doors(ctx)
     want_chunked = bool(getattr(args, "x_chunked", False))
     if want_chunked and not chunked_doors:
-        raise ApiError(1, "this suite's API has no upload in parts (drive-upload-start is not in its index): hearthd before it; drop --chunked")
+        raise ApiError(1, "this realm's API has no upload in parts (drive-upload-start is not in its index): hearthd before it; drop --chunked")
     big = [(full, name) for full, name in files if chunked_doors and (want_chunked or os.stat(full).st_size > CHUNKED_OVER_BYTES)]
     files = [f for f in files if f not in big]
     for full, name in big:
@@ -744,7 +744,7 @@ def run_upload(cmd, args, ctx):
 
 def upload_doors(ctx):
     """The upload-in-parts abilities as this account's index has them -- {start, part, finish, cancel, status: path} -- or None on a
-    suite whose API lacks them (a hearthd before it). `status` (drive-upload-status, which --resume needs) may be None on a hearthd
+    realm whose API lacks them (a hearthd before it). `status` (drive-upload-status, which --resume needs) may be None on a hearthd
     that has the parts but not it."""
     paths = {a["id"]: a["path"] for a in (ctx.index or {}).get("abilities") or [] if a.get("id", "").startswith("drive-upload-")}
     doors = {k: paths.get(f"drive-upload-{k}") for k in ("start", "part", "finish", "cancel")}
@@ -835,7 +835,7 @@ def resume_put(ctx, doors, local, uid, say=None):
     """drive put --resume <upload_id> <file>: where the upload stands (drive-upload-status), the local file checked against it (the
     size, and the SHA-256 when start was given one), the missing parts sent, the finish. Answers the file's row."""
     if not doors.get("status"):
-        raise ApiError(1, "this suite's API cannot say where an upload stands (drive-upload-status is not in its index): hearthd before it; start the upload again without --resume")
+        raise ApiError(1, "this realm's API cannot say where an upload stands (drive-upload-status is not in its index): hearthd before it; start the upload again without --resume")
     if not re.fullmatch(r"[A-Za-z0-9]{24}", uid):
         raise ApiError(1, f"--resume {uid}: an upload id is the 24 letters and digits drive put printed when the upload started")
     session = ctx.session()
@@ -860,7 +860,7 @@ def run_resume(cmd, args, ctx, given):
     """drive put --resume: one local file, the upload named; the answer as drive put's."""
     doors = upload_doors(ctx)
     if not doors:
-        raise ApiError(1, "this suite's API has no upload in parts (drive-upload-start is not in its index): hearthd before it")
+        raise ApiError(1, "this realm's API has no upload in parts (drive-upload-start is not in its index): hearthd before it")
     if len(given) != 1 or not os.path.isfile(given[0]):
         raise UsageError("drive put --resume <upload_id> takes the one local file the upload was started with")
     row = resume_put(ctx, doors, given[0], args.x_resume, say=None if ctx.json else (lambda line: print(line, file=sys.stderr)))
@@ -1042,32 +1042,32 @@ class Parser(argparse.ArgumentParser):
 
 
 def build_parser(index=None, profile_names=None):
-    """The parser: the built-ins, and the suite's groups and commands from index -- the one cached for the profile after a
+    """The parser: the built-ins, and the realm's groups and commands from index -- the one cached for the profile after a
     sign-in. None: no index yet (no profile, or not signed in), so only the built-ins, and the help says to sign in."""
     profile_names = profile_names if profile_names is not None else store.profile_names()
-    tree = f"The groups and commands come from the suite's ability index as this account sees it (hearthd {index.get('hearthd') or '?'}). " if index else SIGN_IN_FIRST + ". "
-    parser = Parser(prog=PROG, description="The command-line client of a Hearth suite's API: every ability of api.<base domain> as a command.",
+    tree = f"The groups and commands come from the realm's ability index as this account sees it (hearthd {index.get('hearthd') or '?'}). " if index else SIGN_IN_FIRST + ". "
+    parser = Parser(prog=PROG, description="The command-line client of a Hearth realm's API: every ability of api.<base domain> as a command.",
                     epilog=tree + f"man {PROG} describes every one.")
     parser.hint = None if index else SIGN_IN_FIRST
     parser.add_argument("-j", "--json", action="store_true", help="print the server's JSON answer instead of a table")
-    parser.add_argument("-p", "--profile", metavar="<bd>", help="the suite to talk to, by its base domain (default: the profile in use, or HEARTH_CLI_PROFILE)").completer = \
+    parser.add_argument("-p", "--profile", metavar="<bd>", help="the realm to talk to, by its base domain (default: the profile in use, or HEARTH_CLI_PROFILE)").completer = \
         argcomplete.completers.ChoicesCompleter(profile_names)
     parser.add_argument("--version", action="version", version=f"{PROG} {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
 
-    p = sub.add_parser("login", help="sign in to a suite: the password is asked for, the profile is made", description="Sign in. The password is asked for (never an argument); the tokens go to ~/.config/hearth-cli/tokens/<bd>.json, mode 0600.")
+    p = sub.add_parser("login", help="sign in to a realm: the password is asked for, the profile is made", description="Sign in. The password is asked for (never an argument); the tokens go to ~/.config/hearth-cli/tokens/<bd>.json, mode 0600.")
     p.add_argument("email", help="the account's address")
-    p.add_argument("-p", "--profile", dest="login_profile", metavar="<bd>", help="the profile's name, the suite's base domain (default: from --api at api.<bd>, else the email's domain)")
+    p.add_argument("-p", "--profile", dest="login_profile", metavar="<bd>", help="the profile's name, the realm's base domain (default: from --api at api.<bd>, else the email's domain)")
     p.add_argument("--api", metavar="<url>", help="the API's address when it is not https://api.<base domain>")
-    p.add_argument("--ca", metavar="<file>", help="the suite's CA certificate, for a suite that runs its own CA")
+    p.add_argument("--ca", metavar="<file>", help="the realm's CA certificate, for a realm that runs its own CA")
     p.add_argument("--mail", action="store_true", help="for the second factor, have a code mailed to the recovery address (the code by mail must be on) instead of typing the app's")
     p.add_argument("--trust", action="store_true", help="trust this device for 30 days: the next sign-ins skip the second factor (the account page lists it under Trusted browsers)")
     p.set_defaults(func=cmd_login)
     sub.add_parser("logout", help="sign out: the session ends and the tokens are dropped").set_defaults(func=cmd_logout)
     sub.add_parser("whoami", help="who the token is: account, kind, scope, until when").set_defaults(func=cmd_whoami)
-    sub.add_parser("update", help="fetch the suite's ability index again (it is refreshed by itself when a day old)").set_defaults(func=cmd_update)
+    sub.add_parser("update", help="fetch the realm's ability index again (it is refreshed by itself when a day old)").set_defaults(func=cmd_update)
 
-    p = sub.add_parser("profile", help="the suites this box knows: list, use, remove")
+    p = sub.add_parser("profile", help="the realms this box knows: list, use, remove")
     ps = p.add_subparsers(dest="profile_command", metavar="<command>", required=True)
     ps.add_parser("list", help="every profile, the one in use, whether signed in").set_defaults(func=cmd_profile_list)
     q = ps.add_parser("use", help="make one the profile in use")
@@ -1106,7 +1106,7 @@ def build_parser(index=None, profile_names=None):
         parsers[g] = p.add_subparsers(dest=f"{'_'.join(g)}_command", metavar="<command>", required=True)
     if ("admin",) in parsers:
         parsers[("admin",)].add_parser("status", help="how long the admin token has left").set_defaults(func=cmd_admin_status)
-    # ---- contacts-merge: the built-ins of Merge & fix, where the suite has the abilities (an older hearthd has not)
+    # ---- contacts-merge: the built-ins of Merge & fix, where the realm has the abilities (an older hearthd has not)
     ids = {a.get("id") for a in (index or {}).get("abilities") or []}
     if ("contacts",) in parsers and "contacts-merge-all" in ids:
         p = parsers[("contacts",)].add_parser("merge-all", help="merge every pair of a tier (sure by default), after showing them and asking", description="Merge & fix's best effort: every pair of the tier merged in order, the older card kept each time. The pairs are shown and a yes asked for, unless --yes.")
@@ -1120,10 +1120,10 @@ def build_parser(index=None, profile_names=None):
         g.add_argument("--withdraw", action="store_true", help="withdraw the agreement: nothing more is sent")
         p.set_defaults(func=cmd_contacts_ai_consent)
     # ---- end contacts-merge ----
-    # BEGIN pim-contacts-identities: ai consent <use>, where the suite has the abilities
+    # BEGIN pim-contacts-identities: ai consent <use>, where the realm has the abilities
     if ("ai",) in parsers and "ai-consent-agree" in ids:
         p = parsers[("ai",)].add_parser("consent", help="one use of the AI: print its notice and ask to agree; --agree, --withdraw",
-                                         description="The notice that says what one use of the suite's AI sends and to whom (search, calendar, calendar-auto, contacts). Printed, then a yes asked for (--agree skips the question); --withdraw takes the agreement back.")
+                                         description="The notice that says what one use of the realm's AI sends and to whom (search, calendar, calendar-auto, contacts). Printed, then a yes asked for (--agree skips the question); --withdraw takes the agreement back.")
         p.add_argument("use", metavar="<use>", help="search, calendar, calendar-auto or contacts")
         g = p.add_mutually_exclusive_group()
         g.add_argument("--agree", action="store_true", help="agree without being asked")

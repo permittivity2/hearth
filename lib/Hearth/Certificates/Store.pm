@@ -3,8 +3,8 @@ use v5.36;
 use Hearth::DB::Client;
 use JSON::PP ();
 
-# The suite's certificate bundles in the suite's database (schema/certificates/001_bundles.sql,
-# docs/certificates.md "Suite scope: bundles"): what each bundle's certificate covers, who is ordering it now
+# The realm's certificate bundles in the realm's database (schema/certificates/001_bundles.sql,
+# docs/certificates.md "Bundles for the whole realm"): what each bundle's certificate covers, who is ordering it now
 # (the claim), and which bundle every customer domain belongs to for life. One object per database handle,
 # like Hearth::Fleet::Store; every time is a unix time the caller passes in, so the issuer's clock is the one
 # that counts and a test needs no waiting. The private key is not here: only the certificate and its chain.

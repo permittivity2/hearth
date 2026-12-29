@@ -1,7 +1,7 @@
 package Hearth::Quotas;
 use v5.36;
 
-# The limits of mail and the drive as the suite's database holds them, for whoever reads them from
+# The limits of mail and the drive as the realm's database holds them, for whoever reads them from
 # another node: the login daemon's admin page runs on nodes that run neither mail nor the drive
 # (docs/login.md, "Limits"), and all three share one database. Two features, one shape each:
 #
@@ -16,8 +16,8 @@ use v5.36;
 #                                              feature's node at every apply so a node without its config can
 #                                              show it (mail 004, drive 006)
 #
-# Everything here is SQL on a handle the caller owns (the suite's role, which owns the tables); a schema that
-# is not in the database (the suite runs no mail) answers undef, never dies. The mail and drive modules keep
+# Everything here is SQL on a handle the caller owns (the realm's role, which owns the tables); a schema that
+# is not in the database (the realm runs no mail) answers undef, never dies. The mail and drive modules keep
 # their own stores for what only they do; this is the view both share with the admin page, the doctor and
 # the exporter.
 
@@ -31,14 +31,14 @@ sub dbh ($self) { $self->{dbh} }
 sub _feature ($f) { die "Hearth::Quotas: unknown feature '$f'\n" unless $ITEMS{ $f // '' }; return $f }
 sub _reg ($self, $table) { my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('$table') IS NOT NULL") }; return $ok ? 1 : 0 }
 
-# is the feature's quota table in the database? (the suite runs the feature somewhere and it applied at least once)
+# is the feature's quota table in the database? (the realm runs the feature somewhere and it applied at least once)
 sub table_ok    ($self, $f) { return $self->_reg(_feature($f) . '.quotas') }
 sub usage_ok    ($self, $f) { return $self->_reg(_feature($f) . '.usage') }
 # the drive's rows (drive 007: the tree in drive.items) are in the database -- once seen, for the life of the handle
 sub drive_rows_ok ($self) { return $self->{drive_rows_ok} ||= $self->_reg('drive.locks') }
 # where a feature's usage is read from: <f>.usage -- except the drive's, whose rows ARE the truth (docs/drive.md, "The layout
 # on disk"): an account with a root row in drive.items is summed from its file rows (the trash included); a drive.usage row is
-# read only for an account without one (a folder a suite upgraded from 0.98 has not converted yet, which serves nothing until
+# read only for an account without one (a folder a realm upgraded from 0.98 has not converted yet, which serves nothing until
 # it is). A table expression with the columns of <f>.usage (account_id, bytes, <items>, counted_at); it needs an alias in a FROM.
 sub usage_source ($f, $rows_ok = 0) {
     return "$f.usage" unless $f eq 'drive' && $rows_ok;
@@ -124,7 +124,7 @@ sub percent ($limit_mb, $bytes) {
 }
 
 # one account's own space -- what the account page's "Your space" block and the API's account answer say (docs/login.md,
-# "Your space"): { mail => { bytes, items, age, limit_mb, own (1: a limit of its own, 0: the suite's default), default_mb,
+# "Your space"): { mail => { bytes, items, age, limit_mb, own (1: a limit of its own, 0: the realm's default), default_mb,
 # percent, over }, drive => { ... } }. A feature whose tables are not in the database is absent; bytes, items and age are
 # undef for one never counted; limit_mb 0 is unlimited (also when no node of the feature has recorded its default yet).
 sub space ($self, $id) {

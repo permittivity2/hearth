@@ -3,7 +3,7 @@ use v5.36;
 use JSON::PP ();
 use Hearth::DB::Client;
 
-# The admin requests and the features' facts in the suite's database (docs/fleet.md, "Admin requests and
+# The admin requests and the features' facts in the realm's database (docs/fleet.md, "Admin requests and
 # facts"; schema/fleet/002_requests.sql). One object per database handle, like Hearth::Fleet::Store: the
 # login daemon's admin page adds and lists, `hearth fleet requests run` (the worker every node with a
 # database block runs each minute) claims, finishes, expires and purges, and writes the facts.

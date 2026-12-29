@@ -1,6 +1,6 @@
 # Invites and standing through the daemons (docs/invites.md), on a throwaway PostgreSQL (skipped where none can be made)
 # and Test::Mojo: the invite box in the header of the login's pages and of an app's (notes), frozen for 14 days; the
-# box's POST from another site of the suite (CORS, JSON) and without a script (a page with a link back); the invite's
+# box's POST from another site of the realm (CORS, JSON) and without a script (a page with a link back); the invite's
 # page making an account; the account page's Standing and Invites blocks; the admin page's Limit / Ban / Reinstate; a
 # banned account signed in (the page that says why, /whoami and /auth refuse it, the apps send it away); a limited
 # account's share links paused (notes, drive); the API's abilities (invites, invite-send, invite-revoke, invite-accept,
@@ -59,7 +59,7 @@ my ($sid) = $dbh->selectrow_array("SELECT session_id FROM identity.sessions WHER
 $tn->ua->max_redirects(0);
 $tn->get_ok('/' => { Host => 'notes.example.com', Cookie => "hearth_session=$sid" })->status_is(200)
   ->element_exists('header.topbar form.topbar__invite input[placeholder="You have 5 invites left"]', 'the notes page has the box too');
-# ---- the box's POST: from another site of the suite, JSON with CORS; and the plain form -----------------------------
+# ---- the box's POST: from another site of the realm, JSON with CORS; and the plain form -----------------------------
 my %from_notes = (%$H, Origin => 'https://notes.example.com', Accept => 'application/json');
 $t->post_ok('/invites/send' => \%from_notes => form => { address => 'friend@example.org' })->status_is(200)
   ->header_is('Access-Control-Allow-Origin' => 'https://notes.example.com')->header_is('Access-Control-Allow-Credentials' => 'true')
@@ -69,13 +69,13 @@ my ($tok) = $mails[-1]{body} =~ m{https://login\.example\.com/invite/([A-Za-z0-9
 $t->post_ok('/invites/send' => \%from_notes => form => { address => 'Friend+x@Example.org' })->status_is(409)->json_like('/error' => qr/has invited .* already/);
 $t->post_ok('/invites/send' => { %from_notes, Origin => 'https://example.net' } => form => { address => 'x@example.org' })->status_is(403)->header_exists_not('Access-Control-Allow-Origin', 'no CORS for a stranger');
 $t->post_ok('/invites/send' => { %$H, Origin => 'https://drive.example.com' } => form => { address => 'x@ann.example.com', back => 'https://drive.example.com/d/1' })->status_is(400)
-  ->text_like('.banner--error' => qr/is an address of this suite/)->element_exists('a.btn[href="https://drive.example.com/d/1"]', 'the page without a script: the words and a link back');
+  ->text_like('.banner--error' => qr/is an address of this realm/)->element_exists('a.btn[href="https://drive.example.com/d/1"]', 'the page without a script: the words and a link back');
 $t->post_ok('/invites/send' => { %$H, Origin => 'https://drive.example.com' } => form => { address => 'y@example.org', back => 'https://elsewhere.example.net/' })->status_is(200)
   ->element_exists('a.btn[href="/"]', 'a link back elsewhere is not followed');
 # ---- the invite's page ---------------------------------------------------------------------------------------------------
 my $tv = Test::Mojo->new('Hearth::Login::App'); $tv->app->hearth($cfg); $tv->app->store($store); $tv->app->mailer(FakeMailer3->new); $tv->ua->max_redirects(0);
 $tv->get_ok("/invite/$tok" => $H)->status_is(200)->text_like('p.lead' => qr/^Ann \(ann\@example\.com\) invited you\./)->element_exists('input[name=name]')->content_like(qr/friend\@example\.org becomes your recovery address/);
-$tv->post_ok("/invite/$tok" => { %$H, Origin => 'https://login.example.com' } => form => { name => 'postmaster', password => $pw, password2 => $pw })->status_is(400)->text_like('.banner--error' => qr/kept for the suite/);
+$tv->post_ok("/invite/$tok" => { %$H, Origin => 'https://login.example.com' } => form => { name => 'postmaster', password => $pw, password2 => $pw })->status_is(400)->text_like('.banner--error' => qr/kept for the realm/);
 $tv->post_ok("/invite/$tok" => { %$H, Origin => 'https://login.example.com' } => form => { name => 'friend', password => $pw, password2 => 'other one entirely' })->status_is(400)->text_like('.banner--error' => qr/differ/);
 $tv->post_ok("/invite/$tok" => { %$H, Origin => 'https://login.example.com' } => form => { name => 'friend', display_name => 'A Friend', password => $pw, password2 => $pw })->status_is(302)->header_is(Location => '/account');
 my $friend = $store->find('friend@example.com');
@@ -146,7 +146,7 @@ $tx->get_ok('/api/v1/invites' => { Authorization => $AT })->status_is(200)->json
 $tx->post_ok('/api/v1/invites' => { Authorization => $AT } => json => { address => 'pal@example.org' })->status_is(201)->json_is('/address' => 'pal@example.org')->json_is('/mailed' => JSON::PP::true);
 my $iid = $tx->tx->res->json('/invite_id');
 $tx->post_ok('/api/v1/invites' => { Authorization => $AT } => json => { address => 'PAL+2@example.org' })->status_is(409);
-$tx->post_ok('/api/v1/invites' => { Authorization => $AT } => json => { address => 'x@example.com' })->status_is(400)->json_like('/error' => qr/an address of this suite/);
+$tx->post_ok('/api/v1/invites' => { Authorization => $AT } => json => { address => 'x@example.com' })->status_is(400)->json_like('/error' => qr/an address of this realm/);
 $tx->delete_ok("/api/v1/invites/$iid" => { Authorization => $AT })->status_is(200)->json_is('/withdrawn' => JSON::PP::true);
 $tx->delete_ok("/api/v1/invites/$iid" => { Authorization => $AT })->status_is(404);
 $tx->get_ok('/api/v1/account/standing' => { Authorization => $AT })->status_is(200)->json_is('/standing' => 'good')->json_has('/score')->json_has('/bands/0/words')->json_is('/whathappened' => 'whathappened@example.com')

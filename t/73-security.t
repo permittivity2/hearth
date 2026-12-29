@@ -35,7 +35,7 @@ spew_atomic("$d/features/identity.yml", "name: identity\nsummary: i\nmodule: Hea
 spew_atomic("$d/features/calendar.yml", "name: calendar\nsummary: c\npackages: [radicale]\nports: [8085]\nunits: [radicale.service]\n");
 spew_atomic("$d/features/metrics.yml", "name: metrics\nsummary: m\npackages: [prometheus-node-exporter]\nports: [9100]\n");
 spew_atomic("$d/config.d/on.yml", "features:\n  login: { enabled: true }\n  db: { enabled: true }\n  antispam: { enabled: true }\n  web: { enabled: true }\n  api: { enabled: true, listen: 'http://127.0.0.1:8087' }\n  identity: { enabled: true }\n  calendar: { enabled: true }\n  metrics: { enabled: true }\n");
-spew_atomic("$d/config.d/public.yml", "features:\n  dns: { enabled: false, public_ip: [203.0.113.11] }\n");   # the suite's public addresses, known here without the dns feature running
+spew_atomic("$d/config.d/public.yml", "features:\n  dns: { enabled: false, public_ip: [203.0.113.11] }\n");   # the realm's public addresses, known here without the dns feature running
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/proc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 $ENV{HEARTH_APPLIED_STAMP} = "$R/run/hearth/applied"; $ENV{HEARTH_FLEET_SEEN} = "$R/var/lib/hearth/fleet/seen.json";
@@ -318,7 +318,7 @@ is_deeply $pe->{cron}{foreign}, ['/etc/cron.d/evil'], 'the cron file no package 
 is $pe->{at_jobs}, 1; ok $pe->{rc_local}{present}; ok $pe->{rc_local}{executable}; is $pe->{rc_local}{lines}, 3; ok !$pe->{ld_so_preload}{present};
 is_deeply [ map { $_->{path} } @{ $pe->{profile_d}{foreign} } ], ['/etc/profile.d/z-planted.sh']; is $pe->{kernel_modules}{count}, 2; like $pe->{kernel_modules}{set_sha256}, qr/^[0-9a-f]{64}$/;
 
-# ---- network: expected and unexpected listeners, outbound outside the suite, nft -----------------------------------------------
+# ---- network: expected and unexpected listeners, outbound outside the realm, nft -----------------------------------------------
 my $ne = $doc->{sections}{network};
 my %by = map { "$_->{port}/$_->{proto}/" . ($_->{address} // '') => $_ } @{ $ne->{listening} };
 is scalar @{ $ne->{listening} }, 14, 'every socket';
@@ -340,7 +340,7 @@ is_deeply [ map { $_->{port} } @{ $ne->{unexpected} } ], [ 4444, 7777, 9999 ], '
 is $ne->{outbound}{connections}, 12; is $ne->{outbound}{inbound}, 3, 'the ssh session, the metrics node scraping the exporter (an IPv4-mapped peer), a client of nginx: arrived at a listening port, inbound';
 is $ne->{outbound}{inside}, 6, 'loopback, the fleet node (once as ::ffff:10.11.0.53), the database host, what login.<bd> resolves to, the dns public_ip: inside';
 { my %in = $sec->inside_addresses; ok $in{'203.0.113.10'}, 'what <bd> and login.<bd> resolve to is inside (the injected resolver)'; ok $in{'203.0.113.11'}, 'the dns feature\'s public_ip is inside, enabled or not'; ok !$in{'1.1.1.1'}; }
-is_deeply $ne->{outbound}{outside}, [ { peer => '1.1.1.1', port => 443, process => 'nc', pid => 401, count => 2 }, { peer => '203.0.113.9', port => 4444, process => 'xmrig', pid => 800, count => 1 } ], 'outbound outside the suite, aggregated';
+is_deeply $ne->{outbound}{outside}, [ { peer => '1.1.1.1', port => 443, process => 'nc', pid => 401, count => 2 }, { peer => '203.0.113.9', port => 4444, process => 'xmrig', pid => 800, count => 1 } ], 'outbound outside the realm, aggregated';
 like $ne->{nft}{ruleset_sha256}, qr/^[0-9a-f]{64}$/;
 is Hearth::Security::_nft_structure("set s {\n\telements = { 1.1.1.1, 2.2.2.2 }\n}\nip saddr \@s counter packets 1 bytes 2 drop\n"), Hearth::Security::_nft_structure("set s {\n\telements = { 3.3.3.3 }\n}\nip saddr \@s counter packets 999 bytes 9 drop\n"), 'the hash is of the structure: set elements and counters left out';
 isnt Hearth::Security::_nft_structure("tcp dport 22 accept\n"), Hearth::Security::_nft_structure("tcp dport 23 accept\n"), '... a changed rule still changes it'; is_deeply $ne->{nft}{tables}, [ 'inet badips', 'ip evil' ]; is_deeply $ne->{nft}{foreign_tables}, ['ip evil'], 'a table Hearth did not write';
@@ -399,7 +399,7 @@ like "@lines", qr/os\s+Ubuntu 26\.04 LTS, kernel 7\.0\.0-48-generic, up 14 d, RE
 like "@lines", qr/packages\s+8 installed, 1 held, 1 security updates waiting, 1 from no apt source, dpkg -V: 2 unexplained of 4 changed files in 7 packages/, 'the packages line';
 like "@lines", qr/users\s+7 accounts, 5 with a shell, uid 0: root evil, sudo: gardner mallory, 3 authorized_keys files, 4 keys, password set: 3, EMPTY PASSWORD: 1/, 'the users line';
 like "@lines", qr/persistence\s+9 unit files, 3 foreign, 2 cron files, 1 foreign, 1 user crontabs, rc\.local PRESENT, ld\.so\.preload absent, 2 kernel modules/, 'the persistence line';
-like "@lines", qr/network\s+14 listening, 3 unexpected, 2 outbound outside the suite, nft: 2 tables, 1 foreign/, 'the network line';
+like "@lines", qr/network\s+14 listening, 3 unexpected, 2 outbound outside the realm, nft: 2 tables, 1 foreign/, 'the network line';
 like "@lines", qr/files\s+3 setuid\/setgid, 1 unowned, 2 world-writable, \/etc\/hearth: 6 entries, 1 loose, 1 executables in temp dirs, 1 files in \/etc changed since the last apply/, 'the files line';
 like "@lines", qr/access\s+ssh: 2 failed, 3 accepted, 1 invalid users, sudo: gardner 2 mallory 1, 1 failures, fleet: 1 askers, 1 refused, login\/api: 2 failed sign-ins, 1 tokens refused/, 'the access line';
 like "@lines", qr/app\s+identity: 3 active accounts, 2 admins \(1 without a second factor\), web: 2 sites, 3 4xx\/5xx/, 'the app line';

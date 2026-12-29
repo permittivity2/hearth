@@ -10,17 +10,17 @@ use MIME::Base64 qw(encode_base64 decode_base64);
 use File::Basename qw(dirname);
 use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 
-# Joining a node to the suite:
+# Joining a node to the realm:
 #
 #   ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'
 #
-# `hearth export` on a node that has the suite's identity prints a YAML bundle:
+# `hearth export` on a node that has the realm's identity prints a YAML bundle:
 # base_domain, how to reach the database (the exporter's own listen address, never
-# 127.0.0.1), the suite's role passwords, the Hearth CA, the DKIM keys (every mail
+# 127.0.0.1), the realm's role passwords, the Hearth CA, the DKIM keys (every mail
 # node of a domain must sign with the same ones) and which selector signs, the fleet
 # block (nodes, edges, metrics, the masters the exporting node answers to), the
 # exporting node's own master key line with its address (fleet.master), and the
-# suite's look: every file under /etc/hearth/theme (the skin, docs/theme.md, and the
+# realm's look: every file under /etc/hearth/theme (the skin, docs/theme.md, and the
 # landing page's files under landing/, docs/web.md) and the theme: block. `hearth import` on another node reads it on stdin and writes the
 # config drop-ins, secrets, keys and skin files, imports the CA (reissuing its
 # certificate when the certificates feature is on), and allows the masters -- the
@@ -31,7 +31,7 @@ use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 #
 # The bundle carries secrets: pipe it, never keep it.
 
-use constant SECRETS => [qw(db.password db.superuser.password db.replication.password mail.password dns.password webmail.password webmail.des_key webmail.oauth_secret badips.password login.secret ai.anthropic.key ai.token drive.key)];   # webmail.oauth_secret: one Roundcube client for the suite -- a second webmail node with a secret of its own re-registers the client and breaks the first
+use constant SECRETS => [qw(db.password db.superuser.password db.replication.password mail.password dns.password webmail.password webmail.des_key webmail.oauth_secret badips.password login.secret ai.anthropic.key ai.token drive.key)];   # webmail.oauth_secret: one Roundcube client for the realm -- a second webmail node with a secret of its own re-registers the client and breaks the first
 
 sub new ($class, %o) { return bless { cli => $o{cli}, runner => $o{runner}, move => $o{move} }, $class }
 sub cli ($self) { $self->{cli} }
@@ -90,7 +90,7 @@ sub bundle ($self) {
     my $cli = $self->cli;
     my $cfg = $cli->config->load;
     my $db = $cfg->{database};
-    die "export: no database: block here -- this node neither runs the suite's database (hearth enable db) nor points at one\n" unless ref $db eq 'HASH' && %$db;
+    die "export: no database: block here -- this node neither runs the realm's database (hearth enable db) nor points at one\n" unless ref $db eq 'HASH' && %$db;
     my %out = (hearth_export => 1, base_domain => $cfg->{base_domain});
     my $host = $db->{host} // '127.0.0.1';
     if ($host =~ /^(127\.|localhost$|::1$)/) {
@@ -106,7 +106,7 @@ sub bundle ($self) {
     $out{secrets} = \%s;
     my $ca = eval { $cli->module('certificates') };
     $out{ca} = { key => slurp($ca->ca_key), cert => slurp($ca->ca_cert) } if $ca && $ca->manager eq 'internal' && -f $ca->ca_key && -f $ca->ca_cert;
-    # scope suite: the Let's Encrypt account is the suite's, one for every dns node that orders (docs/certificates.md); an issuer carries it, as a tar in base64
+    # scope suite: the Let's Encrypt account is the realm's, one for every dns node that orders (docs/certificates.md); an issuer carries it, as a tar in base64
     if ($ca && $ca->can('suite_scope') && $ca->suite_scope && $ca->suite->issuer) { my $acme = eval { $ca->account_blob }; $out{acme_account} = $acme if defined $acme }
     my %fleet = ref $cfg->{fleet} eq 'HASH' ? %{ $cfg->{fleet} } : ();
     delete @fleet{qw(user ssh master)};                   # fleet.user/fleet.ssh: the ssh days, nothing reads them
@@ -125,7 +125,7 @@ sub bundle ($self) {
         my %mail = map { $_ => $m->{$_} } grep { defined $m->{$_} } @{ +DKIM_KEYS };
         $out{mail} = \%mail if %mail;
     }
-    my $theme = theme_files();                           # the look is the suite's: the skin, the landing page and the theme: block travel
+    my $theme = theme_files();                           # the look is the realm's: the skin, the landing page and the theme: block travel
     if (%$theme) {
         my $total = 0; $total += length $theme->{$_} for keys %$theme;
         die sprintf("export: the files under %s (the skin and the landing page) are %.1f MB; the bundle carries up to %d MB -- a skin that size is shipped as a package (/usr/share/hearth/theme/<name>, docs/theme.md), a landing page that size is a static site of its own (features.web.sites, docs/web.md)\n", theme_dir(), $total / 1048576, THEME_MAX / 1048576) if $total > THEME_MAX;
@@ -134,7 +134,7 @@ sub bundle ($self) {
     $out{theme} = $cfg->{theme} if ref $cfg->{theme} eq 'HASH' && %{ $cfg->{theme} };
     my $host_name = eval { $cli->node->hostname } // 'this node';
     local $YAML::XS::Boolean = 'JSON::PP';
-    return "# hearth export -- the suite's identity for another node; `sudo hearth import` reads it on stdin.\n"
+    return "# hearth export -- the realm's identity for another node; `sudo hearth import` reads it on stdin.\n"
          . "# CONTAINS SECRETS: pipe it, do not keep it. hearthd $Hearth::VERSION, " . strftime('%Y-%m-%d %H:%M', localtime) . " on $host_name.\n"
          . YAML::XS::Dump(\%out);
 }
@@ -160,20 +160,20 @@ sub import_bundle ($self, $text) {
     my @changed;
     my $cfg = $cli->config->load;
     if (($cfg->{base_domain} // '') ne $b->{base_domain}) {
-        # a node with features running under another base_domain is in service in another suite: moving it is a
-        # deliberate act (--move), not a side effect of a bundle meant for a fresh node (the edge of one suite
+        # a node with features running under another base_domain is in service in another realm: moving it is a
+        # deliberate act (--move), not a side effect of a bundle meant for a fresh node (the edge of one realm
         # once took the bundle of the other and asked for a certificate under the wrong names)
         my @on = eval { $cli->config->enabled_features };
-        die "import: this node serves $cfg->{base_domain} (" . scalar(@on) . ' feature' . (@on == 1 ? '' : 's') . " enabled) and the bundle is $b->{base_domain}'s -- `hearth import --move` takes the node into that suite\n"
+        die "import: this node serves $cfg->{base_domain} (" . scalar(@on) . ' feature' . (@on == 1 ? '' : 's') . " enabled) and the bundle is $b->{base_domain}'s -- `hearth import --move` takes the node into that realm\n"
             if @on && !$self->{move} && length($cfg->{base_domain} // '');
-        $cli->config->update_dropin('suite', sub ($doc) { $doc->{base_domain} = $b->{base_domain} }, "# The suite this node belongs to (hearth import).\n");
+        $cli->config->update_dropin('suite', sub ($doc) { $doc->{base_domain} = $b->{base_domain} }, "# The realm this node belongs to (hearth import).\n");
         push @changed, "base_domain $b->{base_domain}";
     }
     my $want = { host => $b->{database}{host}, port => $b->{database}{port} // 5432, name => $b->{database}{name} // 'hearth', user => $b->{database}{user} // 'hearth',
                  password_file => secrets_dir() . '/db.password' };
     my $have = $cfg->{database};
     unless (ref $have eq 'HASH' && !grep { ($have->{$_} // '') ne $want->{$_} } keys %$want) {
-        $cli->config->update_dropin('database', sub ($doc) { $doc->{database} = $want }, "# The suite's database connection (hearth import: the exporting node's cluster).\n");
+        $cli->config->update_dropin('database', sub ($doc) { $doc->{database} = $want }, "# The realm's database connection (hearth import: the exporting node's cluster).\n");
         push @changed, "database $want->{host}:$want->{port}/$want->{name} as $want->{user}";
     }
     my $s = ref $b->{secrets} eq 'HASH' ? $b->{secrets} : {};
@@ -198,7 +198,7 @@ sub import_bundle ($self, $text) {
         my $ca = $cli->module('certificates');
         push @changed, $ca->import_ca($b->{ca}{key}, $b->{ca}{cert});
     }
-    if (defined $b->{acme_account} && !ref $b->{acme_account} && length $b->{acme_account}) {      # the suite's one Let's Encrypt account, for a dns node that will order
+    if (defined $b->{acme_account} && !ref $b->{acme_account} && length $b->{acme_account}) {      # the realm's one Let's Encrypt account, for a dns node that will order
         push @changed, $cli->module('certificates')->import_account($b->{acme_account});
     }
     if (ref $b->{dkim} eq 'HASH') {                      # the mail nodes of a domain sign with the same keys
@@ -270,9 +270,9 @@ sub import_bundle ($self, $text) {
             push @changed, ($had ? 'replaced' : 'wrote') . " $p";
         }
     }
-    # the theme: block (skin, product, footer, sites) is the suite's; written where this node has none of its own
+    # the theme: block (skin, product, footer, sites) is the realm's; written where this node has none of its own
     if (ref $b->{theme} eq 'HASH' && %{ $b->{theme} } && !(ref $cfg->{theme} eq 'HASH' && %{ $cfg->{theme} })) {
-        my $path = $cli->config->update_dropin('theme', sub ($doc) { $doc->{theme} = $b->{theme} }, "# The suite's look (hearth import): theme.skin, product, footer, sites -- docs/theme.md.\n");
+        my $path = $cli->config->update_dropin('theme', sub ($doc) { $doc->{theme} = $b->{theme} }, "# The realm's look (hearth import): theme.skin, product, footer, sites -- docs/theme.md.\n");
         push @changed, 'theme: ' . join(', ', sort keys %{ $b->{theme} }) . " written to $path";
     }
     return @changed;

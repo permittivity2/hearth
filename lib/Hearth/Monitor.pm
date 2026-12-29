@@ -15,7 +15,7 @@ use constant FIRST_RUN => '5min';      # OnActiveSec in systemd/hearth-monitor.t
 # problems -- this node's, or every node's through `hearth fleet doctor` when
 # fleet.nodes is set -- compares them with the last run's and, when the set
 # changed (something broke, something more broke, everything recovered), sends
-# one mail to mail_to through the suite's mailer (the mail feature's Postfix, or
+# one mail to mail_to through the realm's mailer (the mail feature's Postfix, or
 # any other). No change, no mail; the state is /var/lib/hearth/monitor.yml and
 # every run is a line in the journal.
 #
@@ -29,7 +29,7 @@ use constant FIRST_RUN => '5min';      # OnActiveSec in systemd/hearth-monitor.t
 
 sub state_file  ($self) { return $self->{state_file} // $ENV{HEARTH_MONITOR_STATE} // '/var/lib/hearth/monitor.yml' }
 sub systemd_etc ($self) { return $self->{systemd_etc} // $ENV{HEARTH_SYSTEMD_ETC} // '/etc/systemd/system' }
-# the suite's mailer: SMTP to the local Postfix on a mail node, else to the mail host (features.login.smtp
+# the realm's mailer: SMTP to the local Postfix on a mail node, else to the mail host (features.login.smtp
 # overrides) -- never sendmail(1), which on a node without the mail feature queues into nothing
 sub mailer ($self) { return $self->{mailer} //= do { require Hearth::Mailer; Hearth::Mailer->for_suite($self->config->load, from => $self->mail_from) } }
 sub mails_locally ($self) { return $self->config->is_enabled('mail') ? 1 : 0 }
@@ -256,7 +256,7 @@ sub write_metrics ($self, $r) {
     return 1;
 }
 
-# one mail through the suite's mailer; 1 when the mail server took it, 0 when not (the journal still has the alert)
+# one mail through the realm's mailer; 1 when the mail server took it, 0 when not (the journal still has the alert)
 sub send_mail ($self, $subject, $body) {
     my $ok = eval { $self->mailer->send(to => $self->mail_to, subject => $subject, body => $body, now => $self->now); 1 };
     unless ($ok) { $self->say_err("monitor: mail failed: " . errmsg($@) . " -- not mailed: $subject"); return 0 }

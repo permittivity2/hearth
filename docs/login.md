@@ -1,4 +1,4 @@
-# login -- sign in with a suite account
+# login -- sign in with a realm account
 
 `hearth enable login` (needs `identity` and `web` enabled) runs Hearth's login service,
 `hearth-login.service`, a small Mojolicious daemon listening on `127.0.0.1:8081` and fronted by the
@@ -10,7 +10,7 @@ under `base_domain` can see; sessions live in `identity.sessions`.
 GET  /login            the form (?next=/where/to/go -- only relative paths or hosts under base_domain)
 POST /login            email + password -> 302 with the session cookie; 401 and the form otherwise
 GET  /whoami           {"account_id":1,"email":"...","display_name":"...","roles":["admin"],"expires_at":"..."}
-                       from the cookie or `Authorization: Bearer <...>` -- a session id, or a token of the suite's
+                       from the cookie or `Authorization: Bearer <...>` -- a session id, or a token of the realm's
                        API (docs/api.md, "One token everywhere": a sign-in, personal or admin token opens every
                        site as the account; a personal token needs no session); 401 when not signed in
 GET  /auth             for nginx's auth_request on a site with `auth: basic` (docs/web.md): the cookie, a
@@ -47,11 +47,11 @@ that block and marks the item, and the address bar's `#blocked` does the same on
 - **Your space** (first, `#space`) -- what the account's **mailbox** and **drive** hold and may hold, one row each:
   "2.2 GB of 100 GB used in 4,210 messages (2.2 %)", the skin's progress bar, and under it whether the limit is
   *your own limit* (set by an administrator, or kept from before the default changed -- `docs/mail.md`, "Quotas") or
-  *the suite's default limit*, and when the use was counted ("counted 4 minutes ago": the mailbox every ten minutes on
+  *the realm's default limit*, and when the use was counted ("counted 4 minutes ago": the mailbox every ten minutes on
   the mail vip's holder, the drive live from its rows). No limit reads "no limit" with no bar; a mailbox never counted
   yet reads "not counted yet; the limit is 100 GB"; over a limit the row turns the error colour and says what that
   means (no new mail / no uploads until room is made). The bar's item carries the fuller percentage ("2%", or "over").
-  A feature the suite does not run is left out; a suite with neither has no block. Read from the suite's database
+  A feature the realm does not run is left out; a realm with neither has no block. Read from the realm's database
   (`Hearth::Quotas::space`, the same tables as the admin page's Limits); the API's `account` answer says the same in
   `space` (`docs/api.md`, "Your space").
 - **Standing** and **Invites** (`docs/invites.md`) -- the account's score with every change to it and what each band of
@@ -96,13 +96,13 @@ that block and marks the item, and the address bar's `#blocked` does the same on
   with *Disconnect*.
 - **Get the app** -- the phone app's **connect link** for this account as text with a *Copy* button, the same link as
   a **QR** to scan with the app, one sentence on what the app does (mail, files, notes) and that the password is
-  typed on this suite's sign-in page, never in the app, and the store and source links ("The phone app: the connect
+  typed on this realm's sign-in page, never in the app, and the store and source links ("The phone app: the connect
   link and the QR", below). Shown while `features.login.app.enabled` is true (the default).
-- **API** (`/account/api`, its own page; the item shows when the suite runs the api feature -- here, or on a node
+- **API** (`/account/api`, its own page; the item shows when the realm runs the api feature -- here, or on a node
   of the fleet overview) -- the API as this account may use it, from the same records the API daemon registers
   (`Hearth::API::Abilities`; nothing is asked of the daemon): two sentences on what it is, then *Getting started*
-  -- `sudo apt install hearth-cli` with the suite's apt line and its key (`features.api.apt_source`,
-  `apt_key_url`; `docs/api.md`), `hearth-cli login <your address>` (`--ca` on a suite that signs with its own
+  -- `sudo apt install hearth-cli` with the realm's apt line and its key (`features.api.apt_source`,
+  `apt_key_url`; `docs/api.md`), `hearth-cli login <your address>` (`--ca` on a realm that signs with its own
   authority, with where the certificate comes from), a token from a shell with curl (sign in as you, the token in a
   curl config file), and the Claude Code skill fetched with the token -- links to the reference in a browser at
   `https://api.<bd>/` (*the API reference, as you*: the same records as pages in this look, with a search box;
@@ -112,19 +112,19 @@ that block and marks the item, and the address bar's `#blocked` does the same on
   body and answer, the notes, a cURL and a Perl example, rendered from the reference's Markdown
   (`Hearth::API::Reference`, `Hearth::Markdown`). The page's bar marks *API*; its other items lead back to the
   account page's blocks.
-- **Your identities** (`/account/identities`, its own page; the item shows when the suite runs the webmail -- here, or
+- **Your identities** (`/account/identities`, its own page; the item shows when the realm runs the webmail -- here, or
   on a node of the fleet overview) -- the From lines the webmail offers, each with its name, organization, reply-to,
   Bcc and signature, as Roundcube keeps them (`docs/webmail.md`, "Your identities, over the API and on the account
   page"; the same code and rows as the API's mail-identity-*): the default first, a search box over address and name,
   fifty to a page (an account with 1,600 aliases has 1,600 identities), an *Add* form (an address the account may write
   from -- the page says the rule in one sentence, the aliases counted, not listed), and each row's edit page with
   *Save*, *Make it the default* and *Remove this identity* (not on the default; a removed one is not made again).
-- **AI approvals** (`/account/ai`, its own page) -- every use of the suite's AI that needs the person's agreement --
+- **AI approvals** (`/account/ai`, its own page) -- every use of the realm's AI that needs the person's agreement --
   Ask in the search, the calendar's AI, events proposed from incoming mail, Merge & fix's AI -- each a panel with
   what it sends in a sentence, the full notice behind *Read the notice*, and *I have read the notice: agree* (it
-  posts the notice's sha) or *Withdraw*; on a suite without an AI service the page says so and offers no Agree
+  posts the notice's sha) or *Withdraw*; on a realm without an AI service the page says so and offers no Agree
   (`docs/ai.md`, "Your AI approvals"; the same records as the API's ai-consents and each feature's own page).
-- The suite's apps are in the header's launcher, as on every page (`docs/theme.md`); an account with the
+- The realm's apps are in the header's launcher, as on every page (`docs/theme.md`); an account with the
   admin role also finds the admin page there, and the metrics site when the metrics feature runs somewhere.
 
 ```
@@ -202,11 +202,11 @@ Invitations are the same link with a longer life (`invite_days`, 7): an account 
 -- `hearth account invite <email>`, or the admin page's "Invite someone" -- gets a link to set one. Both
 the admin page and the CLI can also **mail** a reset link to an existing account, or **show** it for the
 admin to hand over by any other channel (`hearth account reset-link <email> [--mail]`). The invitation is
-the suite's **welcome mail**: besides the link to set the password it carries the phone app's connect link
+the realm's **welcome mail**: besides the link to set the password it carries the phone app's connect link
 and, as an inline attachment (`hearth-connect.png`, with a `Content-ID`), its QR ("The phone app: the connect
 link and the QR", below) -- unless `features.login.app.enabled` is false. A reset link carries neither.
 
-Mails go out over SMTP to the suite's own Postfix: `127.0.0.1:25` on a node that runs the mail feature,
+Mails go out over SMTP to the realm's own Postfix: `127.0.0.1:25` on a node that runs the mail feature,
 else `mail.<base_domain>:25` (the mail feature's `hostname`); `features.login.smtp` overrides, `mail_from`
 sets the sender (`noreply@<base_domain>`). Not sendmail(1): the daemon runs with NoNewPrivileges, where
 Postfix's setgid sendmail cannot queue. A mail that cannot go out is an `identity.audit` event
@@ -227,8 +227,8 @@ POST /admin/accounts/invite   email, name, admin, how=mailPOST /admin/accounts/l
 `docs/invites.md` has the whole of it. The login's part:
 
 ```
-POST /invites/send            address [, back]: the header's invite box, from any site of the suite (CORS with the cookie for the
-                              suite's origins; JSON for the box's script, a small page with a link back without it)
+POST /invites/send            address [, back]: the header's invite box, from any site of the realm (CORS with the cookie for the
+                              realm's origins; JSON for the box's script, a small page with a link back without it)
 GET  /invite/<token>          the invite's page: a name at base_domain, a display name, a password
 POST /invite/<token>          the account is made (invited_by the sender, the invited address its confirmed recovery address),
                               signed in, sent to the account page; the link is spent
@@ -242,7 +242,7 @@ POST /admin/accounts/standing email, standing=limited|banned|good, reason, abuse
 A banned account: `/whoami` and `/auth` answer 401 (`this account is banned`), OAuth gives it no code, its tokens open
 nothing (Roundcube's and Dovecot's XOAUTH2 included), the sign-in form sends a signed-in one to `/standing`.
 
-## OAuth2 for the suite's own apps: `/oauth/authorize`, `/oauth/token`, `/oauth/userinfo`, `/oauth/introspect`
+## OAuth2 for the realm's own apps: `/oauth/authorize`, `/oauth/token`, `/oauth/userinfo`, `/oauth/introspect`
 
 An app that cannot ride the session cookie (Roundcube: it must sign in to IMAP itself) is an OAuth2
 client of the login service. The authorization-code flow and nothing more: a registered client
@@ -257,20 +257,20 @@ answers `sub`, `email`, `name`; `/oauth/introspect` (bearer, or `token=` as in R
 bound to the session that issued them and go with it: one logout, everywhere. Only hashes are stored.
 
 Clients are registered by the feature that needs one (webmail registers `roundcube` at apply). An app that is
-not the suite's own registers itself: the next section.
+not the realm's own registers itself: the next section.
 
 ## Apps and AI clients: OAuth 2.1, the consent page, the connected apps
 
 An app, an AI client or a script that should act as a person **without their password** -- a phone's or a
 laptop's Claude talking to `api.<base_domain>/mcp`, a tool someone wrote -- goes through the login service as
-the suite's **OAuth 2.1 authorization server** (`Hearth::Login::OAuth`; the client's side of the story is the
+the realm's **OAuth 2.1 authorization server** (`Hearth::Login::OAuth`; the client's side of the story is the
 reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps and AI clients"):
 
 - **The metadata documents.** `GET /.well-known/oauth-authorization-server` (RFC 8414) and
   `/.well-known/openid-configuration` (the name clients try second) say who the issuer is
   (`https://login.<bd>`), where the endpoints are, that PKCE is S256, the scopes (`read`, `write`,
   `offline_access`), the client auth methods (`none` for public clients, `client_secret_post`/`_basic` for the
-  suite's own). The API serves the same document, and its own `/.well-known/oauth-protected-resource` says the
+  realm's own). The API serves the same document, and its own `/.well-known/oauth-protected-resource` says the
   login is its authorization server. Public, cached five minutes, `Access-Control-Allow-Origin: *`.
 - **Self-registration** (RFC 7591). `POST /oauth/register` with a JSON document -- `redirect_uris` (https
   anywhere; plain http on `localhost` / `127.0.0.1` / `[::1]` for a client that listens on the person's own
@@ -305,24 +305,24 @@ reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps
   consent, when; audited `app.connected`) and sends a **code** (ten minutes, once, bound to the browser session,
   carrying the challenge, the scope and the resource) with `state` and `iss` (RFC 9207). An account that allowed
   this client these scopes before skips the page -- unless the client sends `prompt=consent`. The page is a
-  POST from a page of ours (the Origin check every form of the login has), in the suite's look.
+  POST from a page of ours (the Origin check every form of the login has), in the realm's look.
 - **The tokens.** `POST /oauth/token`, `grant_type=authorization_code` with `code`, `redirect_uri` (as it was),
   `client_id` and `code_verifier`: the code is spent on the first try whatever happens, the verifier must hash to
   the code's challenge, the client and the URI must match; the answer is `{access_token, token_type: Bearer,
   expires_in, refresh_token, scope}`. The access token is an **API token of kind `app`** in
   `identity.oauth_tokens` under the app's client id, **bound to no session** (the person signing out of a
   browser must not disconnect their phone's Claude), with the scope `read` or `write` as consented, good for
-  `features.login.oauth.access_seconds` (3600; the suite clients' `oauth_access_seconds` is the fallback).
+  `features.login.oauth.access_seconds` (3600; the realm clients' `oauth_access_seconds` is the fallback).
   `offline_access` in the consent adds a **refresh token** of `features.login.oauth.refresh_days` (90);
   `grant_type=refresh_token` rotates it exactly as the API's own refresh does -- a new pair, the old one spent,
   a lost answer honoured within five minutes (`Hearth::Identity::Store::app_refresh`) -- and each new refresh
   token lives ninety days from then: an app in use never falls off, one left alone does. A consent that is gone
   ends the refresh too. A public client authenticates with its id alone (`token_endpoint_auth_method: none`);
-  the suite's own clients still need their secret, and their flow -- no PKCE, no consent page, tokens bound to
+  the realm's own clients still need their secret, and their flow -- no PKCE, no consent page, tokens bound to
   the session -- is unchanged. `POST /oauth/revoke` (RFC 7009) with `token` and the client ends one token (200
   whatever the token was).
 - **What the token opens.** `api.<bd>/api/v1` as the account, its MCP server `api.<bd>/mcp`, and every app of
-  the suite through nginx's `auth_request` (`Hearth::Identity::Store::api_token_resolve` takes kind `app` from
+  the realm through nginx's `auth_request` (`Hearth::Identity::Store::api_token_resolve` takes kind `app` from
   any registered client; `GET /auth/introspect` says `"kind": "app"`) -- within its scope, and never the
   account's own doors: every `/auth/` ability but `introspect`, and the recovery address, answer 403 to an
   app's token. Never the administrator's abilities: those run on the one-hour admin token alone, which no app
@@ -335,7 +335,7 @@ reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps
   administrator sees every registered app with how many accounts allowed it (`GET /api/v1/admin/oauth-clients`,
   `hearth-cli admin oauth-clients`) and removes one that should not be there (`DELETE
   /api/v1/admin/oauth-clients/{client_id}`, `hearth-cli admin revoke-oauth-client`: every consent and token of
-  its go; audited `app.removed`; a suite client answers 409).
+  its go; audited `app.removed`; a realm client answers 409).
 - **Limits.** The login site limits two paths and nothing else: `/oauth/token` at the API's sign-in rate (5 a
   second with a burst of 10 per client address, the zone `hearth_api_login` the api site uses too) and
   `/oauth/register` at one a second with a burst of 5 (`docs/web.md`, "Rate limits"); nginx answers 429 as JSON.
@@ -347,16 +347,16 @@ reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps
 The schema is `identity/012_oauth_apps.sql`: the app columns on `oauth_clients` (`kind`, `public`,
 `redirect_uris`, `client_uri`, `logo_uri`, `scope`, `registered_by`, `metadata`, `last_used_at`; `secret_hash`
 nullable), `oauth_consents`, PKCE and the scope on `oauth_codes`, the kind `app` on `oauth_tokens`. A login
-node reading a database not yet migrated answers the registration with 503 and says so; the suite clients'
+node reading a database not yet migrated answers the registration with 503 and says so; the realm clients'
 flow reads nothing new.
 
 ## The phone app: the connect link and the QR
 
-A Hearth suite's phone app (the stock one is Hearth for Android, `features.login.app.github_url`; a fork is its
-own build) is a client of the suite's API that signs in through the login service like any app ("Apps and AI
-clients", above): the password is typed on this suite's own sign-in page in the phone's browser, never in the
+A Hearth realm's phone app (the stock one is Hearth for Android, `features.login.app.github_url`; a fork is its
+own build) is a client of the realm's API that signs in through the login service like any app ("Apps and AI
+clients", above): the password is typed on this realm's own sign-in page in the phone's browser, never in the
 app, and the second factor, the trusted browsers and the consent page are the login's. So all the app needs to
-know first is **which suite and which address** -- and that is what the **connect link** carries:
+know first is **which realm and which address** -- and that is what the **connect link** carries:
 
 ```
 https://account.<base_domain>/app/connect?u=<email>
@@ -366,18 +366,18 @@ https://account.<base_domain>/app/connect?u=<email>
   scan with the app), and the **welcome mail** (the invitation: the link in the text, the QR attached inline as
   `hearth-connect.png`; `hearth account invite --mail` and the admin page's invite alike). Nothing of the person
   is in it but the address they were sent.
-- **What the link does.** With the app installed and the suite's `assetlinks.json` naming it (below), Android
-  opens the link **in the app** (an App Link), which pre-fills the suite and the address and sends the person to
+- **What the link does.** With the app installed and the realm's `assetlinks.json` naming it (below), Android
+  opens the link **in the app** (an App Link), which pre-fills the realm and the address and sends the person to
   the sign-in page. Without the app -- or scanned from a desktop screen -- it lands on the login daemon's page
   on `account.<base_domain>`: *Hearth for Android* / *This is the sign-in link for you@example.com on
   example.com* / a button **Open in the Hearth app** whose address is the scheme link
   `hearth://connect?bd=<base_domain>&u=<email>` (what the app registers for, and what its own scanner reads
   from a QR), a second link for Chrome on Android (`intent://connect?...#Intent;scheme=hearth[;package=...]
-  [;S.browser_fallback_url=<the store>];end`), *Get it on Google Play* and *Source on GitHub* when the suite
-  names them, the QR of this very link for a desktop, and one line for the curious: a Hearth suite's app signs in
-  through this suite's own login; nothing of yours is in this link but the address. The page is **for anyone,
+  [;S.browser_fallback_url=<the store>];end`), *Get it on Google Play* and *Source on GitHub* when the realm
+  names them, the QR of this very link for a desktop, and one line for the curious: a Hearth realm's app signs in
+  through this realm's own login; nothing of yours is in this link but the address. The page is **for anyone,
   with no session**, and **the same for every address**: the address is checked for the shape of one (anything
-  else is 400 and the page for the suite alone) and HTML-escaped, never looked up, so the page tells nobody whether
+  else is 400 and the page for the realm alone) and HTML-escaped, never looked up, so the page tells nobody whether
   an account exists. `features.login.app.enabled: false` turns the page, the QR, the block, the mail's paragraph
   and the API's block off (404 on the two routes).
 - **The QR.** `GET /app/qr?u=<email>` answers a PNG (`Imager::QRCode`, `libimager-qrcode-perl`, a dependency
@@ -402,19 +402,19 @@ https://account.<base_domain>/app/connect?u=<email>
 ## The second factor
 
 An **authenticator app** (TOTP, RFC 6238: Google Authenticator, Aegis, 1Password, Apple Passwords and the like --
-six digits every thirty seconds, nothing travels but the code) is the suite's second factor, enrolled from the account
+six digits every thirty seconds, nothing travels but the code) is the realm's second factor, enrolled from the account
 page's **Security** block: *Set up an authenticator app* shows a QR to scan (and the key in letters, with an
 `otpauth://` link for an app on the same device), the **ten recovery codes** -- each works once in place of the app,
 shown this once, to keep where passwords are kept -- and a box for the app's first code; nothing counts until that code
 confirms the app has the key. *Turn the authenticator app off* takes a current code (or a recovery code) and voids the
-codes. The app's key is kept **sealed under the suite's login secret** (`/etc/hearth/secrets/login.secret`, which every
+codes. The app's key is kept **sealed under the realm's login secret** (`/etc/hearth/secrets/login.secret`, which every
 login and api node holds; `hearth export | import` carries it), so a copy of the database alone yields no keys; the
 recovery codes are hashed. A code is accepted once (the time step of the last accepted code is kept), with one step of
 drift either way for a phone's clock. Wrong codes are audit rows (`second_factor.failed`): **five in ten minutes** and
 the account's next try answers 429 until they age out -- on the page and through the API alike.
 
 **Administrators step up.** With `features.login.admin_second_factor: true` (the default) the **admin page** asks an
-administrator's session for the factor **once per the suite's second-factor lifetime** (an hour unless an
+administrator's session for the factor **once per the realm's second-factor lifetime** (an hour unless an
 administrator changed it: below): `/admin/...` sends a session whose proof ran out (`identity.sessions.second_factor_until`,
 written at the step-up; before identity 019, `second_factor_at` plus an hour) to `/second-factor`, a one-field form (the app's code, or a recovery code), and
 back to the page it was going to; an administrator **without** an enrolled app is sent to the Security block with a
@@ -422,14 +422,14 @@ sentence saying why. The sign-in itself and the session's life do not change: re
 administering does. The API's admin abilities ask the same way -- `POST /api/v1/auth/admin-token` with the code buys a
 **admin token** that lives as long (`docs/api.md`, "Tokens"), and nothing else runs them: not an administrator's sign-in token,
 never a personal token. Every step-up is audited (`admin.step_up`, with `via` page or api and the method) and the
-Security block lists the last ones. `false` switches the step-up off for the suite: the admin page runs on the password
+Security block lists the last ones. `false` switches the step-up off for the realm: the admin page runs on the password
 alone and the admin token is minted on the sign-in token alone (`hearth doctor` notes it).
 
-**The second factor's lifetime** is one suite-wide setting for both doors -- the admin page's step-up and the API's
+**The second factor's lifetime** is one realm-wide setting for both doors -- the admin page's step-up and the API's
 admin token -- in minutes: **60** by default, 5 to 1440. An administrator changes it on the admin page under
 **Settings** (`/admin/settings`: the field and Save, *Back to the default*), through the API (`second-factor-lifetime`,
 `set-second-factor-lifetime`; `hearth-cli admin 2fa-lifetime show|set <minutes>`), or on a node with `sudo hearth account
-2fa lifetime [<minutes>|default]`. It lives in the suite's database (`identity.settings`, name `second_factor_minutes`,
+2fa lifetime [<minutes>|default]`. It lives in the realm's database (`identity.settings`, name `second_factor_minutes`,
 identity 019), so every login and API node reads the same value. A change applies to the step-ups after it: each
 step-up writes its own expiry (the session's `second_factor_until`, the admin token's `expires_at`), so the ones made
 before keep theirs. A sign-in that proved the factor counts as a step-up for the same time; a trusted browser never
@@ -449,7 +449,7 @@ login feature installs; the arithmetic and the sealing are `libcryptx-perl`'s, a
 factor too -- for a person without an authenticator app, or as the fallback beside one -- with three conditions
 built in. The recovery address must be **confirmed**: saving one on the account page (or `set-account` over the API)
 mails it a link to `login.<base_domain>/confirm/<token>`, a page with one Confirm button (a day, once; the mailbox here
-is told of the change too, in case someone else did it with the password). It must be **outside the suite's own
+is told of the change too, in case someone else did it with the password). It must be **outside the realm's own
 domains** -- `base_domain`, the mail domains and every account's own `<local>.<domain>` are refused as a factor: a
 mailbox the password opens would be the password again (it may still be the recovery address for a forgotten-password
 link). And **changing it needs a current code** once a factor is enrolled, since it is where the codes go. *Turn the
@@ -487,11 +487,11 @@ Approve button was pressed (`GET /api/v1/auth/second-factor` shows `challenge.st
 
 An operator may mark an account as needing a factor: `sudo hearth account 2fa require <email>` (`--off` lifts it) --
 the sign-in of such an account without one lands on the Security block with a sentence why, and the API's `required`
-says so. **The admin role brings the mark with it** on a suite that asks its administrators for the factor
+says so. **The admin role brings the mark with it** on a realm that asks its administrators for the factor
 (`features.login.admin_second_factor`, the default): granting it -- `hearth account role <email> grant admin`, `hearth
 account add --role admin`, the admin page's Make admin, the API's grant-role -- marks the account, and the login
 feature's `hearth apply` marks every administrator not marked yet (`Hearth::Login::reconcile`, idempotent), so the
-suite's administrators of today are marked by the upgrade that brought the rule, on every suite, with the grace running
+realm's administrators of today are marked by the upgrade that brought the rule, on every realm, with the grace running
 from that apply. Revoking the role leaves the mark; `2fa require --off` lifts it (the next apply puts it back on an
 account that still holds the role).
 
@@ -542,7 +542,7 @@ features:
     session_days: 30
     smtp: 127.0.0.1:25              # where reset and invitation mails go out (default: see above). A mail host on
                                     # another node must list this node in features.mail.relay_from (docs/mail.md),
-                                    # or a mail to an address outside the suite is refused ("Relay access denied")
+                                    # or a mail to an address outside the realm is refused ("Relay access denied")
     mail_from: noreply@example.com
     reset_hours: 2                  # a reset link's life; an invitation's is invite_days
     invite_days: 7
@@ -550,7 +550,7 @@ features:
                                     #  and every administrator must have a factor (the admin role marks the account; apply marks today's)
     second_factor_grace_days: 7     # the days a marked account has to enrol a factor; then a sign-in without one may only do that (0: no grace)
                                     #  (the api daemon reads max_failures, session_days, admin_second_factor and this: apply restarts it too on a change)
-    oauth_access_seconds: 3600      # the suite's own OAuth clients' access tokens (Roundcube's), and the fallback for oauth.access_seconds
+    oauth_access_seconds: 3600      # the realm's own OAuth clients' access tokens (Roundcube's), and the fallback for oauth.access_seconds
     oauth:                          # OAuth 2.1 for apps and AI clients ("Apps and AI clients", above)
       registration: true            #   may apps register themselves (POST /oauth/register); false: an operator registers every client
       registrations_per_hour: 10    #   how many one client address may register in an hour (429 above)
@@ -570,7 +570,7 @@ features:
   (in that group), and makes `/etc/hearth/secrets` 0750 root:hearth and the database password 0640
   root:hearth, so daemons read secrets without being root. The unit is hardened (NoNewPrivileges,
   ProtectSystem=strict, PrivateTmp, ...), restarts on failure, and runs with `MOJO_REVERSE_PROXY=1`.
-- **Several login nodes share one secret.** The suite's sessions live in the database, so any login node
+- **Several login nodes share one secret.** The realm's sessions live in the database, so any login node
   answers any cookie; what is signed per daemon is Mojolicious' own session cookie (the sign-in form's CSRF
   token, flash notices). That key is `/etc/hearth/secrets/login.secret`, made on the first `hearth apply`
   (64 random characters, 0640 root:hearth) and carried by `hearth export | hearth import` with the other
@@ -614,18 +614,18 @@ elsewhere; what was typed is one word, the client's address the last) -- for the
 For accounts with the `admin` role (the account page links to it, and so do the Admin tile of the launcher
 and the Admin entries of the account menu on every page, which a plain user never sees). Plain users get 403;
 signed-out visitors go to the sign-in form and back; an administrator's session proves the **second factor once per
-the suite's lifetime** (an hour by default; above) -- a stale session is sent to `/second-factor` and back, one without an enrolled app to the account
+the realm's lifetime** (an hour by default; above) -- a stale session is sent to `/second-factor` and back, one without an enrolled app to the account
 page's Security block. One shell for every page: a **menu at the left** (the notes
 pane's pattern, a drawer behind a Menu button on a phone) with the active item marked -- Home, Fleet, Accounts,
-Invite, Domains, Features (with Certificates, Backups, Mail and Fleet upgrades under it when the suite has those features),
+Invite, Domains, Features (with Certificates, Backups, Mail and Fleet upgrades under it when the realm has those features),
 Settings, Activity, Requests (with the number of requests in flight) -- and the page at the right. The page never lists
 every account: that list grows for ever; it is searched.
 
 - **Home** (`/admin`) -- a box to find an account, then three cards: the fleet (nodes, reachable, features with
   problems, and the problem lines from the overview), the accounts by status, the requests in flight.
 - **Fleet** (`/admin/fleet`, `/admin/fleet.json`) -- the fleet screen (`docs/fleet.md`, "The fleet screen"): every
-  node this suite asks and every feature on it, ok/problem/down, read from the overview the masters' timer keeps
-  in the suite's database (else the file here, when this node is a master too), never asked of a node inside a
+  node this realm asks and every feature on it, ok/problem/down, read from the overview the masters' timer keeps
+  in the realm's database (else the file here, when this node is a master too), never asked of a node inside a
   request; the grid says whose it is and how old and repaints itself every 30 seconds; without one the page says
   so plainly and what makes a master.
 - **Accounts** (`/admin/accounts`) -- the search box: from two characters the page suggests accounts by address
@@ -648,7 +648,7 @@ every account: that list grows for ever; it is searched.
     but may come back. Restore makes it active again. `hearth account archive|restore <email>` do the same.
   - *Delete* -- for good, after the address is typed to confirm: the identity rows go now (status deleted, every
     session ended, the credentials dropped, then the account row purged with everything hanging from it: aliases,
-    roles, tokens), and one request per store feature the suite has (the fleet overview says which of mail, drive,
+    roles, tokens), and one request per store feature the realm has (the fleet overview says which of mail, drive,
     calendar and webmail it runs) asks the nodes to remove the mailbox, the drive folder, the calendars and the
     webmail's Roundcube user with its identities
     (`mail|drive|calendar|webmail.purge-account { email, account_id }`), which they do within a minute -- the notice says
@@ -659,22 +659,22 @@ every account: that list grows for ever; it is searched.
   that works once, for `features.login.invite_days` days, mailed to them or shown to you) or add an account with a
   password and, if wanted, the admin role. Both land on the new account's page. A line points to Limits for the invite
   numbers.
-- **Limits** (`/admin/limits`) -- the suite's limits in one place. It says first that an account in good standing
+- **Limits** (`/admin/limits`) -- the realm's limits in one place. It says first that an account in good standing
   has **no limit on mail out**; the numbers are for limited accounts and for invites: **Recipients a day for a limited
   account** (identity 020; 0 to 100000, 20 by default, 0 = a limited account sends nothing out; Save and *Back to the
   default*; who set it and when) and **How many invites people may send** (N in any D days; moved here from Invite,
   it still posts to `/admin/invites/settings`). An account's own numbers are on its page (the blocks Invites and
-  **Mail out per day while limited**: a number, empty = the suite's, and *No limit even while limited*).
+  **Mail out per day while limited**: a number, empty = the realm's, and *No limit even while limited*).
   `docs/invites.md`, "Mail out while limited".
-- **Settings** (`/admin/settings`) -- the suite's settings an administrator changes (identity 019): the **second
+- **Settings** (`/admin/settings`) -- the realm's settings an administrator changes (identity 019): the **second
   factor's lifetime** in minutes (5 to 1440, 60 by default) with Save and *Back to the default*; it says who set it
   and when, and how long your own step-up still holds (above, "The second factor").
-- **Features** (`/admin/features`) -- one card per feature of the suite (the overview's columns): how many
+- **Features** (`/admin/features`) -- one card per feature of the realm (the overview's columns): how many
   nodes run it, how many are ok / problem / down, the first problem line, and a headline from the facts the
   nodes report (the soonest certificate expiry, the oldest last backup, the mail queue, the hearthd versions). Four
   features have a page of their own, built from those facts (`fleet.facts`, written every minute by every node
   with a database; `docs/fleet.md`, "Admin requests and facts"):
-  - *Certificates* (`/admin/features/certificates`) -- the suite's bundles (name, domains, days left, who ordered
+  - *Certificates* (`/admin/features/certificates`) -- the realm's bundles (name, domains, days left, who ordered
     it and when; one row per bundle though every dns node reports them) each with **Renew now**, then every node's
     installed certificates (names, issuer, days left, bundle).
   - *Backups* (`/admin/features/backups`) -- per node: the last archive (when, ok or failed with the error, what
@@ -685,7 +685,7 @@ every account: that list grows for ever; it is searched.
     (the candidate), and when a candidate is newer than some node's version, **Upgrade the fleet to <version>**: a
     master runs the roll-out, each node's line goes to its journal (`journalctl -t hearth` there) and the result
     shows under Requests.
-- **Domains** (`/admin/domains`) -- every domain of the suite (docs/domains.md): its owner (the account, linked, or
+- **Domains** (`/admin/domains`) -- every domain of the realm (docs/domains.md): its owner (the account, linked, or
   "no user"), its registrar account, its state, when the registration runs out and whether auto-renew is on, the glue
   per public resolver (ok or no, and when it was checked) and a headline in words; a **Check now** button per row asks
   the resolvers at once from the login node and queues `domains.check` for the registrar's half. A domain's own page
@@ -704,8 +704,8 @@ every account: that list grows for ever; it is searched.
 fields and, for a backup, the node; the admin's address is recorded as the asker), and every node with a database
 runs `hearth fleet requests run` each minute, takes the rows its enabled features serve (one node per row, by
 `FOR UPDATE SKIP LOCKED`), records the result, and writes its facts. A row nobody serves is failed after an hour.
-Without the table (nodes before 0.89.0, or a suite whose fleet feature has no database) every page still renders
-and says, where a button would be: "The request queue is not set up on this suite yet (it needs hearthd 0.89.0 on
+Without the table (nodes before 0.89.0, or a realm whose fleet feature has no database) every page still renders
+and says, where a button would be: "The request queue is not set up on this realm yet (it needs hearthd 0.89.0 on
 the nodes and the fleet feature with a database)."
 
 ```
@@ -722,8 +722,8 @@ POST /admin/accounts/limit     email, feature=mail|drive, size   the account's m
 POST /admin/accounts/delete    email, confirm (the address, typed)
 GET  /admin/invite             the invitation form and the add-account form
 GET  /admin/limits             recipients a day for a limited account, and the invite numbers
-POST /admin/limits/sends       per_day (0..100000) or default=1   the suite's number for a limited account
-POST /admin/invites/settings   limit, days (empty = the config's)  the suite's invite numbers
+POST /admin/limits/sends       per_day (0..100000) or default=1   the realm's number for a limited account
+POST /admin/invites/settings   limit, days (empty = the config's)  the realm's invite numbers
 POST /admin/accounts/send-limit  email, per_day | unlimited=1 | default=1   the account's own number while limited
 POST /admin/accounts           email, name, password, admin        a new account with a password
 POST /admin/accounts/invite    email, name, admin, how=mail|show   a new account without one, and its invitation link
@@ -740,19 +740,19 @@ The account page shows what its **mailbox** and its **drive folder** hold agains
 of 1 TB", "drive 312 MB of 1 TB" -- with a small form each: type a size (`500M`, `2G`, `1.5T`; `0` or `unlimited` for
 none) or `default` and press set. An account over a limit is marked in words and colour ("-- OVER" after the use),
 since over its mailbox limit it can neither receive nor move mail; the Accounts page counts and lists the accounts
-over a limit. The block's words give the suite's defaults, read-only: `features.mail.quota` and `features.drive.quota`
+over a limit. The block's words give the realm's defaults, read-only: `features.mail.quota` and `features.drive.quota`
 are the mail and drive nodes' config, so those nodes record their effective default in the database at every `hearth
 apply` and the page shows it from there ("not recorded yet" until one has). The login node runs neither feature: it
 reads `mail.quotas`, `mail.usage`, `mail.settings`, `drive.quotas`, `drive.usage` and `drive.settings` straight through
-its own database handle (`Hearth::Quotas`, the suite's role owns the tables) and writes the quota rows the same way --
+its own database handle (`Hearth::Quotas`, the realm's role owns the tables) and writes the quota rows the same way --
 Dovecot reads `mail.quotas` at the next sign-in or delivery, the drive daemon reads `drive.quotas` on every request. A
-feature whose tables are not in the database (a suite without mail) shows nothing for it. The mailbox use is what the
+feature whose tables are not in the database (a realm without mail) shows nothing for it. The mailbox use is what the
 mail nodes last recorded (`hearth mail usage`, every ten minutes; `docs/mail.md` "Quotas"), the drive's the running
 total the drive daemon keeps (`docs/drive.md`).
 
 ## The footer link, per account
 
-When the mail feature's click-to-block link is on anywhere in the suite, the account page offers the block "The
+When the mail feature's click-to-block link is on anywhere in the realm, the account page offers the block "The
 footer link in your mail": one button turns the footer off for that account's incoming mail (audit `blocklink.off`),
 another turns it back on (`blocklink.on`). The footer is the click-to-block link and the line "Reply from the alias:
 a reply to this message goes out from `<alias>`." (`docs/mail.md`, "The click-to-block link"): the switch covers both,

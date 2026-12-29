@@ -1,6 +1,6 @@
-# deploying -- a suite behind two edges, from zero
+# deploying -- a realm behind two edges, from zero
 
-This is the order that worked for a thirteen-node suite built in one night and proven on the internet the
+This is the order that worked for a thirteen-node realm built in one night and proven on the internet the
 next morning (nameservers, Let's Encrypt, mail both ways with Gmail, every failover). Each feature's own page
 has the details; this page is the sequence and the lessons. One server is simpler: `hearth enable` the
 features you want and skip everything about pools, edges and planes (`docs/redundancy.md`, "the pool of
@@ -72,7 +72,7 @@ the **data plane** (everything Hearth does, the default route through the gatewa
    (`hearth fleet key`) and that key allowed on the dns node. **One node at a time: every certificate proves
    the apex, and two nodes publishing `_acme-challenge` at once fail each other.** A node the fleet asks must
    not stay on staging: that CA is trusted by nobody and the node drops out of the fleet until production.
-   **A suite of more than a handful of nodes: `scope: suite`** (`docs/certificates.md`, "Suite scope: bundles") -- every node on a hearthd that knows it first (a wildcard certificate carries no node name, and older masters refuse it) --
+   **A realm of more than a handful of nodes: `scope: suite`** (`docs/certificates.md`, "Bundles for the whole realm") -- every node on a hearthd that knows it first (a wildcard certificate carries no node name, and older masters refuse it) --
    -- the dns nodes order a few wildcard bundles (`suite`, `domains-1`, ...) and every other node pulls them over the
    listener, instead of every node proving its own names. Set it on the first dns node and `hearth apply` (it orders), carry the
    Let's Encrypt account to the other dns nodes with `hearth export | hearth import` before their first order, then
@@ -87,7 +87,7 @@ the **data plane** (everything Hearth does, the default route through the gatewa
    metrics backup` with `hearth enable firewall certificates fleet` first. Web: `identity web login notes drive
    calendar contacts search`, `features.web.vip`, `features.calendar.vip`, the drive and the collections on
    shared directories, `features.login.smtp: <mail vip>:25`. **Turn on `features.drive.encrypt: true` before the
-   first file arrives** (recommended for every new suite: the NAS share and the hypervisor's copies then hold no
+   first file arrives** (recommended for every new realm: the NAS share and the hypervisor's copies then hold no
    readable byte; `docs/drive.md` "Encryption at rest"): the first drive node's apply makes
    `/etc/hearth/secrets/drive.key`, the other drive and webdav nodes get it from that node's `hearth export`, and
    **an export goes into the password manager beside the borg passphrase** -- without the key the files are lost. Webmail on the web pool with
@@ -142,7 +142,7 @@ member of every pool per storage, and one wave per storage.** The first wave is 
 login pool's member, mail, webmail, the apps. The next waves are the other storages, one guest at a time with
 `up=30` (a spinning disk started 20 guests at once is a storm that takes longer than the ladder). The master, the
 metrics server and the backup server last. Every database member gets `down=300` so the cluster hands its leadership
-over on shutdown instead of losing it. A suite in which every guest sits on one storage is one ladder, one guest at a
+over on shutdown instead of losing it. A realm in which every guest sits on one storage is one ladder, one guest at a
 time, the database first.
 
 ## Lessons the first build taught (all fixed in the version named)

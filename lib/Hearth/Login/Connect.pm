@@ -3,8 +3,8 @@ use v5.36;
 use JSON::PP ();
 use Hearth::Util ();
 
-# The phone app's way in (docs/login.md "The phone app: the connect link and the QR"). A Hearth suite's app signs in
-# through the suite's own login (OAuth 2.1 with PKCE, Hearth::Login::OAuth), so all it needs to know first is the suite
+# The phone app's way in (docs/login.md "The phone app: the connect link and the QR"). A Hearth realm's app signs in
+# through the realm's own login (OAuth 2.1 with PKCE, Hearth::Login::OAuth), so all it needs to know first is the realm
 # and the address -- and that is what the **connect link** carries:
 #
 #   https://account.<base_domain>/app/connect?u=<email>
@@ -14,7 +14,7 @@ use Hearth::Util ();
 # desktop). With the app installed the https link opens it (Android App Links, through /.well-known/assetlinks.json on
 # the account site), and the scheme link `hearth://connect?bd=<base_domain>&u=<email>` is the fallback the app also reads
 # from a QR scanned inside it. Nothing of the person is in the link but the address they were sent, and the page never
-# says whether an account exists. Pure functions over the suite's config; the login daemon, the identity CLI (the
+# says whether an account exists. Pure functions over the realm's config; the login daemon, the identity CLI (the
 # welcome mail) and the API (the account answer) share them -- nothing of Mojolicious here, so a node without the login
 # feature (the identity CLI on a mail node) can write the mail too.
 #
@@ -80,7 +80,7 @@ sub email_ok ($u) { return defined $u && !ref $u && length $u <= 254 && $u =~ $A
 # percent-encoding for a query value (RFC 3986 unreserved characters kept; the text as UTF-8 bytes)
 sub esc ($s) { my $b = "$s"; utf8::encode($b) if utf8::is_utf8($b); $b =~ s/([^A-Za-z0-9\-._~])/sprintf('%%%02X', ord $1)/ge; return $b }
 sub site ($bd) { return "https://account.$bd" }
-# the connect link: what the QR encodes and the mail carries. Without an address: the suite alone
+# the connect link: what the QR encodes and the mail carries. Without an address: the realm alone
 sub connect_url ($bd, $email = undef) { return site($bd) . '/app/connect' . (defined $email && length $email ? '?u=' . esc(lc $email) : '') }
 sub qr_url      ($bd, $email)         { return site($bd) . '/app/qr?u=' . esc(lc $email) }
 # the scheme link the app registers for (the fallback, and what the app's own scanner reads)
@@ -126,7 +126,7 @@ sub welcome_parts ($cfg, $email) {
     my $link = connect_url($bd, $email);
     my $png = qr_png($link);
     my $text = "On a phone, the Hearth app does your mail, files and notes. Open this link on the phone once the app is installed" . ($png ? ", or scan the QR code attached (hearth-connect.png)" : '')
-             . ":\n\n  $link\n\nIt tells the app where you are and who; your password is typed on this suite's own sign-in page, never in the app."
+             . ":\n\n  $link\n\nIt tells the app where you are and who; your password is typed on this realm's own sign-in page, never in the app."
              . (length $s->{android_url} ? "\nGet the app: $s->{android_url}" : '') . (length $s->{github_url} ? "\nIts source: $s->{github_url}" : '') . "\n";
     return (text => $text, ($png ? (attachments => [ { name => 'hearth-connect.png', type => 'image/png', data => $png, cid => "hearth-connect\@$bd", inline => 1 } ]) : ()));
 }

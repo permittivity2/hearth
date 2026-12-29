@@ -7,17 +7,17 @@ use Hearth::Util ();
 #
 #   canonical($address)                    the similar-address key: lowercase, no +tag, gmail's dots gone, googlemail = gmail
 #   settings($cfg)                         features.login.invites with its defaults: { enabled, quota, wait_days, window_days, days }: quota invites in any window_days days (5 in 30)
-#   reserved_names()                       the local parts no account may take, on every suite (whathappened first)
+#   reserved_names()                       the local parts no account may take, on every realm (whathappened first)
 #   is_reserved($local)                    is this local part (or address) one of them
 #   whathappened($bd)                      whathappened@<base_domain>: mail to it reaches every administrator
 #   routed_names()                         the reserved names at the base domain that reach every administrator
 #   managed_domains($cfg, @more)           base_domain, features.mail.domains, features.dns.zones and @more (the zones the
-#                                          suite's DNS serves, read from the database by the caller), lowercase, once each
+#                                          realm's DNS serves, read from the database by the caller), lowercase, once each
 #   under_managed($domain, \@managed)      is the domain one of them or under one
 #   refusal(address => ..., managed => [...], own_keys => [...], taken => sub ($key) {...})
 #                                          undef when the address may be invited, else the sentence that says why not
 #   name_refusal($name, $bd)               undef when <name>@<bd> may be a new account's address, else why not
-#   reserved_refusal($email, \@managed)    a new account at a reserved name on a domain of the suite: the sentence, else undef
+#   reserved_refusal($email, \@managed)    a new account at a reserved name on a domain of the realm: the sentence, else undef
 
 our $ADDRESS = qr/^[^\s@<>"(),;:\\\[\]]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 
@@ -50,7 +50,7 @@ my @RESERVED = qw(whathappened postmaster abuse admin administrator root hostmas
 sub reserved_names () { return @RESERVED }
 # the reserved names whose mail reaches every administrator, at the base domain: whathappened, and the role addresses
 # mail and DNS expect (RFC 2142) -- hostmaster is the monitor's and Let's Encrypt's default, postmaster DMARC's report
-# address. Not noreply, no-reply or mailer-daemon: a bounce to the suite's own sender must not land on the administrators.
+# address. Not noreply, no-reply or mailer-daemon: a bounce to the realm's own sender must not land on the administrators.
 my @ROUTED = qw(whathappened postmaster abuse hostmaster webmaster security admin administrator root);
 sub routed_names () { return @ROUTED }
 sub is_reserved ($x) { my $l = lc($x // '') =~ s/@.*$//r; $l =~ s/\+.*$//; return (grep { $_ eq $l } @RESERVED) ? 1 : 0 }
@@ -81,7 +81,7 @@ sub refusal (%o) {
     return 'Type an email address to invite.' unless length $a;
     return "$a is not an email address." unless $a =~ $ADDRESS;
     my ($domain) = $a =~ /@(.+)$/;
-    return "$a is an address of this suite: invites go to people outside it." if under_managed($domain, $o{managed});
+    return "$a is an address of this realm: invites go to people outside it." if under_managed($domain, $o{managed});
     my $key = canonical($a);
     return 'That is your own address.' if grep { $_ eq $key } @{ $o{own_keys} // [] };
     return "Someone has invited $a (or an address like it) already." if $o{taken} && $o{taken}->($key);
@@ -94,16 +94,16 @@ sub name_refusal ($name, $bd) {
     my $n = lc($name // '') =~ s/^\s+|\s+$//gr;
     return 'Choose a name for your address.' unless length $n;
     return 'A name is 2 to 32 letters, digits or hyphens, starting with a letter or a digit.' unless $n =~ /^[a-z0-9][a-z0-9-]{1,31}$/ && $n !~ /-$/;
-    return "$n\@$bd is kept for the suite itself; choose another name." if is_reserved($n);
+    return "$n\@$bd is kept for the realm itself; choose another name." if is_reserved($n);
     return undef;
 }
 
-# a new account at a domain of the suite may not take a reserved name -- whoever makes it (the operator's verbs, the admin
-# page and the API's invite as much as an invite's page); an address elsewhere is the suite's business only for invites
+# a new account at a domain of the realm may not take a reserved name -- whoever makes it (the operator's verbs, the admin
+# page and the API's invite as much as an invite's page); an address elsewhere is the realm's business only for invites
 sub reserved_refusal ($email, $managed) {
     my ($l, $d) = lc($email // '') =~ /^(.+)@([^@]+)$/ or return undef;
     return undef unless is_reserved($l) && under_managed($d, $managed);
-    return "$email is a name the suite keeps for itself (" . join(', ', @RESERVED[0 .. 6]) . ', ...): choose another.';
+    return "$email is a name the realm keeps for itself (" . join(', ', @RESERVED[0 .. 6]) . ', ...): choose another.';
 }
 
 1;

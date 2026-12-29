@@ -49,7 +49,7 @@ my %NEVER = (
     'hearth.forget'          => 'removes a feature\'s packages and config, with --data its data',
     'hearth.fleet upgrade'   => 'upgrades every node of the fleet',
     'hearth.fleet apply'     => 'applies on every node of the fleet',
-    'hearth.export'          => 'the bundle carries the suite\'s secrets',
+    'hearth.export'          => 'the bundle carries the realm\'s secrets',
     'hearth.import'          => 'reads the bundle on stdin, which is the protocol channel',
 );
 
@@ -91,8 +91,8 @@ my @TOP = (
     { name => 'fleet',    args => 'upgrade [<node>...]', summary => 'the hearthd upgrade on every node as a job through its fleet listener, one after the other', fleet => 1 },
     { name => 'fleet',    args => 'apply [<node>...]', summary => 'hearth apply on every node as a job through its fleet listener', fleet => 1 },
     { name => 'fleet',    args => 'run <node> apply|upgrade', summary => 'start hearth apply or the hearthd upgrade on a node through its fleet listener and follow the job to its end' },
-    { name => 'export',   summary => 'the suite\'s identity as a bundle for another node\'s import' },
-    { name => 'import',   summary => 'join the suite described by a bundle on stdin' },
+    { name => 'export',   summary => 'the realm\'s identity as a bundle for another node\'s import' },
+    { name => 'import',   summary => 'join the realm described by a bundle on stdin' },
 );
 
 sub new ($class, %o) {
@@ -110,7 +110,7 @@ sub _norm ($k) { return lc($k) =~ s/[.\s]+/_/gr }      # 'drive.ungrant', 'regis
 
 # Every tool, offered or not, in a stable order: the top-level commands, then each enabled feature
 # with a module in name order, its verbs as declared. A feature whose module cannot load is left
-# out with a line on stderr -- the rest of the suite is still served.
+# out with a line on stderr -- the rest of the realm is still served.
 sub all ($self) {
     my $cli = $self->{cli};
     my $fleet = eval { require Hearth::Fleet; Hearth::Fleet->new(cli => $cli)->nodes } ? 1 : 0;

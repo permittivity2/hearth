@@ -1,8 +1,8 @@
-# backup -- nightly borg backups of the suite
+# backup -- nightly borg backups of the realm
 
 `hearth enable backup` installs borg, makes a passphrase (`/etc/hearth/secrets/backup.passphrase`),
 initialises the repository, and ties `hearth-backup.timer` to `hearth.target`: every night at 03:00
-(plus up to 30 minutes of jitter) `hearth backup run` dumps the suite's database, sends the dump,
+(plus up to 30 minutes of jitter) `hearth backup run` dumps the realm's database, sends the dump,
 `/etc/hearth` (config, secrets, TLS and DKIM keys) and what the enabled features keep outside the database
 (the **stores**: the mailboxes, the drive, the calendars and address books -- a feature's `backup_paths()`) to
 the repository, prunes to the keep policy and compacts. On a pool of nodes sharing one storage (a mail pool with
@@ -52,10 +52,10 @@ it knows that key already. Any other ssh target works too: it needs borg install
 account's `authorized_keys`. Hearth never edits a person's `~/.ssh/authorized_keys`.
 
 The passphrase reaches borg through its environment, never a command line. The database is dumped with
-`pg_dump -Fc` as the postgres superuser on a local cluster, or over the network with the suite's
-credentials for a remote one (the suite's role is a member of `pg_read_all_data` since 0.62.1, so the dump
+`pg_dump -Fc` as the postgres superuser on a local cluster, or over the network with the realm's
+credentials for a remote one (the realm's role is a member of `pg_read_all_data` since 0.62.1, so the dump
 reads the schemas other roles own -- `pdns`, `badips` -- too; before, a remote dump failed on them).
-`postgresql-client` comes with the feature, so a node without PostgreSQL of its own (the suite's database
+`postgresql-client` comes with the feature, so a node without PostgreSQL of its own (the realm's database
 on a Patroni trio, reached through a `database:` block) dumps it too; before, the nightly run failed there
 with "Can't exec pg_dump".
 
@@ -93,7 +93,7 @@ run --dry-run` prints what would be archived as whom.
 
 Three members of a drive pool mount the same share, and left alone each would archive it -- three copies of
 the same files on the backup server every night, and a 64 GB backup server full of them inside a week (the
-production suite's first Hearth night: 36.5 + 14.7 + 11.0 GB of one 36 GB store before the disk ran out). So
+production realm's first Hearth night: 36.5 + 14.7 + 11.0 GB of one 36 GB store before the disk ran out). So
 a shared store carries its own claim: `<store>/.hearth-backup`, one line of JSON written **as the store's
 owner** (the pinned uid is the same on every member, so every member can read and write it), saying which
 host started the archive and when it finished. Before archiving a shared store a member reads the claim: another
@@ -150,7 +150,7 @@ and the database dump; a store archived on its own is extracted by its name. Fro
 - **Config and secrets:** copy what you need from `etc/hearth` back into `/etc/hearth`, then `sudo hearth apply`.
 - **Mailboxes:** stop Dovecot, copy `var/mail/vhosts/<domain>/<user>` into place (owner `vmail`), start it.
 - **The database:** `sudo -u postgres pg_restore --clean --if-exists -d hearth <dir>/var/backups/hearth/stage/hearth.pgdump`
-  (on the database node, with the suite's daemons stopped), then `sudo hearth apply`.
+  (on the database node, with the realm's daemons stopped), then `sudo hearth apply`.
 - **The drive:** the store is bytes under ids and the names are rows (`docs/drive.md`, "The layout on disk"), so a
   drive restore needs **the database and the store from the same night**: restore the dump, copy
   `srv/hearth/drive/<account id>/` into place (owner `hearth-drive:www-data`, `2750`, the blobs `0640`), then

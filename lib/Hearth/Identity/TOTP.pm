@@ -70,7 +70,7 @@ sub recovery_code () {
 }
 sub normalize_recovery ($code) { my $c = uc($code // ''); $c =~ s/[\s-]+//g; return $c }
 
-# The key at rest: AES-256-GCM under a key derived (HKDF-SHA256, a fixed label) from the suite's login secret, which
+# The key at rest: AES-256-GCM under a key derived (HKDF-SHA256, a fixed label) from the realm's login secret, which
 # every login and api node holds (/etc/hearth/secrets/login.secret, carried by hearth export | import), a fresh
 # 12-byte nonce each time; stored as 'v1:' + base64(nonce . tag . ciphertext). A copy of the database alone gives up
 # no keys; a login secret replaced by hand leaves every app key unreadable, and unseal says so.
@@ -85,7 +85,7 @@ sub unseal ($sealed, $kek) {
     die "the stored key is too short to be one\n" unless length $raw > 28;
     my ($iv, $tag, $ct) = (substr($raw, 0, 12), substr($raw, 12, 16), substr($raw, 28));     # plain copies: the XS misreads a substr lvalue
     my $pt = gcm_decrypt_verify('AES', _key($kek), $iv, 'hearth second factor', $ct, $tag);
-    die "the stored key does not open with this node's login secret (was /etc/hearth/secrets/login.secret replaced? hearth export | import carries the suite's)\n" unless defined $pt;
+    die "the stored key does not open with this node's login secret (was /etc/hearth/secrets/login.secret replaced? hearth export | import carries the realm's)\n" unless defined $pt;
     return $pt;
 }
 sub _key ($kek) {

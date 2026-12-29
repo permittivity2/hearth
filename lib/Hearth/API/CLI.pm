@@ -3,7 +3,7 @@ use v5.36;
 use JSON::PP ();
 use Hearth;
 
-# What hearth-cli, the suite's command-line client (cli/ in the repo, its own package; docs/api.md "hearth-cli"),
+# What hearth-cli, the realm's command-line client (cli/ in the repo, its own package; docs/api.md "hearth-cli"),
 # calls an ability -- so the reference can print the exact command beside the cURL and the Perl of every page.
 # hearth-cli builds its command tree from the ability index at run time (cli/hearth_cli/abilities.py: NAMES says
 # where an id goes, ARGUMENTS how the few that would read badly take their arguments, the rest follow one rule);
@@ -94,7 +94,7 @@ my %NAMES = (
     'list-requests' => [qw(admin requests list)], 'add-request' => [qw(admin requests add)], 'cancel-request' => [qw(admin requests cancel)],
     'admin-activity' => [qw(admin activity)],
     'second-factor-lifetime' => [qw(admin 2fa-lifetime show)], 'set-second-factor-lifetime' => [qw(admin 2fa-lifetime set)],
-    # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the suite's domains (docs/domains.md)
+    # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     'list-domains' => [qw(admin domains mail)], 'show-domain' => [qw(admin domain)],
     'domains-list' => [qw(admin domains ls)], 'domain-status' => [qw(admin domains status)], 'my-domains' => [qw(account domains)],
     'domain-add' => [qw(admin domains add)], 'domain-assign' => [qw(admin domains assign)], 'domain-set-glue' => [qw(admin domains set-glue)], 'domain-remove' => [qw(admin domains remove)],

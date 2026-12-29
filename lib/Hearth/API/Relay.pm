@@ -25,18 +25,18 @@ use Hearth::Util qw(errmsg);
 #   $relay->relay($c, feature => 'drive', path => '/d/Photos/a.jpg', stream => 1);                # a download: the long timeout
 #   $relay->fetch($c, feature => 'drive', path => '/i/57', max_bytes => 64 * 1048576);           # the answer whole, for the handler itself (fetch, below)
 #
-# Which node. The fleet overview a master keeps in the suite's database (Hearth::Fleet::Overview::load -- the row
+# Which node. The fleet overview a master keeps in the realm's database (Hearth::Fleet::Overview::load -- the row
 # fleet.overview, else the file on a master; read again every overview_ttl seconds) says which nodes run the
 # feature and answer; this node comes first when it runs the feature itself (127.0.0.1 -- its own nginx), the
 # others in round robin per feature. With no overview yet and the feature not here: 503 {"error": "no node runs
-# <feature> in this suite"}. A node whose connection fails before anything was answered is passed over for the
+# <feature> in this realm"}. A node whose connection fails before anything was answered is passed over for the
 # next one (nothing reached it); when no node answers: 502 {"error": "<feature> is not reachable: <why>"}.
 #
 # How. The site's name is in the URL (https://<feature>.<bd>/...) so TLS carries it as SNI and the certificate
 # is checked against it, while the TCP connection goes to the node's own address (socket_options => PeerAddrInfo:
-# what curl --resolve does) -- never through DNS, never through the edges. The suite's CA (/etc/hearth/tls/ca.crt
+# what curl --resolve does) -- never through DNS, never through the edges. The realm's CA (/etc/hearth/tls/ca.crt
 # or /etc/hearth/ca/ca.crt) and the public CAs (/etc/ssl/certs) are both trusted, as the fleet client trusts
-# them, so a suite on its own CA and one on Let's Encrypt work alike. Authorization passes through unchanged (the
+# them, so a realm on its own CA and one on Let's Encrypt work alike. Authorization passes through unchanged (the
 # token is checked at every hop), Accept: application/json is sent (the apps answer JSON to it instead of a page or
 # a redirect), Content-Type and the body as they came (a multipart upload keeps its parts and files), the client's
 # address in X-Forwarded-For. Timeouts: 60 s, 600 s for a body in or out (stream => 1, body => 1). Every relayed
@@ -142,11 +142,11 @@ sub build_tx ($self, $ua, $c, $o) {
 # bytes rather than streaming them to the client (the mail abilities attaching a file of the drive to a message). Blocking:
 # the handler holds its worker as the IMAP calls do, so a caller caps it (max_bytes: a body over it is the error "too big").
 # A node whose connection fails is passed over for the next; when no node answers it dies with the relay's own words
-# ("no node runs drive in this suite", "drive is not reachable: ..."); a node's own refusal (404, 503) comes back as its code.
+# ("no node runs drive in this realm", "drive is not reachable: ..."); a node's own refusal (404, 503) comes back as its code.
 sub fetch ($self, $c, %o) {
     my $feature = $o{feature} // die "fetch: feature is required\n";
     my @nodes = $self->order($feature);
-    die "no node runs $feature in this suite\n" unless @nodes;
+    die "no node runs $feature in this realm\n" unless @nodes;
     my $why = 'no answer';
     my $t0 = [ Time::HiRes::gettimeofday ];
     for my $node (@nodes) {
@@ -175,7 +175,7 @@ sub fetch_p ($self, $c, %o) {
     require Mojo::Promise;
     my $feature = $o{feature} // die "fetch_p: feature is required\n";
     my @nodes = $self->order($feature);
-    return Mojo::Promise->reject("no node runs $feature in this suite\n") unless @nodes;
+    return Mojo::Promise->reject("no node runs $feature in this realm\n") unless @nodes;
     my $t0 = [ Time::HiRes::gettimeofday ];
     my $p = Mojo::Promise->new;
     my $why = 'no answer';
@@ -208,7 +208,7 @@ my %DROP = map { $_ => 1 } qw(connection transfer-encoding keep-alive server dat
 sub relay ($self, $c, %o) {
     my $feature = $o{feature} // die "relay: feature is required\n";
     my @nodes = $self->order($feature);
-    return $c->api_error(503, "no node runs $feature in this suite") unless @nodes;
+    return $c->api_error(503, "no node runs $feature in this realm") unless @nodes;
     my $long = ($o{body} || $o{stream}) ? 1 : 0;
     $c->render_later;
     $c->inactivity_timeout($long ? $self->body_timeout : $self->timeout);

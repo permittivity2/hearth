@@ -38,17 +38,17 @@ use Hearth::Util ();
 #                            (Hearth::Mail::Client); the drive, notes, calendar, contacts and search ones are relayed to the apps' own
 #                            routes on a node that runs the feature (Hearth::API::Relay, `relay` below) with the caller's token
 #   GET  /                   the reference, behind the same token as the API (any scope; 401 JSON without one) -- or, for a browser,
-#                            behind the suite's session cookie (docs_current below): getting-started.md, /llms.txt, /reference.md,
+#                            behind the realm's session cookie (docs_current below): getting-started.md, /llms.txt, /reference.md,
 #                            /reference.json, /<id>.md, /skill/SKILL.md -- the files `hearth api docs` writes under
 #                            /var/lib/hearth/api/docs (Hearth::API::Reference), served as they are: the full set to an account
 #                            with the admin role, the set under docs/user/ (no admin ability) to everyone else -- so a page lists
 #                            what the asker may use, and nothing of the reference is public. A browser (Accept: text/html) gets the
-#                            same reference as pages in the suite's look, rendered live from the records with the same role filter
+#                            same reference as pages in the realm's look, rendered live from the records with the same role filter
 #                            (Hearth::API::Reference's html_*): GET / and /reference the index (a table of contents by family, a
 #                            search box, every ability with its four examples), /reference/<id> and /<id> one ability,
 #                            /getting-started and /apps-and-ai-clients the pages rendered from their Markdown; a browser without
 #                            a session is sent to the login and back. The HTML is never written to disk: Markdown is the source.
-#   POST /mcp                the suite's MCP server for the token's account (Hearth::API::MCP; docs/api.md "Apps and AI clients"): one
+#   POST /mcp                the realm's MCP server for the token's account (Hearth::API::MCP; docs/api.md "Apps and AI clients"): one
 #                            tool per ability the token may use, run in-process as the account; 401 with WWW-Authenticate: Bearer
 #                            resource_metadata=... without a token, which is what sends an MCP client into the OAuth flow
 #   GET  /.well-known/oauth-protected-resource[/mcp]   RFC 9728: who the authorization server is (https://login.<bd>) and the scopes
@@ -114,7 +114,7 @@ has docs_dir  => sub { $ENV{HEARTH_API_DOCS} // '/var/lib/hearth/api/docs' };
 # connection settings, so a test hands in a fake
 has mail_client => sub { return sub (%o) { require Hearth::Mail::Client; return Hearth::Mail::Client->new(%o) } };
 has relay     => sub ($self) { Hearth::API::Relay->new(app => $self) };     # the relay to the apps (a test gives one with its own nodes)
-# the suite's mailer, for the second factor's mails (a code for a step-up, the recovery address's confirmation; Hearth::API::Auth); a test gives a fake transport
+# the realm's mailer, for the second factor's mails (a code for a step-up, the recovery address's confirmation; Hearth::API::Auth); a test gives a fake transport
 has mailer    => sub ($self) { require Hearth::Mailer; Hearth::Mailer->for_suite($self->hearth) };
 
 my %RANK = (read => 1, write => 2, admin => 3);
@@ -164,7 +164,7 @@ sub startup ($self) {
         $stash->{current} = $me;      # Hearth::App's `current` sees the same person -- and never a cookie
         return $stash->{api_current} = $me;
     });
-    # who reads the reference: the bearer (api_current), or -- for a browser -- the suite's session cookie, which the login sets for
+    # who reads the reference: the bearer (api_current), or -- for a browser -- the realm's session cookie, which the login sets for
     # every site of the base domain (Hearth::App's `current` reads the same cookie); the API's abilities themselves never read it.
     # The answer looks like api_current's (account_id, email, roles, kind => 'cookie', scope read), and the theme's header sees
     # the person through the stash
@@ -331,7 +331,7 @@ sub index ($c) {
 }
 
 # the reference files, behind the token like every ability (any scope: a read token is enough; 401 JSON without one) or,
-# for a browser, the suite's session cookie: only names of the shape the writer makes, read as they are from the docs
+# for a browser, the realm's session cookie: only names of the shape the writer makes, read as they are from the docs
 # directory -- the full set for an account with the admin role, the set under user/ (written without the admin abilities)
 # for everyone else, so a plain account never learns a page that is not for it (404, as for a page that does not exist).
 # A name without an extension asked for by a browser (Accept: text/html) is the HTML view: an ability's page, or one of
@@ -362,7 +362,7 @@ sub reference_for ($c, $me) {
                                        apt_source => Hearth::API::Abilities::apt_source($cfg), apt_key_url => Hearth::API::Abilities::apt_key_url($cfg),
                                        own_ca => (($certs->{manager} // 'internal') eq 'letsencrypt' ? 0 : 1)), $admin);
 }
-# a page in the suite's look: the theme's head, header and footer around what the writer made
+# a page in the realm's look: the theme's head, header and footer around what the writer made
 sub html_render ($c, $title, $body, $status = 200) {
     $c->res->headers->cache_control('private, no-store');
     return $c->render(inline => <<'EOT', title => $title, body => $body, style => Hearth::API::Reference::html_style(), script => Hearth::API::Reference::html_script(), status => $status, format => 'html');

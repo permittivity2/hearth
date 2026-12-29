@@ -28,7 +28,7 @@ use Hearth::Util qw(table);
 #       mail_body_max: 5000             # folders with more messages are searched by headers only (while mail_fts is false)
 #       mail_fts: true                  # the mail server has a full-text index (features.mail.fts): search the text of every folder; false keeps the cap above
 #
-# Ask mode (docs/search.md) keeps its consents and the day's count in the suite's database:
+# Ask mode (docs/search.md) keeps its consents and the day's count in the realm's database:
 # schema/search/*.sql, applied before the daemon starts and again on every apply.
 #
 #   features:

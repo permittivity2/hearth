@@ -75,7 +75,7 @@ sub verbs ($self) {
         { name => 'test', args => '<email>', summary => 'send a message to an account here and watch it land in the mailbox', code => 'cmd_test', root => 1 },
         { name => 'queue', summary => 'the postfix queue', code => 'cmd_queue', root => 1, read => 1 },
         { name => 'quota', args => '<email> [<size>|default]', summary => 'a mailbox\'s limit and use; set one (500M, 2G, 1T, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
-        { name => 'usage', args => '[--json]', summary => 'what every mailbox holds against its limit: asks Dovecot and records it in the suite\'s database (on the node that holds the mail vip; what hearth-mail-usage.timer runs every 10 minutes), then lists it', code => 'cmd_usage', root => 1 },
+        { name => 'usage', args => '[--json]', summary => 'what every mailbox holds against its limit: asks Dovecot and records it in the realm\'s database (on the node that holds the mail vip; what hearth-mail-usage.timer runs every 10 minutes), then lists it', code => 'cmd_usage', root => 1 },
         { name => 'dkim', summary => 'the DKIM keys: which selector signs, what is published and visible, a rotation under way', code => 'cmd_dkim', root => 1, read => 1 },
         { name => 'dkim', args => 'rotate [--selector NAME]', summary => 'a new key: with the dns feature here it signs at once and the old one stays published for dkim_retire_days (7); otherwise publish the printed records, then activate', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'activate [--force]', summary => 'sign with the new key once its record is visible in DNS', code => 'cmd_dkim', root => 1 },
@@ -86,7 +86,7 @@ sub verbs ($self) {
     );
 }
 
-# ---- the suite database (quotas live there) --------------------------------------------
+# ---- the realm database (quotas live there) --------------------------------------------
 
 sub dbh ($self) { return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
 # is the mail schema (mail.quotas) in place? Rendered config must not reference it before it is.
@@ -118,14 +118,14 @@ sub ensure_schema ($self) {
     delete $self->{quota_table_ok} if @done;
     return @done ? ('mail schema migrated to ' . sprintf('%03d', $done[-1]{version})) : ();
 }
-# the limits as the suite's database holds them (Hearth::Quotas: mail.quotas, mail.usage, mail.settings), on this module's handle
+# the limits as the realm's database holds them (Hearth::Quotas: mail.quotas, mail.usage, mail.settings), on this module's handle
 sub quotas ($self) { require Hearth::Quotas; return $self->{quotas} //= Hearth::Quotas->new(dbh => $self->dbh) }
 # the effective default (features.mail.quota) recorded in mail.settings, so a login node can show it beside the rows (every
 # mail node writes the same value; a node whose config differs from the pool's rewrites it at each apply -- the doctor's business)
 sub record_default_quota ($self) {
     return () unless $self->quota_table_ok;
     my $r = eval { $self->quotas->record_default('mail', $self->quota_mb) };
-    return $r ? ('recorded the default mailbox quota (' . _size_text($self->quota_mb) . ") in the suite's database") : ();
+    return $r ? ('recorded the default mailbox quota (' . _size_text($self->quota_mb) . ") in the realm's database") : ();
 }
 
 # ---- the config ----------------------------------------------------------------
@@ -141,8 +141,8 @@ sub tls_files ($self) {
     return ("$tls/node-fullchain.crt", "$tls/node.key", 'certificates') if $cli && $cli->config->is_enabled('certificates') && -f "$tls/node-fullchain.crt" && -f "$tls/node.key";
     return ("$tls/mail.crt", "$tls/mail.key", 'self-signed');
 }
-# the certificates of the other domains, under scope suite of the certificates feature (docs/certificates.md "Suite scope: bundles"):
-# the node certificate is the suite bundle -- base_domain and *.base_domain -- and a mail domain of another domain has its
+# the certificates of the other domains, under scope suite of the certificates feature (docs/certificates.md "Bundles for the whole realm"):
+# the node certificate is the realm bundle (suite) -- base_domain and *.base_domain -- and a mail domain of another domain has its
 # own bundle, which Postfix (tls_server_sni_maps) and Dovecot (local_name) serve to a client that asks for mail.<domain>.
 # [ { host, domain, bundle, crt, key, postfix } ] -- none under scope node, or while no bundle holds the name yet
 sub certs_suite ($self) {
@@ -192,9 +192,9 @@ sub firewall_ports ($self) {
 # the firewall opens these ports to the edges alone). `hearth status --json` tells the edge the ports.
 my %EDGE_PORT = (25 => 10025, 587 => 10587, 143 => 10143, 993 => 10993);
 sub edges ($self) { return $self->config->edges }
-# the addresses Postfix relays for without a sign-in (mynetworks): loopback, plus features.mail.relay_from -- the suite's own
+# the addresses Postfix relays for without a sign-in (mynetworks): loopback, plus features.mail.relay_from -- the realm's own
 # nodes, so the login trio's invitation, recovery and confirmation mails to an outside address go out through the mail vip
-# (a recipient in the suite's domains was always accepted; an outside one answered "Relay access denied"). An address or
+# (a recipient in the realm's domains was always accepted; an outside one answered "Relay access denied"). An address or
 # a CIDR each; the edges' PROXY listener judges the real client, so nothing here opens the door to the internet.
 sub relay_from ($self) { my $v = $self->fcfg->{relay_from}; return grep { defined && length } (ref $v eq 'ARRAY' ? @$v : defined $v ? ($v) : ()) }
 sub relay_from_problem ($v) {
@@ -212,7 +212,7 @@ sub status_extra ($self) { my %e = $self->edge_ports; return { (%e ? (edge_ports
 # XOAUTH2: Roundcube (and any client the login service issued a token to) signs in to IMAP and
 # submission with the token; Dovecot asks the login service whether it is live (passdb oauth2,
 # introspection as a bearer). On when the login feature runs here, or features.mail.oauth_url says where
-# it runs, or the login's tables are in the identity schema (it runs elsewhere in the suite: login.<base_domain>);
+# it runs, or the login's tables are in the identity schema (it runs elsewhere in the realm: login.<base_domain>);
 # features.mail.oauth: false turns it off.
 sub oauth_url ($self) {
     my $u = $self->fcfg->{oauth_url};
@@ -221,8 +221,8 @@ sub oauth_url ($self) {
         my $f = $self->config->load->{features}{login};
         return ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081') =~ s{/+$}{}r;
     }
-    # the login elsewhere in the suite (a mail pool behind a web pool): the node that runs it made the OAuth tables in
-    # the identity schema, so Dovecot asks the suite's login at its public name -- https when this node has certificates
+    # the login elsewhere in the realm (a mail pool behind a web pool): the node that runs it made the OAuth tables in
+    # the identity schema, so Dovecot asks the realm's login at its public name -- https when this node has certificates
     return ($self->config->is_enabled('certificates') ? 'https' : 'http') . '://login.' . $self->base_domain if $self->login_tables;
     return undef;
 }
@@ -447,7 +447,7 @@ sub check ($self) {
     push @notes, 'reply_identity is set but the milter does not run here (block_link and calendar_links are off): replies keep their From' if exists $self->fcfg->{reply_identity} && bool($self->fcfg->{reply_identity}) && !$self->milter_on;
     if (my $cl = $self->calendar_links) {
         push @problems, "calendar_links.url must be an http(s) URL (got '$cl->{url}')" unless $cl->{url} =~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$};
-        push @notes, 'calendar_links is on: it records a link only for accounts that switched it on in the calendar (the calendar feature somewhere in the suite migrates the tables)';
+        push @notes, 'calendar_links is on: it records a link only for accounts that switched it on in the calendar (the calendar feature somewhere in the realm migrates the tables)';
     }
     my $cfg = eval { $self->config->load };
     push @notes, 'mail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
@@ -613,13 +613,13 @@ sub blocked_query ($self = undef) {
     $q .= ' UNION ' . nobody_query() if $self && $self->domains_ready;
     return $q;
 }
-# A domain of the suite that belongs to no user (docs/domains.md "Assigning"): no catch-all, so nobody receives its mail --
+# A domain of the realm that belongs to no user (docs/domains.md "Assigning"): no catch-all, so nobody receives its mail --
 # and the sender is told so in a sentence of its own instead of "User unknown". An account or an alias row at the exact
 # address still decides for itself (an alias row, paused or not, answers with the arm above or the alias map); the base
 # domain and a domain being removed are not asked here. A catch-all at the domain (an import's forward outside, say) is an
 # owner in all but name: the domain is left alone.
 sub nobody_query () {
-    return "SELECT 'REJECT 5.1.1 Nobody receives mail at ' || d.domain || ' here: the domain has no owner in this suite' FROM identity.domains d"
+    return "SELECT 'REJECT 5.1.1 Nobody receives mail at ' || d.domain || ' here: the domain has no owner in this realm' FROM identity.domains d"
          . " WHERE d.domain = split_part(lower('%s'), '\@', 2) AND d.account_id IS NULL AND NOT d.base AND d.state IN ('added', 'glue-pending', 'active') AND 'mail' = ANY(d.serves)"
          . " AND NOT EXISTS (SELECT 1 FROM identity.accounts a WHERE lower(a.email) = lower('%s') AND a.status = 'active')"
          . " AND NOT EXISTS (SELECT 1 FROM identity.aliases x WHERE lower(x.address) = lower('%s') OR (lower(x.address) = '\@' || d.domain AND x.enabled))";
@@ -1051,9 +1051,9 @@ sub prepare ($self) {
     my $pwf = password_file();
     my ($pw, $new_pw);
     if (-f $pwf) { $pw = read_secret($pwf) } else { $pw = _random(32); write_secret($pwf, $pw) unless $self->dry_run; push @changed, "wrote $pwf"; $new_pw = 1 }
-    # on the suite's database wherever it is (Hearth::DB, "for other modules"; docs/db.md "Roles of the features on a
+    # on the realm's database wherever it is (Hearth::DB, "for other modules"; docs/db.md "Roles of the features on a
     # shared database"): the role with this node's password (the same on every mail node: export | import), the
-    # mail schema as the suite's role, the grants as the superuser when this node reaches one
+    # mail schema as the realm's role, the grants as the superuser when this node reaches one
     my $db = $self->db_module;
     push @changed, $db->ensure_role('mail', password => $pw, new => $new_pw, file => $pwf);
     my ($su, $why) = $db->superuser_access;
@@ -1296,7 +1296,7 @@ sub _prepare_storage ($self, $root) {
 }
 
 # The block-link milter runs as hearth-mail (group hearth) and connects to the database as the
-# suite role, so the group must be able to read the password -- what Hearth::Daemon::prepare
+# realm role, so the group must be able to read the password -- what Hearth::Daemon::prepare
 # does for the login and the apps, done here for a daemon that is the mail feature's own.
 sub _prepare_blocklink_user ($self) {
     return Hearth::Daemon::ensure_service_user($self, user => blocklink_user(), comment => 'Hearth mail block-link milter');
@@ -1304,7 +1304,7 @@ sub _prepare_blocklink_user ($self) {
 
 # Every private key under the DKIM directory readable by opendkim (root:opendkim 0640): a key written before the
 # opendkim group existed -- `hearth import` on a fresh clone, 2026-12-22: all 62 keys root:root on the mail vip holder,
-# a third of the suite's outbound mail unsigned for a day -- is put right on the next apply. Returns the change, or nothing.
+# a third of the realm's outbound mail unsigned for a day -- is put right on the next apply. Returns the change, or nothing.
 sub _dkim_key_perms ($self) {
     my $gid = (getgrnam('opendkim'))[2];
     return () unless defined $gid && $> == 0;
@@ -1332,10 +1332,10 @@ sub dkim_keys_unreadable ($self) {
     return @bad;
 }
 
-# A key this node does not have on disk: the suite's (mail.dkim_keys, schema mail 007) when another mail node made it already,
+# A key this node does not have on disk: the realm's (mail.dkim_keys, schema mail 007) when another mail node made it already,
 # else a new one -- recorded there for the others, so a pool signs a new domain with ONE key (docs/mail.md "DKIM in a
 # pool"). Two nodes making the same key at once: the first row wins and the other node writes the winner's key over its
-# own. A key on disk is never replaced from the database; without the table (a suite before mail 007, no database here)
+# own. A key on disk is never replaced from the database; without the table (a realm before mail 007, no database here)
 # the key is made here alone, as before.
 sub _make_dkim_key ($self, $zone, $sel) {
     my $dir  = $self->dkim_dir;
@@ -1366,7 +1366,7 @@ sub _make_dkim_key ($self, $zone, $sel) {
         chmod 0640, $priv; chmod 0644, $pub;
     }
     $self->{dns_changed} = 1;
-    return ($took ? "took the suite's DKIM key for $zone (selector $sel) from the database" : "made a DKIM key for $zone (selector $sel)" . ($shared && !$self->dry_run ? ' and recorded it for the other mail nodes' : ''));
+    return ($took ? "took the realm's DKIM key for $zone (selector $sel) from the database" : "made a DKIM key for $zone (selector $sel)" . ($shared && !$self->dry_run ? ' and recorded it for the other mail nodes' : ''));
 }
 # is mail.dkim_keys there (asked once per run)
 sub dkim_shared ($self) {

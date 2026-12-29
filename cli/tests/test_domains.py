@@ -1,4 +1,4 @@
-"""The suite's domains (docs/domains.md): `admin domains add|assign|set-glue|remove` send what the abilities say -- the
+"""The realm's domains (docs/domains.md): `admin domains add|assign|set-glue|remove` send what the abilities say -- the
 positionals as the body's required fields, the switches as JSON true -- and `admin domains mail` is the mail domains' list."""
 
 

@@ -42,7 +42,7 @@ use Hearth::App::Metrics ();
 #   DELETE /api/v1/auth/second-factor/totp remove-totp              the admin token, or {code} / {recovery_code}: the app and its codes go
 #   POST   /api/v1/auth/login/second-factor sign-in-second-factor   {attempt, code | recovery_code | send: "mail" | trust}: the second step of a sign-in
 #                                                                   that answered 403 "needs a second factor" -> the token pair (identity 013)
-#   POST   /api/v1/auth/second-factor/mail enable-mail-factor       the code by mail on (the confirmed recovery address, outside the suite)
+#   POST   /api/v1/auth/second-factor/mail enable-mail-factor       the code by mail on (the confirmed recovery address, outside the realm)
 #   DELETE /api/v1/auth/second-factor/mail remove-mail-factor       the admin token, or {code} / {recovery_code}: off
 #   POST   /api/v1/auth/second-factor/mail/send  send-mail-code     202 {sent, to, expires_in}: a code and an approve link to the recovery address, for this session
 #   POST   /api/v1/auth/second-factor/recovery-codes  new-recovery-codes  the admin token or a code: ten fresh codes, once
@@ -65,7 +65,7 @@ use Hearth::App::Metrics ();
 #                                                                   sets the password and is spent; 410 when it is not valid any more
 #
 # A session's id in the list is a handle (the first twelve characters of its hash), never the session id itself: that
-# one is the cookie, and `Authorization: Bearer <session id>` opens every app of the suite. A personal token's id is
+# one is the cookie, and `Authorization: Bearer <session id>` opens every app of the realm. A personal token's id is
 # the same kind of handle (Hearth::Identity::Store::personal_token_id).
 
 my $BEARER = qr/^Bearer\s+([A-Za-z0-9_.~-]{16,256})\s*$/;
@@ -346,7 +346,7 @@ sub revoke_app ($c) {
 
 # ---- the second factor and the admin step-up ---------------------------------------------------------------------
 
-# does this suite ask its administrators for the factor (features.login.admin_second_factor, on unless switched off)
+# does this realm ask its administrators for the factor (features.login.admin_second_factor, on unless switched off)
 sub second_factor_required ($c) { my $v = feature($c, 'login', 'admin_second_factor', undef); return defined $v ? Hearth::Util::bool($v) : 1 }
 sub is_admin ($me) { return (grep { $_ eq 'admin' } Hearth::API::App::roles_of($me)) ? 1 : 0 }
 # the throttle before a code is even looked at: five wrong codes for the account in ten minutes, and the next try is 429

@@ -17,7 +17,7 @@ our @EXPORT_OK = qw(guess clean_subject event_score looks_like_event sender_addr
 #   event_score($subject, $text, from =>, own_from =>, zone =>, now =>, dismissed_before =>) -> ($score, $why)
 #      The gate before the AI: only mail that LOOKS like it carries an event is sent anywhere. Weights, not vetoes: an
 #      event word, a date, a clock time (+2 each), a day word (+1); a transactional subject, an automated sender, a
-#      sender this person keeps dismissing (-2 each); -99 for the calendar's own mail and the suite's own alerts.
+#      sender this person keeps dismissing (-2 each); -99 for the calendar's own mail and the realm's own alerts.
 #      Proceed at >= 2 (looks_like_event). The AI then decides for real.
 #   text_excerpt($headers, $body, $limit)  the first text/plain leaf, else the tags-stripped text/html one
 #   clean_subject, sender_address, strip_html: the small helpers those use
@@ -122,7 +122,7 @@ my $EVENT_WORDS = qr/\b(?:meeting|meet(?:ing)?\s+up|appointment|appt|game|match|
 my $NOISE_WORDS = qr/\b(?:unsubscribe|newsletter|receipt|invoice|statement|password|verification code|your order|shipped|delivery update)\b/i;
 # machines writing to a person: timestamps everywhere, events seldom
 my $AUTOMATED_FROM = qr/\b(?:no-?reply|donotreply|do-not-reply|notifications?|alerts?|mailer-daemon|systemmessage)\b/i;
-# the calendar's own reminders and the monitor's alert mail ("[hearth] 2 problems on web31"), from the suite's own address: never proposed back
+# the calendar's own reminders and the monitor's alert mail ("[hearth] 2 problems on web31"), from the realm's own address: never proposed back
 my $OWN_SUBJECT = qr/^\s*(?:Reminder|Cancelled|No longer invited|Updated invitation):\s/;
 my $ALERT_SUBJECT = qr/^\s*\[hearth\]\s+\d+\s+problems?\b/i;
 
@@ -132,7 +132,7 @@ sub event_score ($subject, $text, %o) {
     my $from = lc($o{from} // ''); my $own = lc($o{own_from} // '');
     if (length $own && index($from, $own) >= 0) {
         return (-99, "the calendar's own mail") if ($subject // '') =~ $OWN_SUBJECT;
-        return (-99, 'a suite alert') if ($subject // '') =~ $ALERT_SUBJECT;
+        return (-99, 'a realm alert') if ($subject // '') =~ $ALERT_SUBJECT;
     }
     my ($score, @why) = (0);
     my $g = guess(subject => $subject, text => $text, zone => $o{zone}, now => $o{now});

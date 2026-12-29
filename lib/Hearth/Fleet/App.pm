@@ -39,13 +39,13 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
 #   GET  /dns/challenge    signed: does this node publish DNS-01 proofs? { ok, base_domain, zones } -- 501 when the
 #                          dns feature is not enabled here (the asking node's doctor tells the two apart)
 #   POST /dns/challenge    signed, { name, value }: `hearth dns challenge set <name> <value>` -- the TXT record
-#                          _acme-challenge.<name> for a node of the suite that runs no dns feature (fleet.dns there,
+#                          _acme-challenge.<name> for a node of the realm that runs no dns feature (fleet.dns there,
 #                          docs/fleet.md "DNS-01 through the listener"); the name must be under a zone this node
 #                          serves: base_domain or one of features.dns.zones (a site or mail domain of another zone)
 #   POST /dns/challenge/clear  signed, { name }: `hearth dns challenge clear <name>`
-#   GET  /cert/bundles     signed: the suite's certificate bundles this node holds (scope suite; docs/certificates.md):
+#   GET  /cert/bundles     signed: the realm's certificate bundles this node holds (scope suite; docs/certificates.md):
 #                          { bundles: [ { name, names, fingerprint, not_before, not_after, issued_by, issued_at } ] }
-#   GET  /cert/bundle/<name>  signed: one bundle with its certificate chain AND private key (PEM) -- for a node of this suite
+#   GET  /cert/bundle/<name>  signed: one bundle with its certificate chain AND private key (PEM) -- for a node of this realm
 #                          that pulls it; the key never goes into the audit line, and travels only inside this listener's TLS
 #   POST /cert/refresh     signed: an issuer says a bundle changed -- `hearth cert pull` runs here at once (a transient unit, the
 #                          listener restarts with the new certificate); 202, or 200 { ignored } where scope is not suite
@@ -312,7 +312,7 @@ use constant NO_DNS_HERE => 'this node runs no dns feature: fleet.dns must name 
 
 # a challenge name as the request sent it: lower-cased, one trailing dot allowed, a DNS name under a zone this node
 # serves -- base_domain or one of features.dns.zones (a master may not plant records in a zone that is not the
-# suite's); ($name) or (undef, $why)
+# realm's); ($name) or (undef, $why)
 sub challenge_name ($self, $name) {
     return (undef, 'name is missing') unless defined $name && !ref $name && length $name;
     $name = lc($name =~ s/\.$//r);
@@ -335,9 +335,9 @@ sub run_challenge ($self, $what, $name, $value = undef) {
     return (1, $out // '');
 }
 
-# ---- the suite's certificate bundles (docs/certificates.md "Suite scope: bundles") ----------------------------------
+# ---- the realm's certificate bundles (docs/certificates.md "Bundles for the whole realm") ----------------------------------
 
-# the certificates feature runs the suite scope here: features.certificates enabled, letsencrypt, scope suite
+# the certificates feature runs scope suite here: features.certificates enabled, letsencrypt, scope suite
 sub cert_suite ($self) {
     my $f = $self->hearth->{features};
     my $c = ref $f eq 'HASH' && ref $f->{certificates} eq 'HASH' ? $f->{certificates} : {};
@@ -361,7 +361,7 @@ sub bundles_held ($self) {
 # child of this process would not survive. A second refresh while one runs makes a second unit; the pull holds a lock.
 sub start_pull ($self) {
     my $unit = 'hearth-cert-pull-' . random_token(6, 'hex');
-    my ($rc, $out, $err) = $self->runner->('systemd-run', '--quiet', '--unit', $unit, '--description', 'Hearth: pull the suite\'s certificate bundles', '--no-block', '--collect',
+    my ($rc, $out, $err) = $self->runner->('systemd-run', '--quiet', '--unit', $unit, '--description', 'Hearth: pull the realm\'s certificate bundles', '--no-block', '--collect',
         '--service-type', 'exec', '--', $self->hearth_bin, 'cert', 'pull');
     die 'systemd-run failed: ' . errmsg($err || $out || "exit $rc") . "\n" if $rc != 0;
     return $unit;
@@ -634,7 +634,7 @@ sub cert_bundles ($c) {
 }
 
 # GET /cert/bundle/<name>: the certificate chain and the private key of one bundle -- the audit line names the bundle, never
-# the key. A node of this suite asks (signed with a key fleet.masters allows from its own address).
+# the key. A node of this realm asks (signed with a key fleet.masters allows from its own address).
 sub cert_bundle ($c) {
     my $app = $c->app;
     my $name = $c->stash('name');
@@ -659,7 +659,7 @@ sub cert_refresh ($c) {
     my $app = $c->app;
     unless ($app->cert_suite) {
         $c->_done('ignored', note => 'scope-not-suite');
-        return $c->render(json => { ok => JSON::PP::true, ignored => 'this node does not run the suite scope of the certificates feature', node => $app->node_name });
+        return $c->render(json => { ok => JSON::PP::true, ignored => 'this node does not run the certificates feature with scope suite', node => $app->node_name });
     }
     my $unit = eval { $app->start_pull };
     unless ($unit) {

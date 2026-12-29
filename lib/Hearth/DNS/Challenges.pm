@@ -2,7 +2,7 @@ package Hearth::DNS::Challenges;
 use v5.36;
 use Hearth::DB::Client;
 
-# The pending DNS-01 proofs in the suite's database (schema/dns/001_challenges.sql, docs/dns.md): one row per
+# The pending DNS-01 proofs in the realm's database (schema/dns/001_challenges.sql, docs/dns.md): one row per
 # (name, value), written by `hearth dns challenge set` on whichever dns node certbot's hook reached, read by
 # every dns node's zone derivation -- so a zone refresh on another dns node includes a proof that is still
 # waiting instead of erasing it (the gap this closes: a refresh every minute on three dns nodes, and a proof

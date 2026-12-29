@@ -32,7 +32,7 @@ another system does instead of a browser page -- sign in and hold a token, read
 and change the account's own things, and for an administrator the accounts and
 the fleet -- as JSON under C</api/v1>, every error JSON too. Every call carries
 C<Authorization: Bearer E<lt>tokenE<gt>>; the daemon checks the token against the
-suite's database itself. The reference (one Markdown page per ability, C<llms.txt>,
+realm's database itself. The reference (one Markdown page per ability, C<llms.txt>,
 a Claude Code skill) is served from C</var/lib/hearth/api/docs>, written by
 C<hearth api docs>. It is normally run by B<hearth-api.service> as the user
 B<hearth-api> (group hearth), listening where C<features.api.listen> says,

@@ -216,7 +216,7 @@ SKIP: {
     my ($aq, $bq, $mq) = ($m->alias_query, $m->blocked_query, $m->mailbox_query);
     is_deeply $ask->($aq, 'whathappened@example.com'), [ 'boss@example.com' ], 'whathappened@<base_domain> reaches every administrator';
     is_deeply $ask->($aq, 'postmaster@example.com'), [ 'boss@example.com' ], 'so do the role addresses (postmaster, hostmaster, abuse, ...)';
-    is_deeply $ask->($aq, 'noreply@example.com'), [], '...but not the suite\'s own sender';
+    is_deeply $ask->($aq, 'noreply@example.com'), [], '...but not the realm\'s own sender';
     $dbh->do("INSERT INTO identity.aliases (address, account_id) VALUES ('abuse\@example.com', ?)", undef, $root);
     is_deeply $ask->($aq, 'abuse@example.com'), [ 'root@example.com' ], 'an alias row an administrator made for one wins';
     is_deeply $ask->($aq, 'c@example.com'), [], 'a banned account\'s address is unknown to the alias map';

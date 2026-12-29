@@ -84,7 +84,7 @@ borg arrives over ssh as the node's root (with hearth's own key, `/etc/hearth/ba
 node wired with root's `~/.ssh` key before copies it there on its next apply and keeps working), so the firewall
 feature opens **22/tcp to the nodes that back up here**:
 the networks in `allow` when set, else every address in `fleet.nodes` -- on top of its own ssh rule for the admin
-networks. Without either, nothing extra: the admin networks reach ssh already (a one-node suite).
+networks. Without either, nothing extra: the admin networks reach ssh already (a one-node realm).
 
 ## A new node, in three steps
 

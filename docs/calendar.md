@@ -2,14 +2,14 @@
 
 `hearth enable calendar` (needs `identity`, `login` and `web` enabled) installs **Radicale**, a small
 CalDAV and CardDAV server, and runs it on the loopback (`radicale.service`, user `radicale`,
-`127.0.0.1:5232`) behind the web feature at `calendar.<base_domain>`. Every suite account gets
+`127.0.0.1:5232`) behind the web feature at `calendar.<base_domain>`. Every realm account gets
 calendars and address books there, and any phone or desktop program that speaks CalDAV/CardDAV syncs
 them: iOS and macOS (Calendar, Contacts), Android with DAVx5, Thunderbird, GNOME, KDE, Evolution.
 The same site carries **the web view** at `https://calendar.<base_domain>/app/` -- a month, a week, a
 day, a form for an event -- served by a daemon of Hearth's own that talks CalDAV to Radicale as the
 signed-in account (below).
 
-**Signing in is the suite account.** nginx asks the login service who the visitor is before anything
+**Signing in is the realm account.** nginx asks the login service who the visitor is before anything
 reaches Radicale -- the site is `auth: basic` (`docs/web.md`): the session cookie counts, and so does
 **email + password the HTTP way** (Basic authentication), which is what a phone sends. The login
 service checks the password against the account (`/auth`; the sign-in throttle applies, a checked
@@ -42,7 +42,7 @@ features:
     vip: 203.0.113.50                   # the pool's floating address: Radicale is one writer at a time, only the holder is reached
     mail_host: 203.0.113.60             # where invitations go out and guests' answers are read, as the person ("Guests and invitations");
                                         # left out: what the API would use (the fleet overview's mail vip, ...)
-    ai:                                 # the calendar's AI ("AI", below); off unless enabled, and needs the suite's AI service (docs/ai.md)
+    ai:                                 # the calendar's AI ("AI", below); off unless enabled, and needs the realm's AI service (docs/ai.md)
       enabled: true
       model: claude-sonnet-5-5          # propose, search by meaning, the zone of a place
       research_model: claude-opus-5-5   # "find out more": the web-search step
@@ -90,7 +90,7 @@ is asked again. Until the account agreed to today's words, `/app/ai/*` answers 4
 page's "Turn the AI off" removes the record. Requests carry an opaque key of the account, never its name or
 address.
 
-**Routes** (all `POST`, from a page of the suite like every other POST, JSON out, `Cache-Control: no-store`):
+**Routes** (all `POST`, from a page of the realm like every other POST, JSON out, `Cache-Control: no-store`):
 
 | route | in | out |
 |---|---|---|
@@ -149,7 +149,7 @@ features:
 ```
 
 `calendar_links` is read by the mail feature (the milter runs when `block_link` or `calendar_links` is on); the
-tables are the calendar's (`schema/calendar/002`), in the suite's shared database, so the mail nodes need not run the
+tables are the calendar's (`schema/calendar/002`), in the realm's shared database, so the mail nodes need not run the
 calendar -- the milter looks (`to_regclass`) and does nothing where the schema is not migrated.
 
 **The page.** `calendar.<base_domain>/app/m/<token>` is for a signed-in visitor: nginx sends a stranger to the login
@@ -181,7 +181,7 @@ accounts that used their day, and claims up to ten links that have no proposal, 
 and unexpired, and have on them an account with the link and **Propose automatically** on, under today's arrival notice,
 and whose mail arrived *after* it agreed. For each, for the first such account: the **gate** -- a score (an event word,
 a date, a clock time: +2 each; a day word: +1; a transactional subject, an automated sender, three dismissals from this
-sender: -2 each; -99 for the calendar's own reminders and the suite's own `[hearth] N problems` alerts) -- below 2 the
+sender: -2 each; -99 for the calendar's own reminders and the realm's own `[hearth] N problems` alerts) -- below 2 the
 link is `skipped` and nothing leaves the machine; at 2 or more `Hearth::Calendar::AI::propose` is asked (kind `auto`,
 model `features.calendar.ai.model`) and the answer is kept on the row with the zone and the account it was made for.
 A failure frees the row for the next minute (`failed` at the third attempt); a refused budget frees it without counting
@@ -263,7 +263,7 @@ the rule still shows every occurrence, and the event can still be edited here.
 
 Beside its pages the web view answers a JSON family under `/app/api/` -- the same CalDAV reads and writes as the
 account, the same checks, the same files written, so a phone, the page and a call never disagree. It is what the
-suite's API relays `/api/v1/calendar/...` to (`docs/api.md`, "Calendar"; `Hearth::API::Calendar`) with the caller's
+realm's API relays `/api/v1/calendar/...` to (`docs/api.md`, "Calendar"; `Hearth::API::Calendar`) with the caller's
 token, and a script of one's own may call it with a token too (`Authorization: Bearer <token>`: nginx asks the login
 who that is, as for a page). `GET /app/api/calendars` and `POST /app/api/calendars {name}`; `GET
 /app/api/events?from=&to=&calendar=` (every occurrence touching the days from..to, one row each, an occurrence of a
@@ -278,7 +278,7 @@ account's mail-links switch); `PATCH|DELETE /app/api/calendars/<calendar>` (`{na
 calendar"), `GET /app/api/imports[?limit=]`, `GET /app/api/imports/<id>`. Times are
 ISO 8601 with the offset of `features.calendar.timezone` (`2026-01-20T16:00:00+01:00`), a whole-day event dates with
 the end exclusive (one day on the 15th: start `2026-01-15`, end `2026-01-16`); times come in the same way, an offset
-or `Z` honoured, none meaning the suite's zone. Every error is `{"error": "..."}`: 400 with the form's own sentence,
+or `Z` honoured, none meaning the realm's zone. Every error is `{"error": "..."}`: 400 with the form's own sentence,
 404, 409 with the stored event in `current`, 503 when Radicale did not answer. The full list with every field is in
 the header of `lib/Hearth/Calendar/App.pm` and on the API's reference pages.
 
@@ -325,8 +325,8 @@ subdirectory per calendar or address book, one `.ics` or `.vcf` file per event o
 files. The **backup** feature archives the directory with the mailboxes (`docs/backup.md`), and
 `hearth account deprovision --purge` removes the account's directory with its mailbox.
 `hearth forget calendar` leaves the directory alone unless `--data`; the schema `calendar` (the AI's consent, the mail links,
-the import queue, the invitations sent and received) is the suite's database's. The files are **on this node**, not
-in the suite's database: a second calendar node needs them on shared storage and a floating address ("Several
+the import queue, the invitations sent and received) is the realm's database's. The files are **on this node**, not
+in the realm's database: a second calendar node needs them on shared storage and a floating address ("Several
 calendar nodes", below); unlike `notes`, it would otherwise start empty.
 
 ## Several calendar nodes
@@ -360,7 +360,7 @@ One server with neither key set behaves exactly as before.
 
 ## Guests and invitations
 
-An event may have **guests** -- any valid email address, an account of the suite or anyone outside it -- and **reminders**,
+An event may have **guests** -- any valid email address, an account of the realm or anyone outside it -- and **reminders**,
 and both are in the event's own `.ics` as RFC 5545 has them, so a phone syncing the calendar shows the same guests and rings
 the same reminders: a guest is an `ATTENDEE` (`CN` the name, `ROLE` required or optional, `PARTSTAT` the answer), the account
 that invites is the `ORGANIZER`, a reminder is a `VALARM` in the `VEVENT` (`TRIGGER:-PT15M`, `ACTION:DISPLAY` -- or `EMAIL`,
@@ -371,10 +371,10 @@ form has no word for (several, a fixed time, before the end) are kept as they ar
 through the API. An email reminder is stored for the clients that act on one; **the server does not mail reminders itself**.
 
 **The invitation.** Saving an event with guests mails each new guest the invitation -- an iTIP `REQUEST` (RFC 5546) sent as iMIP
-(RFC 6047): `multipart/mixed` with the words for a person (who invites, the title, when in the suite's zone, where, how it
+(RFC 6047): `multipart/mixed` with the words for a person (who invites, the title, when in the realm's zone, where, how it
 repeats, the guests, the notes) and the calendar object both inline (`text/calendar; method=REQUEST`) and as `invite.ics`, which
 is what Gmail, Outlook, Apple Mail and Thunderbird look for to offer Yes / No / Maybe. It goes **from the account's own address
-over the suite's submission port as the account** (`Hearth::Calendar::Post`: STARTTLS, XOAUTH2 with a two-minute token of the
+over the realm's submission port as the account** (`Hearth::Calendar::Post`: STARTTLS, XOAUTH2 with a two-minute token of the
 calendar's own OAuth client `hearth-calendar`, made in `identity.oauth_clients` on first use and deleted after the call), so
 Postfix checks the sender and counts it against the account's mail-out limit like any message the person sends. What the guests
 get leaves out the organizer's reminders and its program's `X-` lines. A change the guests would see -- the time, the title, the
@@ -396,12 +396,12 @@ mail feature on the node, else the fleet overview's mail vip) -- a production ca
 PostgreSQL advisory lock) -- reads, for each account with an event that has guests and has not ended a week ago
 (`calendar.invites`), the INBOX over IMAP as the account (read-only, nothing marked read), only the messages after where it stopped
 (`calendar.reply_cursor`; the last 200 the first time), and of those only the ones that are multipart or `text/calendar` and under
-1 MB. Each `REPLY` it finds is applied to the event with that UID -- only an event this suite sent invitations for -- and only for a
+1 MB. Each `REPLY` it finds is applied to the event with that UID -- only an event this realm sent invitations for -- and only for a
 guest whose address is the message's `From`: that guest's `PARTSTAT` is set over CalDAV as the organizer (If-Match; an answer for
 one occurrence goes to that occurrence when it has its own `VEVENT`). Nothing else of the event changes, nothing of a message is
 kept or logged. The organizer can also record an answer by hand (`calendar-set-attendee-status`, nobody mailed).
 
-**Guests of this suite.** An invitation to an address that reaches an account here (its own address, a masked address, its own
+**Guests of this realm.** An invitation to an address that reaches an account here (its own address, a masked address, its own
 domain) is mailed like any other, and also waits under **Invitations** (the side link, with the count; the top of the Suggestions
 page; `calendar-invitations` in the API; `calendar.inbox`): **Yes** or **Maybe** puts the event into one of the guest's calendars with
 the answer on it, **No** takes it out, and the organizer's event shows the answer at once -- no mail needed either way. The copy
@@ -422,7 +422,7 @@ never deleted (a phone and the page need one to put new events in). An event mov
 Calendar select) or with `to_calendar` (the whole series; a PUT into the new calendar under the same file name, then the old one
 deleted with If-Match -- a stale event moves nothing).
 
-Not yet: an invitation from an organizer **outside** the suite is not put in the guest's calendar by the server (the mail
+Not yet: an invitation from an organizer **outside** the realm is not put in the guest's calendar by the server (the mail
 program or phone does that, as before; answering it from the page works once it is there); the server does not mail `EMAIL`
 reminders; delegation (`DELEGATED-TO`) and counter-proposals (`COUNTER`) are read as plain answers or ignored; a guest list per
 occurrence (the guests are the series').
@@ -480,7 +480,7 @@ twenty kept).
 
 **At once, or in the background.** A file of **200 components or fewer** is imported inside the request and the answer has the
 counts. A bigger one -- thousands of events -- would outlive nginx's and the daemon's patience, so its bytes are kept in the
-suite's database (`calendar.imports`, schema `calendar/003`: account, file, target, replace, state, progress, result; the
+realm's database (`calendar.imports`, schema `calendar/003`: account, file, target, replace, state, progress, result; the
 bytes as `bytea` until done) with a row of kind **`calendar.import`** `{import_id, account_id}` in `fleet.requests`, and **any
 calendar node's** `hearth fleet requests run` (every minute, `docs/fleet.md` "Admin requests and facts") claims it: it reads the
 bytes, writes the events over CalDAV to its own Radicale as the account, writes its progress to the row every 25 events and the

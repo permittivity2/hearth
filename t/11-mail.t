@@ -182,7 +182,7 @@ is $two->sender_query, "SELECT email FROM identity.accounts WHERE lower(email) =
   . " UNION SELECT email FROM identity.accounts WHERE status = 'active' AND $own_arm",
     'sender query: who may send from an address -- the account, the account behind an alias or catch-all, the account whose own domain it is under';
 is mail()->own_domains_in, "IN ('home.test')", 'one mail domain: one entry';
-# relay_from: the suite's own nodes may relay through this Postfix (the login's mails to an outside address from another node
+# relay_from: the realm's own nodes may relay through this Postfix (the login's mails to an outside address from another node
 # answered "Relay access denied"); loopback always, each entry an address or a network, a bad one is a problem of the check
 is mail()->postfix_settings->{mynetworks}, '127.0.0.0/8 [::1]/128', 'mynetworks: loopback alone without relay_from';
 is mail(relay_from => ['10.12.0.0/24', '10.11.0.41', '[fd00:1::]/64'])->postfix_settings->{mynetworks}, '127.0.0.0/8 [::1]/128 10.12.0.0/24 10.11.0.41 [fd00:1::]/64', 'relay_from: addresses and networks, v4 and v6, after loopback';
@@ -211,7 +211,7 @@ like "@ch", qr/wrote .*hearth-alias\.cf/, 'postfix alias map written'; like "@ch
 like "@ch", qr/wrote .*hearth-domain\.cf/, 'postfix own-domain map written'; like "@ch", qr/wrote .*hearth-sender\.cf/, 'postfix sender map written';
 like slurp("$d/postfix/hearth-domain.cf"), qr/^query = SELECT 1 FROM identity\.accounts WHERE status = 'active' AND replace\(lower\(email\), '\@', '\.'\) = lower\('%s'\) AND split_part\(lower\(email\), '\@', 2\) IN \('home\.test'\)$/m, 'the domain map carries the query for this node\'s domains';
 is((stat "$d/postfix/hearth-sender.cf")[2] & 0777, 0640, 'sender map 0640 (it holds the role password)');
-is $fakedb->{sql}[1][0], 'hearth', 'grants in the suite database';
+is $fakedb->{sql}[1][0], 'hearth', 'grants in the realm database';
 like "@ch", qr/made a self-signed certificate for mail\.home\.test/, 'self-signed cert'; ok -f "$d/tls/mail.crt" && -f "$d/tls/mail.key", 'cert files';
 my ($ossl) = grep { $_->{argv}[0] eq 'openssl' } @cmds; like "@{ $ossl->{argv} }", qr/-subj \/CN=mail\.home\.test .*subjectAltName=DNS:mail\.home\.test,DNS:imap\.home\.test,DNS:smtp\.home\.test/, 'cert names';
 like "@ch", qr/wrote .*90-hearth\.conf/, 'dovecot conf written'; is((stat "$d/dovecot/conf.d/90-hearth.conf")[2] & 0777, 0640, 'dovecot conf 0640');
@@ -725,12 +725,12 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n");
 }
 
-# ---- XOAUTH2 with the login elsewhere in the suite: the login's tables in the identity schema -> the suite's login name
+# ---- XOAUTH2 with the login elsewhere in the realm: the login's tables in the identity schema -> the realm's login name
 {
     unlink "$d/config.d/login.yml";
     my $em = mail(); $em->{oauth_tables} = 1;
     ok $em->oauth_on, 'login elsewhere (its OAuth tables exist): XOAUTH2 on';
-    is $em->oauth_url, 'http://login.home.test', 'Dovecot asks the suite login at its public name (http: no certificates here)';
+    is $em->oauth_url, 'http://login.home.test', 'Dovecot asks the realm login at its public name (http: no certificates here)';
     like $em->dovecot_conf('pw'), qr/introspection_url = http:\/\/login\.home\.test\/oauth\/introspect/, 'the introspection URL in the config';
     my $nm = mail(); $nm->{oauth_tables} = 0;
     ok !$nm->oauth_on, 'no login anywhere (no OAuth tables): XOAUTH2 off'; is $nm->oauth_url, undef, 'no URL';
@@ -825,7 +825,7 @@ for my $v ('2.3', '2.4') {
     @c = mail()->prepare;
     like "@c", qr/created database role mail on 203\.0\.113\.30/, 'with it: the role is made there' or diag explain \@c;
     like $fakedb->{sql}[0][1], qr/^CREATE ROLE mail LOGIN PASSWORD '\Q$pw\E';\n$/, 'with this node\'s password'; like $fakedb->{sql}[1][1], qr/^GRANT USAGE ON SCHEMA identity TO mail;/, 'and the grants, as on a local cluster';
-    is $fakedb->{sql}[1][0], 'hearth', 'in the suite database';
+    is $fakedb->{sql}[1][0], 'hearth', 'in the realm database';
     $fakedb->{connect_error} = 'FATAL: password authentication failed for user "mail"';
     unlink "$d/secrets/mail.password";
     eval { mail()->prepare }; like $@, qr/^the mail role exists on 203\.0\.113\.30 with another password than \Q$d\E\/secrets\/mail\.password has: hearth import from a node that has it/, 'another password there: refused with the fix, never ALTERed';
@@ -958,7 +958,7 @@ for my $v ('2.3', '2.4') {
     $fdbh->{usage_table} = 0; ($rc, $out, $err, $x) = qv(mail(), 'usage'); like $x, qr/mail schema is not in place yet/, 'needs the schema'; $fdbh->{usage_table} = undef;
     # the default is recorded in mail.settings at prepare, once
     $fdbh->{settings} = {};
-    my @ch = mail()->prepare; like "@ch", qr/recorded the default mailbox quota \(100 GB\) in the suite's database/, 'prepare records the default'; is $fdbh->{settings}{default_quota_mb}, 102400, 'in MB';
+    my @ch = mail()->prepare; like "@ch", qr/recorded the default mailbox quota \(100 GB\) in the realm's database/, 'prepare records the default'; is $fdbh->{settings}{default_quota_mb}, 102400, 'in MB';
     @ch = mail()->prepare; unlike "@ch", qr/recorded the default/, 'said once';
     @ch = mail(quota => '500G')->prepare; like "@ch", qr/recorded the default mailbox quota \(500 GB\)/, 'a changed default is recorded again'; is $fdbh->{settings}{default_quota_mb}, 512000;
     @ch = mail(quota => 0)->prepare; is $fdbh->{settings}{default_quota_mb}, 0, 'unlimited is recorded as 0';

@@ -91,10 +91,10 @@ enabled feature's manifest `ports`, the `listen` URL of a feature's daemon, ssh,
 to an enabled feature (redis behind antispam, opendkim behind mail). `why` says which; `unexpected` lists the
 rest -- a socket nobody asked for; `process`/`pid` name the socket's owner -- the daemon, not a child that inherited the socket (since 0.108.4 Hearth's daemons close their listening sockets on exec, so no child holds them). `outbound` -- the established connections (`connections`), how many arrived
 at one of this node's listening ports (`inbound`: a client of nginx, the metrics node scraping an exporter, an
-ssh session -- not this node's doing), how many of the rest stay inside the suite (`inside`: loopback,
+ssh session -- not this node's doing), how many of the rest stay inside the realm (`inside`: loopback,
 link-local, this node's own networks, `fleet.nodes`/`edges`/`dns`/`metrics`/`ai`, the database host, every
-feature's vip and cluster members, and the suite's own public addresses -- `features.dns.public_ip` where the node has
-it, and what `<base_domain>` and `login.<base_domain>` resolve to, since a node reaches its own suite through the
+feature's vip and cluster members, and the realm's own public addresses -- `features.dns.public_ip` where the node has
+it, and what `<base_domain>` and `login.<base_domain>` resolve to, since a node reaches its own realm through the
 gateway (Dovecot's XOAUTH2 check asks `login.<base_domain>`); an IPv4-mapped IPv6 peer `::ffff:a.b.c.d` is read as `a.b.c.d`) and
 `outside`: the connections this node opened to anywhere else, aggregated as `{ peer, port, process, pid,
 count }`. `nft` -- `firewall_feature` (on or off here), `ruleset_sha256` (of the ruleset's structure: set elements and counters left out, so bad-ips's bans and passing traffic do not move it),
@@ -128,9 +128,9 @@ count), `masters_seen` (label, from, at). `mcp` -- the MCP server's `calls`, `to
 ### app (where the feature runs here)
 `identity` -- `accounts` (by status), `audit_24h` (the audit log's events of the last day, counted),
 `admins` (email, status, `second_factor` kind or null, `second_factor_required`), `admin_count`,
-`admins_without_second_factor`, `admin_second_factor_required` (the suite's setting), `roles` (holders per
+`admins_without_second_factor`, `admin_second_factor_required` (the realm's setting), `roles` (holders per
 role), `tokens` (live tokens by kind), `oauth` (`apps`: the registered OAuth 2.1 apps with id, name, created,
-last used, accounts, tokens, who registered them; `suite`: the suite's own clients). `badips` -- `role`,
+last used, accounts, tokens, who registered them; `suite`: the realm's own clients). `badips` -- `role`,
 `interfaces`, `daemon_active`, `bans` (active on the shared list, reported from here), `table_loaded`.
 `mail` -- `mail_host`, `domains`, `queue`, `auth_failures` (dovecot and postfix SASL, total and by source),
 `relay_denied` (by source: the `554 5.7.1 Relay access denied` an open-relay probe gets), `recipient_rejected`,
@@ -169,7 +169,7 @@ answer. The MCP server offers both as read tools (`hearth_security_facts`, `hear
 
 ## How the sentry uses it
 
-The collector on the operator's workstation runs `hearth fleet security --json` on a master of each suite,
+The collector on the operator's workstation runs `hearth fleet security --json` on a master of each realm,
 splits the answer into one file per node, and diffs it against the last run as keyed sets: users, keys (user
 and fingerprint), sudoers hashes, sudo members, foreign units and cron files, listeners (proto, address, port,
 process), new outbound destinations, the package set and the foreign packages, setuid binaries, world-writable

@@ -1,5 +1,5 @@
 name: domains
-summary: The suite's domains -- owners, registrars, states; the delegation checked at public resolvers and the registration at the registrar
+summary: The realm's domains -- owners, registrars, states; the delegation checked at public resolvers and the registration at the registrar
 module: Hearth::Domains
 requires: [identity]
 packages: []

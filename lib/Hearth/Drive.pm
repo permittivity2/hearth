@@ -26,7 +26,7 @@ use Hearth::Drive::Crypt;
 #                                            the node (what people mounted before keeps working) and answers
 #                                            503 with the words to enable it when it is not
 #   a link        https://drive.<bd>/s/<token>   PUBLIC: a file or folder its owner shared, no account needed
-# The names and the tree are rows of drive.items in the suite's database; the bytes are blobs under
+# The names and the tree are rows of drive.items in the realm's database; the bytes are blobs under
 # <root>/<account_id>/blobs/ (the id, never the address: stable, and safe in a path; docs/drive.md "The layout on
 # disk"). The daemons (hearth-drive, hearth-webdav) run as hearth-drive and own everything under the root; nginx
 # (group www-data) reads the blobs to serve downloads by X-Accel-Redirect and writes nothing: the root is 2750, the
@@ -61,12 +61,12 @@ use Hearth::Drive::Crypt;
 #                                      tags, a document's title ...) into drive.metadata, for every file row the extractor has not
 #                                      reached yet (the nightly timer; docs/drive.md, "Metadata and the index")
 #   hearth drive import <email> <dir> [--into <subfolder>] [--replace] [--dry-run]   a directory tree from another system into the account's drive (rows + blobs)
-#   hearth drive convert [--account <email>] [--dry-run]   a folder still in the old tree layout (a suite upgraded from 0.98) -> blobs-v1 (docs/drive.md)
+#   hearth drive convert [--account <email>] [--dry-run]   a folder still in the old tree layout (a realm upgraded from 0.98) -> blobs-v1 (docs/drive.md)
 #   hearth drive maintenance on|off|status   while on, the page, WebDAV and the API answer 503 "back in a few minutes" (for the conversion)
 #   hearth drive fsck [--fix] [--account <email>] [--json]   every file row has its blob and the size matches, every blob has a row, the modes
 #                                      are the store's; --fix removes stale tmp/ writes, sets orphan blobs aside under lost/ (never deletes them), tightens the modes
 #   hearth drive export <email> <dir>  the account's files as files, with their names, the trash under Trash/
-#   hearth drive encrypt [--account <email>] [--back] [--dry-run]   every blob of the account(s) encrypted with the suite's key (or,
+#   hearth drive encrypt [--account <email>] [--back] [--dry-run]   every blob of the account(s) encrypted with the realm's key (or,
 #                                      --back, decrypted), in place, resumable; under maintenance (docs/drive.md "Encryption at rest")
 #
 # What a folder uses is the sum of its file rows, the trash included (Hearth::Drive::Store::usage; Hearth::Quotas::usage_source
@@ -109,10 +109,10 @@ sub verbs ($self) {
         { name => 'index', args => '[--account <email>] [--full] [--status] [--json]', summary => 'read what the files say about themselves into the index, for every file the extractor has not reached (what the nightly timer runs); --status shows it', code => 'cmd_index', root => 1 },
         { name => 'purge', summary => 'drop what has sat in the trash longer than trash_days, expired links, and uploads in parts left unfinished for a day (what the timer runs)', code => 'cmd_purge', root => 1 },
         { name => 'import', args => '<email> <dir> [--into <subfolder>] [--replace] [--dry-run]', summary => 'copy a directory tree into the account\'s drive: paths and mtimes kept; what is there already is left alone', code => 'cmd_import', root => 1 },
-        { name => 'convert', args => '[--account <email>] [--dry-run]', summary => 'move a folder still in the old tree layout (a suite upgraded from 0.98) to blobs-v1: the bytes under ids on the disk, the names in the database; one node at a time, resumable', code => 'cmd_convert', root => 1 },
+        { name => 'convert', args => '[--account <email>] [--dry-run]', summary => 'move a folder still in the old tree layout (a realm upgraded from 0.98) to blobs-v1: the bytes under ids on the disk, the names in the database; one node at a time, resumable', code => 'cmd_convert', root => 1 },
         { name => 'maintenance', args => '<on|off|status>', summary => 'while on, the page, WebDAV and the API answer 503 "Drive is being upgraded, back in a few minutes" (for the conversion)', code => 'cmd_maintenance', root => 1 },
         { name => 'fsck', args => '[--fix] [--verify] [--account <email>] [--json]', summary => 'the blobs against the rows: every file has its bytes and the size matches (an encrypted one by its header and the arithmetic), every blob has a row, the modes are the store\'s; --fix drops stale tmp writes, sets orphan blobs aside under lost/ and tightens the modes; --verify reads every byte back (decrypting) and compares the sha256 where one is kept', code => 'cmd_fsck', root => 1 },
-        { name => 'encrypt', args => '[--account <email>] [--back] [--dry-run]', summary => 'encrypt every blob already on the disk with the suite\'s drive key (features.drive.encrypt), in place and resumable, under hearth drive maintenance on; --back decrypts them again', code => 'cmd_encrypt', root => 1 },
+        { name => 'encrypt', args => '[--account <email>] [--back] [--dry-run]', summary => 'encrypt every blob already on the disk with the realm\'s drive key (features.drive.encrypt), in place and resumable, under hearth drive maintenance on; --back decrypts them again', code => 'cmd_encrypt', root => 1 },
         { name => 'export', args => '<email> <dir>', summary => 'write the account\'s files as files under <dir>, with their names, the trash under Trash/', code => 'cmd_export', root => 1 },
     );
 }
@@ -123,13 +123,13 @@ sub dbh ($self) {
 sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
 sub store    ($self) { return $self->{store}    //= $self->new_store($self->dbh) }
 sub index_store ($self) { return $self->{index}   //= Hearth::Drive::Index->new(dbh => $self->dbh) }
-# a store for a verb's work (in the child that became hearth-drive: the suite key read as root before the fork rides along)
+# a store for a verb's work (in the child that became hearth-drive: the realm key read as root before the fork rides along)
 sub new_store ($self, $dbh) { return Hearth::Drive::Store->new(dbh => $dbh, root => $self->root, encrypt => $self->encrypting, key => $self->suite_key) }
 
 # ---- the drive key (encryption at rest: docs/drive.md; Hearth::Drive::Crypt has the format) -----------------------------------------
 # /etc/hearth/secrets/drive.key, 64 hexadecimal characters (32 random bytes), 0640 root:hearth-drive: the group the drive and the
 # webdav daemons' user is in, so they read it and no other daemon of Hearth does. Made on the first apply with features.drive.encrypt
-# on -- but never where the suite's database holds account keys already: those were wrapped by the suite's key, which a new one
+# on -- but never where the realm's database holds account keys already: those were wrapped by the realm's key, which a new one
 # would not open; the key comes from another node then (hearth export | hearth import) or from the backup of /etc/hearth.
 use constant KEY_GROUP => 'hearth-drive';
 sub key_path { return Hearth::Daemon::secrets_dir() . '/drive.key' }
@@ -148,8 +148,8 @@ sub ensure_key ($mod, $on, $count_keys) {
     my $f = key_path();
     if (!-f $f && $on) {
         my $n = eval { $count_keys->() };
-        if (!defined $n) { push @changed, "features.drive.encrypt is on but the suite's database did not answer: the drive key is made on the next apply" }
-        elsif ($n > 0) { push @changed, "features.drive.encrypt is on and $f is MISSING, while $n account key" . ($n == 1 ? ' was' : 's were') . " made with the suite's drive key: not making a new one (it would open nothing) -- bring it here: hearth export on a drive node | sudo hearth import here, or restore /etc/hearth from the backup" }
+        if (!defined $n) { push @changed, "features.drive.encrypt is on but the realm's database did not answer: the drive key is made on the next apply" }
+        elsif ($n > 0) { push @changed, "features.drive.encrypt is on and $f is MISSING, while $n account key" . ($n == 1 ? ' was' : 's were') . " made with the realm's drive key: not making a new one (it would open nothing) -- bring it here: hearth export on a drive node | sudo hearth import here, or restore /etc/hearth from the backup" }
         else {
             unless ($mod->dry_run) { require Hearth::Drive::Crypt; write_secret($f, Hearth::Drive::Crypt::key_to_text(Hearth::Drive::Crypt::random_key())) }
             push @changed, "made the drive key ($f; hearth export carries it to the other drive and webdav nodes -- keep an export in the password manager: without the key the encrypted files are lost)";
@@ -166,7 +166,7 @@ sub ensure_key ($mod, $on, $count_keys) {
     return @changed;
 }
 # what the doctor says about the key: problems (a list) -- with encryption on, or with account keys in the database (encrypted
-# files somewhere in the suite), a key that is missing, loose, or not the one the account keys were wrapped with
+# files somewhere in the realm), a key that is missing, loose, or not the one the account keys were wrapped with
 sub key_problems ($self) {
     my $counts = eval { $self->store->encryption_counts } // { keys => 0, accounts => 0 };
     return [] unless $self->encrypting || $counts->{keys};
@@ -179,10 +179,10 @@ sub key_problems ($self) {
     push @p, sprintf('the drive key %s is mode %04o owner %d group %d, not 0640 root:%s: the daemons cannot read it or others can (sudo hearth apply sets it)', $f, $st[2] & 07777, $st[4], $st[5], KEY_GROUP)
         if ($st[2] & 07777) != 0640 || $st[4] != 0 || !defined $gid || $st[5] != $gid;
     my $key = eval { Hearth::Drive::Crypt::key_from_text(slurp($f)) };
-    return [ @p, "the drive key $f is not a key (64 hexadecimal characters): the encrypted files cannot be read until the suite's key is back (hearth export | hearth import)" ] unless $key;
+    return [ @p, "the drive key $f is not a key (64 hexadecimal characters): the encrypted files cannot be read until the realm's key is back (hearth export | hearth import)" ] unless $key;
     if ($counts->{keys}) {
         my $row = eval { $self->dbh->selectrow_arrayref('SELECT account_id, wrapped FROM drive.keys ORDER BY key_id LIMIT 1') };
-        push @p, "the drive key $f is not the one the suite's account keys were made with: the encrypted files cannot be read until the suite's key is back (hearth export | hearth import from a node that reads them)"
+        push @p, "the drive key $f is not the one the realm's account keys were made with: the encrypted files cannot be read until the realm's key is back (hearth export | hearth import from a node that reads them)"
             if $row && !eval { Hearth::Drive::Crypt::unwrap($key, $row->[0], $row->[1]); 1 };
     }
     return \@p;
@@ -202,7 +202,7 @@ sub migrate ($self) {
 sub record_default_quota ($self) {
     require Hearth::Quotas;
     my $r = eval { Hearth::Quotas->new(dbh => $self->dbh)->record_default('drive', $self->quota_mb) };
-    return $r ? ('recorded the default folder quota (' . size_text($self->quota_mb) . ") in the suite's database") : ();
+    return $r ? ('recorded the default folder quota (' . size_text($self->quota_mb) . ") in the realm's database") : ();
 }
 
 # the site: the page behind the login, /dav/ for what was mounted before the webdav feature, /s/ open to anyone with a link,
@@ -727,7 +727,7 @@ sub cmd_import ($self, @args) {
 }
 
 # ---- the layout on disk: convert | maintenance | fsck | export (docs/drive.md, "The layout on disk") -----------------------------
-# Hearth::Drive::Convert does the work, one account at a time, AS THE FOLDER'S OWNER. One conversion per suite at a time: the
+# Hearth::Drive::Convert does the work, one account at a time, AS THE FOLDER'S OWNER. One conversion per realm at a time: the
 # parent holds pg_advisory_xact_lock(hashtext('hearth.drive.convert')) in a transaction of its own for the whole run (PostgreSQL
 # drops it when the connection ends, so a killed run holds nothing); a second node's convert waits features.db.lock_wait_seconds
 # at it and then says who holds it. Reports are counts; the one exception is the renames (a name that differed only by case from
@@ -786,8 +786,8 @@ sub cmd_convert ($self, @args) {
 }
 
 # ---- encryption at rest: hearth drive encrypt [--back] (docs/drive.md "Encryption at rest") ---------------------------------------
-# Under maintenance only: the page and WebDAV must not write a blob while it is turned over. One run per suite at a time (the
-# advisory lock hearth.drive.encrypt, held like the convert's), one account at a time as the folder's owner; the suite key is read
+# Under maintenance only: the page and WebDAV must not write a blob while it is turned over. One run per realm at a time (the
+# advisory lock hearth.drive.encrypt, held like the convert's), one account at a time as the folder's owner; the realm key is read
 # as root first (the child that becomes hearth-drive cannot). Resumable: a blob of the asked kind already is left alone.
 sub cmd_encrypt ($self, @args) {
     my $o = $self->getopts(\@args, 'account=s', 'back');

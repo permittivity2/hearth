@@ -1,7 +1,7 @@
 # Your space (docs/login.md "Your space", docs/api.md "Your space") and the default limit's move from a terabyte to 100 GB
 # (docs/mail.md "Quotas", docs/drive.md "Quotas"), on a throwaway PostgreSQL (skipped where none can be made) and Test::Mojo:
 # the built-in default is 100G; schema mail 006 / drive 009 write the old terabyte as the own limit of every account that
-# existed before (only when the suite's recorded default is still the terabyte, never a deleted account, never over an own
+# existed before (only when the realm's recorded default is still the terabyte, never a deleted account, never over an own
 # limit), so nothing shrinks and an account made after gets 100 GB; Hearth::Quotas::space; the account page's block and the
 # bar's item; the API's account answer's `space`.
 use v5.36;
@@ -38,7 +38,7 @@ my $store = Hearth::Identity::Store->new(dbh => $dbh);
 my $pw = 'a long test password';
 my $mk = sub ($name) { return $store->create(email => "$name\@example.com", display_name => ucfirst $name, secret_hash => Hearth::Identity::Password::hash($pw), roles => ['user']) };
 
-# ---- a suite as it was before: mail 001-005, drive 001-008, the old default recorded ---------------------------------
+# ---- a realm as it was before: mail 001-005, drive 001-008, the old default recorded ---------------------------------
 my $old = tempdir(CLEANUP => 1);
 for my $m (qw(mail drive)) {
     mkdir "$old/$m";
@@ -75,8 +75,8 @@ is $q->space($ann)->{mail}{limit_mb}, 1048576, 'ann still has a terabyte';
 is $q->space($ann)->{mail}{own}, 1, '... as her own limit';
 is_deeply [ $now->apply('mail'), $now->apply('drive') ], [], 'the migrations run once (a second apply does nothing)';
 
-# the rule of the migration: only a suite whose recorded default is still the old terabyte
-for my $case ([ '2048', 'a suite that set features.mail.quota itself' ], [ undef, 'a new suite (nothing recorded)' ]) {
+# the rule of the migration: only a realm whose recorded default is still the old terabyte
+for my $case ([ '2048', 'a realm that set features.mail.quota itself' ], [ undef, 'a new realm (nothing recorded)' ]) {
     my $x = $mk->('x' . int rand 1e6);
     if (defined $case->[0]) { $dbh->do("UPDATE mail.settings SET value = ? WHERE key = 'default_quota_mb'", undef, $case->[0]) }
     else { $dbh->do("DELETE FROM mail.settings WHERE key = 'default_quota_mb'") }
@@ -127,7 +127,7 @@ $t->get_ok('/account' => $H)->status_is(200)->element_exists('#space .space__row
 $block = all_text($t, '#space');
 note "the block reads: $block";
 like $block, qr/Mailbox 101 GB of 100 GB used in 9 messages \(101 %\)/, 'over: 101 GB of 100 GB';
-like $block, qr/the suite's default limit/, 'the default limit is worded so';
+like $block, qr/the realm's default limit/, 'the default limit is worded so';
 like $block, qr/Over the limit: your mailbox cannot take new mail/, 'over: what it means';
 like $block, qr/Drive not counted yet; the limit is 100 GB/, 'a drive never counted';
 like all_text($t, 'nav'), qr/Your space\s+over/, 'the bar says over';

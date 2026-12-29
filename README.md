@@ -1,10 +1,10 @@
 # Hearth
 
-Self-hosted **email · DNS · drive · calendar · contacts · notes · SSO** and more — a full home-server suite that installs
+Self-hosted **email · DNS · drive · calendar · contacts · notes · SSO** and more — a full home server that installs
 as **one package** and turns features on per machine from config. Everything is off until you enable it.
 
 > ⚠️ Early — `hearthd` 0.1 is the skeleton: the config, the CLI, the systemd gating and one proving feature
-> (`web` = nginx). The suite's features arrive one by one on top of it. Not for production yet.
+> (`web` = nginx). The realm's features arrive one by one on top of it. Not for production yet.
 
 ## Install
 
@@ -46,7 +46,7 @@ sudo hearth account audit --last 20  # who signed in, what failed, what changed
 hearth logs mail -f                # a feature's journal
 ```
 
-A second machine joins the suite with one pipe (the database node must `features.db.listen` on an
+A second machine joins the realm with one pipe (the database node must `features.db.listen` on an
 address the others reach):
 
 ```sh
@@ -71,7 +71,7 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 The words: a **realm** is one Hearth installation, named by its base domain; a **domain** is always a DNS
 domain name. Every term is in `docs/glossary.md`.
 
-- **One package (`hearthd`), one version** for the whole suite.
+- **One package (`hearthd`), one version** for the whole realm.
 - **Config-gated:** `/etc/hearth/hearth.conf` + `/etc/hearth/config.d/`; everything off by default; no debconf.
 - **systemd-native:** `hearth.target` is the boot handle; `hearth-apply.service` reconciles the config before
   it; each enabled daemon stays its own unit, `PartOf=hearth.target`.
@@ -86,10 +86,10 @@ domain name. Every term is in `docs/glossary.md`.
 - **Feature modules:** a feature can bring commands of its own (`hearth <feature> <verb>`); the first is the
   **registrar** -- your domains at Namecheap: list them, set nameservers, create glue records, edit contacts,
   check availability (`docs/registrar.md`). How to write one: `docs/modules.md`.
-- **Domains:** `hearth enable domains` keeps one table of the suite's domains -- owner, registrar, state -- and checks
+- **Domains:** `hearth enable domains` keeps one table of the realm's domains -- owner, registrar, state -- and checks
   each from the outside every few minutes: the delegation at the public resolvers, the registration at the registrar;
   the admin page's Domains, the API and `hearth domains list|status|check|import` (`docs/domains.md`).
-- **Database:** `hearth enable db` installs PostgreSQL and provisions the suite's role, database and schema
+- **Database:** `hearth enable db` installs PostgreSQL and provisions the realm's role, database and schema
   migrations; `manager: patroni` with a `cluster: { name, vip, members }` block makes a node a member of a Patroni +
   etcd cluster of two to seven nodes -- Hearth writes etcd's and Patroni's configuration in Debian's layout, the
   leader holds the vip, provisions and migrates, the doctor reads the cluster (`docs/db.md`). Every module reaches
@@ -105,7 +105,7 @@ domain name. Every term is in `docs/glossary.md`.
   passwords and invitations by one-time link, and
   an account page (`/account`: password, alias addresses, sessions) for every user and an admin page (`/admin`: accounts,
   roles, password resets) for the admin role (`docs/login.md`).
-- **DNS:** `hearth enable dns` serves `base_domain` with PowerDNS on the suite's database; the records are
+- **DNS:** `hearth enable dns` serves `base_domain` with PowerDNS on the realm's database; the records are
   derived from the nameservers, this node's address, the web sites and the config, and rewritten on apply
   (`docs/dns.md`).
 - **Mail:** `hearth enable mail` runs Postfix and Dovecot for `base_domain`; every account is a mailbox (Dovecot
@@ -120,7 +120,7 @@ domain name. Every term is in `docs/glossary.md`.
   and `hearth backupserver add <node>` here replace the hand work (`docs/backupserver.md`).
 - **Webmail:** `hearth enable webmail` serves Roundcube at `webmail.<base_domain>` on the local Dovecot/Postfix -- or, on
   the web pool, on the mail pool's vip (`features.webmail.mail_host`, the certificate verified) -- signed
-  in through the suite's login (Roundcube is an OAuth client of it, XOAUTH2 to Dovecot: one sign-in for everything),
+  in through the realm's login (Roundcube is an OAuth client of it, XOAUTH2 to Dovecot: one sign-in for everything),
   provisioned without debconf, PHP-FPM gated like everything else (`docs/webmail.md`).
 - **Antispam:** `hearth enable antispam` puts rspamd (with Redis) in front of Postfix: clear junk rejected at SMTP
   time, likely spam marked and filed into Junk by Dovecot, Bayes that learns (`docs/antispam.md`).
@@ -136,7 +136,7 @@ domain name. Every term is in `docs/glossary.md`.
 - **Fleet:** `hearth enable fleet` on every node runs the fleet listener: what a node answers to the fleet's masters
   over HTTPS on its fleet address (status, doctor, features; apply and upgrade as jobs), each request signed with the
   master's ed25519 key (`hearth fleet key`, `hearth fleet allow` on the nodes), the node's certificate name pinned on
-  first contact (`hearth fleet trust` pins one by hand for a node of another suite). `hearth fleet status|doctor|
+  first contact (`hearth fleet trust` pins one by hand for a node of another realm). `hearth fleet status|doctor|
   upgrade|apply|ask|run|nodes`, the edge, the metrics server and the monitor all go through it; Hearth never uses ssh
   between nodes. `hearth export | import` carries the trust to a joining node. **The fleet screen**: on a master,
   `hearth-fleet-refresh.timer` asks every node for status and doctor each minute and writes one overview --
@@ -150,16 +150,16 @@ domain name. Every term is in `docs/glossary.md`.
   VRRP password -- the firewall accepts VRRP on the vip's network instead. The holder is marked in `/run/hearth/vip/`
   so a job that must run once per pool runs on it; `hearth status` says who holds what, the fleet screen carries it.
   Shared storage per feature (`storage: local|shared|auto`), what a pool shares by `export | import`. `docs/redundancy.md`.
-- **Deploying a suite behind two edges from zero** -- the order that worked for thirteen nodes, and the lessons. `docs/deploying.md`.
+- **Deploying a realm behind two edges from zero** -- the order that worked for thirteen nodes, and the lessons. `docs/deploying.md`.
 - **Edge:** `hearth enable edge` makes a machine the fleet's front door: nginx passes 443 on by name (TLS stays
   with the node that serves the site), 80 by host, the mail ports and DNS by port, to the nodes that serve them.
   Where things are, the edge asks the nodes (`hearth status --json` through their fleet listeners) at every apply
   and keeps their last answers; routes written in the config win. No certificate, no login, no data on an edge. `docs/edge.md`.
 - **bad-ips:** `hearth enable badips` installs [bad-ips](https://projects.silverliningsllc.com/bad-ips/) -- attacks found in the
   logs dropped with nftables and shared between nodes through one list -- and drives it: role, never-block list from
-  the firewall and the fleet, a login and schema on the suite database, the nginx rules on the web feature's logs
+  the firewall and the fleet, a login and schema on the realm database, the nginx rules on the web feature's logs
   (`docs/badips.md`).
-- **Notes:** `hearth enable notes` runs the first of the suite's apps, one person's notes at `notes.<base_domain>`
+- **Notes:** `hearth enable notes` runs the first of the realm's apps, one person's notes at `notes.<base_domain>`
   behind the login: Markdown (rendered by Hearth's own strictly escaping renderer -- no HTML ever gets through),
   notebooks, pinned, searchable, a trash that empties itself, conflict-safe saves, public read-only share links
   that expire or are revoked, plain-text and JSON export, a JSON API; a second node on the same database serves
@@ -183,7 +183,7 @@ domain name. Every term is in `docs/glossary.md`.
   each asked live on the signed-in account's own behalf -- nothing indexed, nothing copied (`docs/search.md`).
 - **Chat:** `hearth enable chat` puts `chat.<base_domain>` behind the login with a Chat tile in every app's launcher;
   for now its one page says when chat comes (`docs/chat.md`).
-- **API:** `hearth enable api` puts the suite at `api.<base_domain>` for everything that is not a browser page -- a script,
+- **API:** `hearth enable api` puts the realm at `api.<base_domain>` for everything that is not a browser page -- a script,
   a phone, an AI client: sign in and hold a token, the account's own things, and for an administrator the accounts, the
   fleet and the admin page's buttons; every answer JSON, every ability documented on the same address with a cURL and
   a Perl example, `llms.txt` and a Claude Code skill (`docs/api.md`).

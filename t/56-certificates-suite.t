@@ -77,7 +77,7 @@ sub listed_bundle ($name, $names, %o) {
     return { name => $name, names => $names, fingerprint => $fp, not_before => $o{not_before} // $NOW - 100, not_after => $NOW + ($o{days} // 90) * 86400, issued_by => $o{by} // 'dns1', issued_at => $o{issued_at} // $NOW - 100, fullchain => $chain, key => $key };
 }
 {
-    # the suite's database, in memory: the same methods as Hearth::Certificates::Store
+    # the realm's database, in memory: the same methods as Hearth::Certificates::Store
     package FakeStore;
     sub new { bless { bundles => {}, domains => {}, log => [] }, shift }
     sub table_ok { 1 }
@@ -151,12 +151,12 @@ config_for_issuer();
 $store = FakeStore->new; $fleet = FakeFleet->new;
 {
     my $c = certs();
-    is $c->scope, 'suite', 'scope suite'; ok $c->suite_scope, 'suite scope on'; ok $c->suite->issuer, 'the dns feature here: an issuer';
+    is $c->scope, 'suite', 'scope suite'; ok $c->suite_scope, 'scope suite on'; ok $c->suite->issuer, 'the dns feature here: an issuer';
     is $c->suite->size, 40, 'bundle_domains defaults to 40'; is $c->suite->batch, 3600, 'batch_minutes defaults to 60';
     is certs(fcfg => { bundle_domains => 10, batch_minutes => 5 })->suite->size, 10, 'bundle_domains from the config'; is certs(fcfg => { batch_minutes => 5 })->suite->batch, 300, 'batch_minutes from the config';
     is_deeply [ $c->suite->pull_nodes ], ['10.0.0.9'], 'the other dns nodes: fleet.dns without this node\'s own address';
     is_deeply [ $c->suite->fleet_nodes ], [ '10.0.0.2', '10.0.0.3' ], 'the refresh goes to every other node';
-    ok !certs(fcfg => { manager => 'internal' })->suite_scope, 'scope suite with the internal CA is no suite scope (a problem the doctor names)';
+    ok !certs(fcfg => { manager => 'internal' })->suite_scope, 'scope suite with the internal CA is no scope suite (a problem the doctor names)';
     like join("\n", @{ certs(fcfg => { manager => 'internal' })->check->{problems} }), qr/scope: suite needs manager: letsencrypt/, 'said';
     like join("\n", @{ certs(fcfg => { scope => 'galaxy' })->check->{problems} }), qr/scope must be node or suite \(got 'galaxy'\)/, 'a bad scope';
     like join("\n", @{ certs(fcfg => { bundle_domains => 51 })->check->{problems} }), qr/bundle_domains over 50 would put more than 100 names/, 'more than 100 names a certificate is refused';
@@ -187,7 +187,7 @@ $store = FakeStore->new; $fleet = FakeFleet->new;
     $s = certs()->suite;
     is_deeply [ $s->preflight('gamma.example') ], [ 0, 'the registry gives it no nameservers' ], 'no delegation';
     is_deeply [ $s->preflight('delta.example') ], [ 0, 'cannot look up its delegation: the parent did not answer' ], 'a lookup that fails is a no';
-    is_deeply [ $s->preflight('other.example') ], [ 0, "this suite's dns does not serve other.example (features.dns.zones)" ], 'a zone this dns does not serve';
+    is_deeply [ $s->preflight('other.example') ], [ 0, "this realm's dns does not serve other.example (features.dns.zones)" ], 'a zone this dns does not serve';
     config_for_issuer();
 }
 
@@ -275,12 +275,12 @@ $store = FakeStore->new; $fleet = FakeFleet->new;
     # again: nothing due, nothing ordered
     %certbot = (); @told = (); $fleet->{refreshed} = [];
     is_deeply [ certs()->prepare ], [], 'a second apply: nothing to do'; ok !$certbot{calls}, 'no order'; is_deeply \@told, [], 'nobody told'; is_deeply $fleet->{refreshed}, [], 'nobody pushed';
-    # the other dns node lists a certificate the suite's database does not name as newest -- dated newer, even: on a node that
+    # the other dns node lists a certificate the realm's database does not name as newest -- dated newer, even: on a node that
     # sees the database the row's fingerprint is the truth, the peers only say where to fetch (gap 26)
     my $mine = $c->suite->meta('suite');
     $fleet->{nodes}{'10.0.0.9'}{bundles}{suite} = listed_bundle('suite', [ 'home.test', '*.home.test' ], not_before => $NOW + 60, issued_at => $NOW + 60, by => 'dns9');
     { local $NOW = $NOW + 120; @ch = certs()->prepare; }
-    like "@ch", qr/^bundle suite: 10\.0\.0\.9 lists a certificate that is not the one the suite's database names as newest: not installed from it$/m, 'a peer\'s stray certificate is not installed on the issuer' or diag explain \@ch;
+    like "@ch", qr/^bundle suite: 10\.0\.0\.9 lists a certificate that is not the one the realm's database names as newest: not installed from it$/m, 'a peer\'s stray certificate is not installed on the issuer' or diag explain \@ch;
     is certs()->suite->meta('suite')->{fingerprint}, $mine->{fingerprint}, 'the issuer keeps what the database names';
     delete $fleet->{nodes}{'10.0.0.9'}{bundles}{suite};
 }
@@ -430,7 +430,7 @@ $store = FakeStore->new; $fleet = FakeFleet->new;
     # the request does what renew --bundle --force does and answers with the round's lines; a bad bundle name, or errors, are a die
     $store->fail('domains-1', 'again', $NOW); %certbot = ();
     my $c2 = certs();
-    ok $c2->orders_bundles, 'the dns node under suite scope orders bundles'; ok $c2->serves_requests, '... and serves certificates.renew';
+    ok $c2->orders_bundles, 'the dns node under scope suite orders bundles'; ok $c2->serves_requests, '... and serves certificates.renew';
     my %k = $c2->admin_requests; is_deeply [ keys %k ], ['certificates.renew'], 'the kind declared'; is $k{'certificates.renew'}{code}, 'request_renew', 'its method';
     my @lines = $c2->request_renew({ bundle => 'domains-1', force => JSON::PP::true });
     like join("\n", @lines), qr/ordered bundle domains-1: 2 names \(asked to\)/, 'the request orders the bundle now' or diag explain \@lines; is scalar(@{ $certbot{orders} }), 1, 'that bundle only';
@@ -456,7 +456,7 @@ $store = FakeStore->new; $fleet = FakeFleet->new;
     my $p = certs(node_ips => ['10.0.0.77']);
     ok !$p->orders_bundles, 'a puller orders nothing'; ok !$p->serves_requests, '... serves nothing';
     ok !exists $p->admin_facts->{bundles}, '... no bundles in its facts'; ok !$p->admin_facts->{orders}, '... orders false';
-    eval { $p->request_renew({ bundle => 'suite' }) }; like $@, qr/^certificates\.renew: this node does not order the suite's bundles \(the dns feature is not enabled here\)$/, 'asked anyway: the reason';
+    eval { $p->request_renew({ bundle => 'suite' }) }; like $@, qr/^certificates\.renew: this node does not order the realm's bundles \(the dns feature is not enabled here\)$/, 'asked anyway: the reason';
 }
 
 # ---- a puller: what it fetches, what it checks, what it links ------------------------------------------------------------------------------------------------------
@@ -477,7 +477,7 @@ my %served;      # what the dns nodes hold, as the issuer above made them
     $fleet->{nodes}{'10.0.0.9'} = { down => 1 };
     my $c = certs(node_ips => ['10.0.0.77']);
     ok !$c->suite->issuer, 'no dns feature here: a puller'; is_deeply [ $c->suite->pull_nodes ], [ '10.0.0.1', '10.0.0.9' ], 'it asks every dns node in order';
-    like join("\n", @{ $c->check->{problems} }), qr/no suite bundle installed here yet \(hearth cert pull\)/, 'before the first pull: a problem' or diag explain $c->check;
+    like join("\n", @{ $c->check->{problems} }), qr/no realm bundle \(suite\) installed here yet \(hearth cert pull\)/, 'before the first pull: a problem' or diag explain $c->check;
     my ($rc, $out, $err, $x) = run_verb($c, 'pull');
     is $rc, 0, 'pull ok' or diag "$x $err";
     like $out, qr/installed bundle suite from 10\.0\.0\.1 \(2 names, expires \d{4}-\d\d-\d\d\)\n/, 'the suite bundle installed' or diag $out;
@@ -486,12 +486,12 @@ my %served;      # what the dns nodes hold, as the issuer above made them
     is_deeply [ sort grep { /^(?:node|ca)/ } map { s{.*/}{}r } glob("$d/tls/*") ], [ qw(node-fullchain.crt node.crt node.key) ], 'the three files'; ok -l "$d/tls/node.crt", 'links';
     is_deeply $fleet->{asked}, [ 'list 10.0.0.1', 'get 10.0.0.1 suite' ], 'asked the first dns node: its list, then the bundle';
     ($rc, $out) = run_verb($c, 'pull');
-    is $out, "the bundles here are current (Let's Encrypt, suite bundle, 2 names, 90 days left)\n", 'a second pull: nothing changes' or diag $out; is_deeply \@told, ['shop'], 'nobody told again';
+    is $out, "the bundles here are current (Let's Encrypt, realm bundle, 2 names, 90 days left)\n", 'a second pull: nothing changes' or diag $out; is_deeply \@told, ['shop'], 'nobody told again';
     is_deeply certs(node_ips => ['10.0.0.77'])->check->{problems}, [], 'the doctor: healthy';
     # a node with the web feature wants every bundle
     config_for_puller(web => 1); @told = ();
     ($rc, $out) = run_verb(certs(node_ips => ['10.0.0.77']), 'pull');
-    like $out, qr/installed bundle domains-1 from 10\.0\.0\.1 \(2 names/, 'with web here: the customer bundles too'; unlike $out, qr/suite/, 'the suite one was current';
+    like $out, qr/installed bundle domains-1 from 10\.0\.0\.1 \(2 names/, 'with web here: the customer bundles too'; unlike $out, qr/suite/, 'the realm one was current';
     # the issuer re-orders: a newer certificate replaces it
     $fleet->{nodes}{'10.0.0.1'}{bundles}{suite} = $mk->('suite', [ 'home.test', '*.home.test' ], $NOW + 5);
     { local $NOW = $NOW + 10; ($rc, $out) = run_verb(certs(node_ips => ['10.0.0.77']), 'pull'); }
@@ -579,7 +579,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is_deeply [ $node->timer_dropin ], [ 'hearth-certificates.timer back to daily (scope node)' ], 'back to scope node: the drop-in goes'; ok !-e $f, 'removed'; is_deeply [ $node->timer_dropin ], [], 'and nothing else changes';
 }
 
-# ---- the Let's Encrypt account, one per suite ------------------------------------------------------------------------------------------------------------------------------
+# ---- the Let's Encrypt account, one per realm ------------------------------------------------------------------------------------------------------------------------------
 {
     system 'rm', '-rf', "$d/le/accounts", glob("$d/le/accounts.*");
     my $c = certs();
@@ -599,7 +599,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     # a different account already there: moved aside, never mixed (certbot refuses two accounts for one server)
     system 'rm', '-rf', "$d/le/accounts/acme-v02.api.letsencrypt.org/directory/abc123"; mkdir "$d/le/accounts/acme-v02.api.letsencrypt.org/directory/zzz999";
     @ch = $c->import_account($blob);
-    like "@ch", qr/kept the previous Let's Encrypt account as \Q$d\E\/le\/accounts\.\d{8}T\d{6}.*imported/, 'another account here: kept aside'; ok -d "$d/le/accounts/acme-v02.api.letsencrypt.org/directory/abc123", 'the suite\'s account is the one in place';
+    like "@ch", qr/kept the previous Let's Encrypt account as \Q$d\E\/le\/accounts\.\d{8}T\d{6}.*imported/, 'another account here: kept aside'; ok -d "$d/le/accounts/acme-v02.api.letsencrypt.org/directory/abc123", 'the realm\'s account is the one in place';
     # through the verb, on stdin
     system 'rm', '-rf', "$d/le/accounts"; open my $in, '<', \"$blob\n"; $c->{cli}{in} = $in;
     ($rc, $out) = run_verb($c, 'account', 'import'); like $out, qr/imported the Let's Encrypt account/, 'import from stdin'; delete $c->{cli}{in};
@@ -647,7 +647,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     my ($rc, $out, $err, $x) = run_verb($c, 'status');
     is $rc, 0, 'status ok' or diag $x;
     like $out, qr/^certificates: letsencrypt, scope suite\n  role:         issuer: the dns feature is here/, 'status: the role';
-    like $out, qr/  certificate:  \Q$d\E\/tls\/node\.crt \(the suite bundle; chain \Q$d\E\/tls\/node-fullchain\.crt\)\n  issuer:       .*\n  expires:      .* \((?:89|90) days\)\n  covers:       home\.test \*\.home\.test\n/, 'the node certificate is the suite bundle';
+    like $out, qr/  certificate:  \Q$d\E\/tls\/node\.crt \(the realm bundle, suite; chain \Q$d\E\/tls\/node-fullchain\.crt\)\n  issuer:       .*\n  expires:      .* \((?:89|90) days\)\n  covers:       home\.test \*\.home\.test\n/, 'the node certificate is the suite bundle';
     like $out, qr/^  bundle suite: 2 names, expires \d{4}-\d\d-\d\d \((?:89|90) days\), ordered by dns1, installed here: current$/m, 'a line per bundle';
     like $out, qr/^  bundle domains-1: 4 names, expires \d{4}-\d\d-\d\d \((?:89|90) days\), ordered by dns1, installed here: current; 2 domains$/m, 'with its domains';
     ($rc, $out) = run_verb($c, 'status', '--json');
@@ -659,7 +659,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     ($rc, $out, $err, $x) = run_verb($c, 'issue'); like $x, qr/scope suite orders bundles, not one certificate: hearth cert renew/, 'issue is not for scope suite';
     ($rc, $out, $err, $x) = run_verb($c, 'renew', '--bundle', 'nonsense'); like $x, qr/^usage: hearth cert renew \[--bundle <name>\] \[--force\]  \(--bundle: suite, domains-1/, 'a bad bundle name';
     ($rc, $out, $err, $x) = run_verb($c, 'renew', '--sideways'); like $x, qr/^usage: hearth cert renew \[--bundle <name>\] \[--force\]$/, 'usage';
-    ($rc, $out) = run_verb($c, 'renew'); is $rc, 0, 'renew: nothing due'; like $out, qr/^the suite's bundles are current \(Let's Encrypt, suite bundle, 2 names, (?:89|90) days left\)$/, 'says so' or diag $out;
+    ($rc, $out) = run_verb($c, 'renew'); is $rc, 0, 'renew: nothing due'; like $out, qr/^the realm's bundles are current \(Let's Encrypt, realm bundle, 2 names, (?:89|90) days left\)$/, 'says so' or diag $out;
     %certbot = (); ($rc, $out) = run_verb($c, 'renew', '--force');
     like $out, qr/ordered bundle suite: 2 names \(asked to\)\nordered bundle domains-1: 4 names \(asked to\)/, 'renew --force: every bundle' or diag $out;
     { local $c->{cli}{opt}{force} = 1; %certbot = (); ($rc, $out) = run_verb($c, 'renew', '--bundle=suite'); like $out, qr/ordered bundle suite.*\n\z/s, 'the global --force reaches it; --bundle=name works'; unlike $out, qr/domains-1/, 'one bundle only'; }
@@ -683,26 +683,26 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is_deeply $c->check->{problems}, [], 'healthy after an apply';
     { local $NOW = $NOW + 65 * 86400; my $r = $c->check;
       like join("\n", @{ $r->{notes} }), qr/bundle suite is due \(2[45] days left\) and not renewed yet/, 'due: a note'; }
-    { local $NOW = $NOW + 100 * 86400; like join("\n", @{ certs()->check->{problems} }), qr/bundle suite has expired \(hearth cert renew --bundle suite on a dns node\)/, 'expired: a problem'; like join("\n", @{ certs()->check->{problems} }), qr/the suite bundle here has expired/, 'here too'; }
+    { local $NOW = $NOW + 100 * 86400; like join("\n", @{ certs()->check->{problems} }), qr/bundle suite has expired \(hearth cert renew --bundle suite on a dns node\)/, 'expired: a problem'; like join("\n", @{ certs()->check->{problems} }), qr/the realm bundle \(suite\) here has expired/, 'here too'; }
     $store->{bundles}{suite}{last_error} = 'validation failed';
     { local $NOW = $NOW + 65 * 86400; like join("\n", @{ certs()->check->{problems} }), qr/bundle suite is due \(2[45] days left\) and the last order failed: validation failed/, 'due and the last order failed: a problem'; }
     $store->{bundles}{suite}{last_error} = undef;
-    # behind: the suite has a newer one than this node holds, for longer than two hours
+    # behind: the realm has a newer one than this node holds, for longer than two hours
     my $row = $store->bundle('domains-1'); my %keep = %$row;
     $row->{fingerprint} = 'ffff'; $row->{issued_at} = $NOW - 3 * 3600;
-    like join("\n", @{ certs()->check->{problems} }), qr/bundle domains-1 here is not the suite's newest \(issued 3 h ago; this one 0 min ago\): hearth cert pull/, 'behind for over 2 h: a problem' or diag explain certs()->check;
+    like join("\n", @{ certs()->check->{problems} }), qr/bundle domains-1 here is not the realm's newest \(issued 3 h ago; this one 0 min ago\): hearth cert pull/, 'behind for over 2 h: a problem' or diag explain certs()->check;
     $row->{issued_at} = $NOW - 3600; is_deeply certs()->check->{problems}, [], 'behind for less: not yet';
     %$row = %keep;
     # the node files not links
     unlink "$d/tls/node.key"; spew_atomic("$d/tls/node.key", "x\n");
-    like join("\n", @{ certs()->check->{problems} }), qr/the node certificate is not the suite bundle \(node\.crt, node-fullchain\.crt, node\.key should link to/, 'a regular node.key: a problem';
+    like join("\n", @{ certs()->check->{problems} }), qr/the node certificate is not the realm bundle \(node\.crt, node-fullchain\.crt, node\.key should link to/, 'a regular node.key: a problem';
     certs()->suite->link_node_files;
     # no dns node to pull from, no dns here
     config_for_puller(); spew_atomic("$d/config.d/suite.yml", slurp("$d/config.d/suite.yml") =~ s/  dns: .*\n//r =~ s/fleet:\n  nodes:.*\n/fleet:\n  nodes: [10.0.0.1]\n/r);
-    like join("\n", @{ certs(node_ips => ['10.0.0.77'])->check->{problems} }), qr/this node has no dns feature and fleet\.dns names no other dns node, so there is nowhere to get the suite's certificates/, 'a puller with nowhere to pull from';
+    like join("\n", @{ certs(node_ips => ['10.0.0.77'])->check->{problems} }), qr/this node has no dns feature and fleet\.dns names no other dns node, so there is nowhere to get the realm's certificates/, 'a puller with nowhere to pull from';
     # an issuer without the database
     config_for_issuer(zones => ['alpha.example']);
-    { my $noDB = certs(store => undef); like join("\n", @{ $noDB->check->{problems} }), qr/a dns node orders the bundles and needs the suite's database: no database/, 'an issuer needs the database'; }
+    { my $noDB = certs(store => undef); like join("\n", @{ $noDB->check->{problems} }), qr/a dns node orders the bundles and needs the realm's database: no database/, 'an issuer needs the database'; }
     # a name the bundles do not cover
     @shop_names = ('shop.home.test', 'a.b.home.test');
     like join("\n", @{ certs()->check->{notes} }), qr/no installed bundle covers a\.b\.home\.test/, 'a host no bundle covers: a note';
@@ -715,7 +715,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     spew_atomic("$bin/hearth", "#!/bin/sh\necho \"\$@\" >> $d/hook.log\n", 0755);
     local $ENV{HEARTH_BIN} = "$bin/hearth"; local $ENV{CERTBOT_DOMAIN} = 'alpha.example'; local $ENV{CERTBOT_VALIDATION} = 'tok'; local $ENV{HEARTH_CHALLENGE_SETTLE} = 2;
     my $took = sub (%env) { local @ENV{keys %env} = values %env; my $t0 = time; my ($hrc) = run_cmd($^X, "$root/bin/hearth-certbot-hook", 'auth'); die "hook failed" if $hrc; return time - $t0 };
-    cmp_ok $took->(CERTBOT_REMAINING_CHALLENGES => 5), '>=', 2, 'without the suite scope\'s mark: every proof waits, as ever';
+    cmp_ok $took->(CERTBOT_REMAINING_CHALLENGES => 5), '>=', 2, 'without the scope suite\'s mark: every proof waits, as ever';
     cmp_ok $took->(HEARTH_CHALLENGE_SETTLE_LAST => 1, CERTBOT_REMAINING_CHALLENGES => 5), '<', 2, 'with it: a proof with more to come does not wait';
     cmp_ok $took->(HEARTH_CHALLENGE_SETTLE_LAST => 1, CERTBOT_REMAINING_CHALLENGES => 0), '>=', 2, '... the last one does';
     cmp_ok $took->(HEARTH_CHALLENGE_SETTLE_LAST => 1), '>=', 2, '... and so does one certbot did not count (an older certbot)';
@@ -728,7 +728,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     my $n = certs(fcfg => { scope => 'node' });
     ok !$n->suite_scope, 'scope node'; is_deeply [ $n->timer_dropin ], [], 'no timer drop-in'; ok !$n->files_for('login.home.test'), 'no bundles looked up';
     my $default = certs(fcfg => { scope => undef });
-    is $default->scope, 'node', 'the default scope is node'; ok !$default->suite_scope, 'and no suite';
+    is $default->scope, 'node', 'the default scope is node'; ok !$default->suite_scope, 'and no realm';
 }
 
 done_testing;

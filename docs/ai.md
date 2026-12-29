@@ -1,10 +1,10 @@
-# ai -- the suite's one Anthropic client
+# ai -- the realm's one Anthropic client
 
 `hearth enable ai` runs `hearth-ai.service`, a small Mojolicious daemon (user `hearth-ai`, group `hearth`)
-that is **the one place in the suite that talks to Anthropic**. A feature that wants a model's answer
+that is **the one place in the realm that talks to Anthropic**. A feature that wants a model's answer
 (search's Ask mode, the calendar's "propose from text") never holds an API key and never speaks to
 Anthropic itself: it sends the Messages API request it would have sent to Anthropic to this daemon, with
-the suite's token, and gets Anthropic's answer back, status and bytes untouched. The daemon adds the key,
+the realm's token, and gets Anthropic's answer back, status and bytes untouched. The daemon adds the key,
 holds each caller to a daily budget and writes one row per call to `ai.requests`. The key lives in one
 file, the spend is visible in one table, and a caller needs no credential or retry logic of its own.
 
@@ -37,7 +37,7 @@ apps' Settings (`Hearth::AI::Consents`):
 
 Each item says `name` and `what` in plain words, carries the full `notice` and its `sha`, and whether the person
 `agreed` (to today's words: a notice changed since reads `stale` and is asked again), when (`agreed_at`) and whether
-it is `available` here (an AI service in the suite -- the ai feature, `fleet.ai`, or a node of the fleet overview --
+it is `available` here (an AI service in the realm -- the ai feature, `fleet.ai`, or a node of the fleet overview --
 and the feature's table). Agreeing takes the sha of the words read; anything else is refused, so a stale page or app
 never agrees to words it did not show. Agreeing to `calendar-auto` turns the calendar's mail links on too, as the
 calendar's settings page does; withdrawing it leaves the links as they are. Withdrawing stops all further sending for
@@ -76,7 +76,7 @@ Every route but `/healthz` needs `Authorization: Bearer <ai.token>`. Headers of 
 | `X-Hearth-Consent` | the consent tag, `[A-Za-z0-9._:-]{1,120}`, required (400 without) |
 | `X-Hearth-Account` | optional opaque key, `[A-Za-z0-9._@+-]{1,200}`; anything else is dropped |
 
-The daemon adds `x-api-key` (the suite secret), `anthropic-version: 2026-10-21` and
+The daemon adds `x-api-key` (the realm secret), `anthropic-version: 2026-10-21` and
 `anthropic-beta: server-side-fallback-2026-07-01` (pinned in `Hearth::AI::App`), and forwards to
 `https://api.anthropic.com/v1/messages` (`features.ai.upstream` overrides it, for tests). The request must be
 a JSON object with `model` and a `messages` array. A request that streams (`"stream": true`) works but is
@@ -110,7 +110,7 @@ doing its job.
 
 ## The two secrets
 
-Suite secrets, files under `/etc/hearth/secrets/` (`0640 root:hearth`), carried to the other nodes by
+Realm secrets, files under `/etc/hearth/secrets/` (`0640 root:hearth`), carried to the other nodes by
 `hearth export | hearth import` like the login secret:
 
 * `ai.anthropic.key` -- the API key. `hearth ai key` reads it **from stdin** (a hidden prompt on a terminal, a

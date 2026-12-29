@@ -76,7 +76,7 @@ groups:
           severity: critical
         annotations:
           summary: "{{ $labels.host }}: the PostgreSQL exporter is not answering"
-          description: "hearth db status on {{ $labels.host }}; the suite's logins, notes, drive and mail all read that database."
+          description: "hearth db status on {{ $labels.host }}; the realm's logins, notes, drive and mail all read that database."
 
       # Mail waiting in a Postfix queue: more than 50 messages for 30 minutes means deliveries are deferring (a dead
       # LMTP target, a milter down, outbound 25 blocked), not normal traffic.

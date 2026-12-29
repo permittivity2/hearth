@@ -15,7 +15,7 @@ use Digest::SHA ();
 # Hearth::Drive (on shared storage root reads nothing); each returns a report of counts -- never a file's name, except
 # the renames the operator must know about. This file is the one place that still reads a tree: the walk of its
 # folders and the page's old trash (<home>/.Trash/ with its record .Trash/.meta.json, { "<name here>": { name, from,
-# at } }) live here and nowhere else, for the suite that upgrades from 0.98 and runs `hearth drive convert` once.
+# at } }) live here and nowhere else, for the realm that upgrades from 0.98 and runs `hearth drive convert` once.
 #
 #   convert($store, $id, dry_run => 0|1)   the tree layout -> blobs-v1: every file becomes a row and a blob, every
 #                                          folder a row, .Trash/ the trashed rows; the rows the 0.84.0 index wrote are
@@ -34,7 +34,7 @@ use Digest::SHA ();
 #                                          (for a tree account: a plain copy).
 #   import_tree($store, $id, $src, %o)     the other way: a directory tree from another system into the account's rows
 #                                          and blobs (hearth drive import).
-#   encrypt_account($store, $id, back => 0|1, dry_run => 0|1)   every blob of the account encrypted with the suite's key (back:
+#   encrypt_account($store, $id, back => 0|1, dry_run => 0|1)   every blob of the account encrypted with the realm's key (back:
 #                                          decrypted), one at a time through tmp/ with an fsync and a rename over the old bytes;
 #                                          resumable by the header (a blob of the asked kind already is left alone); the account's
 #                                          encrypted:<id> in drive.settings set (removed with back) when every blob is done.

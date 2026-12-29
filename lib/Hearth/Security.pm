@@ -29,7 +29,7 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg table);
 #                crontabs, at, rc.local, ld.so.preload, profile.d, the kernel module set
 #   network      the listening sockets with their process and package and whether each is expected (the
 #                firewall's ports, the enabled features' manifests, their loopback daemons), established
-#                connections to addresses outside the suite's planes, the nft ruleset's hash and foreign
+#                connections to addresses outside the realm's planes, the nft ruleset's hash and foreign
 #                tables, the firewall's drift notes, hosts/resolv hashes, routes, interfaces
 #   files        setuid/setgid binaries (the unowned ones hashed), world-writable files under the system
 #                trees, the modes of everything under /etc/hearth (names only), executables in temp
@@ -309,7 +309,7 @@ our %KNOWN_WRITES = (
     '/etc/radicale/config'                                     => 'written by the calendar feature',
     '/etc/roundcube/config.inc.php'                            => 'written by the webmail feature',
     '/etc/roundcube/plugins/password/config.inc.php'           => 'written by the webmail feature',
-    '/usr/share/roundcube/program/lib/Roundcube/bootstrap.php' => 'patched by the webmail feature (the suite sign-in)',
+    '/usr/share/roundcube/program/lib/Roundcube/bootstrap.php' => 'patched by the webmail feature (the realm sign-in)',
     '/usr/lib/systemd/system/container-getty@.service'         => 'rewritten by the container host when the container starts',
     '/lib/systemd/system/container-getty@.service'             => 'rewritten by the container host when the container starts',
 );
@@ -641,9 +641,9 @@ sub section_network ($self) {
     @listen = sort { $a->{port} <=> $b->{port} || $a->{proto} cmp $b->{proto} || ($a->{address} // '') cmp ($b->{address} // '') } @listen;
     $r{listening} = \@listen;
     $r{unexpected} = [ grep { !$_->{expected} } @listen ];
-    # established connections to addresses outside the suite's planes: a connection that arrived at one of this node's
+    # established connections to addresses outside the realm's planes: a connection that arrived at one of this node's
     # listening ports is inbound (a client of nginx, the metrics node scraping an exporter) -- only the ones this node
-    # opened count, and of those only the ones that leave the suite
+    # opened count, and of those only the ones that leave the realm
     ($rc, $out) = $self->run('ss', '-H', '-tnp', 'state', 'established');
     my (%out_tally, %out_meta, $total, $inside, $inbound);
     my %inside = $self->inside_addresses;
@@ -721,7 +721,7 @@ sub _in_prefixes ($ip, $prefixes) {
     }
     return 0;
 }
-# the addresses of the suite itself: fleet.nodes/edges/dns/metrics/ai, the database host, every feature's vip and mail_host
+# the addresses of the realm itself: fleet.nodes/edges/dns/metrics/ai, the database host, every feature's vip and mail_host
 sub inside_addresses ($self) {
     my $cfg = eval { $self->config->load } // {};
     my %in;
@@ -738,8 +738,8 @@ sub inside_addresses ($self) {
             if (ref $fc->{cluster} eq 'HASH') { $in{ $fc->{cluster}{vip} } = 1 if defined $fc->{cluster}{vip}; $in{$_} = 1 for grep { defined && !ref } @{ $fc->{cluster}{members} // [] } }
         }
     }
-    # the suite's own public addresses: the dns feature's public_ip where this node has it, and what <base_domain> and
-    # login.<base_domain> resolve to -- a node reaches its own suite through the gateway (Dovecot's XOAUTH2 check asks
+    # the realm's own public addresses: the dns feature's public_ip where this node has it, and what <base_domain> and
+    # login.<base_domain> resolve to -- a node reaches its own realm through the gateway (Dovecot's XOAUTH2 check asks
     # login.<base_domain>, which answers with the edges' public addresses), and that is inside, not outside
     if (ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{dns} eq 'HASH' && defined(my $pi = $cfg->{features}{dns}{public_ip})) {
         $in{$_} = 1 for grep { defined && !ref && length } (ref $pi eq 'ARRAY' ? @$pi : ($pi));
@@ -1068,7 +1068,7 @@ sub text_lines ($self, $doc) {
                                           'rc.local ' . ($p->{rc_local}{present} ? 'PRESENT' : 'absent'), 'ld.so.preload ' . ($p->{ld_so_preload}{present} ? 'PRESENT' : 'absent'), ($p->{kernel_modules}{count} // 0) . ' kernel modules') ];
     }
     if (my $n = $s->{network}) {
-        push @rows, [ 'network', join(', ', scalar(@{ $n->{listening} // [] }) . " listening, $c->{unexpected_listeners} unexpected", "$c->{outbound_outside} outbound outside the suite", 'nft: ' . (ref $n->{nft}{tables} eq 'ARRAY' ? scalar(@{ $n->{nft}{tables} }) . " tables, $c->{nft_foreign_tables} foreign" : 'not read'),
+        push @rows, [ 'network', join(', ', scalar(@{ $n->{listening} // [] }) . " listening, $c->{unexpected_listeners} unexpected", "$c->{outbound_outside} outbound outside the realm", 'nft: ' . (ref $n->{nft}{tables} eq 'ARRAY' ? scalar(@{ $n->{nft}{tables} }) . " tables, $c->{nft_foreign_tables} foreign" : 'not read'),
                                       (@{ $n->{nft}{drift} // [] } ? 'FIREWALL DRIFT' : ())) ];
     }
     if (my $f = $s->{files}) {

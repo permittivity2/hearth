@@ -42,7 +42,7 @@ use Hearth::Util qw(slurp spew_atomic table errmsg);
 #   features:
 #     contacts:
 #       ai: {enabled: true, model: claude-sonnet-5-5}   # Merge & fix's AI tier (docs/contacts.md "Merge & fix"): on wherever the
-#                                                       # suite's AI service is reachable (fleet.ai, docs/ai.md); enabled: false turns it off
+#                                                       # realm's AI service is reachable (fleet.ai, docs/ai.md); enabled: false turns it off
 
 use Hearth::DB::Schema;
 

@@ -52,7 +52,7 @@ sub http_sites   ($self) { return () }        # no site: the masters speak to th
 # the overview timer (hearth fleet overview --write every minute, docs/fleet.md "The fleet screen") runs on a
 # node that asks the fleet -- a master key here and fleet.nodes set -- AND reads the overview: this node is the
 # metrics server (fleet.prom) or the login feature runs here (the admin page), or features.fleet.overview: true
-# (false turns it off even there). What it writes goes into the suite's database as well as a file here, so a
+# (false turns it off even there). What it writes goes into the realm's database as well as a file here, so a
 # login node that is not a master anyway reads the masters' overview from the database and needs no key and no
 # timer of its own. Elsewhere the unit is not the feature's, and reconcile() stops one left from an earlier rule:
 # a node that holds a key only to prove DNS-01 through the dns node must not ask the whole fleet every minute.
@@ -60,7 +60,7 @@ use constant REFRESH_TIMER => 'hearth-fleet-refresh.timer';
 use constant REQUESTS_TIMER => 'hearth-fleet-requests.timer';
 sub units ($self) { return (($self->refreshes_overview ? (REFRESH_TIMER) : ()), ($self->runs_requests ? (REQUESTS_TIMER) : ())) }
 # the admin requests worker (hearth fleet requests run every minute, docs/fleet.md "Admin requests and facts") runs on every
-# node that can reach the suite's database -- a database block here; an edge or the backup server has none and runs nothing
+# node that can reach the realm's database -- a database block here; an edge or the backup server has none and runs nothing
 sub runs_requests ($self) { return $self->has_database }
 sub is_master ($self) { my $f = $self->config->load->{fleet}; return (-f $self->master_key_file && ref $f eq 'HASH' && ref $f->{nodes} eq 'ARRAY' && @{ $f->{nodes} }) ? 1 : 0 }
 # ($yes, $why): is the overview read on this node (Hearth::Fleet::Overview::consumed_here, the feature's own config first)
@@ -71,7 +71,7 @@ sub overview_consumed ($self) {
 }
 sub refreshes_overview ($self) { return ($self->is_master && ($self->overview_consumed)[0]) ? 1 : 0 }
 sub overview_file ($self) { return Hearth::Fleet::Overview::file() }
-# does this node have a database block (the suite's database carries the overview; an edge or the backup server has none)
+# does this node have a database block (the realm's database carries the overview; an edge or the backup server has none)
 sub has_database ($self) { my $cfg = $self->config->load; return (ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) ? 1 : 0 }
 
 # the fleet schema (fleet.overview, schema/fleet/) where this node has a database block: its pending migrations are
@@ -156,7 +156,7 @@ sub _requests_timer_off ($self) {
     my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', REQUESTS_TIMER);
     my $tied = $sd && ($sd->has_want(REQUESTS_TIMER) || -e $sd->dropin_path(REQUESTS_TIMER));
     return () unless $arc == 0 || $tied;
-    my $why = 'admin requests live in the suite\'s database, and this node has no database block';
+    my $why = 'admin requests live in the realm\'s database, and this node has no database block';
     return ('would stop ' . REQUESTS_TIMER . " ($why)") if $self->dry_run;
     $self->_run('systemctl', '--no-ask-password', 'stop', '--', REQUESTS_TIMER) if $arc == 0;
     if ($sd) { $sd->remove_want(REQUESTS_TIMER); $sd->remove_dropin(REQUESTS_TIMER) }
@@ -211,7 +211,7 @@ sub firewall_ports ($self) {
 # ---- lifecycle -------------------------------------------------------------------------------
 
 # root-only directories: the key's, the state's (pinned names, job logs, who asked); and the fleet schema in the
-# suite's database where this node has one (migrate, above)
+# realm's database where this node has one (migrate, above)
 sub prepare ($self) {
     my @changed;
     for my $d (fleet_dir(), state_dir(), state_dir() . '/jobs') {
@@ -291,15 +291,15 @@ sub check ($self) {
         }
     }
     if ($self->refreshes_overview) {
-        # the overview this master keeps every minute (the suite's database and the file here): none yet is a note;
+        # the overview this master keeps every minute (the realm's database and the file here): none yet is a note;
         # old means the timer is not running it; with a database block, the database not taking it is a problem --
         # the login nodes that are not masters would show nothing (or something old) while the file here looks fine
         my ($ov, $info) = Hearth::Fleet::Overview::load(cfg => $self->config->load, path => $self->overview_file);
         if (!$ov) { push @notes, 'no fleet overview yet (hearth-fleet-refresh.timer writes it within a minute; sudo hearth fleet overview --write now)' }
         elsif ((my $age = Hearth::Fleet::Overview::age($ov)) > Hearth::Fleet::Overview::OLD_AFTER) { push @problems, 'the fleet overview is ' . Hearth::Fleet::Overview::ago($age) . ' old -- hearth-fleet-refresh.timer is not refreshing it (journalctl -u hearth-fleet-refresh)' }
-        if ($info->{db_error}) { push @problems, "the fleet overview does not reach the suite's database: $info->{db_error}" }
+        if ($info->{db_error}) { push @problems, "the fleet overview does not reach the realm's database: $info->{db_error}" }
         elsif ($info->{database} && $info->{file} && (!$info->{db_row} || $info->{file_at} - ($info->{db_at} // 0) > Hearth::Fleet::Overview::OLD_AFTER)) {
-            push @problems, 'the fleet overview is in the file here but ' . ($info->{db_row} ? 'the suite\'s database has one ' . Hearth::Fleet::Overview::ago($info->{file_at} - $info->{db_at}) =~ s/ ago$//r . ' older' : 'not in the suite\'s database')
+            push @problems, 'the fleet overview is in the file here but ' . ($info->{db_row} ? 'the realm\'s database has one ' . Hearth::Fleet::Overview::ago($info->{file_at} - $info->{db_at}) =~ s/ ago$//r . ' older' : 'not in the realm\'s database')
                           . ' -- the refresh is not writing it there (journalctl -u hearth-fleet-refresh); the other login nodes read the database';
         }
     }
@@ -316,7 +316,7 @@ sub status_text ($self) {
 sub data ($self) {
     return ((-d state_dir() ? { what => 'the pinned node names, the job logs and who asked', path => state_dir() } : ()),
             (-f $self->overview_file ? { what => 'the fleet overview the admin page shows', path => $self->overview_file } : ()),
-            ($self->has_database ? { what => 'the fleet overview in the suite\'s database (schema fleet)', db => 1 } : ()));
+            ($self->has_database ? { what => 'the fleet overview in the realm\'s database (schema fleet)', db => 1 } : ()));
 }
 
 1;

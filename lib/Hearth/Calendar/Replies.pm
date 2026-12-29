@@ -17,7 +17,7 @@ use Hearth::Util qw(errmsg);
 #      UIDVALIDITY changed), at most `per_account` a run: a message that is multipart or text/calendar and under 1 MB is read
 #      (BODY.PEEK: nothing is marked read), every other one only counted;
 #   3. each text/calendar part with METHOD:REPLY: the event is found by its UID in calendar.invites (an answer for a UID this
-#      suite never sent changes nothing), each guest in it whose address is the message's From gets the PARTSTAT it says --
+#      realm never sent changes nothing), each guest in it whose address is the message's From gets the PARTSTAT it says --
 #      a PUT with If-Match over CalDAV as the organizer (once more when someone wrote in between); an answer for one
 #      occurrence (RECURRENCE-ID) goes to that occurrence when it has its own VEVENT. Nothing else of the event changes.
 #   4. the cursor moves past what was looked at.
@@ -103,7 +103,7 @@ sub replies_in ($raw) {
 
 # one REPLY onto the organizer's event: the number of guests whose answer changed (0: nothing to do), dies on a failure
 sub apply ($self, $acct, $reply) {
-    my $ev = $self->{store}->event($acct->{account_id}, $reply->{uid}) or return 0;          # not an event this suite sent
+    my $ev = $self->{store}->event($acct->{account_id}, $reply->{uid}) or return 0;          # not an event this realm sent
     my @answers = grep { $_->{email} eq $reply->{from} && $_->{rsvp_status} =~ /^(?:accepted|declined|tentative)$/ } @{ $reply->{attendees} } or return 0;
     my $dav = $self->{dav};
     my $href = Hearth::Calendar::DAV::user_path($acct->{email}) . Hearth::Calendar::DAV::esc($ev->{cal_slug}) . '/' . Hearth::Calendar::DAV::esc($ev->{file});

@@ -259,7 +259,7 @@ $ann->get_ok('/app/api/calendars')->status_is(503)->json_like('/error' => qr/^Th
 $ann->post_ok('/app/api/events' => \%bearer => json => { title => 'x', start => '2026-01-22' })->status_is(503);
 $dav->{down} = 0;
 
-# the settings: the suite's zone and week start, the account's switches (null without the table), the PUT
+# the settings: the realm's zone and week start, the account's switches (null without the table), the PUT
 $ann->get_ok('/app/api/settings')->status_is(200)->json_is('/timezone' => 'Europe/Berlin')->json_is('/week_start' => 'monday')->json_is('/mail_links' => undef)->json_is('/ai' => Mojo::JSON->false, 'no mail-links table reachable: null; the AI off');
 my $links = FakeLinks->new;
 my $ann2 = cal_app(as => 'ann@home.test', links => $links, fcfg => { week_start => 'sunday', ai => { enabled => 1 } });
@@ -536,8 +536,8 @@ $t->delete_ok('/api/v1/contacts/8d2e1f/star' => \%read)->status_is(403); $t->pos
 $t->get_ok('/api/v1/contacts/x%01y' => \%read)->status_is(400)->json_like('/error' => qr/one path segment/, 'a uid with a control character: refused here');
 is seen_count(), $n, 'nothing relayed';
 $app->relay(Hearth::API::Relay->new(app => $app, scheme => 'http', port => $port, nodes_for => sub ($f) { [] }));
-$t->get_ok('/api/v1/calendar/calendars' => \%read)->status_is(503)->json_is('/error' => 'no node runs calendar in this suite');
-$t->get_ok('/api/v1/contacts' => \%read)->status_is(503)->json_is('/error' => 'no node runs contacts in this suite');
+$t->get_ok('/api/v1/calendar/calendars' => \%read)->status_is(503)->json_is('/error' => 'no node runs calendar in this realm');
+$t->get_ok('/api/v1/contacts' => \%read)->status_is(503)->json_is('/error' => 'no node runs contacts in this realm');
 
 # the admin's mail domains: the counts and the facts, no DNS unless asked; one domain with DNS through a fake probe
 my $T = JSON::PP::true; my $F = JSON::PP::false;

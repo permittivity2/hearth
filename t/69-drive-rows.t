@@ -92,7 +92,7 @@ sub put ($parent, $name, $bytes, %o) { my $row = $S->new_file($parent, $name, %o
 sub blob_bytes ($row) { return slurp($S->blob_path($row)) }
 
 # ---- ann's tree, seeded and converted; bob has no folder yet (born converted on his first visit); carol's folder is a tree
-# nobody converts (what a suite upgraded from 0.98 holds until hearth drive convert) --------------------------------------------
+# nobody converts (what a realm upgraded from 0.98 holds until hearth drive convert) --------------------------------------------
 my $home = "$root/$ANN";
 make_path("$home/Work/Reports", "$home/Photos", "$home/.Trash", "$root/$CAROL");
 spew_atomic("$home/Work/Reports/q3.pdf", 'Q3' x 100); utime 1_600_000_000, 1_600_000_000, "$home/Work/Reports/q3.pdf";
@@ -444,7 +444,7 @@ spew_atomic("$home/blobs/ab/abababab-0000-4000-8000-000000000001", 'orphan'); ma
 $ann->get_ok('/metrics')->content_like(qr/^hearth_drive_orphans\{app="drive"\} 1$/m, 'and in the gauge'); like join("\n", @{ $m->check->{notes} }), qr/found 1 orphans/, 'and the doctor says so';
 ($rc, $o, $x) = $run->('fsck', '--fix'); like $o, qr/\d+ fixed/, 'fixed' or diag $o; is $S->fsck_result->{orphans}, 0, 'the counts after --fix'; ok -e "$home/lost/abababab-0000-4000-8000-000000000001", 'the orphan set aside';
 $dbh->do(q{UPDATE drive.settings SET value = regexp_replace(value, '"at":\d+', '"at":1') WHERE key = 'fsck'}); is $S->fsck_result->{at}, 1;
-($rc, $o, $x) = $run->('fsck', '--account', 'ann@home.test'); is $rc, 0; is $S->fsck_result->{at}, 1, 'one account alone records nothing (the gauges are the whole suite\'s)';
+($rc, $o, $x) = $run->('fsck', '--account', 'ann@home.test'); is $rc, 0; is $S->fsck_result->{at}, 1, 'one account alone records nothing (the gauges are the whole realm\'s)';
 
 # ---- encryption at rest through the page: an upload stored encrypted, the download streamed by the daemon (Range, HEAD, the quick
 # view's policy, never X-Accel-Redirect for an encrypted blob), a plain blob still by X-Accel, the zip, a damaged blob a 500 that names it

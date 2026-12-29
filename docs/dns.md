@@ -1,6 +1,6 @@
 # dns -- authoritative DNS for base_domain
 
-`hearth enable dns` (needs `db`) installs PowerDNS with its PostgreSQL backend on the suite's database
+`hearth enable dns` (needs `db`) installs PowerDNS with its PostgreSQL backend on the realm's database
 and serves `base_domain` authoritatively. You do not edit records: hearth derives them and rewrites
 the zones on every `hearth apply`.
 
@@ -11,9 +11,9 @@ What the zone for `base_domain` contains:
 - `A` records for the apex, every nameserver under the zone, and **every host the web feature serves**
   (`www`, `login`, your sites), all pointing at `public_ip` (every address of it, when it is a list; with
   `health_aware` one LUA record per name that answers with the addresses up, "Health-aware records" below) -- a site with a
-  dotted host in another zone the suite serves (`host: www.other.example` with `other.example` in `zones`) gets its `A`
+  dotted host in another zone the realm serves (`host: www.other.example` with `other.example` in `zones`) gets its `A`
   the same way, in that zone; a host in a zone nobody here serves gets none, and the doctor says so;
-- what the other features publish -- **on this node and on every other node of the suite** ("Records from the
+- what the other features publish -- **on this node and on every other node of the realm** ("Records from the
   whole fleet", below): the mail feature's `MX`, SPF, DKIM and DMARC records, and -- for every
   account's own domain (`ann.<base_domain>`, `docs/mail.md`) -- a **wildcard** `*.<base_domain>` `MX` and SPF
   `TXT`, one pair for them all. A wildcard never answers for a name that has records of its own (`login`,
@@ -70,11 +70,11 @@ is through) is dropped from the database at the next refresh; a config zone is n
 
 ## The CAA record
 
-When Let's Encrypt signs for the suite (`features.certificates.manager: letsencrypt`, `docs/certificates.md`), every
+When Let's Encrypt signs for the realm (`features.certificates.manager: letsencrypt`, `docs/certificates.md`), every
 zone served here -- `base_domain` and each of `zones` -- gets **`<zone>. CAA 0 issue "letsencrypt.org"`** at its
 apex beside the SOA and NS: a certification authority checks CAA before issuing, so with the record in place no other
 authority issues a certificate for the domain or any name under it, whoever asks. With the Hearth CA signing there is
-no record: the suite's own CA is no public authority to name, and a CAA record naming nobody would stop nothing. The
+no record: the realm's own CA is no public authority to name, and a CAA record naming nobody would stop nothing. The
 record follows the manager -- switch to Let's Encrypt and the next apply publishes it, switch back and it goes --
 and **`features.dns.caa: false`** turns it off (the doctor notes a `caa: true` beside a manager that is not Let's
 Encrypt). A config record `{ name: '@', type: CAA, content: '0 issue "other-ca.example"' }` replaces the derived one,
@@ -84,7 +84,7 @@ the nameserver answers.
 ## Health-aware records
 
 With two edges a plain `A` record per address keeps handing out a dead edge until its ttl runs out. **`health_aware:
-true`** (default false: nothing changes for a suite that does not set it) with **two or more addresses in `public_ip`**
+true`** (default false: nothing changes for a realm that does not set it) with **two or more addresses in `public_ip`**
 writes every name that means "at the public address(es)" -- the apex, `www`, every site the web feature serves, the mail
 host's names (`mail.`, `imap.`, `smtp.`), a site with a dotted host in another zone served here, whatever a node of the
 fleet publishes as `@public` -- as **one PowerDNS LUA record** instead of a set of `A` records (ttl `health_ttl`, 120):
@@ -115,7 +115,7 @@ record pdns does not evaluate is no A record at all: NXDOMAIN for every site, th
 
 ## Records from the whole fleet
 
-The zone follows the features of **every node of the suite**, not only this one. In a fleet the mail feature runs
+The zone follows the features of **every node of the realm**, not only this one. In a fleet the mail feature runs
 on the mail pool and the sites on the web pool, machines without a dns feature; their MX, SPF, DKIM, DMARC and
 site names must reach the zone all the same, and they do by themselves:
 
@@ -188,16 +188,16 @@ Let's Encrypt's DNS-01 proof is a TXT record `_acme-challenge.<name>` that certb
 challenge set <name> <value>` (on a node without the dns feature, through a dns node's listener: docs/fleet.md). They
 used to live in a state file on the dns node that took the request, which every **other** dns node's zone refresh
 (every minute) did not know -- it rewrote the zone from its own view and erased the proof while certbot waited. They are
-now rows in the suite's database (`dns.challenges`: `name`, `value`, `set_by`, `set_at`; schema/dns/001_challenges.sql,
+now rows in the realm's database (`dns.challenges`: `name`, `value`, `set_by`, `set_at`; schema/dns/001_challenges.sql,
 migrated by `hearth apply` on a dns node), and the zone derivation of **every** dns node reads them: a proof set through
 one node is in the zones of all, whichever refresh writes next.
 
 Several values per name coexist (the wildcard and the apex of one domain are two TXT values at one name; an order of a
-suite bundle sets 80 of them), `challenge clear <name>` removes every value of the name, and a row older than an hour is
+the `suite` bundle sets 80 of them), `challenge clear <name>` removes every value of the name, and a row older than an hour is
 purged by the next read -- an order that died leaves nothing behind. A node with no database block, or whose database
 has no `dns` schema yet, keeps the proofs in `/var/lib/hearth/dns-challenges.yml` as before. The TTL of a proof record
-stays 60 seconds. This is what makes the suite scope of the certificates feature (docs/certificates.md, "Suite scope:
-bundles") safe with three dns nodes.
+stays 60 seconds. This is what makes `scope: suite` of the certificates feature (docs/certificates.md, "Bundles for the whole
+realm") safe with three dns nodes.
 
 ## Caches and a pool of dns nodes
 
@@ -218,7 +218,7 @@ night of 2026-12-21 ran with the caches off by a hand-written drop-in for want o
 
 Before `pdns.service` starts, hearth creates the `pdns` system user (the package would, but hearth needs
 the config file owned by it first), a `pdns` database role with its own password
-(`/etc/hearth/secrets/dns.password`), the `pdns` schema in the suite's database loaded from the
+(`/etc/hearth/secrets/dns.password`), the `pdns` schema in the realm's database loaded from the
 distribution's `schema.pgsql.sql`, and `/etc/powerdns/pdns.d/hearth.conf` (gpgsql backend, the listen
 addresses, AXFR off, no DNSSEC yet, `enable-lua-records=yes` while `health_aware` is on). A changed configuration restarts pdns; record changes are live at
 once (the backend reads the database).
@@ -247,13 +247,13 @@ sudo hearth dns challenge set <name> <value> | clear <name>
 **DNS-01 proofs.** The certificates feature with `manager: letsencrypt` proves every name by a TXT record at
 `_acme-challenge.<name>`; certbot's hook runs `hearth dns challenge set <name> <value>` and `clear <name>` when
 done. The pending proofs live in `/var/lib/hearth/dns-challenges.yml` and are derived into the zone like
-every other record (the name must be under a zone served here). A node of the suite **without** the dns feature
+every other record (the name must be under a zone served here). A node of the realm **without** the dns feature
 (the edge) runs the same verb: it sends the proof to a dns node `fleet.dns` names (one address, or a list tried in
 order: the first that takes it), through that node's fleet listener, and the dns node publishes it with this verb
 (`docs/fleet.md`, "DNS-01 through the listener" -- the dns node allows the asking node's key). The listener takes a
 name under **any zone the dns node serves** -- `base_domain` or one of `zones` (a pool node's certificate carries the
 sites and mail domains of other zones) -- and refuses a name under none of them before anything runs. Several dns
-nodes serve the same zones from the suite database, so any of them publishing is enough.
+nodes serve the same zones from the realm database, so any of them publishing is enough.
 
 `hearth status` probes pdns for the SOA of base_domain: "serving 1 zone on 203.0.113.9".
 

@@ -11,9 +11,9 @@ features:
     enabled: true
     hostname: mail                 # the MX host under base_domain (mail.<base_domain>)
     relay_from: [10.12.0.0/24]     # addresses or networks that may relay without a sign-in (Postfix mynetworks, beside
-                                   # loopback): the suite's own nodes, so the login's invitation, recovery and
+                                   # loopback): the realm's own nodes, so the login's invitation, recovery and
                                    # confirmation mails from another node reach an outside address through this pool.
-                                   # Empty = loopback alone (a recipient in the suite's domains is always accepted; an
+                                   # Empty = loopback alone (a recipient in the realm's domains is always accepted; an
                                    # outside one from another node is "Relay access denied"). The edges' PROXY listener
                                    # judges the real client, so an edge address here opens nothing to the internet.
     domains: [other.example]       # more mail domains (accounts with those emails are mailboxes too)
@@ -55,14 +55,14 @@ What runs:
   `--selector`). With the dns feature on this node the new record is live the moment it is written (no
   verifier ever asked for that name, so nothing is cached) and the new key signs at once; the old one stays
   published for `dkim_retire_days` for mail still in transit, then hearth drops it on the next apply. With
-  DNS elsewhere -- a dns node of the suite picks the new record up within a minute by itself; a provider outside
+  DNS elsewhere -- a dns node of the realm picks the new record up within a minute by itself; a provider outside
   Hearth needs it pasted -- `rotate` makes the key and prints the records to publish, `hearth mail dkim activate`
   switches once they are visible from this node's resolver (`--force` to skip the look), and `hearth mail
   dkim` keeps showing the retiring record until it is time to remove it there. `hearth mail dkim` shows every
   selector per domain (signing / next / retiring, key age, and whether the record is served by this node's pdns
   or visible from its resolver); `retire` drops the old key early. Several mail nodes for one domain must sign with the same keys: `hearth export | hearth import` carries
   them (and which selector signs) from one node to the next; a rotation done on one node reaches the others the same way.
-- **DNS**: with the dns feature enabled -- on this node, or on any node of the suite: the records below travel to
+- **DNS**: with the dns feature enabled -- on this node, or on any node of the realm: the records below travel to
   the dns node by themselves, in its `hearth --json status` answer, and are in the zone within a minute
   (`docs/dns.md`, "Records from the whole fleet") -- every mail domain gets `MX 10 mail.<base_domain>`, SPF
   (`v=spf1 mx -all`), the same two under a wildcard `*.<domain>` for the accounts' own domains, the DKIM public
@@ -83,7 +83,7 @@ address can still be blocked on the account page by typing it.
 
 ## XOAUTH2: tokens from the login service
 
-When the login feature runs on this node, or elsewhere in the suite (its OAuth tables are in the identity schema: Dovecot then asks `login.<base_domain>`), or `features.mail.oauth_url` names where it runs, Dovecot also
+When the login feature runs on this node, or elsewhere in the realm (its OAuth tables are in the identity schema: Dovecot then asks `login.<base_domain>`), or `features.mail.oauth_url` names where it runs, Dovecot also
 takes the XOAUTH2 and OAUTHBEARER mechanisms: a client that holds an access token from the login service
 (Roundcube after its sign-in through the login) presents it instead of a password, and Dovecot asks
 `<login>/oauth/introspect` whether it is live (`passdb oauth2`; Dovecot 2.3 reads its settings from
@@ -99,7 +99,7 @@ domain's DKIM key is made once: the first mail node records it in `mail.dkim_key
 that key, so a pool signs with one key and the zone publishes one record; a key already on a node's disk is never
 replaced from the database. A domain being removed is no mail domain any more (its mail is refused) and its keys move
 to `/var/lib/hearth/dkim-archive/`. A domain with no owner refuses mail at RCPT with "Nobody receives mail at <domain>
-here: the domain has no owner in this suite" (the mail role's grant on `identity.domains`, made at apply).
+here: the domain has no owner in this realm" (the mail role's grant on `identity.domains`, made at apply).
 
 ## Bringing a DKIM key along
 
@@ -187,9 +187,9 @@ the fleet plane that keepalived moves to another mail node when the holder goes 
   (DKIM keys, the role's password) is backed up by every node as always.
 
 What every mail node must share travels by `hearth export | hearth import`: the mail role's password
-(`/etc/hearth/secrets/mail.password`), the DKIM keys and which selector signs, `fleet.edges`, the suite
+(`/etc/hearth/secrets/mail.password`), the DKIM keys and which selector signs, `fleet.edges`, the realm
 database. A DKIM rotation done on one node reaches the others the same way (export | import, then
-`hearth fleet apply`). Antispam (rspamd, redis) stays per node. The `mail` role itself is made on the suite's
+`hearth fleet apply`). Antispam (rspamd, redis) stays per node. The `mail` role itself is made on the realm's
 database wherever it is (on another node: as the cluster's superuser, with the password the import brings), its
 grants with it; a node whose `mail.password` does not open the existing role is told to import it, never to
 overwrite it (`docs/db.md`, "Roles of the features on a shared database").
@@ -328,7 +328,7 @@ until then the maps stay as they were, so no node ever renders a query its role 
   `SELECT identity.send_check('<login>')`: DUNNO for a good account, REJECT for a banned one, and for a **limited** one a
   count per day in `identity.send_counts`, REJECT (`This account is limited to N recipients a day; try again
   tomorrow`) past N recipients -- N the account's own number (`identity.accounts.send_limit`; -1 = no limit even
-  while limited, never counted), else the suite's (`identity.settings` `limited_daily_sends`, the admin page's Limits),
+  while limited, never counted), else the realm's (`identity.settings` `limited_daily_sends`, the admin page's Limits),
   else `limited_daily_sends` in identity.scs_rules (20); N = 0 refuses the first recipient (identity 020,
   `docs/invites.md` "Mail out while limited"). The count is per recipient at RCPT: a transaction abandoned after RCPT
   still counts. Asked without proxymap (it writes the count).
@@ -358,7 +358,7 @@ masked addresses, with a *block* each, and nothing to add or remove.
 Mail you receive at a masked address usually came from whoever you gave that address to. When they start
 sending what you do not want, you block the address -- from the account page, or, with `block_link` on, from
 the message itself, in any mail client: the mail feature's milter puts **one link** into every inbound message
-addressed to an address at an account's own domain, an alias or a catch-all of a suite account,
+addressed to an address at an account's own domain, an alias or a catch-all of a realm account,
 `https://login.<base_domain>/block/<token>`. Opening it shows **Manage blocked addresses** (`docs/login.md`, "The
 click-to-block link"): the addresses the message came to that are not blocked yet, ticked, and *Add to block list*;
 under it your whole block list with a filter box and *Unblock* per row, and a *Manage account* button -- so a second
@@ -427,7 +427,7 @@ domain `<local>.example.com` is signed with `example.com`'s key (`SigningTable` 
 checks the client's MAIL FROM against the sender maps before any milter runs and never again after `chgfrom`, so the
 milter checks for itself that the account may still send as the address (it resolves to the account and is not
 paused). What differs from prod: no per-user switch (prod's `reply_from_alias` was off by default; Hearth's masked
-addresses are the product, so this is on for the suite, off by `reply_identity: false`), and the own alias domain
+addresses are the product, so this is on for the realm, off by `reply_identity: false`), and the own alias domain
 needs no alias row -- the rule names the address. Proven on a sandbox: a reply over 587 From the own address with
 `In-Reply-To` set was delivered `From: Ann RI <deals@ann-ri.example.com>`, `Return-Path: <deals@ann-ri.example.com>`,
 its `DKIM-Signature` `d=example.com` verifying over the rewritten `From`; the same reply with an unknown `In-Reply-To`
@@ -587,20 +587,20 @@ sudo hearth mail usage                           every mailbox: used, messages, 
 ```
 
 **The default was a terabyte; it is 100 GB now, and nothing shrank.** Until this release a mailbox without a limit of
-its own had a terabyte. The built-in default is now `100G`. Schema migration mail 006 (run once per suite by the first
+its own had a terabyte. The built-in default is now `100G`. Schema migration mail 006 (run once per realm by the first
 mail node's `hearth apply` after the upgrade, under the mail schema's lock) writes the old terabyte as the **own**
 limit of every account that exists then and has none -- so those accounts keep exactly what they had, and show "your
-own limit" on the account page and `own_limit: true` in the API. It does this only when the suite's recorded default
-(`mail.settings` `default_quota_mb`, written by the mail nodes since 0.88.0) is still the old `1048576` MB: a suite
-that set `features.mail.quota` itself keeps following its setting, and a new suite has nobody to keep anything for.
+own limit" on the account page and `own_limit: true` in the API. It does this only when the realm's recorded default
+(`mail.settings` `default_quota_mb`, written by the mail nodes since 0.88.0) is still the old `1048576` MB: a realm
+that set `features.mail.quota` itself keeps following its setting, and a new realm has nobody to keep anything for.
 Deleted accounts are left out. An account made after the upgrade has no row and gets the 100 GB default. To give the
 old accounts the new default as well: `sudo hearth mail quota <email> default` per account; to keep a terabyte for
 everyone instead: `features.mail.quota: 1T`.
 
 **From the admin page.** `login.<base_domain>/admin` shows every account's mailbox use and limit (and the drive
-folder's) with an edit per row -- a size like `500M`, `2G`, `1T`, `0`, or `default` -- and the suite's default
+folder's) with an edit per row -- a size like `500M`, `2G`, `1T`, `0`, or `default` -- and the realm's default
 above the list (`docs/login.md`, "Limits"). The login runs on nodes without mail; it reads and writes `mail.quotas`
-straight in the suite's database, which Dovecot's userdb query reads, so a limit set there holds at the next sign-in
+straight in the realm's database, which Dovecot's userdb query reads, so a limit set there holds at the next sign-in
 or delivery. For the page to know the default, every mail node records its effective `features.mail.quota` in
 `mail.settings` (`default_quota_mb`) at each `hearth apply` (migration 004).
 

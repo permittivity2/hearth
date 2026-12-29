@@ -356,7 +356,7 @@ sub forget_data ($self) {
 # nothing of its own in the firewall: 22 is the firewall feature's rule (admin_nets / trusted_nets)
 # borg comes in over ssh as the nodes' root: port 22 opens to the nodes that back up here -- features.backupserver.allow
 # (networks) when set, else every address in fleet.nodes -- on top of the firewall's own ssh rule for the admin networks.
-# Nothing when neither is set (a one-node suite: the admin networks reach ssh already).
+# Nothing when neither is set (a one-node realm: the admin networks reach ssh already).
 sub allow_nets ($self) {
     my $a = $self->fcfg->{allow};
     my @n = map { s/^\s+|\s+$//gr } grep { defined && !ref && /\S/ } (ref $a eq 'ARRAY' ? @$a : defined $a ? ($a) : ());

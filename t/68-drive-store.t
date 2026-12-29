@@ -47,9 +47,9 @@ SKIP: {
     is length $key, 32, 'a key is 32 bytes'; is Hearth::Drive::Crypt::key_from_text(Hearth::Drive::Crypt::key_to_text($key) . "\n"), $key, 'and travels as 64 hexadecimal characters';
     ok !eval { Hearth::Drive::Crypt::key_from_text('xyz'); 1 }, 'a file that is no key is refused';
     my $w = Hearth::Drive::Crypt::wrap($key, 7, $other); is length $w, 60, 'a wrapped account key: nonce, key, tag';
-    is Hearth::Drive::Crypt::unwrap($key, 7, $w), $other, 'unwrapped by the suite key';
-    ok !eval { Hearth::Drive::Crypt::unwrap($key, 8, $w); 1 }, 'not as another account (the account id is the associated data)'; like $@, qr/does not open with this suite's drive key/;
-    ok !eval { Hearth::Drive::Crypt::unwrap($other, 7, $w); 1 }, 'nor with another suite key';
+    is Hearth::Drive::Crypt::unwrap($key, 7, $w), $other, 'unwrapped by the realm key';
+    ok !eval { Hearth::Drive::Crypt::unwrap($key, 8, $w); 1 }, 'not as another account (the account id is the associated data)'; like $@, qr/does not open with this realm's drive key/;
+    ok !eval { Hearth::Drive::Crypt::unwrap($other, 7, $w); 1 }, 'nor with another realm key';
     isnt Hearth::Drive::Crypt::blob_key($key, 'a-uuid'), Hearth::Drive::Crypt::blob_key($key, 'b-uuid'), 'a key per blob, from its uuid';
     is Hearth::Drive::Crypt::stored_size(0), 23, 'an empty file: the header alone'; is Hearth::Drive::Crypt::stored_size(65536), 23 + 65536 + 16, 'one whole chunk'; is Hearth::Drive::Crypt::stored_size(65537), 23 + 65537 + 32, 'and a byte more: two';
     is Hearth::Drive::Crypt::plain_size(Hearth::Drive::Crypt::stored_size($_)), $_, "the arithmetic back for $_" for 0, 1, 65535, 65536, 65537, 204800, 3 * 65536;
@@ -74,7 +74,7 @@ SKIP: {
     ok !eval { Hearth::Drive::Crypt::Reader->new(path => "$d/enc.bin", key => $bk, name => 'blob-1', size => 5); 1 }, 'a row whose size does not add up'; like $@, qr/the file blob-1 is cut short or damaged/;
     # the wrong key and a tampered tag: an error that names the blob, never a wrong byte
     my $wrong = Hearth::Drive::Crypt::Reader->new(path => "$d/enc.bin", key => Hearth::Drive::Crypt::blob_key($other, 'blob-1'), name => 'blob-1');
-    ok !eval { $wrong->read(10); 1 }, 'the wrong key reads nothing'; like $@, qr/^the file blob-1 cannot be read: chunk 0 fails its check \(damaged, or not this suite's key\)/;
+    ok !eval { $wrong->read(10); 1 }, 'the wrong key reads nothing'; like $@, qr/^the file blob-1 cannot be read: chunk 0 fails its check \(damaged, or not this realm's key\)/;
     my $t = $disk; substr($t, 23 + 65536 + 16 + 65536 + 5, 1) ^.= "\x01"; spew_atomic("$d/tag.bin", $t);   # a byte of chunk 1's tag
     my $tr = Hearth::Drive::Crypt::Reader->new(path => "$d/tag.bin", key => $bk, name => 'blob-1', size => 204800);
     is $tr->read(1000), substr($plain, 0, 1000), 'chunk 0 is whole';
@@ -433,7 +433,7 @@ is $S->layout_of($erin), 'tree', 'and did nothing';
 
 # ---- the layout from the database, and a new account's folder born converted ----------------------------------------------
 {   my $dora = $mk->('dora@home.test');
-    ok !$S->has_home($dora), 'dora has no folder'; is $S->layout_of($dora), 'blobs-v1', 'no folder: born converted, whatever the rest of the suite is in';
+    ok !$S->has_home($dora), 'dora has no folder'; is $S->layout_of($dora), 'blobs-v1', 'no folder: born converted, whatever the rest of the realm is in';
     is $S->layout_of($erin), 'tree', 'erin\'s existing tree folder is a tree until hearth drive convert';
     my $root = $S->root_of($dora); ok $root->{item_id}, 'the root row'; ok -d "$sroot/$dora" && -f "$sroot/$dora/.hearth-layout", 'root_of made the folder with the marker';
     is((stat "$sroot/$dora")[2] & 0777, 0750, 'the folder 0750 (the setgid bit comes from the root, not asked for here)');
@@ -441,7 +441,7 @@ is $S->layout_of($erin), 'tree', 'and did nothing';
     unlink "$sroot/$dora/.hearth-layout"; is $S->layout_of($dora), 'blobs-v1', 'the key decides even when the marker cannot be read';
     $S->set_layout($dora, 'tree'); is $S->layout_key($dora), '', 'set_layout tree drops the key'; is $S->layout_of($dora), 'tree', 'a folder without key or marker is a tree';
     $S->set_layout($dora, 'blobs-v1');
-    ok !$S->can('suite_layout') && !$S->can('set_suite_layout'), 'no suite-wide layout any more: blobs-v1 is the layout';
+    ok !$S->can('suite_layout') && !$S->can('set_suite_layout'), 'no realm-wide layout any more: blobs-v1 is the layout';
 }
 
 # ---- import: a directory tree from another system into the rows and blobs (the verb; as the owner) ---------------------------
@@ -527,7 +527,7 @@ is $S->layout_of($erin), 'tree', 'and did nothing';
     is $E->with_plain_file($pr, sub ($path) { $path }), $P->blob_path($pr), 'a plain blob is read where it lies';
     # the wrong suite key, a tampered blob: an error naming the blob
     my $W = Hearth::Drive::Store->new(dbh => $dbh, root => $sroot, key => Hearth::Drive::Crypt::random_key());
-    ok !eval { $W->open_blob($big); 1 }, 'another suite key opens nothing'; like $@, qr/^the file \Q$big->{blob}\E cannot be read: the key of account $gina does not open with this suite's drive key/;
+    ok !eval { $W->open_blob($big); 1 }, 'another realm key opens nothing'; like $@, qr/^the file \Q$big->{blob}\E cannot be read: the key of account $gina does not open with this realm's drive key/;
     { my $bytes = slurp($bp); substr($bytes, 23 + 65552 + 100, 1) ^.= "\x80"; spew_atomic($bp, $bytes) }
     my $tr = $E->open_blob($big); is $tr->read(10), substr($plain, 0, 10), 'chunk 0 is fine';
     $tr->seek_to(65536); ok !eval { $tr->read(10); 1 }, 'a flipped byte in chunk 1'; like $@, qr/^the file \Q$big->{blob}\E cannot be read: chunk 1 fails its check/, 'is an error naming the blob, never a wrong byte';
@@ -584,14 +584,14 @@ is $S->layout_of($erin), 'tree', 'and did nothing';
     { my $off = Hearth::Drive->new(cli => $ecli, name => 'drive', config => $ecli->{config}, fcfg => { enabled => 1 }, connect => sub { $connect->() }, migrate => sub { () });
       like join("\n", @{ $off->key_problems }), qr/^\d+ accounts have encrypted files but the drive key/, 'with the feature off but keys in the database: still a problem' }
     spew_atomic("$sec/drive.key", Hearth::Drive::Crypt::key_to_text(Hearth::Drive::Crypt::random_key()) . "\n", 0640);
-    like join("\n", @{ $me->key_problems }), qr/is not the one the suite's account keys were made with/, 'a different key: a problem';
+    like join("\n", @{ $me->key_problems }), qr/is not the one the realm's account keys were made with/, 'a different key: a problem';
     rename "$sec/drive.key.away", "$sec/drive.key";
     unlike join("\n", @{ $me->key_problems }), qr/missing|not the one/, 'the key back: only the mode is left to say (a test cannot chown to root)';
     # the apply's part: the key made when none is anywhere, never when the database holds account keys
     { local $ENV{HEARTH_SECRETS_DIR} = "$d/sec2"; make_path("$d/sec2");
-      my @c = Hearth::Drive::ensure_key($me, 1, sub { 3 }); like "@c", qr/MISSING, while 3 account keys were made with the suite's drive key: not making a new one/, 'account keys in the database: no new key'; ok !-e "$d/sec2/drive.key";
+      my @c = Hearth::Drive::ensure_key($me, 1, sub { 3 }); like "@c", qr/MISSING, while 3 account keys were made with the realm's drive key: not making a new one/, 'account keys in the database: no new key'; ok !-e "$d/sec2/drive.key";
       @c = Hearth::Drive::ensure_key($me, 0, sub { 0 }); is_deeply \@c, [], 'encryption off: no key made';
-      @c = Hearth::Drive::ensure_key($me, 1, sub { 0 }); like "@c", qr/^made the drive key \(\Q$d\E\/sec2\/drive\.key; hearth export carries it/, 'a new suite: the key made'; like slurp("$d/sec2/drive.key"), qr/^[0-9a-f]{64}\n$/, '64 hexadecimal characters';
+      @c = Hearth::Drive::ensure_key($me, 1, sub { 0 }); like "@c", qr/^made the drive key \(\Q$d\E\/sec2\/drive\.key; hearth export carries it/, 'a new realm: the key made'; like slurp("$d/sec2/drive.key"), qr/^[0-9a-f]{64}\n$/, '64 hexadecimal characters';
       is((stat "$d/sec2/drive.key")[2] & 0777, defined getgrnam('hearth-drive') ? 0640 : 0600, 'written 0600, made 0640 (root:hearth-drive) where the group exists');
       @c = Hearth::Drive::ensure_key($me, 1, sub { 0 }); unlike "@c", qr/made/, 'made once' }
 }

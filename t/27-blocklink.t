@@ -708,8 +708,8 @@ SKIP: {
     $t->post_ok('/account/blocklink' => { Origin => 'http://login.home.test' } => form => { on => 1 })->status_is(302);
     ok !$links->{optout}{1}, 'back on';
     $links->{table} = 0;
-    $t->get_ok('/account')->content_unlike(qr/The footer link in your mail/, 'no table (mail never enabled in the suite): no section');
-    $t->post_ok('/account/blocklink' => { Origin => 'http://login.home.test' } => form => { on => 0 })->status_is(400)->content_like(qr/not set up in this suite/);
+    $t->get_ok('/account')->content_unlike(qr/The footer link in your mail/, 'no table (mail never enabled in the realm): no section');
+    $t->post_ok('/account/blocklink' => { Origin => 'http://login.home.test' } => form => { on => 0 })->status_is(400)->content_like(qr/not set up in this realm/);
     $links->{table} = 1;
 }
 

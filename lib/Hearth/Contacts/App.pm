@@ -95,7 +95,7 @@ sub dav ($self, @set) {
     return $self->{dav} = Hearth::Contacts::DAV->new(base => $self->radicale);
 }
 
-# The contacts' AI (Merge & fix's third tier): a Hearth::Contacts::AI on Hearth::AI::Client (the suite's AI service, docs/ai.md),
+# The contacts' AI (Merge & fix's third tier): a Hearth::Contacts::AI on Hearth::AI::Client (the realm's AI service, docs/ai.md),
 # built from the config when first asked and kept for a minute; a test sets one with ->ai($obj). On wherever the client is
 # configured (fleet.ai or the ai feature here) unless features.contacts.ai.enabled says false; the account's agreement to the
 # notice (Hearth::Contacts::AI::Consent, contacts.ai_consent) is asked for before anything is sent.

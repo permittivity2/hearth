@@ -1,7 +1,7 @@
-# domains -- the suite's domains: owners, registrars, delegation and registration checked
+# domains -- the realm's domains: owners, registrars, delegation and registration checked
 
-`hearth enable domains` keeps one table of every domain the suite serves (`identity.domains`, schema identity 021) and
-checks each one from the outside: does the world reach it through the suite's nameservers, and is its registration in
+`hearth enable domains` keeps one table of every domain the realm serves (`identity.domains`, schema identity 021) and
+checks each one from the outside: does the world reach it through the realm's nameservers, and is its registration in
 good standing. The admin page's **Domains**, the API (`domains-list`, `domain-status`, `my-domains`) and hearth-cli
 (`admin domains ls|status`) read the same rows.
 
@@ -9,15 +9,15 @@ What a row says:
 
 | field | meaning |
 |---|---|
-| domain | lower case; the suite's `base_domain` is a row too (`base`) |
+| domain | lower case; the realm's `base_domain` is a row too (`base`) |
 | owner | an account (`account_id`), or **no user**. A deleted account leaves its domains with no user (ON DELETE SET NULL) |
 | registrar | the name of a registrar account under `features.registrar.providers` (docs/registrar.md); empty = not known, the registration is not checked |
-| state | `added` (nothing checked yet, or a registrar write waiting) -> `glue-pending` (waiting for the public resolvers to see the suite's nameservers) -> `active` (both agree); `removing` (mail refused, the zone kept until the world no longer asks the suite) |
-| serves | what the suite does for it: `mail`, `dns`, `names` (identity 022; "The table is the source") |
+| state | `added` (nothing checked yet, or a registrar write waiting) -> `glue-pending` (waiting for the public resolvers to see the realm's nameservers) -> `active` (both agree); `removing` (mail refused, the zone kept until the world no longer asks the realm) |
+| serves | what the realm does for it: `mail`, `dns`, `names` (identity 022; "The table is the source") |
 | delegate | where its DNS is meant to be: `suite`, or `registrar` (handed back) |
 | pending | the registrar write that waits for the node holding the account, with what it waits for or why it was refused |
 | glue | per public resolver: the NS set it names for the domain, each nameserver's addresses, ok or not and why, when |
-| expected | what the glue was compared with: the suite's nameservers (ns1/ns2.<base_domain>, `features.dns.nameservers`) at their public addresses (the i-th name at the i-th `features.dns.public_ip`, as the zone and the registrar's glue have them) |
+| expected | what the glue was compared with: the realm's nameservers (ns1/ns2.<base_domain>, `features.dns.nameservers`) at their public addresses (the i-th name at the i-th `features.dns.public_ip`, as the zone and the registrar's glue have them) |
 | registration | the registrar's word at its last ask: good standing (not expired, an ordinary status, owned by the account), the expiry and days left, transfer lock, auto-renew, WHOIS privacy, the nameservers it holds; or the error when it could not be asked |
 
 ## Enabling and importing
@@ -37,7 +37,7 @@ The import is idempotent: a second run adds nothing, and fills in only a missing
 account of a new row is `--registrar`, else the pin under `features.registrar.domains`, else the only account
 configured on the node, else the account that lists the domain (one list call per account), else none.
 
-The feature needs the suite's database (identity's schema) and nothing else; it requires identity on the node. The
+The feature needs the realm's database (identity's schema) and nothing else; it requires identity on the node. The
 registrar's half of a check runs only where `features.registrar.providers` names the domain's account (the key file
 is root's, docs/registrar.md): put the domains feature on the node that holds the registrar key. A node without it
 still checks the glue and leaves the registrar to a node that has it.
@@ -51,12 +51,12 @@ A run looks at what is due:
 - the glue of every domain `added` or `glue-pending` whose last check is older than `pending_minutes` (5), and of
   every `active` one older than `active_minutes` (60);
 - the registrar of every domain with a registrar account whose last ask is older than `registrar_minutes` (60): one
-  list call per account (the lock and auto-renew flags), then one info call per domain -- a suite of 26 domains asks
+  list call per account (the lock and auto-renew flags), then one info call per domain -- a realm of 26 domains asks
   Namecheap 27 times an hour, under its limits (50 a minute, 700 an hour).
 
 **The glue check** asks each public resolver (`resolvers`, default 8.8.8.8 and 1.1.1.1, recursion desired, UDP,
 three seconds a question) for the domain's NS records and the A records of each nameserver it names and of each the
-suite expects. It is ok when every resolver names exactly the suite's nameservers and each of those answers at
+realm expects. It is ok when every resolver names exactly the realm's nameservers and each of those answers at
 exactly its expected address. A pending domain becomes `active` the first time both agree (`active_since`); an
 active domain whose glue goes wrong stays active and the doctor reports a problem. Resolvers cache: after the
 registrar is changed, the parent zone's TTL (up to two days for some TLDs) can pass before both agree.
@@ -74,7 +74,7 @@ requests and facts"), and Requests shows its result. Neither the page nor the AP
 
 On a node with the feature, `hearth doctor` reports per domain:
 
-- problem: an active domain whose delegation is not the suite's (with the resolver's words), a registration not in
+- problem: an active domain whose delegation is not the realm's (with the resolver's words), a registration not in
   good standing, a registration that runs out within 14 days (with whether auto-renew is on);
 - note: a registration that runs out within 30 days, a domain waiting for its delegation for over a day, a glue check
   older than a day, a registrar that could not be asked.
@@ -94,21 +94,21 @@ features:
     active_minutes: 60              # glue once it is live
     registrar_minutes: 60           # the registrar, at most this often per domain
     nameservers: [ns1, ns2]         # optional: what the delegation should be; default the dns feature's own (its block
-    public_ip: [203.0.113.5]        #   on a dns node, else the dns nodes' facts in the suite's database)
+    public_ip: [203.0.113.5]        #   on a dns node, else the dns nodes' facts in the realm's database)
 ```
 
 ## The table is the source
 
-Every feature that needs the suite's domain list reads **the config plus the table** (`Hearth::Domains::Source`):
+Every feature that needs the realm's domain list reads **the config plus the table** (`Hearth::Domains::Source`):
 
 | reader | what it takes from the table |
 |---|---|
 | mail (`Hearth::Mail::domains`: Postfix's domains, the own-domain rule, DKIM keys and their records, MX/SPF/DMARC) | rows that serve `mail`, in `added`, `glue-pending` or `active` -- a domain being removed is no mail domain any more |
 | dns (`Hearth::DNS::zones`, the fleet listener's DNS-01 names) | rows that serve `dns`, in any state but gone -- a zone stays served while it is being removed; rows that serve `names` get `mail.<domain>` at the public addresses |
-| certificates (the suite bundles' `domains-N`) | the zones and mail domains above, without the ones being removed: a removed domain falls off its bundle at the next renewal |
+| certificates (the realm bundles' `domains-N`) | the zones and mail domains above, without the ones being removed: a removed domain falls off its bundle at the next renewal |
 | the login and the API (an account's own domain, the From menu) | the mail domains, as mail does |
 
-A row says what the suite does for its domain in `serves` (identity 022): `mail`, `dns`, `names`. `hearth domains import`
+A row says what the realm does for its domain in `serves` (identity 022): `mail`, `dns`, `names`. `hearth domains import`
 records what the config and the nodes' facts do today -- a mail domain gets `mail`, a zone `dns` -- so with the table
 filled by the import **every derived list is exactly what it was** (t/88 proves the mail domains, every record of every
 zone and the certificate domains equal before and after). A row of stage 1 serves nothing until the import runs again;
@@ -141,24 +141,24 @@ hearth-cli admin domains add example.org [--registrar main] [--owner ann@example
 ```
 
 Only a domain the registrar account already holds: Hearth never buys, renews or pays for anything. Refused: not a domain
-name, the base domain or a name under it, one of the suite's domains already (or under one), a config domain (import it),
+name, the base domain or a name under it, one of the realm's domains already (or under one), a config domain (import it),
 an unknown registrar account or owner. Then:
 
 1. The row is made: state `added`, serves mail, dns and names, the owner (its catch-all `@<domain>` to that account) or no
-   user, and a **pending registrar write** (`pending`: set-glue to the suite) with the fleet request `domains.set-glue`.
+   user, and a **pending registrar write** (`pending`: set-glue to the realm) with the fleet request `domains.set-glue`.
 2. Within a minute the dns nodes serve its zone (SOA, NS, MX, SPF, DMARC, its DKIM record, CAA where Let's Encrypt signs,
    `mail.<domain>`), the mail nodes take its mail and make its DKIM key once, and it joins a `domains-N` certificate
    bundle at that bundle's next order (`features.certificates.batch_minutes`).
-3. The node that holds the registrar account (the request, or its own minute) waits until **the suite's nameservers
+3. The node that holds the registrar account (the request, or its own minute) waits until **the realm's nameservers
    answer for the zone** -- SOA at each nameserver's public address -- so the resolvers are never sent to a lame
    delegation; then a read: the account holds the domain, it has not expired, it may be changed; then **the one write**,
-   the domain's nameservers set to the suite's (Namecheap `domains.dns.setCustom`) -- not at all when the registrar names
+   the domain's nameservers set to the realm's (Namecheap `domains.dns.setCustom`) -- not at all when the registrar names
    them already. State `glue-pending`. A refusal (not the account's, expired, the registrar's error) stops the write with
    its reason on the row and in the doctor; set glue again to retry. Waiting for the zone costs no registrar call.
-4. The checker asks 8.8.8.8 and 1.1.1.1 every 5 minutes; when both name the suite's nameservers the state is `active` and
+4. The checker asks 8.8.8.8 and 1.1.1.1 every 5 minutes; when both name the realm's nameservers the state is `active` and
    every administrator gets a mail.
 
-`--registrar none` makes no registrar call at all: once the suite answers for the zone the domain is glue-pending, and its
+`--registrar none` makes no registrar call at all: once the realm answers for the zone the domain is glue-pending, and its
 words say to set the nameservers at the registrar by hand. `hearth domains add` on the node that holds the account asks
 the registrar at once (refusing before any row is made) and tries the write right away; anywhere else the request does it.
 
@@ -171,21 +171,21 @@ sudo hearth domains assign example.org --none              # hearth-cli admin do
 
 The owner and the catch-all move in one step: every `@<domain>` row goes and one to the new owner comes. **No user**
 means no catch-all, and the mail servers refuse a message to an address at the domain at RCPT with "Nobody receives mail at
-<domain> here: the domain has no owner in this suite" -- an account or an alias row at the exact address still gets its
+<domain> here: the domain has no owner in this realm" -- an account or an alias row at the exact address still gets its
 mail; a catch-all that forwards outside counts as an owner. (The refusal needs the mail role's grant on the table, made
 by `hearth apply` on a mail node; until then the domain answers "User unknown" as before.) Audited: `domain.assigned`.
 
 ## Set glue: the domain's nameservers
 
 ```sh
-sudo hearth domains set-glue example.org suite --confirm example.org         # setCustom: the suite's nameservers
+sudo hearth domains set-glue example.org suite --confirm example.org         # setCustom: the realm's nameservers
 sudo hearth domains set-glue example.org registrar --confirm example.org     # setDefault: the registrar's own DNS again
 ```
 
 The domain typed to confirm. The write is the node's that holds the registrar account (`domains.set-glue`), with the same
-care as on Add. Handed back to the registrar, the domain keeps being served by the suite (zone and mail) and the checks no
+care as on Add. Handed back to the registrar, the domain keeps being served by the realm (zone and mail) and the checks no
 longer call its delegation a fault (a doctor note says it is handed back). The base domain's own glue records (ns1/ns2 at
-their addresses) are not this: they stay with `hearth registrar glue`, by hand -- the whole suite rides on them.
+their addresses) are not this: they stay with `hearth registrar glue`, by hand -- the whole realm rides on them.
 
 ## Removing
 
@@ -199,11 +199,11 @@ in the answer and the audit), the mail nodes refuse its mail from the next minut
 `/var/lib/hearth/dkim-archive/<domain>-<stamp>`, and it leaves its certificate bundle at the bundle's next renewal.
 Mailboxes are accounts', never removed here.
 
-The zone stays on the suite's nameservers **until the public resolvers no longer send the domain here** (both name other
+The zone stays on the realm's nameservers **until the public resolvers no longer send the domain here** (both name other
 nameservers, or do not know it); then the row is deleted -- `domain.removed` in the audit keeps the record -- and the dns
 nodes drop the zone at their next refresh (only a zone they served from the table: a config zone is never dropped this
 way). `--force` drops it at the next check without waiting. **The registrar is left alone by default**, and the answer
-says so: it keeps naming the suite's nameservers until someone changes that there; `--restore-registrar-dns` hands the DNS
+says so: it keeps naming the realm's nameservers until someone changes that there; `--restore-registrar-dns` hands the DNS
 back to the registrar (setDefault, by the node that holds the account) as part of the removal.
 
 ## The fleet requests and who writes

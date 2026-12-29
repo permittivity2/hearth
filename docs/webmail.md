@@ -19,14 +19,14 @@ features:
                               # node's Dovecot and Postfix)
     mail_name: mail.example.com      # the name the mail server's certificate carries (default: imap.<base_domain> for
                                      # IMAP and smtp.<base_domain> for submission when mail_host is an address)
-    carddav: http://127.0.0.1:5232   # Radicale, for the suite's address book in Roundcube ("The suite's address
+    carddav: http://127.0.0.1:5232   # Radicale, for the realm's address book in Roundcube ("The realm's address
                                      # book" below); default: the calendar feature's listen when it runs here
 ```
 
 How it is set up:
 
 - Roundcube's packages normally configure a database and a web server through debconf. Hearth answers
-  those questions first ("no") and provisions things itself: a `roundcube` role and database on the suite's
+  those questions first ("no") and provisions things itself: a `roundcube` role and database on the realm's
   cluster, the schema from the distribution's dbconfig data, `/etc/roundcube/config.inc.php` written in full
   (database DSN, IMAP/SMTP hosts, `des_key` session secret from `/etc/hearth/secrets/webmail.des_key`,
   `username_domain = base_domain`, installer off). With the database on another node the role, database and
@@ -50,7 +50,7 @@ How it is set up:
   `/etc/roundcube/plugins/password/config.inc.php` is hearth's. `password: false` turns it off.
 - **`hearth account deprovision <email> --purge`** removes the account's rows from the `roundcube` database too:
   its user row, and by cascade its preferences, identities, Roundcube's own address book and the caches (the
-  suite's address-book cache among them). Through the roundcube role over the network, as Roundcube itself
+  realm's address-book cache among them). Through the roundcube role over the network, as Roundcube itself
   connects, so it works where the database is on another node; the plan lists it as `webmail: Roundcube rows`.
 
 ## Webmail on the web pool
@@ -58,8 +58,8 @@ How it is set up:
 The `mail.<base_domain>` -> webmail redirect site comes along: with `mail_host` set it is written on this node too, so
 a mail pool without the web feature keeps its browser name answering.
 
-Roundcube keeps nothing on the node but its config: its state is the `roundcube` database on the suite's
-cluster, its sign-in is the login service's, and the mail it shows is wherever Dovecot is. So on a split suite
+Roundcube keeps nothing on the node but its config: its state is the `roundcube` database on the realm's
+cluster, its sign-in is the login service's, and the mail it shows is wherever Dovecot is. So on a split realm
 -- a mail pool behind `features.mail.vip`, a web pool with the login and the other apps (`docs/redundancy.md`)
 -- it belongs on the web pool, talking IMAP and submission to the mail pool. Two settings, on every webmail node:
 
@@ -95,7 +95,7 @@ features:
 - **XOAUTH2 across nodes needs nothing more.** Roundcube hands the login's token to Dovecot, wherever it is, and
   Dovecot asks the login service whether it is live (`docs/mail.md`, "XOAUTH2") -- on a mail pool without the
   login feature, the mail nodes find it by themselves (the login's tables in the identity schema -> `login.<base_domain>`; `features.mail.oauth_url` to say otherwise). Settings > Password
-  writes through the identity schema over the suite database, from any node.
+  writes through the identity schema over the realm database, from any node.
 - **The `mail.<base_domain>` redirect** ("The mail host name in a browser", below) is the mail feature's name, so
   it is served where the mail feature runs, not on a web node. The edge routes `webmail.<base_domain>` to every
   node that serves it (`docs/edge.md`): webmail on the web pool and still on the mail pool both answer.
@@ -111,19 +111,19 @@ webmail's (`mail.<base_domain>` as a rule), that name on 80 and 443 answers with
 path kept; the certificate covers it already (the mail feature serves it). A site of your own on that name
 in `features.web.sites` wins.
 
-## Signing in: once, for the suite
+## Signing in: once, for the realm
 
-Roundcube has no sign-in form of its own here, and signing out of it signs you out of the suite: a plugin of
+Roundcube has no sign-in form of its own here, and signing out of it signs you out of the realm: a plugin of
 hearth's (`hearth_sso`, written into Roundcube's plugin directory at every apply; also the account menu and the
-dark default, "The suite's look" below) sends the browser from
+dark default, "The realm's look" below) sends the browser from
 Roundcube's logout on to the login service's `/logout`. A visitor to `webmail.<base_domain>` is sent to the login
-service (`login.<base_domain>/oauth/authorize`); someone already signed in anywhere in the suite comes
-straight back into the inbox, a stranger sees the suite's sign-in form once and is then signed in
+service (`login.<base_domain>/oauth/authorize`); someone already signed in anywhere in the realm comes
+straight back into the inbox, a stranger sees the realm's sign-in form once and is then signed in
 everywhere. Under the hood Roundcube is an OAuth2 client of the login service (`identity.oauth_clients`,
 client `roundcube`, registered by this feature at every apply with the redirect URI Roundcube builds,
-secret in `/etc/hearth/secrets/webmail.oauth_secret`, one for the suite: `hearth export | import` carries it to every webmail node, since a node with a secret of its own would re-register the client and break the others), trades the code for tokens at the login's own
+secret in `/etc/hearth/secrets/webmail.oauth_secret`, one for the realm: `hearth export | import` carries it to every webmail node, since a node with a secret of its own would re-register the client and break the others), trades the code for tokens at the login's own
 address (the loopback when the login runs here), and signs in to IMAP and submission with XOAUTH2; Dovecot
-asks the login whether the token is live (`docs/mail.md`, "XOAUTH2"). Tokens hang off the suite session:
+asks the login whether the token is live (`docs/mail.md`, "XOAUTH2"). Tokens hang off the realm session:
 signing out at `login.<base_domain>/logout` ends them, and Roundcube's next IMAP step fails and sends the
 visitor back to the login. Signing out inside Roundcube ends Roundcube's own session only.
 
@@ -137,12 +137,12 @@ account's own domain"). To write *from* one in Roundcube -- so the shop only eve
 -- add it under Settings > Identities. The `hearth_sso` plugin checks every identity saved (`identity_create`,
 `identity_update`): its address must be one the account may write from, by the rule Postfix's submission keeps
 (`smtpd_sender_login_maps`, `Hearth::Mail::sender_query`) -- the account's own address, any address at its own
-domain, an alias of its (an administrator's `hearth account alias` row, on any of the suite's mail domains), or any
-address at a domain whose catch-all is its. The plugin asks the suite's database (`identity.may_send_from`, schema
+domain, an alias of its (an administrator's `hearth account alias` row, on any of the realm's mail domains), or any
+address at a domain whose catch-all is its. The plugin asks the realm's database (`identity.may_send_from`, schema
 identity 017) and a refusal names what is allowed in words: "An identity here can only use an address that is yours:
 ann@example.com, any address at ann.example.com, sales@example.net or any address at example.org." (A domain merely
-being one of the suite's is not enough: the account must hold an alias there or the domain's catch-all.) Without the
-suite's database at hand the plugin falls back to the old rule: the account's address or one at its own domain. The
+being one of the realm's is not enough: the account must hold an alias there or the domain's catch-all.) Without the
+realm's database at hand the plugin falls back to the old rule: the account's address or one at its own domain. The
 same rule holds at the server whatever a client sends: a From the account does not own is told `554 5.7.1 Sender
 address rejected: not owned by user`. The identity Roundcube makes at the first sign-in carries the account's
 address and is never questioned.
@@ -154,7 +154,7 @@ address the account may write from** -- its own address (the default, when it ha
 that delivers to it (not paused, not a forward, not at its own domain, and not at a domain whose catch-all is its: that
 domain's one identity stands for it), and `<local>@<domain>` for each domain whose catch-all is its (when nobody else
 holds that address) -- no cap: an account with a thousand aliases gets a thousand identities. The masked addresses at its own domain get no row each:
-any of them may be added by hand, as above. The list is `identity.from_addresses(email)` in the suite's database
+any of them may be added by hand, as above. The list is `identity.from_addresses(email)` in the realm's database
 (the same list the API's `mail-identities` answers, `Hearth::Identity::Account::from_addresses` in Perl; t/80 keeps
 the two equal), and the work is one function in the roundcube database, `hearth_sync_identities(username, rows)`:
 
@@ -170,9 +170,9 @@ the two equal), and the work is one function in the roundcube database, `hearth_
 
 `sudo hearth webmail sync-identities [<email>]` runs the same for one account or for every account Roundcube knows,
 from a webmail node (between sign-ins, after an administrator's alias change). `hearth apply` on a webmail node with
-the suite's superuser makes the function and its table (as the roundcube role, versioned: a newer hearthd replaces
+the realm's superuser makes the function and its table (as the roundcube role, versioned: a newer hearthd replaces
 the function) and grants the roundcube role EXECUTE on `identity.from_addresses` and `identity.may_send_from` -- with
-`identity.set_password`, all it may do in the suite's database; config.inc.php carries the connection as
+`identity.set_password`, all it may do in the realm's database; config.inc.php carries the connection as
 `hearth_identity_dsn`. The plugin passes no list of mail domains: a webmail node rarely carries
 `features.mail.domains`, so the account's own domain is taken as served (as the plugin always did). A failure is
 written to Roundcube's errors log and never stands in the way of the sign-in.
@@ -197,8 +197,8 @@ is never written over.
   Roundcube files it by at that account's first sign-in (`users.mail_host`, the bare host of `imap_host`) -- so it is the
   row Roundcube finds then: `features.webmail.mail_host` where the config names it, else (the webmail on the node with the
   mail feature) the mail vip or `localhost`, else the server the webmail's users signed in to last, else the mail server
-  the API opens (`docs/api.md`, "Mail"). Only a suite that knows none of these answers 409, in words (open the webmail
-  once). Users on several mail servers (a suite whose webmail moved from the mail nodes to the web pool) are no reason to
+  the API opens (`docs/api.md`, "Mail"). Only a realm that knows none of these answers 409, in words (open the webmail
+  once). Users on several mail servers (a realm whose webmail moved from the mail nodes to the web pool) are no reason to
   refuse any more: the configured one wins.
 - **Adding** takes an address the account may write from (the rule the submission port enforces:
   `Hearth::Identity::Store::address_kind`; refused naming what is allowed) and not one it has a live identity for.
@@ -207,16 +207,16 @@ is never written over.
 - **Removing** is Roundcube's own delete (`del = 1`); the row is tagged in `hearth_identities` (tagged now if the
   person had made it), so the sync never makes it again. The default is not removed -- another is made the default
   first. The address stays the account's to write from.
-- **The reach.** The API and the login daemon connect to the database `roundcube` of the suite's cluster as the
-  suite's own role (`db.password`, on every node) -- no webmail secret travels. `hearth apply` on a webmail node that
+- **The reach.** The API and the login daemon connect to the database `roundcube` of the realm's cluster as the
+  realm's own role (`db.password`, on every node) -- no webmail secret travels. `hearth apply` on a webmail node that
   reaches the superuser grants that role what this needs there (`Hearth::Webmail::identities_grant`: CONNECT;
   SELECT, INSERT, UPDATE on `users` and `identities`; SELECT, INSERT, DELETE on `hearth_identities`; the two
   sequences; never a DELETE of Roundcube's rows) and says so once. Until then the abilities answer 503 naming that
-  fix; a suite without the webmail answers 404.
+  fix; a realm without the webmail answers 404.
 
 Every change is audited (`identity.created`, `identity.changed`, `identity.removed`, with `via` api or page).
 
-## The suite's look
+## The realm's look
 
 Roundcube wears the same look as the other apps, through supported Roundcube options and a plugin of
 hearth's -- no skin or template of Roundcube's is edited, so a Roundcube upgrade changes nothing here.
@@ -228,10 +228,10 @@ hearth's -- no skin or template of Roundcube's is edited, so a Roundcube upgrade
   skin directory. Put your logo in `/etc/hearth/theme/default/logo.svg` and run `hearth apply`;
   Roundcube shows it at the next page load. The elastic skin sizes the rail's logo itself (at most
   5.6rem wide on a desktop, 40px on a medium screen).
-- **The logo opens the suite's account menu**, as in every other app: the signed-in address, "Manage
-  your account" (the login's `/account` page), the suite's other apps (the theme's launcher list without
+- **The logo opens the realm's account menu**, as in every other app: the signed-in address, "Manage
+  your account" (the login's `/account` page), the realm's other apps (the theme's launcher list without
   webmail itself and the account page), and "Sign out", which runs Roundcube's own logout command -- so
-  it ends the suite session too (above). The menu is the `hearth_sso` plugin's: its PHP puts the menu's
+  it ends the realm session too (above). The menu is the `hearth_sso` plugin's: its PHP puts the menu's
   markup in the page footer, its script wraps the skin's logo in a button that opens it through the
   skin's own `UI.popup_init()` (the same popover, outside-click close and keyboard handling as the
   skin's menus). A button, not a link: the skin hides links in the rail's header on anything wider than
@@ -250,7 +250,7 @@ forget webmail`. It reads the keys hearth writes into `config.inc.php`: `hearth_
 `hearth_account_url`, `hearth_sites` (a list of `href`/`label` pairs, full URLs with the site's scheme),
 `hearth_dark_default`, and `hearth_carddav_url` / `hearth_contacts_name` for the address book below.
 
-## The suite's address book
+## The realm's address book
 
 With the calendar feature on the same node, Roundcube's **Contacts** tab shows a second source next to
 Roundcube's own *Personal Addresses*: **Contacts** -- the account's address book, the cards the contacts app

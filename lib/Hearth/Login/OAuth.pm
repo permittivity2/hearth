@@ -9,14 +9,14 @@ use Hearth::Util ();
 use Hearth::Identity::Store ();
 
 # OAuth 2.1 for apps and AI clients (docs/login.md "Apps and AI clients", docs/api.md "Apps and AI clients"): the login
-# service is the authorization server of the suite, api.<base_domain> the resource. A client that is not the suite's
+# service is the authorization server of the realm, api.<base_domain> the resource. A client that is not the realm's
 # own -- a phone's or a laptop's Claude, a script someone wrote -- registers itself (RFC 7591, public clients only),
 # sends the person's browser to /oauth/authorize with PKCE (S256, required), the person signs in as on any site and sees
 # the consent page ("<App> asks to ... as <you>", Allow / Deny), and the client trades the code for tokens at
 # /oauth/token: an access token that is an API token (identity.oauth_tokens, kind app: good at api.<bd>, at its /mcp
-# and at every app of the suite, resolved by api_token_resolve like the rest) and, with offline_access, a refresh
+# and at every app of the realm, resolved by api_token_resolve like the rest) and, with offline_access, a refresh
 # token rotated with the API's grace window. The account page lists what was allowed under "Connected apps" and
-# disconnects it; the API does the same (GET/DELETE /api/v1/auth/apps). The suite's own clients (Roundcube) keep the
+# disconnects it; the API does the same (GET/DELETE /api/v1/auth/apps). The realm's own clients (Roundcube) keep the
 # plain code flow Hearth::Login::App had before: a client of kind suite never comes here.
 #
 #   GET  /.well-known/oauth-authorization-server   the server's metadata (RFC 8414): issuer https://login.<bd>, the endpoints,
@@ -49,18 +49,18 @@ use Hearth::Identity::Store ();
 #
 # The handlers take the controller and render; they answer the HTTP shapes the RFCs want ({error, error_description}
 # as JSON on the token, registration and revocation endpoints; the redirect with error= once the redirect URI is known to
-# be the client's, a plain page before). Nothing here is reached by a suite client.
+# be the client's, a plain page before). Nothing here is reached by a realm client.
 
 use constant SCOPES   => [qw(read write offline_access)];
 use constant DEFAULT_SCOPE => 'read write offline_access';
 use constant CODE_MINUTES => 10;
-my %SCOPE_WORDS = (read => 'see your mail, files, notes, calendar and contacts -- whatever this suite offers you -- and your account\'s addresses',
+my %SCOPE_WORDS = (read => 'see your mail, files, notes, calendar and contacts -- whatever this realm offers you -- and your account\'s addresses',
                    write => 'change them: send mail, upload and move files, write notes, make events and contacts, block addresses',
                    offline_access => 'stay connected after you close this page, until you disconnect it on your account page');
 
 # ---- the settings ------------------------------------------------------------------------------------------------------
 
-# features.login.oauth.*, with features.login.oauth_access_seconds (the suite clients' setting) behind access_seconds
+# features.login.oauth.*, with features.login.oauth_access_seconds (the realm clients' setting) behind access_seconds
 sub settings ($app) {
     my $f = $app->hearth->{features}{login}; $f = {} unless ref $f eq 'HASH';
     my $o = ref $f->{oauth} eq 'HASH' ? $f->{oauth} : {};
@@ -160,9 +160,9 @@ sub register ($c) {
     my $app = $c->app;
     my $set = settings($app);
     my $client = $c->tx->remote_address;
-    return json_error($c, 403, 'access_denied', 'this suite does not take client registrations: ask its administrator to register the app') unless $set->{registration};
+    return json_error($c, 403, 'access_denied', 'this realm does not take client registrations: ask its administrator to register the app') unless $set->{registration};
     my $store = $app->store;
-    return json_error($c, 503, 'temporarily_unavailable', 'the suite\'s database has no OAuth 2.1 tables yet (identity 012): sudo hearth apply') unless eval { $store->oauth_app_cols };
+    return json_error($c, 503, 'temporarily_unavailable', 'the realm\'s database has no OAuth 2.1 tables yet (identity 012): sudo hearth apply') unless eval { $store->oauth_app_cols };
     my $m = $c->req->json;
     return json_error($c, 400, 'invalid_client_metadata', 'the body must be a JSON object (RFC 7591)') unless ref $m eq 'HASH';
     my $n = eval { $store->registrations_from($client, 60) } // 0;
@@ -285,7 +285,7 @@ sub consent ($c, $client) {
 
 # the client behind a token or revocation request: client_id and client_secret from the body, or HTTP Basic (RFC 6749 2.3.1).
 # ($client, undef) when it checks out -- a public client by its id alone, a confidential one with its secret; (undef, $why)
-# otherwise. Shared with the suite clients' path in Hearth::Login::App.
+# otherwise. Shared with the realm clients' path in Hearth::Login::App.
 sub client_of ($c) {
     my ($id, $secret) = ($c->param('client_id'), $c->param('client_secret'));
     if ((my $auth = $c->req->headers->authorization // '') =~ /^Basic\s+(\S+)/) { ($id, $secret) = map { defined $_ ? Mojo::Util::url_unescape($_) : undef } split /:/, Mojo::Util::b64_decode($1), 2 }
@@ -338,7 +338,7 @@ sub revoke ($c) {
     my $store = $c->app->store;
     if (($client->{kind} // 'suite') eq 'app') { eval { $store->revoke_app_token($raw, $client->{client_id}) } }
     else {
-        # a suite client's own tokens: an access or a refresh token of its, by the lookup the suite flow uses
+        # a realm client's own tokens: an access or a refresh token of its, by the lookup the realm flow uses
         for my $kind (qw(access refresh)) { my $t = eval { $store->oauth_token($raw, $kind) } or next; $store->delete_oauth_token($raw) if $t->{client_id} eq $client->{client_id}; last }
     }
     $c->res->headers->cache_control('no-store');

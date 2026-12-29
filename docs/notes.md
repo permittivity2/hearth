@@ -265,7 +265,7 @@ was. Writing the exporter for the old system is that system's job; this is the f
 
 ## Where the notes are
 
-Schema `notes` on the suite's database (`schema/notes/*.sql`, applied by `hearth enable notes` before the
+Schema `notes` on the realm's database (`schema/notes/*.sql`, applied by `hearth enable notes` before the
 daemon starts and on every `hearth apply`): `notes.notes` (title, body, format, notebook, folder, pinned,
 revision, the trash stamp, the search vector), `notes.versions` (the earlier title/format/body of a note,
 with the revision it had) and `notes.shares` (token, note, expiry), all owned by the account

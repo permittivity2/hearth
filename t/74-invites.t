@@ -1,7 +1,7 @@
-# Invites (docs/invites.md): the similar-address key, every refusal, a new account's name, the suite's managed
+# Invites (docs/invites.md): the similar-address key, every refusal, a new account's name, the realm's managed
 # domains, the invite settings -- plain functions (Hearth::Identity::Invites) -- and the invites in the database
 # (Hearth::Identity::Standing on a throwaway PostgreSQL, skipped where none can be made): the 14-day wait, the quota,
-# one live invite per key suite-wide, the mail, revoke, the invite page's account (invited_by, the recovery address),
+# one live invite per key realm-wide, the mail, revoke, the invite page's account (invited_by, the recovery address),
 # reserved names, a three-level tree.
 use v5.36;
 use Test::More;
@@ -32,17 +32,17 @@ ok Hearth::Identity::Invites::under_managed('ann.example.com', $m), 'an own doma
 ok !Hearth::Identity::Invites::under_managed('notexample.com', $m), 'a domain that only ends in the same letters is not';
 my %taken = ('jeff20170316@gmail.com' => 1);
 my $ref = sub ($addr) { Hearth::Identity::Invites::refusal(address => $addr, managed => $m, own_keys => [ 'ann@example.com', 'ann@private.example' ], taken => sub ($k) { $taken{$k} }) };
-is $ref->('bob@elsewhere.example'), undef, 'an address outside the suite may be invited';
+is $ref->('bob@elsewhere.example'), undef, 'an address outside the realm may be invited';
 like $ref->(''), qr/Type an email address/, 'nothing typed';
 like $ref->('bob@'), qr/is not an email address/, 'not an address';
-like $ref->('bob@example.com'), qr/is an address of this suite/, 'the base domain';
-like $ref->('shop@ann.example.com'), qr/is an address of this suite/, 'a subdomain of it (an own domain)';
-like $ref->('x@example.net'), qr/is an address of this suite/, 'a mail domain';
-like $ref->('x@sub.zone.example'), qr/is an address of this suite/, 'under a dns zone';
-like $ref->('x@forge.example'), qr/is an address of this suite/, 'a zone the suite\'s DNS serves';
+like $ref->('bob@example.com'), qr/is an address of this realm/, 'the base domain';
+like $ref->('shop@ann.example.com'), qr/is an address of this realm/, 'a subdomain of it (an own domain)';
+like $ref->('x@example.net'), qr/is an address of this realm/, 'a mail domain';
+like $ref->('x@sub.zone.example'), qr/is an address of this realm/, 'under a dns zone';
+like $ref->('x@forge.example'), qr/is an address of this realm/, 'a zone the realm\'s DNS serves';
 like $ref->('Ann+x@private.example'), qr/your own address/, 'the inviter\'s own (recovery) address, any spelling';
 like $ref->('jeff.20170316+promo@googlemail.com'), qr/has invited .* already/, 'a similar address with an invite out or accepted';
-like $ref->('whathappened@example.com'), qr/an address of this suite/, 'the reserved names are on the suite anyway';
+like $ref->('whathappened@example.com'), qr/an address of this realm/, 'the reserved names are on the realm anyway';
 
 # ---- reserved names and a new account's name ---------------------------------------------------------------------
 is( (Hearth::Identity::Invites::reserved_names())[0], 'whathappened', 'whathappened is the first reserved name');
@@ -50,7 +50,7 @@ ok Hearth::Identity::Invites::is_reserved($_), "$_ is reserved" for qw(whathappe
 ok !Hearth::Identity::Invites::is_reserved('ann'), 'ann is not';
 is Hearth::Identity::Invites::whathappened('Example.COM'), 'whathappened@example.com', 'whathappened@<base_domain>';
 is Hearth::Identity::Invites::name_refusal('ann', 'example.com'), undef, 'a plain name';
-like Hearth::Identity::Invites::name_refusal('whathappened', 'example.com'), qr/kept for the suite/, 'a reserved name';
+like Hearth::Identity::Invites::name_refusal('whathappened', 'example.com'), qr/kept for the realm/, 'a reserved name';
 like Hearth::Identity::Invites::name_refusal('a', 'example.com'), qr/2 to 32/, 'too short';
 like Hearth::Identity::Invites::name_refusal('ann.b', 'example.com'), qr/2 to 32 letters, digits or hyphens/, 'a dot';
 like Hearth::Identity::Invites::name_refusal('-ann', 'example.com'), qr/starting with a letter/, 'a leading hyphen';
@@ -94,7 +94,7 @@ SKIP: {
         my $x = eval { $st->send_invite($ann, $similar); 1 } ? undef : $@;
         is $x->{status}, 409, "$similar: an invite to a similar address is out (409)";
     }
-    for ([ 'x@example.com', 400, qr/an address of this suite/ ], [ 'x@forge.example', 400, qr/an address of this suite/ ], [ 'x@sub.forge.example', 400, qr/an address of this suite/ ], [ 'ANN@example.com', 400, qr/an address of this suite/ ], [ 'not an address', 400, qr/not an email address/ ]) {
+    for ([ 'x@example.com', 400, qr/an address of this realm/ ], [ 'x@forge.example', 400, qr/an address of this realm/ ], [ 'x@sub.forge.example', 400, qr/an address of this realm/ ], [ 'ANN@example.com', 400, qr/an address of this realm/ ], [ 'not an address', 400, qr/not an email address/ ]) {
         my ($addr, $code, $re) = @$_;
         my $x = eval { $st->send_invite($ann, $addr); 1 } ? undef : $@;
         is $x->{status}, $code, "$addr refused ($code)"; like $x->{error}, $re, '  in words';
@@ -118,7 +118,7 @@ SKIP: {
     ok !$st->invite_by_token('x' x 40), 'an unknown token';
     my $inv = $st->invite_by_token($token); is $inv->{inviter_email}, 'ann@example.com', 'the token names the invite and its sender';
     my $acc = sub ($tok, $name) { my $x = eval { $st->accept_invite($tok, name => $name, password_hash => Hearth::Identity::Password::hash('another long one'), client => '192.0.2.1') }; return $x // $@ };
-    like $acc->($token, 'whathappened')->{error}, qr/kept for the suite/, 'a reserved name is refused';
+    like $acc->($token, 'whathappened')->{error}, qr/kept for the realm/, 'a reserved name is refused';
     like $acc->($token, 'ann')->{error}, qr/ann\@example\.com is taken/, 'an existing address is refused';
     my $jeff = $acc->($token, 'jeff');
     like $jeff, qr/^\d+$/, 'the account is made';

@@ -13,10 +13,10 @@ use Hearth::Exporters ();
 # On every node (what is installed here, from the bundles' meta.json under scope suite, the node certificate under scope node):
 #   hearth_cert_scope{scope}                       1
 #   hearth_cert_bundle_not_after_seconds{bundle,kind}   unix time the installed certificate ends (scope node: bundle="node", kind="node")
-#   hearth_cert_bundle_current{bundle}             1 = installed is the suite's newest (scope node: always 1), 0 = behind; absent when this node
+#   hearth_cert_bundle_current{bundle}             1 = installed is the realm's newest (scope node: always 1), 0 = behind; absent when this node
 #                                                  has not learned what the newest is (a pull keeps the last listing in bundles/.newest.json)
 #   hearth_cert_names{bundle}                      how many names the installed certificate covers
-# Where the suite's database answers (the dns issuers, any node with a database block and the schema):
+# Where the realm's database answers (the dns issuers, any node with a database block and the schema):
 #   hearth_cert_domain_info{domain,bundle,state}   1; state in (the certificate covers it) | pending (assigned, not in the certificate yet)
 #                                                  | set_aside | dropped (leaves at the next renewal); base_domain is listed in bundle suite
 #   hearth_cert_domain_set_aside_info{domain,bundle,reason}   1 per set-aside domain, the reason cut to 120 characters
@@ -24,7 +24,7 @@ use Hearth::Exporters ();
 #   hearth_cert_bundle_domains{bundle}             domains assigned (dropped ones not counted)
 #   hearth_cert_set_aside_domains                  all set-aside domains
 #   hearth_cert_pending_additions{bundle}          domains waiting for the next order
-#   hearth_cert_bundle_issued_at_seconds{bundle}   when the suite's newest certificate of the bundle was issued
+#   hearth_cert_bundle_issued_at_seconds{bundle}   when the realm's newest certificate of the bundle was issued
 
 use constant REASON_MAX => 120;
 
@@ -34,7 +34,7 @@ sub file ($certs) { return Hearth::Exporters::textfile_dir() . '/certificates.pr
 sub esc ($v) { $v = '' unless defined $v; $v =~ s/\\/\\\\/g; $v =~ s/"/\\"/g; $v =~ s/\n/\\n/g; return $v }
 sub _l (%l) { return '{' . join(',', map { "$_=\"" . esc($l{$_}) . '"' } sort keys %l) . '}' }
 
-# where a node without the database keeps what the last pull learned of the suite's newest fingerprints (public data)
+# where a node without the database keeps what the last pull learned of the realm's newest fingerprints (public data)
 sub newest_file ($certs) { return $certs->suite->bundles_dir . '/.newest.json' }
 sub remember_newest ($certs, $list) {
     my %n = map { $_->{name} => $_->{fingerprint} } grep { defined $_->{name} && defined $_->{fingerprint} } @{ $list // [] };
@@ -52,7 +52,7 @@ sub text ($certs) {
     my $scope = $certs->suite_scope ? 'suite' : 'node';
     my (%series, %help);
     my $add = sub ($name, $help, $labels, $v) { push @{ $series{$name} }, $name . $labels . " $v"; $help{$name} = $help };
-    $add->('hearth_cert_scope', 'The certificates scope of this node (node: a certificate of its own, suite: the suite\'s bundles).', _l(scope => $scope), 1);
+    $add->('hearth_cert_scope', 'The certificates scope of this node (node: a certificate of its own, suite: the realm\'s bundles).', _l(scope => $scope), 1);
 
     my %inst;                  # bundle => { kind, not_after, names, fingerprint, current }
     if ($scope eq 'suite') {
@@ -74,7 +74,7 @@ sub text ($certs) {
             my $want = $sb{$b} ? $sb{$b}{fingerprint} : $newest->{$b};
             $cur = (defined $want && defined $m->{fingerprint}) ? ($want eq $m->{fingerprint} ? 1 : 0) : undef;
         }
-        $add->('hearth_cert_bundle_current', 'Whether the installed certificate is the suite\'s newest of the bundle (1 yes, 0 behind).', _l(bundle => $b), $cur) if defined $cur;
+        $add->('hearth_cert_bundle_current', 'Whether the installed certificate is the realm\'s newest of the bundle (1 yes, 0 behind).', _l(bundle => $b), $cur) if defined $cur;
     }
 
     if ($st) {
@@ -86,7 +86,7 @@ sub text ($certs) {
             my $names = $sb{ $d->{bundle} } ? $sb{ $d->{bundle} }{names} // [] : [];
             my $covered = grep { $_ eq $d->{domain} } @$names;
             my $state = $d->{dropped_at} ? 'dropped' : defined $d->{set_aside_reason} ? 'set_aside' : $covered ? 'in' : 'pending';
-            $add->('hearth_cert_domain_info', 'Each domain of the suite, the bundle it belongs to and its state (in, pending, set_aside, dropped).', _l(domain => $d->{domain}, bundle => $d->{bundle}, state => $state), 1);
+            $add->('hearth_cert_domain_info', 'Each domain of the realm, the bundle it belongs to and its state (in, pending, set_aside, dropped).', _l(domain => $d->{domain}, bundle => $d->{bundle}, state => $state), 1);
             if ($state eq 'set_aside') {
                 $aside++;
                 my $why = $d->{set_aside_reason}; $why =~ s/\s+/ /g;
@@ -97,7 +97,7 @@ sub text ($certs) {
         }
         for my $b (sort keys %sb) {
             my $r = $sb{$b};
-            $add->('hearth_cert_bundle_info', 'Each bundle of the suite, its kind and the node that ordered its newest certificate.', _l(bundle => $b, kind => $r->{kind}, issued_by => $r->{issued_by} // ''), 1);
+            $add->('hearth_cert_bundle_info', 'Each bundle of the realm, its kind and the node that ordered its newest certificate.', _l(bundle => $b, kind => $r->{kind}, issued_by => $r->{issued_by} // ''), 1);
             $add->('hearth_cert_bundle_domains', 'Domains assigned to the bundle (those leaving at the next renewal not counted).', _l(bundle => $b), scalar grep { !$_->{dropped_at} } @{ $members{$b} // [] });
             $add->('hearth_cert_pending_additions', 'Domains of the bundle that wait for the next order to be covered.', _l(bundle => $b), $pending{$b} // 0);
             $add->('hearth_cert_bundle_issued_at_seconds', 'When the newest certificate of the bundle was issued (unix time).', _l(bundle => $b), $r->{issued_at}) if defined $r->{issued_at};

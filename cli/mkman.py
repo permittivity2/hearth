@@ -91,17 +91,17 @@ def manpage(version, index=None):
     cmds = abilities.commands(index)
     today = datetime.date.today().isoformat()
     out = f'.TH HEARTH\\-CLI 1 "{today}" "hearth\\-cli {esc(version)}" "User Commands"\n'
-    out += section("NAME") + "hearth\\-cli \\- the command\\-line client of a Hearth suite's API\n"
+    out += section("NAME") + "hearth\\-cli \\- the command\\-line client of a Hearth realm's API\n"
     out += section("SYNOPSIS")
     out += ".B hearth\\-cli\n[\\fB\\-j\\fR] [\\fB\\-p\\fR \\fI<bd>\\fR] \\fIcommand\\fR [\\fIarguments\\fR]\n.br\n"
     out += ".B hearth\\-cli login\n[\\fB\\-\\-profile\\fR \\fI<bd>\\fR] [\\fB\\-\\-api\\fR \\fI<url>\\fR] [\\fB\\-\\-ca\\fR \\fI<file>\\fR] \\fI<email>\\fR\n.br\n"
     out += ".B hearth\\-cli\n\\fBlogout\\fR | \\fBwhoami\\fR | \\fBupdate\\fR | \\fBprofile\\fR \\fIlist\\fR|\\fIuse\\fR|\\fIremove\\fR | \\fBadmin status\\fR | \\fB2fa\\fR \\fIstatus\\fR|\\fIenrol\\fR|\\fIconfirm\\fR|\\fIdisable\\fR | \\fBcontacts merge-all\\fR | \\fBcontacts ai-consent\\fR\n.br\n"
     out += ".B hearth\\-cli\n\\fI<group>\\fR \\fI<command>\\fR [\\fI<arguments>\\fR] [\\fB\\-\\-\\fR\\fI<field>\\fR \\fI<value>\\fR ...] [\\fB\\-\\-body\\fR \\fI<json>\\fR] [\\fB\\-\\-body\\-file\\fR \\fI<path>\\fR] [\\fB\\-o\\fR \\fI<file>\\fR]\n"
     out += section("DESCRIPTION")
-    out += para("hearth-cli talks to the API of a Hearth suite, https://api.<base domain>/api/v1: what a script or a person at a terminal does instead of a browser page. "
-                "Sign in once; from then on every ability the suite offers is a command, grouped by what it is about (account, blocks, sessions, drive, notes, mail, "
+    out += para("hearth-cli talks to the API of a Hearth realm, https://api.<base domain>/api/v1: what a script or a person at a terminal does instead of a browser page. "
+                "Sign in once; from then on every ability the realm offers is a command, grouped by what it is about (account, blocks, sessions, drive, notes, mail, "
                 "admin fleet ...), with a table by default and the server's JSON with -j.")
-    out += para("The command tree is not written by hand. The suite's index, GET /api/v1, lists every ability the signed-in account may use with its "
+    out += para("The command tree is not written by hand. The realm's index, GET /api/v1, lists every ability the signed-in account may use with its "
                 "method, path, who may call it and its parameters -- an administrator's index has the admin abilities, a plain account's has none, and the "
                 "server answers it to a token alone; hearth-cli fetches it right after the sign-in (and on hearth-cli update, and by itself when a day old), "
                 "caches it per profile and turns each ability into a subcommand: a placeholder in the path ({address}) is an argument, a required body field "
@@ -118,12 +118,12 @@ def manpage(version, index=None):
                 "say it (@file reads one, - standard input), --body-file <path> reads one from a file; a field given as an option is set over it.")
     out += section("OPTIONS")
     out += item(bold("-j") + ", " + bold("--json"), "Print the answer as the server sent it, JSON, pretty, nothing else: for jq or another program. A global option: it goes before the command.")
-    out += item(bold("-p") + ", " + bold("--profile") + " " + italic("<bd>"), "The suite to talk to, by its base domain. Default: the profile in use (hearth-cli profile use), or HEARTH_CLI_PROFILE.")
+    out += item(bold("-p") + ", " + bold("--profile") + " " + italic("<bd>"), "The realm to talk to, by its base domain. Default: the profile in use (hearth-cli profile use), or HEARTH_CLI_PROFILE.")
     out += item(bold("--version"), "Which hearth-cli this is.")
     out += section("PROFILES")
-    out += para("A profile is one suite, named after its base domain (example.com), and holds the API's address, the account's email and, for a suite that runs "
-                "its own CA, the CA file given at login. hearth-cli login makes the profile and makes it the one in use; several suites or several accounts of "
-                "one suite are several profiles, switched with hearth-cli profile use, or for one command with -p. Nothing is guessed: with no profile in use "
+    out += para("A profile is one realm, named after its base domain (example.com), and holds the API's address, the account's email and, for a realm that runs "
+                "its own CA, the CA file given at login. hearth-cli login makes the profile and makes it the one in use; several realms or several accounts of "
+                "one realm are several profiles, switched with hearth-cli profile use, or for one command with -p. Nothing is guessed: with no profile in use "
                 "a command says so.")
     out += section("LOGIN AND TOKENS")
     out += para("hearth-cli login <email> asks for the password (never an argument: a command line is visible to every process and kept by the shell's history; "
@@ -151,10 +151,10 @@ def manpage(version, index=None):
                 "and the server's answer is relayed as it is.")
     out += section("COMMANDS")
     out += item(bold("hearth-cli login") + " [" + bold("--profile") + " " + italic("<bd>") + "] [" + bold("--api") + " " + italic("<url>") + "] [" + bold("--ca") + " " + italic("<file>") + "] [" + bold("--mail") + "] [" + bold("--trust") + "] " + italic("<email>"),
-                "Sign in. --profile names the profile (the suite's base domain; else it is taken from an --api at api.<bd>, else from the email's domain); --api when the API is not at https://api.<base domain>; --ca the suite's CA certificate when it runs its own CA; --mail has the second factor's code mailed to the recovery address; --trust keeps this device trusted for 30 days.")
+                "Sign in. --profile names the profile (the realm's base domain; else it is taken from an --api at api.<bd>, else from the email's domain); --api when the API is not at https://api.<base domain>; --ca the realm's CA certificate when it runs its own CA; --mail has the second factor's code mailed to the recovery address; --trust keeps this device trusted for 30 days.")
     out += item(bold("hearth-cli logout"), "Sign out: the session ends, this box's tokens go.")
     out += item(bold("hearth-cli whoami"), "Who the token is: account, kind, scope, until when (GET /api/v1/auth/introspect).")
-    out += item(bold("hearth-cli update"), "Fetch the suite's ability index again. It is fetched by itself when the cached one is a day old.")
+    out += item(bold("hearth-cli update"), "Fetch the realm's ability index again. It is fetched by itself when the cached one is a day old.")
     out += item(bold("hearth-cli profile list"), "Every profile: API, email, the one in use, whether signed in, the admin token's minutes.")
     out += item(bold("hearth-cli profile use") + " " + italic("<bd>"), "Make a profile the one in use.")
     out += item(bold("hearth-cli profile remove") + " " + italic("<bd>"), "Forget a profile, its tokens and its cached index.")
@@ -163,7 +163,7 @@ def manpage(version, index=None):
     out += item(bold("hearth-cli 2fa enrol"), "Enrol an authenticator app: the key, the otpauth URI, a QR code when python3-qrcode is installed, the recovery codes (shown once).")
     out += item(bold("hearth-cli 2fa confirm") + " [" + italic("<code>") + "]", "Confirm the enrolment with a code the app shows (asked for when left out).")
     out += item(bold("hearth-cli 2fa disable"), "Turn the authenticator app off; a current code is asked for. The code by mail, if on, stays.")
-    out += item(bold("hearth-cli 2fa mail") + " " + italic("on") + "|" + italic("off"), "The code by mail: on makes a code mailed to the confirmed recovery address (outside the suite) a second factor, alone or beside the app; off takes a current code.")
+    out += item(bold("hearth-cli 2fa mail") + " " + italic("on") + "|" + italic("off"), "The code by mail: on makes a code mailed to the confirmed recovery address (outside the realm) a second factor, alone or beside the app; off takes a current code.")
     out += item(bold("hearth-cli 2fa send"), "Mail a ten-digit code to the recovery address for this session: it is the current code of the next 2fa command or admin step-up for ten minutes. Three an hour.")
     out += item(bold("hearth-cli 2fa recovery-codes"), "Ten new recovery codes for the authenticator app, shown once; the earlier ones are void. A current code is asked for.")
     out += item(bold("hearth-cli 2fa confirm-address"), "Mail the recovery address its confirmation link (it works once, for a day).")
@@ -192,10 +192,10 @@ def manpage(version, index=None):
                 "a size as 1.2 MB. A file answer is saved and one line says 'saved <name> (<size>)'. -j prints the JSON answer as it came (for a saved "
                 "file: {\"saved\", \"bytes\", \"content_type\"}). An error is one line on standard error in the server's words (with -j, {\"error\": ...}).")
     out += section("FILES")
-    out += item(italic("~/.config/hearth-cli/config.yml"), "The profile in use and one entry per suite: api, email, ca. Mode 0600.")
+    out += item(italic("~/.config/hearth-cli/config.yml"), "The profile in use and one entry per realm: api, email, ca. Mode 0600.")
     out += item(italic("~/.config/hearth-cli/tokens/<bd>.json"), "The profile's tokens: token, refresh_token, expires_at, admin_token, admin_expires_at. Mode 0600.")
     out += item(italic("~/.config/hearth-cli/tokens/<bd>.browser.json"), "The trusted-device token a sign-in with --trust answered, and until when. Mode 0600; logout leaves it, 2fa forget --all and profile remove drop it.")
-    out += item(italic("~/.cache/hearth-cli/<bd>.json"), "The suite's ability index and when it was fetched.")
+    out += item(italic("~/.cache/hearth-cli/<bd>.json"), "The realm's ability index and when it was fetched.")
     out += item(italic("/usr/share/hearth-cli/abilities.json"), "The copy of the server's full index this package was built from: this page is generated from it, and a record an older hearthd lists without its parameters takes them from here. It never builds the tree: that is the account's own index.")
     out += item(italic("/usr/share/bash-completion/completions/hearth-cli"), "Tab completion of profiles, groups, commands and options (argcomplete).")
     out += section("ENVIRONMENT")
@@ -221,7 +221,7 @@ def manpage(version, index=None):
         out += esc(line) + "\n"
     out += ".fi\n"
     out += section("SEE ALSO")
-    out += para("hearth(8). The suite's own reference of every ability, with a cURL and a Perl example each, is served behind the login at https://api.<base domain>/ "
+    out += para("hearth(8). The realm's own reference of every ability, with a cURL and a Perl example each, is served behind the login at https://api.<base domain>/ "
                 "and on the account page's API section.")
     return out
 

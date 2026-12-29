@@ -46,14 +46,14 @@ ok eval { $dbh->do('UPDATE identity.accounts SET invite_quota = -1 WHERE account
 my $st = Hearth::Identity::Standing->new(dbh => $dbh, cfg => $cfg, mailer => FakeMailer79->new, now => sub { time });
 my $by = { account_id => $boss, email => 'boss@example.com' };
 my $s = $st->invite_state($ann);
-ok $s->{open}, 'ann (30 days old) may invite'; is $s->{left}, 5, '5 left'; is $s->{quota}, 5, q{of 5}; is $s->{limit}, 5, q{limit 5}; is $s->{window_days}, 30, q{in any 30 days}; is $s->{default_window_days}, 30, q{the suite window: 30}; ok !defined $s->{next_free_in_days}, q{nothing to wait for}; is $s->{default_quota}, 5, 'the default: 5'; is $s->{suite_quota}, 5, 'the suite\'s 5';
+ok $s->{open}, 'ann (30 days old) may invite'; is $s->{left}, 5, '5 left'; is $s->{quota}, 5, q{of 5}; is $s->{limit}, 5, q{limit 5}; is $s->{window_days}, 30, q{in any 30 days}; is $s->{default_window_days}, 30, q{the realm window: 30}; ok !defined $s->{next_free_in_days}, q{nothing to wait for}; is $s->{default_quota}, 5, 'the default: 5'; is $s->{suite_quota}, 5, 'the realm\'s 5';
 ok !defined $s->{own}, 'no own number'; ok !$s->{unlimited}, 'not unlimited'; is $s->{wait_days_left}, 0, 'the wait is over'; ok !$s->{admin}, 'not an administrator';
 $st->send_invite($ann, "pal$_\@example.org") for 1 .. 2;
 my ($iid) = $dbh->selectrow_array("SELECT invite_id FROM identity.invites WHERE address = 'pal1\@example.org'");
 is $st->invite_state($ann)->{left}, 3, 'two sent: 3 left';
 my $r = $st->set_invite_allowance($ann, 4, by => $by, via => 'test');
 is $r->{to}, 4, q{four per window: 4 stored}; ok !defined $r->{from}, q{from the rules};
-$s = $r->{state}; is $s->{left}, 2, q{2 left (4 - 2 sent in the window)}; is $s->{quota}, 4, q{of 4}; is $s->{own}, 4, q{its own number}; is $s->{default_quota}, 5, q{the default still said}; ok !defined $s->{own_window_days}, q{the suite window};
+$s = $r->{state}; is $s->{left}, 2, q{2 left (4 - 2 sent in the window)}; is $s->{quota}, 4, q{of 4}; is $s->{own}, 4, q{its own number}; is $s->{default_quota}, 5, q{the default still said}; ok !defined $s->{own_window_days}, q{the realm window};
 $st->revoke_invite($ann, $iid);
 $s = $st->invite_state($ann); is $s->{used}, 1, 'one withdrawn'; is $s->{left}, 3, q{its place comes back: 3 left of 4};
 $r = $st->set_invite_allowance($ann, 0, by => $by);
@@ -90,7 +90,7 @@ is_deeply [ map { $_->{left} } @d ], [ 4, 'unlimited', 3, 'default' ], 'what was
 is_deeply [ map { $_->{to} } @d ], [ 4, q{unlimited}, 3, q{default} ], q{the numbers per window};
 is $d[0]{by}, 'boss@example.com', 'by whom'; is $d[0]{via}, 'test', 'and how';
 is Hearth::Identity::Admin::event_words('invite.allowance', $d[0]), 'number of invites set by an administrator: 4 invites (by boss@example.com)', 'the activity words';
-is Hearth::Identity::Admin::event_words('invite.allowance', $d[3]), "number of invites set by an administrator: back to the suite's numbers (by boss\@example.com)", 'and back to the rules';
+is Hearth::Identity::Admin::event_words('invite.allowance', $d[3]), "number of invites set by an administrator: back to the realm's numbers (by boss\@example.com)", 'and back to the rules';
 # before the migration: the rules alone, nothing breaks; the setter says what is missing
 $dbh->do('ALTER TABLE identity.accounts DROP COLUMN invite_quota');
 my $old = Hearth::Identity::Standing->new(dbh => $dbh, cfg => $cfg, mailer => FakeMailer79->new, now => sub { time });
@@ -108,10 +108,10 @@ my $sign_in = sub ($tm, $email) { $tm->ua->cookie_jar->empty; $tm->post_ok('/log
 my $ta = $app->(); $sign_in->($ta, 'boss@example.com');
 my %post = (%$H, Origin => 'https://login.example.com');
 $ta->get_ok('/admin/accounts/show?email=ann@example.com' => $H)->status_is(200)->element_exists('section#invites', 'the Invites block')
-  ->element_exists('#invites form[action="/admin/accounts/invites"] input[name=left][type=number][value=""][placeholder=5]', 'a number box, empty: the suite\'s 5')
-  ->element_exists('#invites form input[name=days][type=number][value=""][placeholder=30]', 'and a days box, empty: the suite\'s 30')
+  ->element_exists('#invites form[action="/admin/accounts/invites"] input[name=left][type=number][value=""][placeholder=5]', 'a number box, empty: the realm\'s 5')
+  ->element_exists('#invites form input[name=days][type=number][value=""][placeholder=30]', 'and a days box, empty: the realm\'s 30')
   ->element_exists_not('#invites button[name=default]', 'no Back to the default while the rules hold');
-all_like($ta, '#invites dl', qr/Used\s*2 sent in the last 30 days, out or accepted\s*Left\s*3 of 5 per 30 days -- by the suite's numbers\s*By default\s*5 per 30 days \(the suite's 5; change it for everyone\)\s*The wait\s*over \(a new account waits 14 days\)\s*Now\s*may invite/, 'used, left, the default, the wait, now');
+all_like($ta, '#invites dl', qr/Used\s*2 sent in the last 30 days, out or accepted\s*Left\s*3 of 5 per 30 days -- by the realm's numbers\s*By default\s*5 per 30 days \(the realm's 5; change it for everyone\)\s*The wait\s*over \(a new account waits 14 days\)\s*Now\s*may invite/, 'used, left, the default, the wait, now');
 diag $ta->tx->res->dom->at('#invites')->all_text =~ s/\s+/ /gr if $ENV{TEST_VERBOSE};
 $ta->post_ok('/admin/accounts/invites' => \%post => form => { email => 'ann@example.com', left => 7 })->status_is(302)->header_like(Location => qr/#invites$/);
 $ta->get_ok('/admin/accounts/show?email=ann@example.com' => $H)->text_like('.banner--ok' => qr/^ann\@example\.com: 5 invites left \(7 per 30 days\)\.$/, 'the notice');
@@ -135,7 +135,7 @@ $tu->post_ok('/invites/send' => { %$H, Origin => 'https://notes.example.com', Ac
 $tu->post_ok('/admin/accounts/invites' => \%post => form => { email => 'ann@example.com', left => 50 })->status_is(403, 'a plain account cannot set it'); is $st->invite_override($ann), -1, 'nothing changed';
 # back to the default from the page
 $ta->post_ok('/admin/accounts/invites' => \%post => form => { email => 'ann@example.com', default => 1 })->status_is(302);
-$ta->get_ok('/admin/accounts/show?email=ann@example.com' => $H)->text_like('.banner--ok' => qr/invites by the suite's numbers again, 2 invites left \(5 per 30 days\)\./);
+$ta->get_ok('/admin/accounts/show?email=ann@example.com' => $H)->text_like('.banner--ok' => qr/invites by the realm's numbers again, 2 invites left \(5 per 30 days\)\./);
 ok !defined $st->invite_override($ann), 'the column is NULL again';
 
 # ---- the API ---------------------------------------------------------------------------------------------------------
@@ -165,7 +165,7 @@ $tx->get_ok('/api/v1/account/standing' => { Authorization => $AT })->status_is(2
 $tx->post_ok('/api/v1/invites' => { Authorization => $AT } => json => { address => 'pal5@example.org' })->status_is(201)->json_is('/left' => 999)->json_is('/unlimited' => JSON::PP::true);
 { no warnings 'redefine'; my $orig = \&Hearth::Identity::Store::api_token_resolve; local *Hearth::Identity::Store::api_token_resolve = sub { my $r = $orig->(@_); if ($r) { $r->{kind} = 'admin'; $r->{scope} = 'admin' } return $r };
   $tx->post_ok('/api/v1/admin/accounts/ann@example.com/invites' => { Authorization => $BT } => json => { default => JSON::PP::true })->status_is(200)->json_is('/set' => 'default')->json_is('/invites/custom' => JSON::PP::false)
-    ->json_like('/said' => qr/by the suite's numbers again, 1 invite left \(5 per 30 days\)\./);
+    ->json_like('/said' => qr/by the realm's numbers again, 1 invite left \(5 per 30 days\)\./);
 }
 my $n = $dbh->selectrow_array("SELECT count(*) FROM identity.audit WHERE account_id = ? AND event = 'invite.allowance' AND details->>'via' = 'api'", undef, $ann);
 is $n, 3, 'the API\'s changes are audited too';
@@ -199,7 +199,7 @@ is $n, 3, 'the API\'s changes are audited too';
     ($rc, $out, $err) = $run->('account', 'standing', 'ann@example.com');
     like $out, qr/^  invites: open, unlimited \(a number set by an administrator\)$/m, 'hearth account standing says it';
     ($rc, $out, $err) = $run->('account', 'invites', 'ann@example.com', '--default');
-    is $rc, 0, '--default'; like $out, qr/^identity: ann\@example\.com: invites by the suite's numbers again, 1 invite left \(5 per 30 days\)$/m, 'back to the rules';
+    is $rc, 0, '--default'; like $out, qr/^identity: ann\@example\.com: invites by the realm's numbers again, 1 invite left \(5 per 30 days\)$/m, 'back to the rules';
     ($rc, $out, $err) = $run->('account', 'invites', 'ann@example.com', '--set', '2', '--default');
     isnt $rc, 0, 'both: refused'; like $err, qr/usage: hearth account invites <email> --set <N> \[--days <D>\] \| --days <D> \| --default/, 'with the usage';
     ($rc, $out, $err) = $run->('account', 'invites', 'ann@example.com', '--set', 'x');

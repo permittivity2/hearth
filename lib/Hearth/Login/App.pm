@@ -26,7 +26,7 @@ use Hearth::Login::OAuth ();
 use Hearth::Login::Connect ();
 # ---- end app connect ----
 
-# The login service: sign in with a suite account, get a session cookie that
+# The login service: sign in with a realm account, get a session cookie that
 # every site under base_domain can see. Runs as hearth-login behind nginx
 # (login.<base_domain>, the web feature's reverse proxy).
 #
@@ -34,7 +34,7 @@ use Hearth::Login::Connect ();
 #   GET  /login     the form (?next=/where/to/go, same base_domain only)
 #   POST /login     email + password -> session cookie, 302 to next
 #   GET  /whoami    the signed-in account as JSON (cookie or Authorization: Bearer -- a session id, or an API token of
-#                   the suite's API: docs/api.md, "One token everywhere"), 401 otherwise
+#                   the realm's API: docs/api.md, "One token everywhere"), 401 otherwise
 #                   ?role=admin: 403 unless the account has that role (a site for admins only)
 #   GET  /auth      the same for nginx's auth_request on a site with auth: basic -- the cookie, a
 #                   bearer (a session id or an API token), or HTTP Basic (email + password, for a phone's calendar client);
@@ -63,7 +63,7 @@ use Hearth::Login::Connect ();
 #                                         in letters and the ten recovery codes, once
 #   POST /account/second-factor/confirm   code: the app's first code; the factor counts from then on
 #   POST /account/second-factor/off       code (the app's, or a recovery code): the app and its codes go
-#   POST /account/second-factor/mail/on   the mail factor on: a code mailed to the confirmed recovery address (outside the suite) is
+#   POST /account/second-factor/mail/on   the mail factor on: a code mailed to the confirmed recovery address (outside the realm) is
 #                                         the second factor, alone or beside the app
 #   POST /account/second-factor/mail/off  code (a current code of any kind): the mail factor off
 #   POST /account/second-factor/send      mail a code to the recovery address for this session (to turn a factor off, change the
@@ -86,7 +86,7 @@ use Hearth::Login::Connect ();
 #   POST /approve/<token>           decision=approve|refuse: the waiting page continues, or the attempt ends. The clicker is
 #                                   not signed in by it: the link approves one attempt, never the device that opened it
 #   GET  /confirm/<token>           the recovery address's confirmation page (from the mail); POST /confirm/<token> confirms it
-# An administrator's session proves the factor for the admin page once per the suite's second-factor lifetime (an hour by
+# An administrator's session proves the factor for the admin page once per the realm's second-factor lifetime (an hour by
 # default; Settings below) -- under('/admin') sends a session whose proof ran out to /second-factor and back, and an admin
 # without a factor to the account page's Security block to enrol:
 #   GET  /second-factor             the code form (?next=/admin/... to go back to); with the mail factor, a Send button and the poll
@@ -96,7 +96,7 @@ use Hearth::Login::Connect ();
 #   GET  /account/api               the API as this account may use it (docs/login.md "The API"): the abilities from
 #                                   Hearth::API::Abilities -- the user ones, and for an administrator the admin group marked as
 #                                   needing the one-hour admin token -- each with its page (Hearth::API::Reference), how to install
-#                                   hearth-cli from the suite's apt source, a token from a shell, the Claude Code skill
+#                                   hearth-cli from the realm's apt source, a token from a shell, the Claude Code skill
 #   ---- app connect ----
 #   GET  /app/connect?u=<email>     the phone app's connect link lands here (docs/login.md "The phone app: the connect link and the
 #                                   QR"): for anyone, no session -- what the app is, "Open in the Hearth app" (hearth://connect?bd=<bd>
@@ -121,16 +121,16 @@ use Hearth::Login::Connect ();
 #   POST /admin/accounts/link    a reset link for an account: mailed, or shown to hand over
 #   POST /admin/accounts/invite  a new account without a password, and its invitation link
 #   POST /admin/accounts/limit   email, feature=mail|drive, size: the account's mailbox or folder limit (500M, 2G, 1T, 0 =
-#                                unlimited, default = the suite's) -- written to mail.quotas / drive.quotas straight through
+#                                unlimited, default = the realm's) -- written to mail.quotas / drive.quotas straight through
 #                                the login's handle (Hearth::Quotas; docs/login.md "Limits"): the mail and drive nodes read them
-#   GET  /admin/limits           the suite's limits: recipients a day for a LIMITED account (good standing has none) and
+#   GET  /admin/limits           the realm's limits: recipients a day for a LIMITED account (good standing has none) and
 #                                the invite numbers (Hearth::Login::App::Controller::Invites posts: /admin/limits/sends,
 #                                /admin/invites/settings); POST /admin/accounts/send-limit sets one account's own number
 #
 # The fleet screen (docs/fleet.md, "The fleet screen"), for the admin role like the rest of /admin:
 #   GET  /admin/fleet            every node of the fleet and every feature on it, ok/problem/down, from the overview
-#                                hearth-fleet-refresh.timer writes every minute on a master of the suite -- read here
-#                                from the suite's database (the row fleet.overview, through the login's own handle),
+#                                hearth-fleet-refresh.timer writes every minute on a master of the realm -- read here
+#                                from the realm's database (the row fleet.overview, through the login's own handle),
 #                                else from the file /var/lib/hearth/fleet-overview.json (root:hearth 0640) when this
 #                                node is a master too; nothing is asked of any node here (Hearth::Fleet::Overview::load);
 #                                ?fragment=1 answers the grid alone, which the page fetches every 30 s to repaint
@@ -206,7 +206,7 @@ sub standing ($self, @set) {
     return $self->{standing} = Hearth::Identity::Standing->new(dbh => $dbh, cfg => sub { $self->hearth }, mailer => $self->mailer);
 }
 has fleet_overview_file => sub ($self) { Hearth::Fleet::Overview::file() };     # what the fleet feature's timer writes on a master (the fallback here)
-# the fleet overview in the suite's database, read through the login's own handle (Hearth::Fleet::Store on the store's
+# the fleet overview in the realm's database, read through the login's own handle (Hearth::Fleet::Store on the store's
 # dbh, following it when the store reconnects); a fake in tests, or undef set by hand for none
 sub fleet_store ($self, @set) {
     if (@set) { $self->{fleet_store} = $set[0]; $self->{fleet_store_set} = 1; return $self }
@@ -216,7 +216,7 @@ sub fleet_store ($self, @set) {
     require Hearth::Fleet::Store;
     return $self->{fleet_store} = Hearth::Fleet::Store->new(dbh => $dbh);
 }
-# the mailbox and drive limits in the suite's database (Hearth::Quotas on the store's dbh, following it when the store
+# the mailbox and drive limits in the realm's database (Hearth::Quotas on the store's dbh, following it when the store
 # reconnects): the admin page shows and sets them from here, where neither mail nor the drive runs; a fake in tests
 sub quotas ($self, @set) {
     if (@set) { $self->{quotas} = $set[0]; $self->{quotas_set} = 1; return $self }
@@ -226,7 +226,7 @@ sub quotas ($self, @set) {
     require Hearth::Quotas;
     return $self->{quotas} = Hearth::Quotas->new(dbh => $dbh);
 }
-# the suite's domains (Hearth::Domains::Store on the store's dbh, following it when the store reconnects; docs/domains.md):
+# the realm's domains (Hearth::Domains::Store on the store's dbh, following it when the store reconnects; docs/domains.md):
 # undef while the database has no identity.domains (schema identity 021), looked for again after a minute; a fake in tests
 sub domains ($self, @set) {
     if (@set) { $self->{domains} = $set[0]; $self->{domains_set} = 1; return $self }
@@ -239,8 +239,8 @@ sub domains ($self, @set) {
     return $obj;
 }
 # the admin requests and the features' facts (Hearth::Fleet::Requests on the store's dbh, following it when the store
-# reconnects; docs/fleet.md "Admin requests"): undef while the suite's database has no fleet.requests table (nodes
-# before 0.89.0, a suite whose fleet feature has no database) or the module is not installed -- every page then says so
+# reconnects; docs/fleet.md "Admin requests"): undef while the realm's database has no fleet.requests table (nodes
+# before 0.89.0, a realm whose fleet feature has no database) or the module is not installed -- every page then says so
 # where a button would be. A table that is not there is looked for again after a minute, so a migration shows up
 # without a restart. A fake in tests, or undef set by hand for none.
 sub requests ($self, @set) {
@@ -253,7 +253,7 @@ sub requests ($self, @set) {
     %$r = (dbh => $dbh, obj => $obj, checked => time);
     return $obj;
 }
-# the cookie-signing secret every login node of the suite shares (docs/login.md): /etc/hearth/secrets/login.secret,
+# the cookie-signing secret every login node of the realm shares (docs/login.md): /etc/hearth/secrets/login.secret,
 # made by `hearth enable login`, carried by hearth export | import, readable by the hearth group. Without it (a daemon
 # run by hand, the tests) a random one -- good for this process alone.
 has secret_file => sub { ($ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets') . '/login.secret' };
@@ -290,7 +290,7 @@ sub startup ($self) {
     push @{ $self->renderer->classes }, __PACKAGE__;
     $self->hook(before_server_start => sub ($server, $app) { require Hearth::Util; Hearth::Util::close_listeners_on_exec($server) });   # the listening sockets close on exec
     # who this is: the cookie, or a bearer -- a session id first, else an API token (Hearth::App::current_from_token: the same
-    # hash a session gives, plus api_token, kind and scope), so nginx's auth_request passes a token to every site of the suite
+    # hash a session gives, plus api_token, kind and scope), so nginx's auth_request passes a token to every site of the realm
     $self->helper(current => sub ($c) {
         return $c->stash->{current} if exists $c->stash->{current};
         my $id = $c->cookie($self->cookie_name);
@@ -313,7 +313,7 @@ sub startup ($self) {
     # invites and standing: their own controller (Hearth::Login::Invites) with its pages
     require Hearth::Login::Invites;
     push @{ $self->renderer->classes }, 'Hearth::Login::App::Controller::Invites';
-    # the suite's domains on the admin page (docs/domains.md): their own controller (Hearth::Login::Domains)
+    # the realm's domains on the admin page (docs/domains.md): their own controller (Hearth::Login::Domains)
     require Hearth::Login::Domains;
     push @{ $self->renderer->classes }, 'Hearth::Login::App::Controller::Domains';
     my $r = $self->routes;
@@ -328,7 +328,7 @@ sub startup ($self) {
     $r->post('/forgot')->to('main#forgot');
     $r->get('/reset/:token')->to('main#reset_form');
     $r->post('/reset/:token')->to('main#reset');
-    # invites (docs/invites.md): the box in every page's header posts here (it checks the origin itself: CORS for the suite's
+    # invites (docs/invites.md): the box in every page's header posts here (it checks the origin itself: CORS for the realm's
     # sites), the invite's page makes the account; a limited or banned account's page, and its words to the administrators
     $r->post('/invites/send')->to('invites#send_invite');
     $r->get('/invite/:token')->to('invites#invite_form');
@@ -388,7 +388,7 @@ sub startup ($self) {
     $sfr->post('/send')->to('main#second_factor_send');
     # the click-to-block link from a mail: GET only shows, POST (from a page of ours) blocks
     $r->get('/block/:token')->to('main#block_form');
-    # OAuth2 for the suite's own apps that cannot ride the cookie (Roundcube): code, token, who, is-it-live -- and OAuth 2.1
+    # OAuth2 for the realm's own apps that cannot ride the cookie (Roundcube): code, token, who, is-it-live -- and OAuth 2.1
     # for apps and AI clients (Hearth::Login::OAuth; docs/login.md "Apps and AI clients"): the metadata documents, the
     # registration, the consent page's answer (from a page of ours), the revocation
     $r->get('/oauth/authorize')->to('main#oauth_authorize');
@@ -527,7 +527,7 @@ sub account ($c, %o) {
     my $sf = $c->factor_of($s->{account_id});
     my $pending = ($sf && !$sf->{confirmed}) ? eval { $store->pending_totp($s->{account_id}) } : undef;
     my $otpauth = defined $pending ? Hearth::Identity::TOTP::otpauth($pending, $s->{email}, $c->app->base_domain) : undef;
-    # the mail factor (identity 013): on or off, the recovery address and whether it is confirmed and outside the suite, the
+    # the mail factor (identity 013): on or off, the recovery address and whether it is confirmed and outside the realm, the
     # trusted browsers (this one marked), a code mailed for this session; the last step-ups
     my $mf = $c->mail_factor_of($s->{account_id});
     my $rec = eval { $store->recovery_address($s->{account_id}) };
@@ -554,7 +554,7 @@ sub account ($c, %o) {
 
 # what the account page's blocks and the bar at the left show: the masked addresses split into the delivering ones
 # (an administrator's catch-all row is a domain, not an address) and the blocked ones, the domains, the sessions, the
-# API's personal tokens (identity 010), and the click-to-block footer switch -- undef when the suite has no mail table
+# API's personal tokens (identity 010), and the click-to-block footer switch -- undef when the realm has no mail table
 # for it; a row there = opted out
 sub account_data ($c) {
     my $s = $c->current;
@@ -576,7 +576,7 @@ sub account_data ($c) {
 # the menu at the left: one item per block, with its count. On the account page itself the items are anchors and the first
 # is marked -- the page's script moves the mark to the block chosen and opens it (the layout draws the menu from `nav`, as
 # the admin pages'); on the API page they lead back to the account page's blocks and the API item is the one marked. The
-# API item shows when the suite runs the api feature.
+# API item shows when the realm runs the api feature.
 sub account_nav ($c, $d, $active = 'addresses') {
     my $to = sub ($id) { $active =~ /^(?:api|identities|ai)$/ ? "/account#$id" : "#$id" };     # from a page of its own, back to the account page's blocks
     my @nav = ((@{ $d->{space} // [] } ? { key => 'space', href => $to->('space'), label => 'Your space', badge => space_badge($d->{space}) } : ()),
@@ -1160,7 +1160,7 @@ sub browser_forget ($c) {
 # GET /account/api: the API as this account may use it (docs/login.md "The API"). The abilities are Hearth::API::Abilities'
 # records -- the contract the API daemon registers from; nothing is asked of the daemon, which may run on another node --
 # the user ones for everyone and the admin group for an account holding the admin role, grouped as llms.txt groups them,
-# each with its page (Hearth::API::Reference) rendered from its Markdown. Over them: hearth-cli from the suite's apt source
+# each with its page (Hearth::API::Reference) rendered from its Markdown. Over them: hearth-cli from the realm's apt source
 # (features.api.apt_source, else the line this node installed hearthd from), a token from a shell, the Claude Code skill.
 sub account_api ($c) {
     my $s = $c->current;
@@ -1284,7 +1284,7 @@ sub identity_remove ($c) {
     return $c->redirect_to('/account/identities');
 }
 
-# GET /account/ai: every use of the suite's AI that needs the person's agreement (Hearth::AI::Consents, the API's ai-consents):
+# GET /account/ai: every use of the realm's AI that needs the person's agreement (Hearth::AI::Consents, the API's ai-consents):
 # what each sends, its notice, agreed or not, a switch each (Agree posts the notice's sha; Withdraw)
 sub ai_consents_store ($c) {
     require Hearth::AI::Consents;
@@ -1318,7 +1318,7 @@ sub ai_withdraw ($c) {
 # END pim-contacts-identities -----------------------------------------------------------------------------------------
 # ---- app connect ----
 # what the account page's "Get the app" block and the connect page show (Hearth::Login::Connect): the links for the address (or
-# for the suite alone), where the QR is, whether this node can draw one; undef when features.login.app.enabled is false
+# for the realm alone), where the QR is, whether this node can draw one; undef when features.login.app.enabled is false
 sub connect_data ($c, $email) {
     my $s = $c->app->app_settings;
     return undef unless $s->{enabled};
@@ -1329,9 +1329,9 @@ sub connect_data ($c, $email) {
 }
 # GET /app/connect?u=<email>: the page the connect link lands on (anyone, no session). The address is checked for its shape alone
 # and never looked up: the page is the same for every address, so it tells nobody whether an account exists; one that is not an
-# address at all gets the page for the suite alone, with a 400 and a line saying so
+# address at all gets the page for the realm alone, with a 400 and a line saying so
 sub app_connect ($c) {
-    return $c->render(text => "This suite does not offer the phone app.\n", status => 404) unless $c->app->app_settings->{enabled};
+    return $c->render(text => "This realm does not offer the phone app.\n", status => 404) unless $c->app->app_settings->{enabled};
     my $u = $c->param('u'); $u = undef if defined $u && !length $u;
     my $bad = (defined $u && !Hearth::Login::Connect::email_ok($u)) ? 1 : 0;
     $c->stash(connect => $c->connect_data($bad ? undef : $u), bad => $bad);
@@ -1340,7 +1340,7 @@ sub app_connect ($c) {
 # GET /app/qr?u=<email>: the QR of the connect link, a PNG about 320 px wide with a quiet zone of four modules, the same for a day
 # (public: nothing in it but the address the link already shows); nginx limits the path (Hearth::Login::ACCOUNT_LIMIT)
 sub app_qr ($c) {
-    return $c->render(text => "This suite does not offer the phone app.\n", status => 404) unless $c->app->app_settings->{enabled};
+    return $c->render(text => "This realm does not offer the phone app.\n", status => 404) unless $c->app->app_settings->{enabled};
     my $u = $c->param('u');
     return $c->render(text => "u must be an email address\n", status => 400) unless Hearth::Login::Connect::email_ok($u);
     my $png = Hearth::Login::Connect::qr_png(Hearth::Login::Connect::connect_url($c->app->base_domain, $u))
@@ -1355,11 +1355,11 @@ sub assetlinks ($c) {
 }
 # ---- end app connect ----
 
-# the suite signs its certificates with its own authority unless the certificates feature says letsencrypt: hearth-cli
+# the realm signs its certificates with its own authority unless the certificates feature says letsencrypt: hearth-cli
 # and curl then need the CA certificate
 sub api_own_ca ($cfg) { my $f = ref $cfg->{features}{certificates} eq 'HASH' ? $cfg->{features}{certificates} : {}; return ($f->{manager} // 'internal') eq 'letsencrypt' ? 0 : 1 }
-# does the suite run the API: the feature on this node, or on a node of the fleet overview (read from the suite's database)
-# does the suite run a feature: here, or on a node of the fleet overview
+# does the realm run the API: the feature on this node, or on a node of the fleet overview (read from the realm's database)
+# does the realm run a feature: here, or on a node of the fleet overview
 sub feature_in_suite ($c, $name) {
     my $f = $c->app->hearth->{features}{$name};
     return 1 if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});
@@ -1376,16 +1376,16 @@ sub api_in_suite ($c) {
 # ---- the admin page ---------------------------------------------------------------------
 #
 # One shell for every page under /admin (docs/login.md, "The admin page"): the menu at the left -- Home, Fleet,
-# Accounts, Invite, Domains, Features (with Certificates, Backups, Mail and Fleet upgrades when the suite has them), Activity,
+# Accounts, Invite, Domains, Features (with Certificates, Backups, Mail and Fleet upgrades when the realm has them), Activity,
 # Requests -- and the page at the right. A handler gathers its stash and calls admin_render, which adds what every
 # page shares: the visitor, the menu with its active item, the flash notice or error. Nothing here asks a node
-# anything: the fleet overview and the features' facts are read from the suite's database, and a button that needs a
+# anything: the fleet overview and the features' facts are read from the realm's database, and a button that needs a
 # node writes a request there (Hearth::Fleet::Requests), which the node's hearth-fleet-requests.timer takes within a
 # minute; without the requests table (nodes before 0.89.0) every page renders and says so where the button would be.
 
 sub is_admin ($s) { return $s && grep { $_ eq 'admin' } split /,/, ($s->{roles} // '') }
 
-# under('/admin'): signed in with the admin role, else off to the form (or 403); then the second factor, unless the suite
+# under('/admin'): signed in with the admin role, else off to the form (or 403); then the second factor, unless the realm
 # switched it off -- a session that proved it within the hour goes on, one that has not is sent to /second-factor and
 # back here, an administrator without an enrolled app to the Security block to enrol
 sub admin_only ($c) {
@@ -1402,7 +1402,7 @@ sub admin_only ($c) {
 }
 
 # the sentence every page says where a button would be, without the requests table
-use constant NO_QUEUE => 'The request queue is not set up on this suite yet (it needs hearthd 0.89.0 on the nodes and the fleet feature with a database).';
+use constant NO_QUEUE => 'The request queue is not set up on this realm yet (it needs hearthd 0.89.0 on the nodes and the fleet feature with a database).';
 
 # ---- words: stamps, statuses, request kinds and audit events ---------------------------------------------------
 
@@ -1418,7 +1418,7 @@ sub event_words ($event, $d) { return Hearth::Identity::Admin::event_words($even
 
 # ---- the shell --------------------------------------------------------------------------------------------------
 
-# the overview once per request (Hearth::Fleet::Overview::load reads the suite's database)
+# the overview once per request (Hearth::Fleet::Overview::load reads the realm's database)
 sub fleet_overview ($c) {
     return $c->stash->{_ov} if exists $c->stash->{_ov};
     return $c->stash->{_ov} = scalar Hearth::Fleet::Overview::load(store => $c->app->fleet_store, path => $c->app->fleet_overview_file);
@@ -1429,7 +1429,7 @@ sub facts ($c, $feature = undef) {
     return @$all unless defined $feature;
     return grep { ($_->{feature} // '') eq $feature } @$all;
 }
-# the features the suite has, by name: the overview's columns and the facts' features
+# the features the realm has, by name: the overview's columns and the facts' features
 sub suite_features ($c) {
     my $ov = $c->fleet_overview;
     my %have = map { $_ => 1 } @{ $ov ? $ov->{features} // [] : [] };
@@ -1489,7 +1489,7 @@ sub admin ($c, %o) {
 
 # ---- limits: what each mailbox and drive folder holds and may hold (Hearth::Quotas, docs/login.md "Limits") ----------------
 
-# { mail => undef | { default_mb, rows }, drive => ... } -- undef when the feature's schema is not in the suite's database
+# { mail => undef | { default_mb, rows }, drive => ... } -- undef when the feature's schema is not in the realm's database
 # (no such feature here: the page says so and shows nothing for it); every read in an eval, the page never fails for it
 sub limits ($c) {
     my $q = $c->app->quotas or return { map { $_ => undef } Hearth::Quotas::features() };
@@ -1507,13 +1507,13 @@ sub limit_words ($row, $default_mb) {
 # docs/login.md "Your space"; the API's account answer says the same in `space`) -----------------------------------------
 
 # [ { feature, name, used, limit, unlimited, own, percent, width, over, counted, line, note } ] for mail then drive, as far as
-# the suite's database has their tables (Hearth::Quotas::space); [] without the quotas or either table. Every read in an eval.
+# the realm's database has their tables (Hearth::Quotas::space); [] without the quotas or either table. Every read in an eval.
 sub space_rows ($c, $id) {
     my $q = $c->app->quotas or return [];
     my $sp = eval { $q->space($id) } // {};
     return [ map { space_words($_, $sp->{$_}) } grep { $sp->{$_} } qw(mail drive) ];
 }
-# the words of one feature's row for the block: "2.2 GB of 100 GB (2.2 %)", "your own limit" or "the suite's default
+# the words of one feature's row for the block: "2.2 GB of 100 GB (2.2 %)", "your own limit" or "the realm's default
 # limit", "counted 4 minutes ago", and what over the limit means for it
 my %SPACE_NAME = (mail => 'Mailbox', drive => 'Drive');
 my %SPACE_OVER = (mail => 'Over the limit: your mailbox cannot take new mail, or move or copy what it has, until you make room (empty the Trash and Junk folders, delete large messages).',
@@ -1530,7 +1530,7 @@ sub space_words ($f, $r) {
     my $line = !$counted ? ($unlimited ? "not counted yet; no limit" : "not counted yet; the limit is $limit")
              : $unlimited ? "$used used$in; no limit"
              : "$used of $limit used$in (" . (defined $r->{percent} ? $r->{percent} : 0) . ' %)';
-    my $note = $unlimited ? ($r->{own} ? 'unlimited, set for your account' : "unlimited, the suite's default") : $r->{own} ? 'your own limit' : "the suite's default limit";
+    my $note = $unlimited ? ($r->{own} ? 'unlimited, set for your account' : "unlimited, the realm's default") : $r->{own} ? 'your own limit' : "the realm's default limit";
     $note .= " \x{b7} counted " . counted_words($r->{age}) if $counted;
     my $width = !$counted || $unlimited ? 0 : $r->{over} ? 100 : ($r->{percent} // 0);
     $width = 1 if $width > 0 && $width < 1;       # a sliver shows something is there
@@ -1568,12 +1568,12 @@ sub admin_limit ($c) {
     my $f = $c->param('feature') // '';
     my $what = $f eq 'mail' ? 'mailbox' : 'drive folder';
     my $r = eval { Hearth::Identity::Admin::set_limit($c->app->quotas, $f, $a->{account_id}, $c->param('size')) } or return $c->admin_account_page($a, error => Hearth::Util::errmsg($@));
-    if ($r->{default}) { $c->flash(notice => "$a->{email}: $what limit back to the suite's default" . (defined $r->{default_mb} ? ' (' . Hearth::Util::size_text($r->{default_mb}) . ').' : '.')) }
+    if ($r->{default}) { $c->flash(notice => "$a->{email}: $what limit back to the realm's default" . (defined $r->{default_mb} ? ' (' . Hearth::Util::size_text($r->{default_mb}) . ').' : '.')) }
     else { $c->flash(notice => "$a->{email}: $what limit " . Hearth::Util::size_text($r->{mb}) . ($f eq 'mail' ? ' (Dovecot reads it at the next sign-in or delivery).' : ' (the drive reads it at once).')) }
     return $c->redirect_to(account_url($a));
 }
 
-# ---- Settings: the suite's settings an administrator changes here (identity 019: identity.settings) ----------------
+# ---- Settings: the realm's settings an administrator changes here (identity 019: identity.settings) ----------------
 
 # GET /admin/settings: the second factor's lifetime (how long a step-up holds: this page and the API's admin token)
 sub admin_settings ($c, %o) {
@@ -1594,7 +1594,7 @@ sub admin_settings_second_factor ($c) {
     return $c->redirect_to('/admin/settings');
 }
 
-# ---- Limits: the suite's limits in one place (docs/login.md "The admin page") ----------------------------------------
+# ---- Limits: the realm's limits in one place (docs/login.md "The admin page") ----------------------------------------
 
 # GET /admin/limits: mail out for a limited account (identity 020: good standing has no limit) and the invite numbers
 # (identity 018); each panel posts to its own route (/admin/limits/sends, /admin/invites/settings) and comes back here
@@ -1619,7 +1619,7 @@ sub admin_fleet ($c) {
 sub admin_fleet_json ($c) {
     $c->res->headers->cache_control('no-store');
     my $ov = $c->fleet_overview
-        or return $c->render(json => { error => 'no fleet overview yet: no master of this suite has refreshed it (on a master -- sudo hearth fleet key, fleet.nodes in the config -- hearth-fleet-refresh.timer keeps it every minute in the suite\'s database, where every login node reads it)' }, status => 404);
+        or return $c->render(json => { error => 'no fleet overview yet: no master of this realm has refreshed it (on a master -- sudo hearth fleet key, fleet.nodes in the config -- hearth-fleet-refresh.timer keeps it every minute in the realm\'s database, where every login node reads it)' }, status => 404);
     my $now = time;
     return $c->render(json => { %$ov, age_seconds => Hearth::Fleet::Overview::age($ov, $now), stale => (Hearth::Fleet::Overview::stale($ov, $now) ? \1 : \0) });
 }
@@ -1753,14 +1753,14 @@ sub admin_role ($c) {
     $c->flash(notice => "$a->{email}: $role " . ($what eq 'grant' ? 'granted.' . ($role eq 'admin' ? $c->required_words : '') : 'revoked.'));
     return $c->redirect_to(account_url($a));
 }
-# what the admin role brings with it, for a notice: the second factor's requirement and the grace -- '' when the suite asks none
+# what the admin role brings with it, for a notice: the second factor's requirement and the grace -- '' when the realm asks none
 sub required_words ($c) {
     return '' unless $c->app->admin_second_factor && $c->app->store->can('grace_cols') && eval { $c->app->store->grace_cols };
     my $d = $c->app->second_factor_grace_days;
     return ' A second factor is required of an administrator: ' . ($d ? Hearth::Identity::Admin::days_word($d) . ' of grace to set one up, then a sign-in without one may only do that.' : 'without one a sign-in may only set one up.');
 }
 
-# the features that keep something of an account outside identity, as far as the suite has them (Hearth::Identity::Admin)
+# the features that keep something of an account outside identity, as far as the realm has them (Hearth::Identity::Admin)
 sub store_features ($c) { return Hearth::Identity::Admin::store_features($c->fleet_overview, $c->app->quotas) }
 
 # POST /admin/accounts/delete: email, confirm (the address, typed) -- the delete walk of Hearth::Identity::Admin: the identity
@@ -1928,7 +1928,7 @@ sub form ($c) {
 
 # ---- the click-to-block link -------------------------------------------------------------------
 
-# the link the token names, or undef (unknown, too old, malformed, or no mail.block_links anywhere in the suite)
+# the link the token names, or undef (unknown, too old, malformed, or no mail.block_links anywhere in the realm)
 sub _block_link ($c) {
     my $raw = $c->param('token') // '';
     return undef unless $raw =~ /^[0-9a-f]{64}$/;
@@ -2204,7 +2204,7 @@ sub oauth_authorize ($c) {
     return $c->_oauth_redirect($p{redirect_uri}, code => $code, state => $p{state});
 }
 
-# POST /oauth/authorize: the consent page's Allow or Deny (an app's flow alone; a suite client has no consent page)
+# POST /oauth/authorize: the consent page's Allow or Deny (an app's flow alone; a realm client has no consent page)
 sub oauth_consent ($c) {
     $c->res->headers->cache_control('no-store');
     my $client = $c->_oauth_client_named or return;
@@ -2218,7 +2218,7 @@ sub oauth_metadata ($c) { return Hearth::Login::OAuth::render_metadata($c, Heart
 sub oauth_token ($c) {
     $c->res->headers->cache_control('no-store');
     my $store = $c->app->store;
-    # the client: its id and secret in the body or as HTTP Basic -- a public client (an app) by its id alone, a suite client
+    # the client: its id and secret in the body or as HTTP Basic -- a public client (an app) by its id alone, a realm client
     # with its secret (Hearth::Login::OAuth::client_of)
     my ($client, $why) = Hearth::Login::OAuth::client_of($c);
     return $c->render(json => { error => 'invalid_client', error_description => $why }, status => 401) unless $client;
@@ -2811,7 +2811,7 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 @@ connect.html.ep
 %# ---- app connect ---- The page the connect link lands on (docs/login.md "The phone app: the connect link and the QR"): for anyone,
 %# no session, the same for every address. Stash from app_connect(): connect (Hearth::Login::Connect's links for the address, or for
-%# the suite alone), bad (what was given had not the shape of an address).
+%# the realm alone), bad (what was given had not the shape of an address).
 % layout 'hearth', title => 'Hearth for Android';
 % my $bd = app->base_domain;
 <div class="narrow connect">
@@ -2822,10 +2822,10 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 % if (defined $connect->{email}) {
 <p class="lead">This is the sign-in link for <strong><%= $connect->{email} %></strong> on <strong><%= $bd %></strong>.</p>
 % } else {
-<p class="lead">This is the sign-in link for the Hearth suite at <strong><%= $bd %></strong>.</p>
+<p class="lead">This is the sign-in link for the Hearth realm at <strong><%= $bd %></strong>.</p>
 % }
 <section class="panel"><div class="panel__body">
-<p>With the app installed on this phone, open it from here: it learns the suite and the address, then sends you to this suite's own sign-in page.</p>
+<p>With the app installed on this phone, open it from here: it learns the realm and the address, then sends you to this realm's own sign-in page.</p>
 <div class="connect__actions"><a class="btn btn-primary" href="<%= $connect->{scheme_url} %>">Open in the Hearth app</a><a class="btn btn-ghost" href="<%= $connect->{intent_url} %>">From Chrome on Android</a></div>
 % if (length $connect->{android_url} || length $connect->{github_url}) {
 <p>No app yet? <% if (length $connect->{android_url}) { %><a href="<%= $connect->{android_url} %>">Get it on Google Play</a><%= length $connect->{github_url} ? ' · ' : '' %><% } %><% if (length $connect->{github_url}) { %><a href="<%= $connect->{github_url} %>">Source on GitHub</a><% } %></p>
@@ -2835,7 +2835,7 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 <p>Scan this with the app (its scanner on the first screen) or with the phone's camera: it is this very link.</p>
 <img class="qr qr--page" src="<%= $connect->{qr_src} %>" alt="QR code of this link" width="320" height="320">
 % }
-<p class="form-hint">A Hearth suite's app signs in through this suite's own login; nothing of yours is in this link but the address. Your password is typed on the sign-in page, never in the app.</p>
+<p class="form-hint">A Hearth realm's app signs in through this realm's own login; nothing of yours is in this link but the address. Your password is typed on the sign-in page, never in the app.</p>
 </div></section>
 </div>
 %# ---- end app connect ----
@@ -2894,7 +2894,7 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 % if ($own_domain) {
 <p>Every address at <strong>@<%= $own_domain %></strong> is yours and lands in your mailbox -- there is nothing to set up. Give each party an address of its own, say <code>shop@<%= $own_domain %></code> to the shop, and when one starts bringing mail you do not want, block it here (or with the link in the mail): mail to it is refused from then on, every other address keeps working. You can also write <em>from</em> such an address (in webmail, an identity under Settings; in any other client, the From address), so the other side only ever sees it.</p>
 % } else {
-<p>Your address is not under one of this suite's mail domains, so no domain of your own is served here.</p>
+<p>Your address is not under one of this realm's mail domains, so no domain of your own is served here.</p>
 % }
 % if (@$delivering) {
 <p><small>The addresses mail has come to, newest first. Blocking one moves it to the blocked list below.</small></p>
@@ -2930,7 +2930,7 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 % }
 </div>
 % } else {
-<p class="text-muted">None: your address is not under one of this suite's mail domains, and no catch-all points at you.</p>
+<p class="text-muted">None: your address is not under one of this realm's mail domains, and no catch-all points at you.</p>
 % }
 </div></details>
 
@@ -3035,7 +3035,7 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 % } elsif (!$rec) {
 <p>Off. Set a recovery address below and confirm it; then a code mailed there can be your second factor, alone or beside the app.</p>
 % } elsif ($rec_in_suite) {
-<p>Off. Your recovery address <%= $rec->{address} %> is inside this suite: a mailbox your password opens cannot be the second factor. Set one elsewhere below to use a code by mail.</p>
+<p>Off. Your recovery address <%= $rec->{address} %> is inside this realm: a mailbox your password opens cannot be the second factor. Set one elsewhere below to use a code by mail.</p>
 % } elsif (!$rec->{confirmed}) {
 <p>Off. Confirm your recovery address <%= $rec->{address} %> first (below); then a code mailed there can be your second factor.</p>
 % } else {
@@ -3132,7 +3132,7 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 %# ---- app connect ---- "Get the app" (docs/login.md "The phone app: the connect link and the QR"); connect from account(), undef when off
 % if ($connect) {
 <section class="panel" id="app"><div class="panel__head"><h2 class="panel__title">Get the app</h2></div><div class="panel__body">
-<p>Hearth for Android does your mail, your files and your notes on a phone. It signs in through this suite's own sign-in page -- your password is typed there, never in the app -- so all it needs first is where you are and who. This link tells it:</p>
+<p>Hearth for Android does your mail, your files and your notes on a phone. It signs in through this realm's own sign-in page -- your password is typed there, never in the app -- so all it needs first is where you are and who. This link tells it:</p>
 <div class="copyrow"><input class="form-input" type="url" readonly value="<%= $connect->{connect_url} %>" aria-label="Your connect link" onfocus="this.select()"><button type="button" class="btn btn-sm copy" data-copy="<%= $connect->{connect_url} %>">Copy</button></div>
 <p>Open it on the phone once the app is installed, or scan it with the app:</p>
 %   if ($connect->{qr_ok}) {
@@ -3158,7 +3158,7 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 <div class="wide api">
 <h1>The API <small><%= $ref->host %></small></h1>
 % unless ($api_on) {
-<p class="banner banner--error error">This suite does not run the API yet: nothing answers at <%= $ref->host %>. Below is what it offers once an administrator enables the api feature.</p>
+<p class="banner banner--error error">This realm does not run the API yet: nothing answers at <%= $ref->host %>. Below is what it offers once an administrator enables the api feature.</p>
 % }
 <p class="lead">Everything you do on these pages, a script, a phone or an AI client can do for you over HTTPS at <code><%= $b %>/api/v1</code>: sign in with your address and password, hold a token, and call the abilities below -- every answer is JSON, every error a sentence. This page lists the abilities your account may use, each with its parameters and ready-to-run examples (cURL, hearth-cli, Perl, MCP); the same reference answers at <code><%= $b %>/llms.txt</code> to a call that carries your token.</p>
 % if ($api_on) {
@@ -3167,10 +3167,10 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 
 <section class="panel" id="api-start"><div class="panel__head"><h2 class="panel__title">Getting started</h2></div><div class="panel__body">
 <h3>hearth-cli, the command line</h3>
-<p>One command per ability -- <code>hearth-cli account show</code>, <code>hearth-cli blocks add shop@<%= $own_domain // 'you.example.com' %></code> -- from the suite's own apt repository, the one Hearth itself comes from. It asks for your password, keeps the token in a file only you can read, and refreshes it.</p>
+<p>One command per ability -- <code>hearth-cli account show</code>, <code>hearth-cli blocks add shop@<%= $own_domain // 'you.example.com' %></code> -- from the realm's own apt repository, the one Hearth itself comes from. It asks for your password, keeps the token in a file only you can read, and refreshes it.</p>
 <pre><code><%= join "\n", @$install, $login_line %></code></pre>
 % if ($own_ca) {
-<p>This suite signs its certificates with its own authority: <code>--ca</code> names its certificate, which an administrator prints with <code>sudo hearth cert ca</code> on a node of the suite.</p>
+<p>This realm signs its certificates with its own authority: <code>--ca</code> names its certificate, which an administrator prints with <code>sudo hearth cert ca</code> on a node of the realm.</p>
 % }
 <h3>From a shell</h3>
 <p>Sign in -- curl asks for the password; nothing goes on the command line -- then send the token as a header on every call, from a curl config file only you can read. <code><%= $b %>/getting-started.md</code> (with the token) walks through the rest: the refresh, the statuses, a personal token for a script.</p>
@@ -3292,7 +3292,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 </div>
 
 @@ account_ai.html.ep
-%# AI approvals (docs/ai.md "Your AI approvals"): every use of the suite's AI that needs the person's agreement, what it sends,
+%# AI approvals (docs/ai.md "Your AI approvals"): every use of the realm's AI that needs the person's agreement, what it sends,
 %# its notice, agreed or not, Agree (with the notice's sha) and Withdraw. Stash: items (Hearth::AI::Consents::list), ai, error, notice.
 % layout 'hearth', title => 'AI approvals', app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Admin' } ] : []);
 <div class="wide ai-approvals">
@@ -3303,9 +3303,9 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 % if ($notice) {
 <p class="banner banner--ok notice"><%= $notice %></p>
 % }
-<p class="lead">Some things here can ask an AI, Anthropic's, through this suite's own AI service. Nothing of yours is sent for any of them until you agree to its notice -- the words that say what is sent and to whom. Each is on its own; withdrawing stops all further sending for it (what was sent is not recalled). The phone app shows the same switches.</p>
+<p class="lead">Some things here can ask an AI, Anthropic's, through this realm's own AI service. Nothing of yours is sent for any of them until you agree to its notice -- the words that say what is sent and to whom. Each is on its own; withdrawing stops all further sending for it (what was sent is not recalled). The phone app shows the same switches.</p>
 % unless ($ai) {
-<p class="banner banner--error error">This suite has no AI service: none of these can be turned on here.</p>
+<p class="banner banner--error error">This realm has no AI service: none of these can be turned on here.</p>
 % }
 % for my $i (@$items) {
 <section class="panel" id="ai-<%= $i->{use} %>"><div class="panel__head"><h2 class="panel__title"><%= $i->{name} %> <small><%= $i->{agreed} ? 'on' : 'off' %></small></h2></div><div class="panel__body">
@@ -3321,7 +3321,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <form method="post" action="/account/ai/agree"><input type="hidden" name="use" value="<%= $i->{use} %>"><input type="hidden" name="sha" value="<%= $i->{sha} %>">
 <button type="submit" class="btn btn-primary">I have read the notice: agree</button></form>
 %   } else {
-<p class="form-hint">Not available in this suite.</p>
+<p class="form-hint">Not available in this realm.</p>
 %   }
 </div></section>
 % }
@@ -3353,7 +3353,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <section class="panel" id="fleet-summary"><div class="panel__body">
 <div class="card__name"><a href="/admin/fleet">Fleet</a></div>
 % if (!$ov) {
-<p class="card__line">No fleet overview yet: no master of this suite has refreshed it. <a href="/admin/fleet">The fleet page</a> says what makes a master.</p>
+<p class="card__line">No fleet overview yet: no master of this realm has refreshed it. <a href="/admin/fleet">The fleet page</a> says what makes a master.</p>
 % } else {
 %   my $sm = $ov->{summary};
 <p class="card__line"><%= $sm->{nodes} %> node<%= $sm->{nodes} == 1 ? '' : 's' %>, <%= $sm->{reachable} %> reachable, <%= $sm->{problems} %> feature<%= $sm->{problems} == 1 ? '' : 's' %> with problems · <%= Hearth::Fleet::Overview::ago(Hearth::Fleet::Overview::age($ov, $now)) %></p>
@@ -3462,7 +3462,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 
 % if (@lf && $st ne 'archived') {
 <section class="panel" id="limits"><div class="panel__head"><h2 class="panel__title">Limits</h2></div><div class="panel__body">
-<p>What the mailbox and the drive folder hold against their limits. Type a size (500M, 2G, 1.5T), 0 or unlimited for none, or default for the suite's<%= join('', map { " ($_" . ($_ eq 'mail' ? 'boxes' : ' folders') . ': ' . (defined $limits->{$_}{default_mb} ? Hearth::Util::size_text($limits->{$_}{default_mb}) : 'not recorded yet') . ')' } @lf) %>.</p>
+<p>What the mailbox and the drive folder hold against their limits. Type a size (500M, 2G, 1.5T), 0 or unlimited for none, or default for the realm's<%= join('', map { " ($_" . ($_ eq 'mail' ? 'boxes' : ' folders') . ': ' . (defined $limits->{$_}{default_mb} ? Hearth::Util::size_text($limits->{$_}{default_mb}) : 'not recorded yet') . ')' } @lf) %>.</p>
 <div class="limits">
 %   for my $f (@lf) {
 %     my $row = $limits->{$f}{rows}{ $a->{account_id} };
@@ -3503,7 +3503,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 </div></section>
 <section class="panel" id="role"><div class="panel__head"><h2 class="panel__title">Admin role</h2></div><div class="panel__body">
 %   if ($has_admin) {
-<p>This account administers the suite: this page, the fleet screen, the metrics site, every account.</p>
+<p>This account administers the realm: this page, the fleet screen, the metrics site, every account.</p>
 %     if (!$me) {
 <form method="post" action="/admin/accounts/role"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="role" value="admin"><input type="hidden" name="action" value="revoke"><button type="submit" class="btn" onclick="return confirm('Take the admin role from <%= $a->{email} %>?')">Revoke admin</button></form>
 %     }
@@ -3524,7 +3524,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 %   }
 </div></section>
 <section class="panel danger-zone" id="delete"><div class="panel__head"><h2 class="panel__title">Delete</h2></div><div class="panel__body">
-<p>For good. The account, its addresses, roles and sessions go now; <%= @$store_features ? 'the ' . join(', ', map { $what{$_} } @$store_features) . ($requests_ok ? ' are removed by their nodes within a minute (see Requests)' : ' stay on their nodes until sudo hearth account deprovision ' . $a->{email} . ' --purge runs there, since the request queue is not set up on this suite yet') : 'nothing else is kept anywhere' %>. Nothing can be restored afterwards.</p>
+<p>For good. The account, its addresses, roles and sessions go now; <%= @$store_features ? 'the ' . join(', ', map { $what{$_} } @$store_features) . ($requests_ok ? ' are removed by their nodes within a minute (see Requests)' : ' stay on their nodes until sudo hearth account deprovision ' . $a->{email} . ' --purge runs there, since the request queue is not set up on this realm yet') : 'nothing else is kept anywhere' %>. Nothing can be restored afterwards.</p>
 <form method="post" action="/admin/accounts/delete"><input type="hidden" name="email" value="<%= $a->{email} %>">
   <div class="form-row"><label class="form-label" for="confirm">Type the address to confirm</label><input class="form-input" id="confirm" name="confirm" type="text" placeholder="<%= $a->{email} %>" autocomplete="off" spellcheck="false" required></div>
   <div class="form-actions"><button type="submit" class="btn btn-danger" onclick="return confirm('Delete <%= $a->{email} %> for good?')">Delete</button></div></form>
@@ -3544,7 +3544,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 </div>
 
 @@ admin_settings.html.ep
-%# Settings: the suite's settings an administrator changes here (identity 019); the second factor's lifetime first
+%# Settings: the realm's settings an administrator changes here (identity 019); the second factor's lifetime first
 % layout 'hearth', title => 'Settings', app_name => 'Admin', menu_email => $s->{email};
 <div class="wide">
 <h1>Settings</h1>
@@ -3552,10 +3552,10 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <section class="panel" id="second-factor"><div class="panel__head"><h2 class="panel__title">Second factor lifetime</h2></div><div class="panel__body">
 <p>How long a second factor proved by an administrator holds: the admin page asks for the code again after this, and the API's admin token (<code>POST /api/v1/auth/admin-token</code>) lives this long. A sign-in that proved the factor counts as a step-up too. A change applies to the step-ups after it; the ones made before keep their own expiry.</p>
 % unless ($factor_on) {
-<p class="banner banner--info">This suite does not ask its administrators for a second factor on the admin page (features.login.admin_second_factor is off): the lifetime still sets the API's admin token.</p>
+<p class="banner banner--info">This realm does not ask its administrators for a second factor on the admin page (features.login.admin_second_factor is off): the lifetime still sets the API's admin token.</p>
 % }
 % unless ($sf->{stored}) {
-<p class="banner banner--info">The suite's settings are not in the database yet (identity 019): run <code>sudo hearth apply</code> on an identity node. Until then the lifetime is <%= $sf->{default} %> minutes.</p>
+<p class="banner banner--info">The realm's settings are not in the database yet (identity 019): run <code>sudo hearth apply</code> on an identity node. Until then the lifetime is <%= $sf->{default} %> minutes.</p>
 % }
 <p>Now: <strong><%= $sf->{minutes} %> minutes</strong><%= $sf->{custom} ? '' : ' (the default)' %><% if ($sf->{custom} && $sf->{updated_by}) { %>, set by <%= $sf->{updated_by} %><%= $sf->{updated_at} ? ' on ' . when_text($sf->{updated_at}) : '' %><% } %>.<% if (defined $sf_left && $sf_left > 0) { %> Your own step-up holds for <%= int(($sf_left + 59) / 60) %> more minute<%= int(($sf_left + 59) / 60) == 1 ? '' : 's' %>.<% } %></p>
 <form method="post" action="/admin/settings/second-factor" class="search-row">
@@ -3606,7 +3606,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 </div>
 
 @@ admin_limits.html.ep
-%# Limits: the suite's limits in one place -- mail out for a limited account (identity 020) and the invite numbers
+%# Limits: the realm's limits in one place -- mail out for a limited account (identity 020) and the invite numbers
 %# (identity 018). Good standing has no limit on mail out; an account's own numbers are on its page.
 % layout 'hearth', title => 'Limits', app_name => 'Admin', menu_email => $s->{email};
 <div class="wide">
@@ -3651,15 +3651,15 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 </div>
 
 @@ admin_features.html.ep
-%# Features: one card per feature of the suite -- nodes, ok/problem/down, the first problem, a headline from the facts
+%# Features: one card per feature of the realm -- nodes, ok/problem/down, the first problem, a headline from the facts
 % layout 'hearth', title => 'Features', app_name => 'Admin', menu_email => $s->{email};
 <div class="wide">
 <h1>Features</h1>
 %= include 'admin_banners'
 % if (!@$cards) {
-<p class="banner banner--info">Nothing to show yet: no master of this suite has refreshed the fleet overview (<a href="/admin/fleet">the fleet page</a> says what makes a master) and no node has written its facts (hearthd 0.89.0 does, every minute).</p>
+<p class="banner banner--info">Nothing to show yet: no master of this realm has refreshed the fleet overview (<a href="/admin/fleet">the fleet page</a> says what makes a master) and no node has written its facts (hearthd 0.89.0 does, every minute).</p>
 % } else {
-<p class="lead">One card per feature of the suite: how many nodes run it and how they are, from the fleet overview; the line under that from what the nodes report every minute. Certificates, Backups, Mail and Fleet upgrades have a page of their own.</p>
+<p class="lead">One card per feature of the realm: how many nodes run it and how they are, from the fleet overview; the line under that from what the nodes report every minute. Certificates, Backups, Mail and Fleet upgrades have a page of their own.</p>
 <div class="cards" id="cards">
 %   for my $cd (@$cards) {
 <section class="panel card" id="feature-<%= $cd->{name} %>"><div class="panel__body">
@@ -3696,7 +3696,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <p class="banner banner--info">No node has reported <%= stash('what') %> yet<%= $requests_ok ? ': the nodes write what they know every minute (hearth-fleet-requests.timer, hearthd 0.89.0).' : '. ' . Hearth::Login::App::Controller::Main::NO_QUEUE %></p>
 
 @@ admin_certificates.html.ep
-%# Certificates: the suite's bundles with Renew now, then every node's installed certificates (facts of 'certificates')
+%# Certificates: the realm's bundles with Renew now, then every node's installed certificates (facts of 'certificates')
 % layout 'hearth', title => 'Certificates', app_name => 'Admin', menu_email => $s->{email};
 % my $days = sub { Hearth::Login::App::Controller::Main::days_text(shift) };
 <div class="wide">
@@ -3706,7 +3706,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 %= include 'no_facts', what => 'its certificates'
 % }
 <section class="panel" id="bundles"><div class="panel__head"><h2 class="panel__title">Bundles <small>(<%= scalar @$bundles %>)</small></h2></div><div class="panel__body">
-<p>The suite's certificate bundles: one certificate for a set of domains, ordered by the dns nodes and carried to every node that serves one of its names. Renew now has it reissued before its time (a node that orders bundles takes the request within a minute).</p>
+<p>The realm's certificate bundles: one certificate for a set of domains, ordered by the dns nodes and carried to every node that serves one of its names. Renew now has it reissued before its time (a node that orders bundles takes the request within a minute).</p>
 % if (@$bundles) {
 <div class="table-wrap"><table class="table table--compact" id="bundle-rows"><thead><tr><th>Bundle</th><th>Domains</th><th>Expires</th><th>Ordered</th><th></th></tr></thead><tbody>
 %   for my $b (@$bundles) {
@@ -3731,7 +3731,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <p class="form-hint"><%= Hearth::Login::App::Controller::Main::NO_QUEUE %></p>
 %   }
 % } else {
-<p class="text-muted">No bundle reported<%= @$nodes ? ': the nodes that order them (the dns nodes) have written no facts, or the suite has per-node certificates alone' : '' %>.</p>
+<p class="text-muted">No bundle reported<%= @$nodes ? ': the nodes that order them (the dns nodes) have written no facts, or the realm has per-node certificates alone' : '' %>.</p>
 % }
 </div></section>
 % for my $n (@$nodes) {
@@ -3961,7 +3961,7 @@ never
 <div class="wide">
 <h1>The fleet</h1>
 %= include 'admin_banners'
-<p class="lead">Every node of the fleet, and every feature on it: whether the node answers, and whether each feature runs and is well. Refreshed every minute by <code>hearth-fleet-refresh.timer</code> on a master of the suite and read here from the suite's database; this page repaints itself every 30 seconds.</p>
+<p class="lead">Every node of the fleet, and every feature on it: whether the node answers, and whether each feature runs and is well. Refreshed every minute by <code>hearth-fleet-refresh.timer</code> on a master of the realm and read here from the realm's database; this page repaints itself every 30 seconds.</p>
 %= include 'fleet_grid', compact => 0
 </div>
 
@@ -3986,12 +3986,12 @@ never
 % }
 % if ($ov) {
 %   my $by = $ov->{written_by} || $ov->{from}{hostname} || '';
-<span class="fleet__age<%= $stale ? ' is-stale' : '' %>" title="<%= ($ov->{source} // 'file') eq 'database' ? "read from the suite's database" : 'read from the file on this node' %>"><%= $by ? "from $by, " : 'updated ' %><%= Hearth::Fleet::Overview::ago($age) %></span>
+<span class="fleet__age<%= $stale ? ' is-stale' : '' %>" title="<%= ($ov->{source} // 'file') eq 'database' ? "read from the realm's database" : 'read from the file on this node' %>"><%= $by ? "from $by, " : 'updated ' %><%= Hearth::Fleet::Overview::ago($age) %></span>
 % }
 </div>
 <div class="panel__body">
 % if (!$ov) {
-<p class="banner banner--info">No fleet overview yet: no master of this suite has refreshed it. A master &mdash; a node with a key from <code>sudo hearth fleet key</code> and <code>fleet.nodes</code> in its config &mdash; keeps it every minute with <code>hearth-fleet-refresh.timer</code> in the suite's database, and every login node shows it from there.</p>
+<p class="banner banner--info">No fleet overview yet: no master of this realm has refreshed it. A master &mdash; a node with a key from <code>sudo hearth fleet key</code> and <code>fleet.nodes</code> in its config &mdash; keeps it every minute with <code>hearth-fleet-refresh.timer</code> in the realm's database, and every login node shows it from there.</p>
 % } else {
 %   my $s = $ov->{summary};
 %   if ($stale) {

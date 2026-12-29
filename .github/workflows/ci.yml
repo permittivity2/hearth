@@ -100,7 +100,7 @@ jobs:
           # the account page: no alias is made from it (every account owns <local>.<domain>); ann is not under a mail domain, so no domain of her own
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep "Your account" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep -c "Make a random alias\|New alias\|/account/aliases" | grep -x 0 >/dev/null
-          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep "not under one of this suite's mail domains" >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep "not under one of this realm's mail domains" >/dev/null
           # the admin page (ann has the admin role) needs a second factor since 0.94.0: without one the page sends her to enrol
           curl -s -b /tmp/jar -o /dev/null -w "%{http_code} %{redirect_url}\n" -H "Host: login.example.com" http://127.0.0.1/admin | grep -E "^30[0-9] .*(account|second-factor)" >/dev/null
           # enrol an authenticator for ann through hearth-cli; codes come from the secret with the RFC 6238 arithmetic (one step of drift is allowed, a code is never taken twice)
@@ -121,7 +121,7 @@ jobs:
           # the second factor's lifetime (identity 019): the admin page's Settings and the verb say the default
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin/settings | grep "60 minutes" >/dev/null
           sudo hearth account 2fa lifetime | grep "60 minutes (the default)" >/dev/null
-          # the suite's limits (identity 020): good standing has no limit on mail out; a limited account 20 recipients a day by default
+          # the realm's limits (identity 020): good standing has no limit on mail out; a limited account 20 recipients a day by default
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin/limits | grep "no limit on mail out" >/dev/null
           # hearth-cli's step-up: a recovery code answered on stdin buys a one-hour admin token (a TOTP code behind the one the
           # page just used would be refused: codes are only ever taken forward), the next admin call needs no code
@@ -130,7 +130,7 @@ jobs:
           hearth-cli 2fa status | grep -E "^recovery_codes_left\s+9" >/dev/null
           hearth-cli admin status | grep "minutes left" >/dev/null
           hearth-cli admin accounts show ann@example.test | grep -E "^roles\s+admin" >/dev/null
-          hearth-cli -j admin domains ls | grep '"items"' >/dev/null      # the suite's domains (identity 021; docs/domains.md): none yet
+          hearth-cli -j admin domains ls | grep '"items"' >/dev/null      # the realm's domains (identity 021; docs/domains.md): none yet
           hearth-cli -j account domains | grep '"items"' >/dev/null       # an account's own domains (my-domains)
           hearth-cli -j admin domains add other.example --registrar none --dry-run | grep '"steps"' >/dev/null      # domain-add's plan (identity 022): nothing written
           hearth-cli logout >/dev/null
@@ -142,23 +142,23 @@ jobs:
           systemctl is-active hearth-identity-standing.timer
           sudo hearth account credit run | grep "good day" >/dev/null
           sudo hearth account invites ann@example.test | grep "may invite, 5 of 5 left in any 30 days" >/dev/null
-          sudo hearth account invite-settings | grep "may send 5 invites in any 30 days" >/dev/null     # the suite's rolling window (identity 018)
+          sudo hearth account invite-settings | grep "may send 5 invites in any 30 days" >/dev/null     # the realm's rolling window (identity 018)
           sudo hearth account send-settings | grep "a limited account may send to at most 20 recipients a day (the default)" >/dev/null     # mail out while limited (identity 020)
           sudo hearth account send-limit ann@example.test | grep "no limit now (good standing)" >/dev/null
-          # dns for real: PowerDNS on the suite database, zone derived from base_domain and the sites
+          # dns for real: PowerDNS on the realm database, zone derived from base_domain and the sites
           sudo hearth enable dns
           sudo hearth dns zones
           sudo hearth dns records | grep " A " | grep "login.example.com" >/dev/null
           hearth dns test
           hearth dns test login.example.com A
           hearth status
-          # the suite's domains (docs/domains.md): the feature and its timer, the rows from what the suite serves, the admin page's Domains
+          # the realm's domains (docs/domains.md): the feature and its timer, the rows from what the realm serves, the admin page's Domains
           sudo hearth enable domains
           systemctl is-active hearth-domains-check.timer
           sudo hearth domains import --no-check | grep "domains: added 1: example.com" >/dev/null
           sudo hearth domains import --no-check | grep "already there 1" >/dev/null
-          sudo hearth domains list | grep -E "^example\.com\s+\(the suite\)\s+-\s+added" >/dev/null
-          sudo hearth domains status example.com | grep "example.com is the suite's own domain" >/dev/null
+          sudo hearth domains list | grep -E "^example\.com\s+\(the realm\)\s+-\s+added" >/dev/null
+          sudo hearth domains status example.com | grep "example.com is the realm's own domain" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin/domains | grep "<h1>Domains</h1>" >/dev/null
           # stage 2/3 (docs/domains.md): a domain added by hand (no registrar call), its zone from the table, no user, removed by force
           sudo hearth domains add other.example --registrar none --dry-run | grep "adding other.example would:" >/dev/null
@@ -226,11 +226,11 @@ jobs:
           curl -fsS -c /tmp/jar2 -o /dev/null -w "%{http_code} %{redirect_url}\n" --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 --data "email=ann@example.test&password=ci-password" https://login.example.com/login | grep "login/second-factor" >/dev/null
           curl -fsS -b /tmp/jar2 -c /tmp/jar2 -o /dev/null -w "%{http_code}\n" --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 -H "Origin: https://login.example.com" --data "code=$(python3 /tmp/totp.py /tmp/totp.secret 1)" https://login.example.com/login/second-factor | grep -E "^30[0-9]" >/dev/null
           curl -fsS -b /tmp/jar2 --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 https://login.example.com/whoami | grep '"email":"ann@example.test"' >/dev/null
-          # one sign-in for the suite: with the login cookie, webmail runs the OAuth flow (code, token, XOAUTH2 to Dovecot) and lands in the inbox
+          # one sign-in for the realm: with the login cookie, webmail runs the OAuth flow (code, token, XOAUTH2 to Dovecot) and lands in the inbox
           curl -sSL -b /tmp/jar2 -c /tmp/jar2 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 --resolve login.example.com:443:127.0.0.1 https://webmail.example.com/ -o /tmp/rc.html -w "%{http_code} %{url_effective}\n" | tee /tmp/rc-final.txt
           grep "200 https://webmail.example.com/?_task=mail" /tmp/rc-final.txt >/dev/null && grep "Mail :: Inbox" /tmp/rc.html >/dev/null || { echo "== page title:"; grep -io "<title>[^<]*</title>" /tmp/rc.html; grep -io "rcmail.set_env({[^}]\{0,200\}" /tmp/rc.html | head -2; echo "== roundcube errors:"; sudo tail -30 /var/log/roundcube/errors.log; echo "== dovecot:"; sudo journalctl -u dovecot --no-pager -n 30 | grep -iE "oauth|xoauth|auth|Login" | tail -15; echo "== login journal:"; sudo journalctl -u hearth-login --no-pager -n 20 | tail -12; echo "== roundcube oauth config:"; sudo grep -n oauth /etc/roundcube/config.inc.php | sed 's/secret.*/secret.../'; exit 1; }
           sudo journalctl -u dovecot --no-pager | grep -E "(Logged in|Login): user=<ann@example.test>, method=XOAUTH2" >/dev/null
-          # signing out of Roundcube signs out of the suite: Roundcube's logout sends the browser to the login's /logout, and the cookie is dead after
+          # signing out of Roundcube signs out of the realm: Roundcube's logout sends the browser to the login's /logout, and the cookie is dead after
           RCTOKEN=$(grep -o '"request_token":"[^"]*"' /tmp/rc.html | head -1 | cut -d'"' -f4); test -n "$RCTOKEN"
           curl -sS -b /tmp/jar2 -c /tmp/jar2 -o /dev/null -w "%{http_code} %{redirect_url}\n" --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 "https://webmail.example.com/?_task=logout&_token=$RCTOKEN" | tee /tmp/rc-logout.txt
           grep "302 https://login.example.com/logout" /tmp/rc-logout.txt >/dev/null || { sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
@@ -463,7 +463,7 @@ jobs:
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/export | grep -c "BEGIN:VCARD" | grep -x 3 >/dev/null
           sudo hearth contacts export ann@example.test | grep -c "BEGIN:VCARD" | grep -x 3 >/dev/null
           sudo hearth contacts purge | grep "dropped 0 contacts" >/dev/null
-          # webmail sees the suite's address book: config.inc.php learnt Radicale's address when calendar was enabled (webmail's reconcile, no apply by hand), the plugin's PHP parses, and Roundcube lists the three cards and completes an address from them as ann
+          # webmail sees the realm's address book: config.inc.php learnt Radicale's address when calendar was enabled (webmail's reconcile, no apply by hand), the plugin's PHP parses, and Roundcube lists the three cards and completes an address from them as ann
           sudo grep -F "\$config['hearth_carddav_url'] = 'http://127.0.0.1:5232';" /etc/roundcube/config.inc.php >/dev/null || { sudo grep -n "hearth_" /etc/roundcube/config.inc.php; exit 1; }
           sudo grep -F "\$config['autocomplete_addressbooks'] = ['sql', 'hearth_contacts'];" /etc/roundcube/config.inc.php >/dev/null
           for f in /usr/share/roundcube/plugins/hearth_sso/*.php /usr/share/roundcube/plugins/hearth_sso/localization/*.inc; do php -l "$f" >/dev/null; done
@@ -473,13 +473,13 @@ jobs:
           grep "Aaron Becker" /tmp/rc-list.txt >/dev/null && grep "Imported One" /tmp/rc-list.txt >/dev/null && grep "Imported Two" /tmp/rc-list.txt >/dev/null || { head -c 3000 /tmp/rc-list.txt; echo; sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
           curl -sS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 "https://webmail.example.com/?_task=mail&_action=autocomplete&_search=aar&_remote=1&_token=$RCTOKEN" > /tmp/rc-ac.txt
           grep "aaron@example.org" /tmp/rc-ac.txt >/dev/null || { head -c 3000 /tmp/rc-ac.txt; echo; sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
-          # Your identities (the webmail's From lines) on the account page, read and written as the suite's own role after the webmail's grants: a signature set there is in Roundcube's own row; the AI approvals page renders
+          # Your identities (the webmail's From lines) on the account page, read and written as the realm's own role after the webmail's grants: a signature set there is in Roundcube's own row; the AI approvals page renders
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account/identities > /tmp/ids.html; grep "ann@example.test" /tmp/ids.html >/dev/null || { grep -o 'banner[^<]*<[^<]*' /tmp/ids.html | head -3; exit 1; }
           IID=$(grep -o 'href="/account/identities/[0-9]*"' /tmp/ids.html | head -1 | grep -o '[0-9][0-9]*'); test -n "$IID"
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: http://login.example.com" --data "email=ann@example.test&name=Ann&signature=--+ci+signature" "http://127.0.0.1/account/identities/$IID" | grep 302 >/dev/null
           sudo -u postgres psql -d roundcube -Atc "SELECT signature FROM identities WHERE identity_id = $IID" | grep -x -- "-- ci signature" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account/ai | grep "AI approvals" >/dev/null
-          # writes from Roundcube, the contacts app's way: its form makes a contact (a 3.0 card in Radicale, listed by the contacts page), changes the name, and deletes it into the suite's trash
+          # writes from Roundcube, the contacts app's way: its form makes a contact (a 3.0 card in Radicale, listed by the contacts page), changes the name, and deletes it into the realm's trash
           curl -sS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 -o /tmp/rc-save.html -w "%{http_code}\n" --data "_token=$RCTOKEN&_source=hearth_contacts&_cid=&_firstname=Carla&_surname=Dawes&_email[]=carla@example.org&_subtype_email[]=home" "https://webmail.example.com/?_task=addressbook&_action=save" | grep -x 200 >/dev/null
           grep -F "Successfully saved" /tmp/rc-save.html >/dev/null || { grep -o "display_message([^)]*)" /tmp/rc-save.html | head -3; sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/ | grep "Carla Dawes" >/dev/null     # the contacts page lists it: one address book
@@ -664,7 +664,7 @@ jobs:
           sudo hearth fleet allow "$line" --from "$ip" >/dev/null
           # DNS-01 through the listener (docs/fleet.md): the box asks its own listener to publish a proof -- what the certbot
           # hook's `hearth dns challenge` does on a node without the dns feature (fleet.dns) -- the TXT record answers, clear
-          # removes it, a name outside the suite is refused with 400 before anything runs
+          # removes it, a name outside the realm is refused with 400 before anything runs
           sudo hearth fleet dns-challenge "$ip" set probe.example.com abc123 | tee /tmp/fleet-dns.out | grep -E "^$ip \($(hostname -s | tr A-Z a-z)\.example\.com\) published _acme-challenge\.probe\.example\.com TXT \"abc123\"$" >/dev/null
           hearth dns test _acme-challenge.probe.example.com TXT | grep abc123 >/dev/null
           sudo journalctl -t hearth-fleet --no-pager | grep "POST /dns/challenge ok" | grep "name=probe.example.com value=abc123" >/dev/null

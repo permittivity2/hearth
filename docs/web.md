@@ -51,10 +51,10 @@ so Hearth says its safety headers (below) again inside every such location, and 
 or redirected site has no locations to shape, and saying either there is a config problem. A path starts with `/`
 and is plain (letters, digits, `.`, `_`, `~`, `-`, `/`); a header value is one line without quotes or backslashes.
 
-Every host goes on the node certificate and gets an `A` record from the dns feature at the suite's public address(es)
-(`docs/dns.md`) -- a bare word under `base_domain`, a dotted host in **another zone the suite serves**
+Every host goes on the node certificate and gets an `A` record from the dns feature at the realm's public address(es)
+(`docs/dns.md`) -- a bare word under `base_domain`, a dotted host in **another zone the realm serves**
 (`features.dns.zones` on the dns node: `www.other.example` with `zones: [other.example]`) in that zone, wherever in the
-fleet the web node and the dns node are. A dotted host in a zone the suite does not serve gets no record from Hearth
+fleet the web node and the dns node are. A dotted host in a zone the realm does not serve gets no record from Hearth
 (its DNS is yours to keep elsewhere; the dns node's doctor notes it) -- the certificate still covers it, and with Let's
 Encrypt that needs the zone served here (`docs/certificates.md`).
 
@@ -130,14 +130,14 @@ to the reference's front page); a redirect of the config, like the webmail featu
 
 ## The landing page
 
-The page at `<base_domain>` and `www.<base_domain>` is the suite's, like the skin, and lives beside it: put your
+The page at `<base_domain>` and `www.<base_domain>` is the realm's, like the skin, and lives beside it: put your
 files -- `index.html`, a `css/` directory, images, whatever the page needs -- under **`/etc/hearth/theme/landing/`**
 and run `hearth apply`. It builds the served root `/var/lib/hearth/landing/` from them over the stock page (the stock
 page alone while the directory is absent; a `css/x.css` on its own joins the stock `index.html`), the way the skin is
 merged into `/var/lib/hearth/theme/`: the whole tree is rebuilt when a file changes, so a file you remove is gone
 from the site too, and nothing needs a reload (nginx reads the files as they are). Because the files are under
 `/etc/hearth/theme/`, **`hearth export | hearth import` carries them** with the skin (`docs/theme.md`: text as text,
-images as base64, 8 MB in all), so every web node of a suite serves the same page -- put the page on the first node
+images as base64, 8 MB in all), so every web node of a realm serves the same page -- put the page on the first node
 before the others join, or `export | import` again and `hearth apply` on each node that joined earlier. A page bigger
 than that is a static site of its own (`features.web.sites`, `root:`).
 

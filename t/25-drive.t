@@ -230,10 +230,10 @@ like $ft, qr/^[A-Za-z0-9]{24}$/, 'a 24-character token'; is $fs->{kind}, 'file';
 $ann->get_ok('/shares')->status_is(200)->content_like(qr/Link made for notes\.txt, good for 7 days\. Copy it below\./)->content_like(qr{<tr class="new"><td class="n"><a class="name file" href="/d/\Q$nid\E"><svg class="icon icon--text".*?</svg>notes\.txt</a>})
     ->content_like(qr{<input class="form-input url" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E"})->content_like(qr/expires \d{4}-/)->content_like(qr/0 downloads/)->content_like(qr/>Revoke</);
 # the Sync to a device page: with the webdav feature on, the share's address and the Linux mount lines (the mount point is
-# /mnt/<the suite's first label>, the address the suite's own); without it, the banner that says what turns it on
+# /mnt/<the realm's first label>, the address the realm's own); without it, the banner that says what turns it on
 fresh(as => 'a' x 48, features => { webdav => { enabled => 1 } })->get_ok('/sync')->status_is(200)->content_like(qr{Address:   https?://webdav\.home\.test/})
     ->content_like(qr{sudo apt install davfs2}, 'the Linux command line: the package')->content_like(qr{sudo mkdir -p /mnt/home\n})
-    ->content_like(qr{sudo mount -t davfs https?://webdav\.home\.test/ /mnt/home -o uid=\$\(id -u\),gid=\$\(id -g\)}, '... the mount with the suite\'s address and a mount point from its first label');
+    ->content_like(qr{sudo mount -t davfs https?://webdav\.home\.test/ /mnt/home -o uid=\$\(id -u\),gid=\$\(id -g\)}, '... the mount with the realm\'s address and a mount point from its first label');
 $ann->get_ok('/sync')->status_is(200)->content_like(qr/is not switched on here/, 'without the webdav feature: the banner, no mount lines')->content_unlike(qr/davfs/);
 $ann->get_ok('/')->content_like(qr{notes\.txt</a></td>\s*<td class="s num">6 B</td>\s*<td class="sh"><a class="share__sum is-shared" href="/share\?id=\Q$nid\E" title="1 link">1 link</a></td>}, 'the row says so (the Shared column: a light link, the panel is the page\'s one popup)')
     ->content_like(qr{<td class="sh"><a class="share__sum" href="/share\?id=\Q$pid\E">no</a></td>}, 'nothing shared: no');
@@ -341,7 +341,7 @@ is link_row($dt)->{downloads}, 4, 'a grant\'s downloads are not a link\'s';
 # confined to the shared folder: no climbing out, not the trash
 $bob->get_ok("/shared/$pg->{grant_id}/../notes.txt")->status_is(404, 'no climbing out of the share'); $bob->get_ok("/shared/$pg->{grant_id}/..%2Fnotes.txt")->status_is(404); $bob->get_ok("/shared/$pg->{grant_id}/Sub/../../notes.txt")->status_is(404);
 $bob->get_ok("/shared/$pg->{grant_id}/nope")->status_is(404);
-# only the grantee: the owner, a stranger to the grant and a stranger to the suite all get 404
+# only the grantee: the owner, a stranger to the grant and a stranger to the realm all get 404
 $ann->get_ok("/shared/$pg->{grant_id}")->status_is(404)->content_like(qr{<div class="empty__title">This is not shared with you\.</div>})->content_like(qr{<a class="sidenav__item is-active" href="/shared">}, 'the owner opening her own grant: not hers to see this way');
 $ann->get_ok("/shared/$pg->{grant_id}/readme.txt")->status_is(404); $bob->get_ok('/shared/999999')->status_is(404, 'no such grant'); $bob->get_ok('/shared/abc')->status_is(404);
 fresh()->get_ok("/shared/$pg->{grant_id}")->status_is(302, 'a stranger is sent to sign in'); fresh()->get_ok('/shared')->status_is(302);

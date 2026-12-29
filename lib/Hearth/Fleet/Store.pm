@@ -2,7 +2,7 @@ package Hearth::Fleet::Store;
 use v5.36;
 use Hearth::DB::Client;
 
-# The fleet overview in the suite's database (docs/fleet.md, "The fleet screen"): the one row of
+# The fleet overview in the realm's database (docs/fleet.md, "The fleet screen"): the one row of
 # fleet.overview (schema/fleet/001_overview.sql), upserted by every master's refresh and read by every
 # login node and by `hearth fleet overview` on a node that asks no nodes. One object per database handle,
 # like Hearth::Identity::Store; Hearth::Fleet::Overview::store and ::load are the callers.

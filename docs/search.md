@@ -8,8 +8,8 @@ sees another's things because every question is scoped to the one asking:
 
 | source | what is searched | how |
 |---|---|---|
-| **Notes** | title and body (full text, the notes app's own) | `notes.notes` on the suite's database, when the table is there |
-| **Files** | the names of files and folders in the account's drive folder | **asked of the drive daemon, as the person**: `GET /api/find` on `features.drive.listen` (default `http://127.0.0.1:8083`) with the same short-lived bearer token as Mail (one token per request, shared, deleted after), when `drive` is enabled on this node. The search daemon never reads anything of the drive itself: the names are rows in the suite's database and the bytes blobs under ids (`docs/drive.md`, "The layout on disk"), both the drive daemon's; the daemon answers from the rows at once, no sweep needed. A drive daemon that does not answer is the section's error ("could not ask the drive"); without a drive address there is no Files source |
+| **Notes** | title and body (full text, the notes app's own) | `notes.notes` on the realm's database, when the table is there |
+| **Files** | the names of files and folders in the account's drive folder | **asked of the drive daemon, as the person**: `GET /api/find` on `features.drive.listen` (default `http://127.0.0.1:8083`) with the same short-lived bearer token as Mail (one token per request, shared, deleted after), when `drive` is enabled on this node. The search daemon never reads anything of the drive itself: the names are rows in the realm's database and the bytes blobs under ids (`docs/drive.md`, "The layout on disk"), both the drive daemon's; the daemon answers from the rows at once, no sweep needed. A drive daemon that does not answer is the section's error ("could not ask the drive"); without a drive address there is no Files source |
 | **Calendar** | summary, description, location of events | Radicale `calendar-query` reports with `text-match`, as the person (`X-Remote-User`), when `calendar` is enabled here |
 | **Contacts** | name, email, organisation, phone, nickname | Radicale `addressbook-query` reports, likewise |
 | **Mail** | subject, sender, recipients **and the text** of the person's messages -- answered from Dovecot's full-text index (`features.mail.fts`, `docs/mail.md`, "Full-text search"); with `mail_fts: false` the text only in folders of at most `mail_body_max` messages | IMAP over TLS (993) **as the person**, XOAUTH2, on `features.search.mail_host` (see "Mail" below) |
@@ -99,7 +99,7 @@ to the mail server", "the mail server did not answer"), never the page. Message 
 
 An optional box next to the search: you ask in words ("when is dinner with Mom?") and an AI answers
 from what your own search finds, shown above the results with the notes, files, events and contacts it
-relied on linked. It is off until `features.search.ai.enabled` is true and the suite has an AI service
+relied on linked. It is off until `features.search.ai.enabled` is true and the realm has an AI service
 (the `ai` feature, found through `fleet.ai`; see `docs/ai.md`). Without one the box says so plainly and
 the search works as always.
 
@@ -154,7 +154,7 @@ page's box, given as `answer` -- `{state, answer, cited, queries, sources}`; `st
 above, recorded the same way whether it was given on this page, on the account page's "AI approvals" or through the
 API's ai-consent-agree (`docs/ai.md`, "Your AI approvals"); before it, 409 `{"error": "Ask needs your agreement to the
 search's AI notice first: ...", "consent_required": true, "use": "search", "notice", "sha"}` and nothing is sent. With
-Ask off (`features.search.ai.enabled` not set on the search nodes) or no AI service in the suite: 503 in words. The
+Ask off (`features.search.ai.enabled` not set on the search nodes) or no AI service in the realm: 503 in words. The
 day's cap counts these too. hearth-cli: `search --ai <words>`.
 
 ## The verbs

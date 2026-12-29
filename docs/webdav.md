@@ -5,7 +5,7 @@ account's files as a **WebDAV share at `https://webdav.<base_domain>/`**: what W
 Finder, GNOME Files, KDE Dolphin and the file managers on Android and iOS mount, with the account's address
 and **either the account password or a personal API token** as the password. It is Hearth's own daemon
 (`hearth-webdav.service`, a small Mojolicious application, user `hearth-drive`, `127.0.0.1:8088`) over the
-drive's row model: the names and the tree are the rows in the suite's database, the bytes are blobs under
+drive's row model: the names and the tree are the rows in the realm's database, the bytes are blobs under
 `<root>/<account id>/` (`docs/drive.md`, "The layout on disk"). Nothing of it is nginx's `dav` module any
 more; the old address `https://drive.<base_domain>/dav/` keeps answering, proxied to the same daemon, so what
 people mounted before keeps working.
@@ -42,7 +42,7 @@ answer `403 this token may only read`).
   point, then `sudo mount -t davfs https://webdav.<base_domain>/ /mnt/<name> -o uid=$(id -u),gid=$(id -g)` (the
   `uid`/`gid` make the files yours, not root's); the mount asks for the user name and password, or reads them from
   `/etc/davfs2/secrets` (mode 0600), never from the command line. The drive's "Sync to a device" page shows these
-  lines with the suite's own address filled in.
+  lines with the realm's own address filled in.
 - **Android** -- a file manager with WebDAV (Solid Explorer, Cx File Explorer, Material Files, ...), the
   address above. **iOS** -- the Files app has no WebDAV of its own; Documents by Readdle, FE File Explorer and
   the like mount it.
@@ -128,7 +128,7 @@ with the trash and the shared locks of this door. Without the feature on the nod
 names on the disk until 0.98, is gone with the names (`docs/drive.md`, "The layout on disk"), and
 `libnginx-mod-http-dav-ext` is no longer among the drive's packages.
 
-An account whose folder is still in the old tree layout (a suite upgraded from 0.98 that never ran `hearth drive
+An account whose folder is still in the old tree layout (a realm upgraded from 0.98 that never ran `hearth drive
 convert`) is answered `503 this account's files have not been converted yet` with `Retry-After: 600` -- the page
 and the API say the same of it; `hearth webdav status` and the doctor count such accounts.
 

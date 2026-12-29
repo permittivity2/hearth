@@ -36,7 +36,7 @@ use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 #   overview                      the fleet grid -- every node, every feature, ok/PROBLEM/down -- from both answers
 #                                 of every node at once (Hearth::Fleet::Overview); --write is what
 #                                 hearth-fleet-refresh.timer runs every minute on a master: it keeps the overview
-#                                 in the suite's database (fleet.overview) and in a file here, for the admin page
+#                                 in the realm's database (fleet.overview) and in a file here, for the admin page
 #                                 of every login node; a node that asks no nodes reads what the masters kept
 #   security                      every node's `hearth --json security facts` (Hearth::Security, docs/security.md) through
 #                                 its listener, ten at a time: the counts per node, or every document with --json
@@ -46,11 +46,11 @@ use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 #                                 (docs/fleet.md "One hearth")
 #   key|allow|deny                this node's master key; who may ask this node
 #   trust|forget                  the certificate name pinned for a node: asserted by hand (a node of another
-#                                 suite), or cleared (a rebuilt node)
+#                                 realm), or cleared (a rebuilt node)
 #   dns-challenge                 a DNS-01 proof published on (or removed from) a dns node through its listener --
 #                                 the explicit form of what the certbot hook does on a node without the dns
 #                                 feature (fleet.dns; docs/fleet.md "DNS-01 through the listener")
-#   requests                      the admin requests queue in the suite's database (docs/fleet.md "Admin requests and facts"):
+#   requests                      the admin requests queue in the realm's database (docs/fleet.md "Admin requests and facts"):
 #                                 list|add|cancel, and `run` -- the worker hearth-fleet-requests.timer runs every minute on a
 #                                 node with a database block: the facts of every enabled feature, then the queued requests
 #                                 of the kinds the features here serve (Hearth::Fleet::Requests)
@@ -69,7 +69,7 @@ sub verbs ($self) {
         { name => 'status', args => '[<node>...]', summary => 'every node in fleet.nodes through its listener: version, enabled set, state, in one table', read => 1 },
         { name => 'doctor', args => '[<node>...]', summary => 'hearth doctor on every node, through its listener', read => 1 },
         { name => 'security', args => '[--json] [<node>...]', summary => 'every node\'s `hearth security facts` through its listener, ten nodes at a time: one line of counts per node (unexpected listeners, foreign units, unowned setuid, world-writable, uid 0, keys ...); --json every node\'s document as { node, ok, facts | error }; exit 1 when a node did not answer', root => 1, read => 1 },
-        { name => 'overview', args => '[--json] [--cached|--write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: what the masters last kept -- the suite\'s database, else the file here; --write: ask and keep it, what hearth-fleet-refresh.timer runs)', read => 1 },
+        { name => 'overview', args => '[--json] [--cached|--write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: what the masters last kept -- the realm\'s database, else the file here; --write: ask and keep it, what hearth-fleet-refresh.timer runs)', read => 1 },
         { name => 'upgrade', args => '[--serial] [--parallel <n>] [--canary <node>] [<node>...]', summary => 'the hearthd upgrade on every node as a job: a canary first, then waves of one node per pool at once, the masters after, this node last (a node that cannot be reached is skipped; stops at a failed upgrade; --serial: one after the other in fleet.nodes order)', root => 1 },
         { name => 'apply', args => '[--serial] [--parallel <n>] [--canary <node>] [<node>...]', summary => 'hearth apply on every node as a job, in the same waves (--serial: one after the other)', root => 1 },
         { name => 'key', args => '[--json|--line]', summary => 'this node\'s master key (made once, root only); prints the line the nodes allow (--line: that line alone, for scripts)', root => 1 },
@@ -81,10 +81,10 @@ sub verbs ($self) {
         { name => 'run', args => '<node> apply|upgrade [--no-wait]', summary => 'start hearth apply or the hearthd upgrade on the node as a job and follow it to the end', root => 1 },
         { name => 'job', args => '<node> <id>', summary => 'a job\'s state and log', root => 1, read => 1 },
         { name => 'exec', args => '<node> <verb> [<arg>...]', summary => 'run `hearth <verb> <arg>...` on that node through its listener (root there, no stdin; its output and exit code come back as they were); what a feature\'s verb does by itself when the feature is not enabled here', root => 1 },
-        { name => 'trust', args => '<node> <certificate name>', summary => 'pin the node\'s certificate name by hand: a node of another suite this one asks (an edge in front of two suites)', root => 1 },
+        { name => 'trust', args => '<node> <certificate name>', summary => 'pin the node\'s certificate name by hand: a node of another realm this one asks (an edge in front of two realms)', root => 1 },
         { name => 'forget', args => '<node>', summary => 'clear the certificate name pinned for the node (a rebuilt node, or one trusted by hand)', root => 1 },
         { name => 'dns-challenge', args => '<node> set <name> <value> | <node> clear <name>', summary => 'publish or remove a DNS-01 proof (_acme-challenge TXT) on a dns node through its listener -- what the certbot hook does on a node without the dns feature (fleet.dns)', code => 'cmd_dns_challenge', root => 1 },
-        { name => 'requests', args => 'list [--json] [--state <s>] [--kind <k>] [--limit <n>] | add <kind> [<json>] [--target <host>] | run [--quiet] | cancel <id>', summary => 'the admin requests in the suite\'s database (docs/fleet.md "Admin requests and facts"): list them (a * marks a kind no feature here serves), queue one, cancel a queued one; run is the worker hearth-fleet-requests.timer runs every minute -- every enabled feature\'s facts, then the queued requests of the kinds the features here serve', code => 'cmd_requests', root => 1 },
+        { name => 'requests', args => 'list [--json] [--state <s>] [--kind <k>] [--limit <n>] | add <kind> [<json>] [--target <host>] | run [--quiet] | cancel <id>', summary => 'the admin requests in the realm\'s database (docs/fleet.md "Admin requests and facts"): list them (a * marks a kind no feature here serves), queue one, cancel a queued one; run is the worker hearth-fleet-requests.timer runs every minute -- every enabled feature\'s facts, then the queued requests of the kinds the features here serve', code => 'cmd_requests', root => 1 },
     );
 }
 
@@ -101,7 +101,7 @@ sub fleet_dns_nodes ($self) { return Hearth::Util::fleet_dns_nodes($self->{cli}-
 sub fleet_dir { return $ENV{HEARTH_FLEET_DIR} // '/etc/hearth/fleet' }
 
 # one node's answer to `hearth <what> --json`, parsed: { node, exit, %json }, or { node, error } -- the
-# error one line that says what to do (no listener there, refused, a certificate of another suite)
+# error one line that says what to do (no listener there, refused, a certificate of another realm)
 sub ask ($self, $node, $what) { return $self->client->ask($node, $what) }
 
 # the same, but a listener that is away for a moment (it restarts when hearthd upgrades itself) is given time
@@ -206,7 +206,7 @@ sub node_roles ($cfg, $rows, $vips) {
 # The canary is $opt{canary} (as it stands in the list, or its host), else the first node in the order given that is
 # a plain member -- its status read, no floating address held, not the database leader, no edge (the front door is no
 # place to try an upgrade), not a master -- and not the node running the command; failing that the same without the
-# master rule (a suite whose every node asks the fleet: the first quiet one, not the first edge); failing that the first
+# master rule (a realm whose every node asks the fleet: the first quiet one, not the first edge); failing that the first
 # node whose status was read, failing that the first node. The other
 # members are dealt, in the order given, into waves so that no wave holds two nodes of one pool: each goes into the
 # first wave that holds none of its pools and has room ($opt{parallel} nodes at most, PARALLEL by default); a node
@@ -214,7 +214,7 @@ sub node_roles ($cfg, $rows, $vips) {
 # of one of its pools -- the last wave of its pool, so the pool's others are already up on the new version when it
 # moves. A node whose status could not be read is kept apart (unknown): the runner gives each a wave of its own after
 # the waves, never beside another. The masters come after that, dealt into waves by the same rule (the edges and the
-# dns nodes of a suite are masters too: three edges must not restart together); the node running the command, when it
+# dns nodes of a realm are masters too: three edges must not restart together); the node running the command, when it
 # is in the list, is last of all. Deterministic given the inputs: the nodes keep the order they were given in.
 sub plan_waves ($rows, %opt) {
     my $cap = (defined $opt{parallel} && $opt{parallel} =~ /^\d+$/ && $opt{parallel} > 0) ? $opt{parallel} : PARALLEL;
@@ -468,16 +468,16 @@ sub gather_overview ($self, %o) {
                                           from => { hostname => (eval { $cli->node->hostname } // ''), address => $self->own_address, hearth => $Hearth::VERSION });
 }
 
-# the overview kept where its readers are (Hearth::Fleet::Overview::store): the row in the suite's database when this
+# the overview kept where its readers are (Hearth::Fleet::Overview::store): the row in the realm's database when this
 # node has a database block, and the file for the admin page (0640 root:hearth); plus fleet.prom when this node is
 # the metrics SERVER (features.metrics.server) and the node exporter's textfile directory exists -- the server
 # scrapes its own textfile; a client that also asked the fleet (an edge) must not write one, or the server would
 # scrape the same nodes twice. A fleet.prom left by an earlier version on a node that is not the server goes.
-# Returns (\@written -- the paths and "the suite's database", $error -- why the database did not take it, or undef)
+# Returns (\@written -- the paths and "the realm's database", $error -- why the database did not take it, or undef)
 sub write_overview ($self, $ov) {
     my $cfg = eval { $self->{cli}->config->load } // {};
     my $r = Hearth::Fleet::Overview::store($ov, cfg => $cfg);
-    my @w = ($r->{file}, ($r->{database} ? ("the suite's database (fleet.overview)") : ()));
+    my @w = ($r->{file}, ($r->{database} ? ("the realm's database (fleet.overview)") : ()));
     my $m = ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{metrics} eq 'HASH' ? $cfg->{features}{metrics} : {};
     my $server = Hearth::Util::bool($m->{enabled}) && Hearth::Util::bool($m->{server});
     my $dir = Hearth::Exporters::textfile_dir();
@@ -490,7 +490,7 @@ sub write_overview ($self, $ov) {
     return (\@w, $r->{error});
 }
 
-# the overview as last kept -- the suite's database first, the file here second (Hearth::Fleet::Overview::load);
+# the overview as last kept -- the realm's database first, the file here second (Hearth::Fleet::Overview::load);
 # ($ov, $info) as load gives them
 sub load_overview ($self) {
     my $cfg = eval { $self->{cli}->config->load } // {};
@@ -516,7 +516,7 @@ sub cmd_overview ($self, @args) {
             $self->say("wrote $_") for @$w;
             $self->say(sprintf('  %d node%s, %d reachable, %d feature%s with problems', $ov->{summary}{nodes}, $ov->{summary}{nodes} == 1 ? '' : 's', $ov->{summary}{reachable}, $ov->{summary}{problems}, $ov->{summary}{problems} == 1 ? '' : 's'));
         }
-        $self->say_err("warning: the fleet overview did not reach the suite's database: $err") if defined $err;     # --quiet too: the journal must say
+        $self->say_err("warning: the fleet overview did not reach the realm's database: $err") if defined $err;     # --quiet too: the journal must say
         return 0;     # the timer's run is not a doctor: what is wrong is on the page, not in a failed unit
     }
     if (!$o->{cached} && $self->is_master) {
@@ -524,7 +524,7 @@ sub cmd_overview ($self, @args) {
         $ov = $self->gather_overview;
     }
     else {
-        # --cached, or a node that asks no nodes (a login node behind the edge): what the masters kept -- the suite's
+        # --cached, or a node that asks no nodes (a login node behind the edge): what the masters kept -- the realm's
         # database first, the file here second; as root, since both are root's (the hearth group's) to read
         my $info;
         ($ov, $info) = $self->load_overview;
@@ -904,7 +904,7 @@ sub refresh_behind ($self) {
 }
 # a node as the operator names it -> the entry to ask: an address or host as it stands in fleet.nodes, or the hostname a node
 # gave in its status (the fleet screen's name, with or without the domain) -> that node's address; anything else as given
-# (a node of another suite, trusted by hand, is named by its address or a name this node resolves)
+# (a node of another realm, trusted by hand, is named by its address or a name this node resolves)
 sub resolve_node ($self, $given) {
     return $given if !defined $given || valid_ipv4($given);
     my @nodes = $self->nodes;
@@ -976,8 +976,8 @@ sub cmd_job ($self, @args) {
 }
 
 # `hearth fleet trust <node> <name>`: the operator asserts the certificate name of a node this one asks --
-# a node of another suite (its name is not under this base_domain), whose certificate this node must still
-# trust (the system store, or that suite's CA imported here). The pin is written at once; the node is then
+# a node of another realm (its name is not under this base_domain), whose certificate this node must still
+# trust (the system store, or that realm's CA imported here). The pin is written at once; the node is then
 # asked whether its listener shows that name, as information.
 sub cmd_trust ($self, @args) {
     $self->getopts(\@args);
@@ -1042,7 +1042,7 @@ sub cmd_dns_challenge ($self, @args) {
 # (Hearth::Fleet::Requests) and this worker, run by hearth-fleet-requests.timer every minute on every node with a
 # database block, takes the rows its enabled features serve: a feature module declares its kinds with
 # admin_requests() (kind => { summary, code }), says with serves_requests() whether THIS node is one that runs them
-# (certificates: only where it orders the suite's bundles; fleet: only a master), and gets the row's args; what it
+# (certificates: only where it orders the realm's bundles; fleet: only a master), and gets the row's args; what it
 # returns is the result, what it dies with the failure. The same run writes every feature's admin_facts() -- the
 # small hash the admin page shows for the feature on this node -- and hearthd's own under the feature 'node'. A
 # kind that a feature here declares but does not serve is left in the queue for a node that does; one nobody
@@ -1060,9 +1060,9 @@ sub requests_store ($self) {
 # why the verbs cannot work here, one line; undef when the store is there and migrated
 sub requests_why_not ($self) {
     my $rq = eval { $self->requests_store };
-    return 'the suite\'s database cannot be reached: ' . errmsg($@) if $@;
-    return 'admin requests live in the suite\'s database, and this node has no database block (an edge, the backup server): hearth fleet requests runs on a node that has one' unless $rq;
-    return 'the fleet schema is not in the suite\'s database yet: sudo hearth apply, or hearth db migrate fleet' unless $rq->table_ok;
+    return 'the realm\'s database cannot be reached: ' . errmsg($@) if $@;
+    return 'admin requests live in the realm\'s database, and this node has no database block (an edge, the backup server): hearth fleet requests runs on a node that has one' unless $rq;
+    return 'the fleet schema is not in the realm\'s database yet: sudo hearth apply, or hearth db migrate fleet' unless $rq->table_ok;
     return undef;
 }
 
@@ -1128,7 +1128,7 @@ sub requests_run ($self) {
     }
     $rq->set_facts(feature => 'node', node => $host, facts => $self->node_facts);
     $rq->drop_facts(node => $host, keep => [ 'node', @facts ]);
-    # the features that follow the suite's domains table (docs/domains.md "The table is the source"): a mail node renders its
+    # the features that follow the realm's domains table (docs/domains.md "The table is the source"): a mail node renders its
     # files again when its mail domains changed, the domains feature makes the registrar writes that wait -- once a minute
     my @followed;
     for my $e (@mods) {
@@ -1193,7 +1193,7 @@ sub cmd_requests ($self, @args) {
         else {
             $self->say(table([ 'ID', 'KIND', 'STATE', 'ASKED', 'BY', 'TARGET', 'NODE', 'RESULT' ],
                 map { [ $_->{request_id}, $_->{kind}, $_->{state} . ($_->{state} eq 'queued' && !$served->{ $_->{kind} } ? '*' : ''), _when($_->{asked_at}), $_->{asked_by}, $_->{target} // '-', $_->{node} // '-', _first($_->{result}) ] } @rows));
-            $self->say('  * no feature enabled here serves this kind: another node of the suite takes it, or it expires after an hour') if grep { $_->{state} eq 'queued' && !$served->{ $_->{kind} } } @rows;
+            $self->say('  * no feature enabled here serves this kind: another node of the realm takes it, or it expires after an hour') if grep { $_->{state} eq 'queued' && !$served->{ $_->{kind} } } @rows;
         }
         $self->say('kinds served here: ' . (%$served ? join(', ', sort keys %$served) : 'none') . (@$left ? '; declared here but left to other nodes: ' . join(', ', @$left) : ''));
         $self->say('facts: ' . join(', ', map { "$_->{feature}\@$_->{node}" } @facts)) if @facts;

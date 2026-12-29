@@ -21,7 +21,7 @@ hearth-mail-blocklink - the click-to-block link milter of Hearth's mail feature
 =head1 DESCRIPTION
 
 A milter (Sendmail::PMilter) that Postfix consults last for mail arriving over
-SMTP. When a message is addressed to an alias or a catch-all of a suite
+SMTP. When a message is addressed to an alias or a catch-all of a realm
 account, one link is put into it -- a C<List-Unsubscribe> header, a short
 footer in every text part, or both, as C<features.mail.block_link> says
 (C<header>, C<body>, C<both>; C<off> and this daemon does not run). The link
@@ -33,7 +33,7 @@ the message goes through untouched. Recipients are recorded in
 C<mail.block_links>; C<hearth mail blocklink purge> drops them after 90 days.
 
 It is normally run by B<hearth-mail-blocklink.service> as the user
-B<hearth-mail> (group B<hearth>) and reads the suite's configuration and
+B<hearth-mail> (group B<hearth>) and reads the realm's configuration and
 database password like the other Hearth daemons. C<hearth apply> starts and
 stops it with the setting.
 
