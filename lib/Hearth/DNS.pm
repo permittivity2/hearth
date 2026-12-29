@@ -78,6 +78,7 @@ sub verbs ($self) {
         { name => 'zones', summary => 'the zones hearth serves here, with their serial and record count', code => 'cmd_zones', root => 1, read => 1 },
         { name => 'records', args => '[<zone>]', summary => 'the records hearth derived (what is in the database), and which node or feature each came from', code => 'cmd_records', root => 1, read => 1 },
         { name => 'refresh', args => '[--quiet]', summary => 'ask every node in fleet.nodes for its records now and rewrite the zones if anything changed (--quiet: say so only then; what hearth-dns-refresh.timer runs)', code => 'cmd_refresh', root => 1 },
+        { name => 'dedupe', args => '[<zone>...] [--dry-run]', summary => 'remove records held twice in a zone (the lowest id of each identical record stays), one transaction per zone under the zone lock -- --dry-run counts only', code => 'cmd_dedupe', root => 1 },
         { name => 'test', args => '[<name> [<type>]]', summary => 'ask this node\'s pdns a question (default: SOA of base_domain)', code => 'cmd_test', read => 1 },
         { name => 'challenge', args => 'set <name> <value> | clear <name>', summary => 'publish or remove a DNS-01 proof (_acme-challenge TXT) -- what the certbot hook calls; without the dns feature here, through the listener of the node fleet.dns names', code => 'cmd_challenge', root => 1 },
     );
@@ -492,6 +493,16 @@ sub check ($self) {
         }
     }
     push @notes, $self->unplaced;     # a feature here or on another node publishing for a name under no zone served here
+    # a record held twice in a zone (docs/dns.md, "Several dns nodes writing one zone"): pdns answers it once but
+    # pdnsutil check-all-zones calls the zone broken; the database is the pool's, so every dns node says the same
+    if ($cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) {
+        my $dups = eval { $self->duplicates };
+        if ($dups && @$dups) {
+            my $n = 0; $n += $_->{extra} for @$dups;
+            push @problems, sprintf('%d duplicate record%s in %d zone%s (%s): the same record stored twice -- sudo hearth dns dedupe --dry-run, then sudo hearth dns dedupe',
+                                    $n, $n == 1 ? '' : 's', scalar @$dups, @$dups == 1 ? '' : 's', join(', ', map { "$_->{zone} $_->{extra}" } @$dups));
+        }
+    }
     # pdns running but not answering for the zone is a problem a unit check misses
     my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'pdns.service');
     if ($arc == 0 && $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) {
@@ -709,48 +720,10 @@ sub sync_zones ($self) {
     my @blind = $self->blind_nodes;
     my %held;
     for my $zone (sort keys %$want) {
-        my ($id) = $dbh->selectrow_array('SELECT id FROM domains WHERE name = ?', undef, $zone);
-        if (!defined $id) {
-            ($id) = $dbh->selectrow_array("INSERT INTO domains (name, type) VALUES (?, 'NATIVE') RETURNING id", undef, $zone) unless $self->dry_run;
-            push @changed, "added zone $zone";
-            $zones_added++;
-        }
-        my $cur = $dbh->selectall_arrayref('SELECT name, type, content, ttl, prio FROM records WHERE domain_id = ?', { Slice => {} }, $id) // [];
-        my ($old_serial) = map { (split ' ', $_->{content})[2] } grep { $_->{type} eq 'SOA' } @$cur;
-        # compare in the stored form: MX/SRV priority apart, no trailing dots
-        my $key = sub ($r) { my ($prio, $content) = _store_form($r); join '|', $r->{name}, $r->{type}, $prio, ($r->{type} eq 'SOA' ? _soa_noserial($content) : $content), $r->{ttl} };
-        my %have = map { $key->({ %$_, content => _display_form($_) }) => 1 } @$cur;
-        my %need = map { $key->($_) => 1 } @{ $want->{$zone} };
-        next if join("\n", sort keys %have) eq join("\n", sort keys %need);
-        # unheard nodes: what the zone holds beyond this node's view is kept (another dns node, or this one when it could
-        # hear, put it there); the zone is written only for what the view adds
-        my @extra = @blind ? grep { $_->{type} ne 'SOA' && !$need{ $key->({ %$_, content => _display_form($_) }) } } @$cur : ();
-        if (@extra) {
-            $held{$zone} = { kept => scalar @extra, nodes => [@blind] };
-            next unless grep { !$have{$_} } keys %need;
-        }
-        my $serial = _next_serial($old_serial);
-        unless ($self->dry_run) {
-            $dbh->begin_work;
-            eval {
-                $dbh->do('DELETE FROM records WHERE domain_id = ?', undef, $id);
-                for my $r (@{ $want->{$zone} }) {
-                    my ($prio, $content) = _store_form($r);
-                    $content = _soa_with_serial($content, $serial) if $r->{type} eq 'SOA';
-                    $dbh->do('INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled, auth) VALUES (?, ?, ?, ?, ?, ?, false, true)',
-                        undef, $id, $r->{name}, $r->{type}, $content, $r->{ttl}, $prio);
-                }
-                for my $r (@extra) {        # as they were stored
-                    $dbh->do('INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled, auth) VALUES (?, ?, ?, ?, ?, ?, false, true)',
-                        undef, $id, $r->{name}, $r->{type}, $r->{content}, $r->{ttl}, $r->{prio} // 0);
-                }
-                $dbh->commit;
-                1;
-            } or do { my $e = $@; eval { $dbh->rollback }; die "dns: writing zone $zone failed: " . errmsg($e) . "\n" };
-        }
-        push @changed, sprintf('%s zone %s (%d records, serial %s)', (@$cur ? 'updated' : 'wrote'), $zone, scalar(@{ $want->{$zone} }) + scalar(@extra), $serial)
-                     . (@extra ? sprintf('; kept %d record%s this node cannot account for: %d node%s of the fleet never answered', scalar @extra, @extra == 1 ? '' : 's', scalar @blind, @blind == 1 ? '' : 's') : '');
-        $zones_changed++;
+        my $r = $self->_sync_zone($dbh, $zone, $want->{$zone}, \@blind, \%held);
+        push @changed, @{ $r->{changed} };
+        $zones_added++ if $r->{added};
+        $zones_changed++ if $r->{written};
     }
     # a zone the domains table brought and no longer does (its removal is through: the registrar sends the world elsewhere,
     # or the administrator forced it): its records and the zone go from the database. Only a zone this node served FROM THE
@@ -768,8 +741,8 @@ sub sync_zones ($self) {
         unless (defined $id) { push @dropped, $zone; next }
         unless ($self->dry_run) {
             $dbh->begin_work;
-            eval { $dbh->do('DELETE FROM records WHERE domain_id = ?', undef, $id); $dbh->do('DELETE FROM domains WHERE id = ?', undef, $id); $dbh->commit; 1 }
-                or do { my $e = $@; eval { $dbh->rollback }; die "dns: dropping zone $zone failed: " . errmsg($e) . "\n" };
+            eval { $self->_zone_lock($dbh, $zone); $dbh->do('DELETE FROM records WHERE domain_id = ?', undef, $id); $dbh->do('DELETE FROM domains WHERE id = ?', undef, $id); $dbh->commit; 1 }
+                or do { my $e = $@; eval { $dbh->rollback }; die($e =~ /^dns: waited/ ? $e : "dns: dropping zone $zone failed: " . errmsg($e) . "\n") };
         }
         push @changed, "dropped zone $zone (removed from the realm's domains)";
         $zones_added++;      # pdns lists its zones again (rediscover), as for a new one
@@ -795,11 +768,158 @@ sub sync_zones ($self) {
         $self->runner->('pdns_control', 'rediscover') if $zones_added;
         $self->runner->('pdns_control', 'purge');
     }
+    $self->write_metrics;
     if ($self->{config_changed} && !$self->dry_run) {
         my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'pdns.service');
         if ($rc == 0) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'pdns.service'); push @changed, 'restarted pdns (new configuration)' }
     }
     return @changed;
+}
+
+# The zone lock (docs/dns.md, "Several dns nodes writing one zone"): every dns node of a pool writes the same zones in the
+# one shared pdns schema, from `hearth apply`, the refresh timer and the DNS-01 hook. A rewrite is DELETE + INSERT in one
+# transaction -- but at PostgreSQL's READ COMMITTED two such transactions on one zone do not see each other: the second
+# one's DELETE waits for the first's rows, finds them gone at the first's COMMIT, cannot see the rows the first INSERTed,
+# and inserts its own beside them. On 2026-12-28 two production dns nodes rewrote the realm's own zone in the same second and
+# every record of it was there twice (pdnsutil check-all-zones: "Duplicate record found in rrset"). So each zone is read,
+# compared and written in one transaction that first takes pg_advisory_xact_lock(hashtext('hearth.dns.zone:<zone>')):
+# the second node waits (features.db.lock_wait_seconds at most, then a plain error), then reads what the first wrote and
+# rewrites only if its view still differs. COMMIT releases the lock; a killed hearth's connection drops it.
+sub zone_lock_key ($zone) { return 'hearth.dns.zone:' . lc $zone }
+sub lock_wait ($self) { require Hearth::DB::Schema; return $self->{lock_wait} if $self->{lock_wait}; return Hearth::DB::Schema::lock_wait_seconds($self->config->load) }
+sub _zone_lock ($self, $dbh, $zone) {
+    my $wait = $self->lock_wait;
+    $dbh->do("SET LOCAL lock_timeout = '${wait}s'", undef);
+    eval { $dbh->do('SELECT pg_advisory_xact_lock(hashtext(?))', undef, zone_lock_key($zone)); 1 }
+        or do { my $e = $@; die "dns: waited $wait s for the lock on zone $zone, another dns node is writing it -- run it again, or raise features.db.lock_wait_seconds\n" if Hearth::DB::Schema::lock_timed_out($e); die $e };
+    return 1;
+}
+# in one transaction under the zone lock (a dry run reads without either): returns { changed => [...], added, written }
+sub _sync_zone ($self, $dbh, $zone, $want, $blind, $held) {
+    my $dry = $self->dry_run;
+    my $res;
+    $dbh->begin_work unless $dry;
+    eval {
+        $self->_zone_lock($dbh, $zone) unless $dry;
+        $res = $self->_sync_zone_locked($dbh, $zone, $want, $blind, $held);
+        $dbh->commit unless $dry;
+        1;
+    } or do { my $e = $@; eval { $dbh->rollback } unless $dry; die($e =~ /^dns: / ? $e : "dns: writing zone $zone failed: " . errmsg($e) . "\n") };
+    return $res;
+}
+# the key two records are the same by, in the stored form: MX/SRV priority apart, no trailing dots, the SOA without its serial
+sub _rec_key ($r) { my ($prio, $content) = _store_form($r); return join '|', $r->{name}, $r->{type}, $prio, ($r->{type} eq 'SOA' ? _soa_noserial($content) : $content), $r->{ttl} }
+sub _sync_zone_locked ($self, $dbh, $zone, $want, $blind, $held) {
+    my %res = (changed => [], added => 0, written => 0);
+    my ($id) = $dbh->selectrow_array('SELECT id FROM domains WHERE name = ?', undef, $zone);
+    if (!defined $id) {
+        ($id) = $dbh->selectrow_array("INSERT INTO domains (name, type) VALUES (?, 'NATIVE') RETURNING id", undef, $zone) unless $self->dry_run;
+        push @{ $res{changed} }, "added zone $zone";
+        $res{added} = 1;
+    }
+    my $cur = defined $id ? $dbh->selectall_arrayref('SELECT name, type, content, ttl, prio FROM records WHERE domain_id = ?', { Slice => {} }, $id) // [] : [];
+    my ($old_serial) = map { (split ' ', $_->{content})[2] } grep { $_->{type} eq 'SOA' } @$cur;
+    my %have; $have{ _rec_key({ %$_, content => _display_form($_) }) }++ for @$cur;
+    my %need = map { _rec_key($_) => 1 } @$want;
+    # a record held twice (two writers before the zone lock, or by hand): the zone is rewritten whole, once
+    my $dups = 0; $dups += $_ - 1 for values %have;
+    return \%res if !$dups && join("\n", sort keys %have) eq join("\n", sort keys %need);
+    # unheard nodes: what the zone holds beyond this node's view is kept (another dns node, or this one when it could
+    # hear, put it there); the zone is written only for what the view adds, or to drop a duplicate
+    my %seen;
+    my @extra = @$blind ? grep { my $k = _rec_key({ %$_, content => _display_form($_) }); $_->{type} ne 'SOA' && !$need{$k} && !$seen{$k}++ } @$cur : ();
+    if (@extra) {
+        $held->{$zone} = { kept => scalar @extra, nodes => [@$blind] };
+        return \%res unless $dups || grep { !$have{$_} } keys %need;
+    }
+    my $serial = _next_serial($old_serial);
+    unless ($self->dry_run) {
+        $dbh->do('DELETE FROM records WHERE domain_id = ?', undef, $id);
+        for my $r (@$want) {
+            my ($prio, $content) = _store_form($r);
+            $content = _soa_with_serial($content, $serial) if $r->{type} eq 'SOA';
+            $dbh->do('INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled, auth) VALUES (?, ?, ?, ?, ?, ?, false, true)',
+                undef, $id, $r->{name}, $r->{type}, $content, $r->{ttl}, $prio);
+        }
+        for my $r (@extra) {        # as they were stored
+            $dbh->do('INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled, auth) VALUES (?, ?, ?, ?, ?, ?, false, true)',
+                undef, $id, $r->{name}, $r->{type}, $r->{content}, $r->{ttl}, $r->{prio} // 0);
+        }
+    }
+    push @{ $res{changed} }, sprintf('%s zone %s (%d records, serial %s)', (@$cur ? 'updated' : 'wrote'), $zone, scalar(@$want) + scalar(@extra), $serial)
+                 . ($dups ? sprintf('; %d duplicate record%s dropped', $dups, $dups == 1 ? '' : 's') : '')
+                 . (@extra ? sprintf('; kept %d record%s this node cannot account for: %d node%s of the fleet never answered', scalar @extra, @extra == 1 ? '' : 's', scalar @$blind, @$blind == 1 ? '' : 's') : '');
+    $res{written} = 1;
+    return \%res;
+}
+
+# ---- records held twice (hearth dns dedupe, the doctor, dns.prom) -----------------------------------------------------
+#
+# Two rows are the same record when the zone, name, type, priority and content agree (pdnsutil's "Duplicate record found
+# in rrset" -- a ttl apart is the same record too); a zone's SOA rows are one record whatever their serials. The rows
+# pdnsutil rectify-zone writes for empty non-terminals (type NULL) are never counted.
+use constant DUP_PARTITION => "domain_id, lower(name), type, prio, CASE WHEN type = 'SOA' THEN '' ELSE content END";
+use constant DUPLICATES_SQL => 'SELECT d.name AS zone, count(*)::int AS groups, sum(g.n - 1)::int AS extra FROM (SELECT domain_id, count(*) AS n FROM records WHERE type IS NOT NULL GROUP BY '
+                             . DUP_PARTITION . ' HAVING count(*) > 1) g JOIN domains d ON d.id = g.domain_id GROUP BY d.name ORDER BY d.name';
+# the rows of one zone that duplicate a row with a lower id: what dedupe removes
+use constant DUP_ROWS_SQL => 'SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY ' . DUP_PARTITION . ' ORDER BY id) AS rn FROM records WHERE domain_id = ? AND type IS NOT NULL) x WHERE rn > 1 ORDER BY id';
+# [ { zone, groups, extra } ] for every zone in the database with a record held more than once; dies without the database
+sub duplicates ($self) { return $self->connect->selectall_arrayref(DUPLICATES_SQL, { Slice => {} }) // [] }
+
+# remove the duplicate rows of the zones (all that have any, or the ones named): per zone one transaction under the zone
+# lock, so a refresh on another dns node waits; the SOA is left as it is (pdns already answered the record once).
+# Returns [ { zone, removed, groups } ]; a dry run counts.
+sub dedupe ($self, @zones) {
+    my $dbh = $self->connect;
+    my %want = map { lc($_) => 1 } @zones;
+    my @todo = grep { !%want || $want{ $_->{zone} } } @{ $self->duplicates };
+    my @done;
+    for my $z (@todo) {
+        my $zone = $z->{zone};
+        my $dry = $self->dry_run;
+        $dbh->begin_work unless $dry;
+        my $ids;
+        eval {
+            $self->_zone_lock($dbh, $zone) unless $dry;
+            my ($id) = $dbh->selectrow_array('SELECT id FROM domains WHERE name = ?', undef, $zone);
+            $ids = defined $id ? $dbh->selectcol_arrayref(DUP_ROWS_SQL, undef, $id) : [];
+            $dbh->do('DELETE FROM records WHERE id = ANY(?)', undef, $ids) if @$ids && !$dry;
+            $dbh->commit unless $dry;
+            1;
+        } or do { my $e = $@; eval { $dbh->rollback } unless $dry; die($e =~ /^dns: / ? $e : "dns: removing the duplicates of zone $zone failed: " . errmsg($e) . "\n") };
+        push @done, { zone => $zone, removed => scalar @$ids, groups => $z->{groups} };
+    }
+    return \@done;
+}
+
+# dns.prom for the node exporter's textfile collector (docs/metrics-exposed.md): per zone in the database, the rows that
+# duplicate another (0 for a clean zone, so the series is there); written after every zone sync and every dedupe
+sub metrics_file ($self) { return Hearth::Exporters::textfile_dir() . '/dns.prom' }
+sub metrics_text ($self, $zones, $dups) {
+    my %extra = map { $_->{zone} => $_->{extra} } @$dups;
+    my $q = sub ($v) { return ($v // '') =~ s/(["\\])/\\$1/gr };
+    my @l = ('# HELP hearth_dns_duplicate_records Rows of the zone that duplicate another row (the same record stored twice): hearth dns dedupe removes them.',
+             '# TYPE hearth_dns_duplicate_records gauge');
+    push @l, map { sprintf 'hearth_dns_duplicate_records{zone="%s"} %d', $q->($_), $extra{$_} // 0 } sort keys %{ { map { $_ => 1 } @$zones, keys %extra } };
+    return join("\n", @l) . "\n";
+}
+sub write_metrics ($self) {
+    return 0 if $self->dry_run || !-d Hearth::Exporters::textfile_dir();
+    my $ok = eval {
+        my $zones = $self->connect->selectcol_arrayref('SELECT name FROM domains ORDER BY name') // [];
+        spew_atomic($self->metrics_file, $self->metrics_text($zones, $self->duplicates), 0644);
+        1;
+    };
+    return $ok ? 1 : 0;
+}
+# one line into the journal (ident hearth: journalctl -t hearth), as root
+our $JOURNAL;     # tests: a code ref that takes the lines
+sub journal ($self, @l) {
+    return $JOURNAL->(@l) if ref $JOURNAL eq 'CODE';
+    return unless $> == 0;
+    require Sys::Syslog;
+    Sys::Syslog::openlog('hearth', 'ndelay,pid', 'daemon') unless $self->{syslog}++;
+    Sys::Syslog::syslog('info', '%s', "dns $_") for @l;
 }
 
 # The generic SQL backend wants an MX/SRV priority in its own column and no
@@ -963,6 +1083,23 @@ sub cmd_refresh ($self, @args) {
     my @lines = ((@asked ? 'new records from ' . join(', ', @asked) : 'the nodes say what they said before'), map { "  $_" } @w);
     if ($quiet) { print { $self->{cli}{out} } map { "$_\n" } @lines if @w; return 0 }
     $self->say(@lines, 'dns: ' . $self->status_text);
+    return 0;
+}
+
+sub cmd_dedupe ($self, @args) {
+    my @bad = grep { /^-/ || !valid_hostname($_) } @args;
+    die "usage: hearth dns dedupe [<zone>...] [--dry-run]\n" if @bad;
+    my $dry = $self->dry_run;
+    my $done = $self->dedupe(@args);
+    unless (@$done) { $self->say('no record is held twice' . (@args ? ' in ' . join(', ', @args) : ' in any zone')); return 0 }
+    my $total = 0; $total += $_->{removed} for @$done;
+    my @lines = map { sprintf('%s: %s %d duplicate row%s (%d record%s held more than once)', $_->{zone}, $dry ? 'would remove' : 'removed', $_->{removed}, $_->{removed} == 1 ? '' : 's', $_->{groups}, $_->{groups} == 1 ? '' : 's') } @$done;
+    unless ($dry) {
+        $self->journal("dedupe: $_") for @lines;
+        $self->runner->('pdns_control', 'purge') if $total;
+        $self->write_metrics;
+    }
+    $self->say(@lines, sprintf('%s %d row%s in %d zone%s%s', $dry ? 'would remove' : 'removed', $total, $total == 1 ? '' : 's', scalar @$done, @$done == 1 ? '' : 's', $dry ? ' (a dry run: nothing changed)' : ''));
     return 0;
 }
 
