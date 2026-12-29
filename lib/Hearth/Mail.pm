@@ -1216,7 +1216,10 @@ sub follow_domains ($self) {
     my $had = -f $f ? (eval { slurp($f) } // '') : undef;
     return @changed if defined $had && $had eq $self->_followed_text;
     return (@changed, 'would render the mail files again: the mail domains changed') if $self->dry_run;
-    push @changed, 'the mail domains changed (' . join(', ', grep { $_ ne $self->base_domain } $self->domains) . '): rendered again';
+    my %old = map { $_ => 1 } grep { length } split /\n/, $had // '';
+    my %new = map { $_ => 1 } $self->domains;
+    my @diff = ((map { "$_ in" } sort grep { !$old{$_} } keys %new), (map { "$_ out" } sort grep { !$new{$_} } keys %old));
+    push @changed, 'the mail domains changed' . (defined $had && @diff ? ' (' . join(', ', @diff) . ')' : '') . ': rendered again';
     push @changed, $self->prepare, $self->reconcile;
     return @changed;
 }

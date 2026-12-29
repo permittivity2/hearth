@@ -112,6 +112,9 @@ sub bundle_for ($x, $d) {
     my $dbh = $x->{store}->dbh;
     my ($ok) = eval { $dbh->selectrow_array("SELECT to_regclass('certificates.bundle_domains') IS NOT NULL") };
     return undef unless $ok;
+    # the suite's certificates are in bundles (scope suite) once an issuer made the suite bundle: none, no bundle to name
+    my ($n) = eval { $dbh->selectrow_array('SELECT count(*) FROM certificates.bundles') };
+    return undef unless $n;
     my $rows = eval { $dbh->selectall_arrayref('SELECT domain, bundle FROM certificates.bundle_domains', { Slice => {} }) } // [];
     require Hearth::Certificates::Suite;
     my $f = ref $x->{cfg}{features} eq 'HASH' && ref $x->{cfg}{features}{certificates} eq 'HASH' ? $x->{cfg}{features}{certificates} : {};

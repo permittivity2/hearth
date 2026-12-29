@@ -122,6 +122,8 @@ is_deeply $r->{added}, [], 'a second import adds nothing';
 
 # ---- add: the plan (dry run), the refusals ---------------------------------------------------------------------------------
 my $ctx = { store => $store, identity => $ids, requests => $RQ, cfg => $cfg->load, facts => $facts, by => 'root@example.com', by_id => $admin, via => 'api' };
+is Hearth::Domains::Manage::bundle_for($ctx, 'new.example'), undef, 'no suite bundle made yet: no bundle named';
+$dbh->do(q{INSERT INTO certificates.bundles (name, kind) VALUES ('suite', 'suite')});
 my $plan = Hearth::Domains::Manage::plan_add($ctx, domain => 'New.Example.', owner => 'ann@example.com');
 is_deeply $plan->{problems}, [], 'new.example may be added' or diag explain $plan;
 is $plan->{domain}, 'new.example', 'lower case, no trailing dot'; is $plan->{registrar}, 't', 'the only registrar account the suite holds'; is $plan->{owner}, 'ann@example.com';
@@ -291,13 +293,15 @@ mkdir "$d/dkim"; mkdir "$d/dkim/new.example"; spew_atomic("$d/dkim/new.example/h
     local *Hearth::Mail::prepare = sub ($self) { push @did, 'prepare'; ('rendered') }; local *Hearth::Mail::reconcile = sub ($self) { push @did, 'reconcile'; () };
     my @f = $mail->()->follow_domains;
     like "@f", qr/archived the DKIM keys of new\.example \(being removed\) in \Q$d\E\/archive\/new\.example-\d+/, 'the DKIM keys archived';
-    like "@f", qr/the mail domains changed \(alpha\.example, beta\.example, both\.example, gone\.example, manual\.example\): rendered again/, 'the mail files rendered again';
+    like "@f", qr/the mail domains changed: rendered again/, 'the mail files rendered again (nothing recorded before: no list of what moved)';
     is_deeply \@did, [qw(prepare reconcile)], 'prepare and reconcile, as hearth apply';
     ok !-d "$d/dkim/new.example", 'gone from the signing keys';
     @did = ();
     spew_atomic("$d/followed", $mail->()->_followed_text, 0644);
     is_deeply [ $mail->()->follow_domains ], [], 'nothing changed: nothing done';
     is_deeply \@did, [], 'no render';
+    spew_atomic("$d/followed", "example.com\nold.example\n", 0644);
+    like join(' ', $mail->()->follow_domains), qr/the mail domains changed \(alpha\.example in, .*old\.example out\): rendered again/, 'what moved, in and out';
 }
 # the checker: the world still asks the suite -> stays; the world asks elsewhere -> the row goes
 $r = $m->run_check;
