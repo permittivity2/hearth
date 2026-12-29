@@ -25,6 +25,9 @@ use Hearth;
 
 # NAMES of cli/hearth_cli/abilities.py: where an id goes. undef: a built-in covers it.
 my %NAMES = (
+    # chat (docs/chat.md): the relay of the end-to-end encrypted chat; hearth-cli chat comes with the core's Python binding
+    # (python3-hearth-chat, stage M1 of the chat plan) -- a raw call would only move ciphertext about, so no command is generated
+    'chat-devices' => undef, 'chat-device-add' => undef, 'chat-device-remove' => undef, 'chat-keypackages-upload' => undef, 'chat-keypackages-count' => undef, 'chat-keypackages-claim' => undef, 'chat-conversations' => undef, 'chat-conversation' => undef, 'chat-conversation-create' => undef, 'chat-commit' => undef, 'chat-send' => undef, 'chat-changes' => undef, 'chat-wait' => undef, 'chat-ack' => undef,
     'sign-in' => undef, 'refresh-token' => undef, 'sign-out' => undef, 'check-token' => undef, 'sign-in-second-factor' => undef,
     'change-password' => [qw(password change)],
     'list-sessions' => [qw(sessions list)], 'end-session' => [qw(sessions end)], 'sign-out-other-sessions' => [qw(sessions end-others)],
@@ -147,6 +150,21 @@ my %OPTION_NAMES = ('mail-send draft_uid' => 'draft');
 my %METHOD_WORD = (GET => 'show', POST => 'add', PUT => 'set', PATCH => 'set', DELETE => 'remove');
 # the built-ins, for the abilities words() leaves out
 my %BUILTIN = (
+    # chat: no command yet (the core's Python binding and `hearth-cli chat`, `hearth-cli chat interactive` are stage M1)
+    'chat-devices' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-device-add' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-device-remove' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-keypackages-upload' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-keypackages-count' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-keypackages-claim' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-conversations' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-conversation' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-conversation-create' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-commit' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-send' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-changes' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-wait' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-ack' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
     'sign-in' => 'hearth-cli login you@example.com', 'sign-out' => 'hearth-cli logout', 'check-token' => 'hearth-cli whoami',
     'drive-upload-start' => 'hearth-cli drive put holiday.mp4 --dir Videos   # a file over 60 MB goes up in parts by itself; --chunked makes any file go that way',
     'drive-upload-part' => '(no command: hearth-cli drive put sends the parts by itself, with the progress on standard error)',

@@ -1,5 +1,6 @@
 #!/usr/bin/perl
-# hearth-chat -- Hearth's chat page (a Mojolicious application; for now a placeholder).
+# hearth-chat -- Hearth's chat daemon (a Mojolicious application): the page, and with features.chat.preview the
+# end-to-end encrypted chat's relay (ciphertext only; docs/chat.md).
 # `hearth-chat daemon` listens where features.chat.listen says
 # (default http://127.0.0.1:8089); hearth-chat.service runs it as hearth-chat.
 use v5.36;
@@ -18,7 +19,7 @@ __END__
 
 =head1 NAME
 
-hearth-chat - Hearth's chat page
+hearth-chat - Hearth's chat daemon
 
 =head1 SYNOPSIS
 
@@ -28,12 +29,15 @@ hearth-chat - Hearth's chat page
 =head1 DESCRIPTION
 
 A small Mojolicious application at C<chat.E<lt>base_domainE<gt>>, behind the
-login, in the realm's look. For now it serves one page that says when chat
-comes. It is normally run by B<hearth-chat.service> as the user B<hearth-chat>
+login, in the realm's look. It serves one page that says when chat comes and,
+where C<features.chat.preview> is true, the relay of the end-to-end encrypted
+chat under F</api>: a JSON family that stores and hands out ciphertext and
+routing, never anything it could read (schema chat). It is normally run by B<hearth-chat.service> as the user B<hearth-chat>
 (group hearth), listening where C<features.chat.listen> says, fronted by the web
 feature. Enable it with C<hearth enable chat>.
 
-Routes: C</> (the page), C</healthz>.
+Routes: C</> (the page), C</healthz>, C</api/...> (the relay: devices,
+keypackages, conversations, changes, wait, ack).
 
 =head1 SEE ALSO
 
