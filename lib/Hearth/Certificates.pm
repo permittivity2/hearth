@@ -133,7 +133,9 @@ sub names ($self) {
     for my $mod ($self->consumers) { push @n, map { lc } $mod->tls_names if $mod->can('tls_names') }
     push @n, $self->extra_names;
     my %seen;
-    return grep { !$seen{$_}++ } @n;
+    # a name under a removed domain (docs/domains.md "Removing"; the config's names: [mail.<d>] too) is asked for nobody
+    require Hearth::Domains::Source;
+    return Hearth::Domains::Source::keep_names($self, grep { !$seen{$_}++ } @n);
 }
 
 # ---- who answers the DNS-01 challenges -----------------------------------------------------

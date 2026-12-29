@@ -178,6 +178,8 @@ sub tombstoned_zones ($self) { return Hearth::Domains::Source::out_of_dns($self-
 sub config_zones ($self) { my $z = $self->fcfg->{zones}; return ref $z eq 'ARRAY' ? @$z : defined $z ? ($z) : () }
 sub table_rows ($self) { require Hearth::Domains::Source; return Hearth::Domains::Source::for_module($self) }
 sub table_zones ($self) { return Hearth::Domains::Source::dns($self->table_rows) }
+# the tombstoned domains (removing, removed): no record under one is published, the config's own neither (desired)
+sub gone_domains ($self) { require Hearth::Domains::Source; return Hearth::Domains::Source::gone($self) }
 
 # the facts the admin page and the domains checker read (docs/fleet.md "Admin requests and facts", docs/domains.md): the
 # nameserver names, the public addresses and the zones this node serves -- a login or API node has no dns block, and the
@@ -308,6 +310,10 @@ sub desired ($self) {
     my @ns  = $self->nameservers;
     my $own = [ { who => 'here', feature => 'dns' } ];
     my $caa = $self->caa;
+    # the tombstoned domains (removing, removed; docs/domains.md "Removing"): no record of a name under one is published --
+    # not the web nodes' sites, not the config's own records, not a proof -- and nothing says it is "under no zone"
+    my @gone = $self->gone_domains;
+    my $gone = sub ($n) { return @gone ? defined Hearth::Domains::Source::under_any($n, @gone) : 0 };
     my %z;
     for my $zone ($self->zones) {
         my @r = ({ name => $zone, type => 'SOA', content => "$ns[0] " . $self->hostmaster . " 0 10800 3600 604800 3600", ttl => $ttl, from => $own });
@@ -333,7 +339,7 @@ sub desired ($self) {
     # a domain of the domains table that asks for it ('names'; one added through the domains API): mail.<domain> at the
     # public addresses, the name the old realm gave every domain (a config record of the same name and type still wins)
     for my $d (Hearth::Domains::Source::names($self->table_rows)) {
-        next unless $z{$d};
+        next unless $z{$d} && !$gone->($d);
         push @{ $z{$d} }, $self->public_records("mail.$d", $ttl, [ { who => 'here', feature => 'domains' } ], @ips);
     }
     my ($recs, $conflicts) = Hearth::DNS::Records::merge($self->sources);
@@ -341,6 +347,7 @@ sub desired ($self) {
     my %unplaced;
     my %ns_host = map { $_ => 1 } @ns;
     for my $e (@$recs) {
+        next if $gone->($e->{name});
         my $zone = Hearth::DNS::Records::zone_for($e->{name}, keys %z);
         unless ($zone) { push @{ $unplaced{ Hearth::DNS::Records::from_text(@{ $e->{from} // [] }) || '?' } }, "$e->{name} $e->{type}"; next }
         if ($e->{content} eq Hearth::DNS::Records::PUBLIC) {
@@ -354,6 +361,7 @@ sub desired ($self) {
     # pending DNS-01 proofs: TXT at _acme-challenge.<name>, short-lived
     my $ch = $self->challenges;
     for my $name (sort keys %$ch) {
+        next if $gone->($name);
         my $zone = Hearth::DNS::Records::zone_for(lc $name, keys %z) or next;
         push @{ $z{$zone} }, map { { name => '_acme-challenge.' . lc $name, type => 'TXT', content => "\"$_\"", ttl => 60, from => [ { who => 'here', feature => 'challenge' } ] } } @{ $ch->{$name} };
     }
@@ -372,6 +380,7 @@ sub desired ($self) {
         next unless $z{$zone};
         my $name = lc($e->{name} // '@');
         $name = _qualify($name, $zone);
+        next if $gone->($name);     # a config record under a removed domain: left out with its zone, quietly
         my $type = uc($e->{type} // '');
         push @{ $cfg_recs{$zone} }, { name => $name, type => $type, content => "$e->{content}", ttl => ($e->{ttl} // $ttl), from => [ { who => 'config' } ] };
         $override{$zone}{"$name|$type"} = 1;
@@ -436,7 +445,9 @@ sub check ($self) {
             if (ref $e ne 'HASH') { push @problems, "record $i must be a mapping { name, type, content }"; next }
             push @problems, "record $i: type '" . ($e->{type} // '') . "' is not one of @TYPES" unless grep { $_ eq uc($e->{type} // '') } @TYPES;
             push @problems, "record $i: content is missing" unless defined $e->{content} && length $e->{content};
-            push @problems, "record $i: zone '$e->{zone}' is not served here (add it to zones)" if defined $e->{zone} && !grep { $_ eq lc $e->{zone} } $self->zones;
+            # a record under a removed domain (docs/domains.md "Removing") is quiet: desired leaves it out with its zone
+            push @problems, "record $i: zone '$e->{zone}' is not served here (add it to zones)"
+                if defined $e->{zone} && !(grep { $_ eq lc $e->{zone} } $self->zones) && !defined Hearth::Domains::Source::under_any($e->{zone}, $self->gone_domains);
         }
         # a CNAME must be the only record at its name: the config putting one beside another record (or a second CNAME) at
         # one name is a zone pdns cannot answer consistently -- and at a zone's apex it sits beside the SOA and NS, which stay

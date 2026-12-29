@@ -40,6 +40,11 @@ use constant MAIL_STATES => qw(added glue-pending active);
 use constant DNS_STATES  => qw(added glue-pending active removing);
 use constant MEMO_SECONDS => 20;
 
+# the last rows this process read from the database, and whether the last read answered: a process that cannot write the
+# cache file (a daemon not running as root) keeps its own last list when a query fails, never none
+our @LAST;
+our $LAST_OK = 1;
+
 sub cache_file () { return $ENV{HEARTH_DOMAINS_SOURCE} // '/var/lib/hearth/domains-source.json' }
 
 # the rows from one handle: [ { domain, state, serves => [...] } ], the base domain left out; dies when the query fails,
@@ -81,8 +86,10 @@ sub rows (%o) {
         _save($file, @r);
         @r;
     };
-    return @rows unless $@;
-    return _load($file);        # the database did not answer: the last list read
+    unless ($@) { @LAST = @rows; $LAST_OK = 1; return @rows }
+    $LAST_OK = 0;
+    my @kept = _load($file);    # the database did not answer: the last list read (on disk, else this process's own)
+    return @kept ? @kept : @LAST;
 }
 
 # a feature module's rows, remembered on the module for a few seconds (a module object lives for one run or one request)
@@ -92,6 +99,7 @@ sub for_module ($mod) {
     return @{ $m->{rows} } if $m && time - $m->{at} < MEMO_SECONDS;
     my $cfg = eval { $mod->config->load } // {};
     my @rows = rows(cfg => $cfg, ($mod->{connect} ? (dbh => sub { $mod->{connect}->($cfg) }) : ()));
+    @rows = @{ $m->{rows} } if !$LAST_OK && $m && !@rows;     # the query failed and nothing was kept: this module's last list
     $mod->{_domains_source} = { at => time, rows => \@rows };
     return @rows;
 }
@@ -112,5 +120,31 @@ sub out_of_dns    (@rows) { return removed(@rows) }
 sub not_in_bundle (@rows) { return _names(grep { ($_->{state} // '') ne 'active' || ($_->{delegate} // 'suite') eq 'registrar' } @rows) }
 # a list less the domains given, never the base domain: subtract([list], [out], $base)
 sub subtract ($list, $out, $base = '') { my %o = map { lc($_) => 1 } @$out; delete $o{ lc $base }; return grep { !$o{ lc $_ } } @$list }
+
+# ---- names under a tombstone (docs/domains.md "Removing": everything derived from a removed domain goes quiet) ----------------
+# A removal is the administrator's word on a domain AND every name under it: the web sites of its names are not served, the
+# records the features publish for them and the config's own records under it are left out of the zones, the certificate
+# names under it asked for nobody, the blackbox probes of its sites stop -- quietly, with no doctor note saying a name is
+# "under no zone" (the zone is gone on purpose). `hearth domains restore` brings every one of them back at the next run.
+#
+#   my @gone = Hearth::Domains::Source::gone($mod);              # the tombstoned domains (removing, removed), never the base domain
+#   Hearth::Domains::Source::is_removed($mod, $name)              # the tombstoned domain $name is or is under, or undef
+#   my @kept = Hearth::Domains::Source::keep_names($mod, @names)  # the names under no tombstone
+#
+# $mod is a feature module (for_module: its config's database block, the rows memoed on it for a few seconds; a failed query
+# keeps the last list read -- on disk, in the process, on the module -- never none because one query failed).
+sub under_any ($name, @domains) {
+    return undef unless defined $name && length $name;
+    my $n = lc $name; $n =~ s/\.$//;
+    for my $dom (@domains) { my $x = lc $dom; return $x if $n eq $x || substr($n, -(length($x) + 1)) eq ".$x" }
+    return undef;
+}
+sub gone ($mod) {
+    my @rows = eval { for_module($mod) };
+    my $bd = lc(eval { $mod->config->load->{base_domain} } // '');
+    return grep { $_ ne $bd } out_of_mail(@rows);
+}
+sub is_removed ($mod, $name) { my @g = gone($mod); return @g ? under_any($name, @g) : undef }
+sub keep_names ($mod, @names) { my @g = gone($mod); return @names unless @g; return grep { !defined under_any($_, @g) } @names }
 
 1;

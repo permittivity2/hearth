@@ -145,8 +145,16 @@ config's entries may go (the table then brings the same lists); until then they 
 | dns zones (PowerDNS, the fleet listener's DNS-01 names) | still served (the world may still ask) | out: the dns nodes drop the zone, a config zone too |
 | certificate bundles | out: leaves its bundle at the next renewal | out |
 | `hearth domains import` | never added again (said: "removed, not added again") | never added again |
+| web sites (nginx, the edges' routes, the per-node certificate names) | a site whose names are all under the domain is not served; a site that mixes names keeps the others (`hearth web sites` says what was left out) | the same |
+| records under the domain (the web nodes' A records, the config's `features.dns.records`, `mail.<domain>`, DNS-01 proofs) | left out of the zone (only SOA and NS stay), quietly | left out with the zone, quietly: no "is not served here" problem, no "publishes records under no zone" note |
+| `features.certificates.names` (a `mail.<domain>` line) | asked for nobody, no "under no zone" note | the same |
+| blackbox probes of the domain's sites (`PublicVhostDown`) | no probe: the target goes, the alert resolves | the same |
 
-The base domain is never subtracted (it cannot be removed).
+Every one of them asks one helper, `Hearth::Domains::Source::gone` / `is_removed` / `keep_names` (the tombstones, memoed for
+20 s per module; a database that does not answer keeps the last list read -- on disk, in the process -- never none). The
+web nodes follow within a minute (`hearth-fleet-requests.timer`: the sites' names changed -> rendered again, nginx
+reloaded), the dns nodes at their next refresh, the metrics server at its next targets refresh. `hearth domains restore`
+brings every one of them back the same way. The base domain is never subtracted (it cannot be removed).
 
 ## Adding a domain
 

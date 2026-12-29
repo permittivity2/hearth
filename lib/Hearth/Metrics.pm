@@ -485,14 +485,20 @@ sub target_groups ($self, $view = undef) {
 # the prober's list: every site each node serves, over https when the node has TLS, plus probes_extra
 sub probe_groups ($self, $view = undef) {
     $view //= $self->view;
+    # a removed domain's sites are probed no more (docs/domains.md "Removing"): a node still reporting one -- a hearthd from
+    # before, or the minute before it follows -- must not page anybody with PublicVhostDown
+    require Hearth::Domains::Source;
+    my @gone = Hearth::Domains::Source::gone($self);
+    my $kept = sub (@n) { return @gone ? grep { !defined Hearth::Domains::Source::under_any($_, @gone) } @n : @n };
     my @g;
     for my $addr (sort keys %$view) {
         my $n = $view->{$addr};
-        my @h = @{ $n->{hosts} // [] } or next;
+        my @h = $kept->(@{ $n->{hosts} // [] }) or next;
         my $scheme = $n->{tls} ? 'https' : 'http';
         push @g, { targets => [ map { "$scheme://$_/" } @h ], labels => { host => $n->{hostname} // $addr, node => $addr, ($n->{tls} ? () : (__param_module => 'http_site')) } };
     }
-    push @g, { targets => [ $self->probes_extra ], labels => { extra => 'config' } } if $self->probes_extra;
+    my @extra = grep { my ($h) = m{^https?://([^/:]+)}; !$h || $kept->($h) } $self->probes_extra;
+    push @g, { targets => \@extra, labels => { extra => 'config' } } if @extra;
     return \@g;
 }
 sub _target_json ($groups) { return JSON::PP->new->canonical->pretty->encode($groups) }

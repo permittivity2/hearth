@@ -167,6 +167,10 @@ sub sites ($self) {
             }
         }
     }
+    # a removed domain (docs/domains.md "Removing"): the names under it are served by no site -- a site whose names are all
+    # under one is left out whole (no nginx site, no certificate name, no A record, no probe), one that mixes names keeps
+    # the others. The landing (base_domain) never. `hearth domains restore` brings them back at the next run.
+    @s = $self->without_removed(@s);
     # one zone, one rate: two sites asking different rates of one limit zone is a problem (limit_zones)
     push @problems, @{ (limit_zones(\@s))[1] };
     # sites behind the login need the login service
@@ -192,6 +196,42 @@ sub sites ($self) {
     my @apps = map { { name => $_->{name}, upstream => $_->{metrics} } } grep { defined $_->{metrics} } @kept;
     if (my ($def) = grep { $_->{default} } @kept) { $def->{metrics_apps} = \@apps if @apps }
     return (\@kept, \@problems);
+}
+
+# the sites less the names under a tombstoned domain (Hearth::Domains::Source::gone); what went is kept in
+# $self->{left_out} = [ { name, hosts => [ the names left out ], whole => 0|1 } ] for `hearth web sites`
+sub without_removed ($self, @s) {
+    require Hearth::Domains::Source;
+    my @gone = Hearth::Domains::Source::gone($self);
+    $self->{left_out} = [];
+    return @s unless @gone;
+    my @kept;
+    for my $site (@s) {
+        if ($site->{source} eq 'landing') { push @kept, $site; next }
+        my (@in, @out);
+        for my $h (@{ $site->{hosts} }) { if (defined Hearth::Domains::Source::under_any($h, @gone)) { push @out, $h } else { push @in, $h } }
+        if (!@out) { push @kept, $site; next }
+        push @{ $self->{left_out} }, { name => $site->{name}, hosts => \@out, whole => (@in ? 0 : 1) };
+        next unless @in;
+        push @kept, { %$site, hosts => \@in };
+    }
+    return @kept;
+}
+
+# ---- following the domains table (docs/domains.md "Removing") -----------------------------------------------------------------
+# hearth-fleet-requests.timer calls follow_domains() every minute on every node with a database block (Hearth::Fleet's
+# requests_run): when the sites' names differ from the ones this node last rendered -- a domain removed or restored -- the
+# sites are rendered again and nginx reloaded, as `hearth apply` would. Nothing changed: one query and nothing else.
+sub followed_file ($self) { return $self->{followed_file} // $ENV{HEARTH_WEB_FOLLOWED} // '/var/lib/hearth/web-sites-followed' }
+sub _followed_text ($self, $sites = undef) { ($sites) = $self->sites unless $sites; return join('', map { "$_->{name} " . join(' ', @{ $_->{hosts} }) . "\n" } sort { $a->{name} cmp $b->{name} } @$sites) }
+sub follow_domains ($self) {
+    my $text = $self->_followed_text;
+    my $f = $self->followed_file;
+    my $had = -f $f ? (eval { slurp($f) } // '') : undef;
+    return () if defined $had && $had eq $text;
+    return ('would render the sites again: their names changed') if $self->dry_run;
+    my @changed = $self->reconcile;     # writes the followed file
+    return defined $had ? ('the sites\' names changed (a domain removed or restored): rendered again', @changed) : @changed;
 }
 
 # a site's logs, one pair per site named after it (the landing's is nginx's default server's: every request for
@@ -692,6 +732,7 @@ sub reconcile ($self) {
         push @changed, $self->_reload_nginx;
     }
     elsif ($pending && !$self->dry_run) { push @changed, $self->_reload_nginx }
+    unless ($self->dry_run) { my $f = $self->followed_file; eval { make_path(dirname($f)); spew_atomic($f, $self->_followed_text($sites), 0644) } }   # what follow_domains compares
     return @changed;
 }
 
@@ -895,6 +936,7 @@ sub cmd_sites ($self, @args) {
         map { [ $_->{name} . ($_->{default} ? ' (default)' : ''), join(' ', @{ $_->{hosts} }), ($_->{kind} eq 'proxy' ? "proxy $_->{proxy}" : $_->{kind} eq 'redirect' ? "redirect $_->{redirect}" : $_->{root}) . ($_->{name_redirect} ? " ($_->{name_redirect}{from} -> $_->{name_redirect}{to})" : ''), $_->{source},
                 $_->{written} && $_->{enabled} ? 'in place' : $_->{written} ? 'written, not enabled' : 'not written (hearth apply)' ] } @rows)) if @rows;
     $self->say('no sites') unless @rows;
+    $self->say(($_->{whole} ? "site $_->{name} left out" : "site $_->{name}: left out " . join(' ', @{ $_->{hosts} })) . ' (under a removed domain: hearth domains list)') for @{ $self->{left_out} // [] };
     $self->say_err("problem: $_") for @$problems;
     return @$problems ? 1 : 0;
 }
