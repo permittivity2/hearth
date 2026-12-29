@@ -1,3 +1,20 @@
+hearthd (0.120.0) unstable; urgency=medium
+
+  * calendar: guests and invitations to any address (REQUEST, update and
+    CANCEL by mail from the person, answers read back by mail or in the
+    suite's invitations inbox), reminders on events, a calendar renamed,
+    recoloured, deleted, an event moved to another calendar, the series
+    key on every occurrence. API abilities calendar-change|remove|
+    invite-resend|set-attendee-status|invitations|invitation-answer;
+    hearth-cli `cal ...`. schema calendar/004.
+  * contacts: the trash emptied, a card destroyed, photos (get, set,
+    remove); search hits carry ids.
+  * identities: your webmail identities listed and edited over the API
+    and on the account page; AI approvals over the API and on the
+    account page; `search ai=1`. `hearth apply` on a webmail node grants
+    the API what it needs in the roundcube database.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 29 Dec 2026 00:15:54 -0600
 hearthd (0.119.1) unstable; urgency=medium
 
   * API: mail-read answers delivered_to and original_to as one line of
