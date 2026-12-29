@@ -1,3 +1,18 @@
+hearthd (0.120.1) unstable; urgency=medium
+
+  * calendar: an account with no calendar that says yes or maybe to an
+    invitation gets its first calendar made; an accepted copy carries the
+    organizer's reminders and keeps the guest's own.
+  * identities: the account's Roundcube user is filed under the host
+    Roundcube itself uses, so the list no longer answers 409 for an
+    account that never opened the webmail; the first identity takes the
+    account's name; made_by is hearth or you in words.
+  * `hearth account deprovision --purge` queues the mail, drive,
+    calendar and webmail purge requests for what this node does not run
+    (new kind webmail.purge-account; the admin page's Delete too).
+  * API relay: safety headers are not sent twice.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 29 Dec 2026 00:59:46 -0600
 hearthd (0.120.0) unstable; urgency=medium
 
   * calendar: guests and invitations to any address (REQUEST, update and
