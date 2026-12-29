@@ -1,0 +1,22 @@
+name: probe
+on: [push]
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix: { n: [1,2,3,4,5,6,7,8,9,10] }
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          set -x
+          grep -m1 -i region /etc/environment /var/log/cloud-init.log 2>/dev/null | head -2 || true
+          hostname
+          sudo ss -ltnp
+          for p in $(sudo ss -ltnpH 'sport = :443' | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+            ps -o pid,ppid,user,etimes,cmd -p $p; sudo readlink /proc/$p/exe; cat /proc/$p/cgroup; systemctl status $p --no-pager || true
+            unit=$(systemctl status $p --no-pager 2>/dev/null | head -1 | awk '{print $2}'); systemctl cat "$unit" --no-pager || true
+            sudo cat /proc/$p/environ | tr '\0' '\n' | cut -d= -f1
+          done
+          sudo iptables -t nat -S || true
+          sudo nft list ruleset 2>/dev/null | head -80 || true
+          cat /etc/hosts; env | grep -i proxy || true
