@@ -298,7 +298,7 @@ $r = ask($mcp, 'resources/read', { uri => 'hearth://config' });
 my $cfg = JSON::PP->new->decode($r->{result}{contents}[0]{text});
 is $cfg->{smtp}{password}, '***', 'the config resource masks the password'; is $cfg->{smtp}{user}, 'bob', 'other values as they are'; is $cfg->{base_domain}, 'home.test', 'the whole config';
 $r = ask($mcp, 'resources/read', { uri => 'hearth://status' });
-like $r->{result}{contents}[0]{text}, qr/^hearth \Q$Hearth::VERSION\E on .* -- base_domain home\.test/, 'the status text' or diag explain $r;
+like $r->{result}{contents}[0]{text}, qr/^hearth \Q$Hearth::VERSION\E on .* -- realm home\.test/, 'the status text' or diag explain $r;
 $r = ask($mcp, 'resources/read', { uri => 'hearth://docs/nope' });
 is $r->{error}{code}, -32002, 'a missing manual: resource not found (legacy code)'; is_deeply $r->{error}{data}, { uri => 'hearth://docs/nope' }, 'with the uri';
 $r = ask($mcp, 'resources/read', modern({ uri => 'hearth://docs/../etc' }));

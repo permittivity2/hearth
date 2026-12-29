@@ -37,7 +37,7 @@
 # it, the name relative to the zone ('@' the apex), TXT content quoted as PowerDNS holds it, sorted by name, type,
 # content; a disabled record is left out and said on stderr; a type Hearth's dns feature does not take is a comment.
 # NS rows stay -- an apex that names other nameservers than the realm's, a delegation inside the zone, their glue --
-# except, with --base-domain B, the apex NS rows naming the realm's own nameservers (ns1.B, ns2.B): Hearth derives those.
+# except, with --base-domain B (or --realm B), the apex NS rows naming the realm's own nameservers (ns1.B, ns2.B): Hearth derives those.
 # Roundcube contacts: the `roundcube` schema of the homelab database, the user matched by username = the email (case
 # aside); each live contact's stored vCard as it is, its groups as CATEGORIES (Hearth's labels), a UID made from the
 # row when the card has none -- one vCard 3.0 stream for hearth contacts import.
@@ -53,7 +53,7 @@ my $J = JSON::PP->new->canonical->utf8;      # the database hands back character
 sub usage () {
     die "usage: homelab-export.pl accounts --domain D [--forward-owner EMAIL] | notes --email E | calendar --email E --out DIR\n"
       . "       | drive --email E --out DIR [--storage PATH] [--copy] | dkim --domain D --kek-config FILE [--selector S] | domains\n"
-      . "       | zone --domain D [--base-domain B] [--json] | roundcube-contacts --email E\n"
+      . "       | zone --domain D [--base-domain|--realm B] [--json] | roundcube-contacts --email E\n"
       . "       common: --dsn dbi:Pg:dbname=homelab (default; zone: dbi:Pg:dbname=powerdns, PowerDNS's own database; PGUSER/PGPASSWORD from the environment)\n";
 }
 
@@ -406,7 +406,7 @@ SQL
 
 sub main (@argv) {
     my %o;
-    GetOptionsFromArray(\@argv, \%o, 'dsn=s', 'json', 'domain=s', 'email=s', 'out=s', 'storage=s', 'copy', 'selector=s', 'kek-config=s' => \$o{kek_config}, 'forward-owner=s' => \$o{forward_owner}, 'base-domain=s' => \$o{base_domain}) or usage();
+    GetOptionsFromArray(\@argv, \%o, 'dsn=s', 'json', 'domain=s', 'email=s', 'out=s', 'storage=s', 'copy', 'selector=s', 'kek-config=s' => \$o{kek_config}, 'forward-owner=s' => \$o{forward_owner}, 'base-domain|realm=s' => \$o{base_domain}) or usage();
     my $what = shift @argv // usage();
     usage() if @argv;
     $o{dsn} //= $what eq 'zone' ? 'dbi:Pg:dbname=powerdns' : 'dbi:Pg:dbname=homelab';     # PowerDNS keeps its own database on the old fleet

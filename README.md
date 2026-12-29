@@ -32,7 +32,8 @@ sudo hearth forget web      # takes a disabled feature off the machine: its pack
                             #  hearth wrote for it; its data stays unless --data
 ```
 
-Config lives in `/etc/hearth/hearth.conf` (set `base_domain`) plus one drop-in per feature in
+Config lives in `/etc/hearth/hearth.conf` (set `realm: example.com`, the realm's base domain; `base_domain:` is the older
+spelling and is read the same) plus one drop-in per feature in
 `/etc/hearth/config.d/`, written by `hearth enable|disable`. `man hearth` has the rest.
 
 Day two, from any node:

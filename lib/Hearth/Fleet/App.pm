@@ -592,7 +592,7 @@ sub dns_answers ($c) {
         return $c->render(json => { error => Hearth::Fleet::App::NO_DNS_HERE, dns => JSON::PP::false }, status => 501);
     }
     $c->_done('ok');
-    return $c->render(json => { ok => JSON::PP::true, dns => JSON::PP::true, base_domain => $app->base_domain, zones => [ $app->zones ], node => $app->node_name });
+    return $c->render(json => { ok => JSON::PP::true, dns => JSON::PP::true, base_domain => $app->base_domain, realm => $app->base_domain, zones => [ $app->zones ], node => $app->node_name });
 }
 
 # POST /dns/challenge { name, value } and POST /dns/challenge/clear { name }: the proof published or removed here

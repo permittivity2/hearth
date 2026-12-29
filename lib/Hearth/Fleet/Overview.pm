@@ -149,7 +149,7 @@ sub _node_row ($a, $now) {
     my @warn = grep { !(/^([a-z][a-z0-9-]*): / && $feat{$1}) } @{ $s->{warnings} // [] };
     my $healthy = $d->{error} ? undef : $d->{healthy} ? 1 : 0;
     push @warn, "doctor: $d->{error}" if $d->{error};
-    return { %row, hostname => $s->{hostname}, hearthd => $s->{hearth} // $pin->{hearthd}, base_domain => $s->{base_domain},
+    return { %row, hostname => $s->{hostname}, hearthd => $s->{hearth} // $pin->{hearthd}, base_domain => $s->{base_domain}, realm => $s->{realm} // $s->{base_domain},
              reachable => _bool(1), error => undef, ok => _bool($s->{ok}), healthy => (defined $healthy ? _bool($healthy) : undef),
              (map { $_ => $s->{$_} } grep { defined $s->{$_} } qw(ram_mb ram_avail_mb disk_avail_mb uptime_seconds)),
              vips => (ref $s->{vips} eq 'ARRAY' ? $s->{vips} : []),      # the floating addresses the node reports: { feature, address, held } (docs/redundancy.md)

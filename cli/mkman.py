@@ -118,7 +118,7 @@ def manpage(version, index=None):
                 "say it (@file reads one, - standard input), --body-file <path> reads one from a file; a field given as an option is set over it.")
     out += section("OPTIONS")
     out += item(bold("-j") + ", " + bold("--json"), "Print the answer as the server sent it, JSON, pretty, nothing else: for jq or another program. A global option: it goes before the command.")
-    out += item(bold("-p") + ", " + bold("--profile") + " " + italic("<bd>"), "The realm to talk to, by its base domain. Default: the profile in use (hearth-cli profile use), or HEARTH_CLI_PROFILE.")
+    out += item(bold("-p") + ", " + bold("--profile") + ", " + bold("--realm") + " " + italic("<bd>"), "The realm to talk to, by its base domain (--realm and --profile are one option). Default: the profile in use (hearth-cli profile use), or HEARTH_CLI_PROFILE.")
     out += item(bold("--version"), "Which hearth-cli this is.")
     out += section("PROFILES")
     out += para("A profile is one realm, named after its base domain (example.com), and holds the API's address, the account's email and, for a realm that runs "
@@ -151,7 +151,7 @@ def manpage(version, index=None):
                 "and the server's answer is relayed as it is.")
     out += section("COMMANDS")
     out += item(bold("hearth-cli login") + " [" + bold("--profile") + " " + italic("<bd>") + "] [" + bold("--api") + " " + italic("<url>") + "] [" + bold("--ca") + " " + italic("<file>") + "] [" + bold("--mail") + "] [" + bold("--trust") + "] " + italic("<email>"),
-                "Sign in. --profile names the profile (the realm's base domain; else it is taken from an --api at api.<bd>, else from the email's domain); --api when the API is not at https://api.<base domain>; --ca the realm's CA certificate when it runs its own CA; --mail has the second factor's code mailed to the recovery address; --trust keeps this device trusted for 30 days.")
+                "Sign in. --profile (or --realm) names the profile (the realm's base domain; else it is taken from an --api at api.<bd>, else from the email's domain); --api when the API is not at https://api.<base domain>; --ca the realm's CA certificate when it runs its own CA; --mail has the second factor's code mailed to the recovery address; --trust keeps this device trusted for 30 days.")
     out += item(bold("hearth-cli logout"), "Sign out: the session ends, this box's tokens go.")
     out += item(bold("hearth-cli whoami"), "Who the token is: account, kind, scope, until when (GET /api/v1/auth/introspect).")
     out += item(bold("hearth-cli update"), "Fetch the realm's ability index again. It is fetched by itself when the cached one is a day old.")

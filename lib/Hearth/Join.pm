@@ -166,7 +166,7 @@ sub import_bundle ($self, $text) {
         my @on = eval { $cli->config->enabled_features };
         die "import: this node serves $cfg->{base_domain} (" . scalar(@on) . ' feature' . (@on == 1 ? '' : 's') . " enabled) and the bundle is $b->{base_domain}'s -- `hearth import --move` takes the node into that realm\n"
             if @on && !$self->{move} && length($cfg->{base_domain} // '');
-        $cli->config->update_dropin('suite', sub ($doc) { $doc->{base_domain} = $b->{base_domain} }, "# The realm this node belongs to (hearth import).\n");
+        $cli->config->update_dropin('suite', sub ($doc) { delete $doc->{realm}; $doc->{base_domain} = $b->{base_domain} }, "# The realm this node belongs to (hearth import).\n");
         push @changed, "base_domain $b->{base_domain}";
     }
     my $want = { host => $b->{database}{host}, port => $b->{database}{port} // 5432, name => $b->{database}{name} // 'hearth', user => $b->{database}{user} // 'hearth',

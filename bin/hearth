@@ -50,6 +50,10 @@ enable> and C<hearth disable> write one drop-in per feature,
 F</etc/hearth/config.d/E<lt>featureE<gt>.yml>, and own only its
 C<features.E<lt>featureE<gt>.enabled> key.
 
+The realm -- this installation, named by its base domain -- is C<realm:> in the
+configuration; C<base_domain:> is the older spelling of the same key and is read
+the same. A file that sets both to two different names is a configuration error.
+
 =head1 COMMANDS
 
 =over 4

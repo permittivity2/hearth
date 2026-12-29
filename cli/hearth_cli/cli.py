@@ -1050,14 +1050,14 @@ def build_parser(index=None, profile_names=None):
                     epilog=tree + f"man {PROG} describes every one.")
     parser.hint = None if index else SIGN_IN_FIRST
     parser.add_argument("-j", "--json", action="store_true", help="print the server's JSON answer instead of a table")
-    parser.add_argument("-p", "--profile", metavar="<bd>", help="the realm to talk to, by its base domain (default: the profile in use, or HEARTH_CLI_PROFILE)").completer = \
+    parser.add_argument("-p", "--profile", "--realm", dest="profile", metavar="<bd>", help="the realm to talk to, by its base domain; --realm is the same option (default: the profile in use, or HEARTH_CLI_PROFILE)").completer = \
         argcomplete.completers.ChoicesCompleter(profile_names)
     parser.add_argument("--version", action="version", version=f"{PROG} {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
 
     p = sub.add_parser("login", help="sign in to a realm: the password is asked for, the profile is made", description="Sign in. The password is asked for (never an argument); the tokens go to ~/.config/hearth-cli/tokens/<bd>.json, mode 0600.")
     p.add_argument("email", help="the account's address")
-    p.add_argument("-p", "--profile", dest="login_profile", metavar="<bd>", help="the profile's name, the realm's base domain (default: from --api at api.<bd>, else the email's domain)")
+    p.add_argument("-p", "--profile", "--realm", dest="login_profile", metavar="<bd>", help="the profile's name, the realm's base domain; --realm is the same option (default: from --api at api.<bd>, else the email's domain)")
     p.add_argument("--api", metavar="<url>", help="the API's address when it is not https://api.<base domain>")
     p.add_argument("--ca", metavar="<file>", help="the realm's CA certificate, for a realm that runs its own CA")
     p.add_argument("--mail", action="store_true", help="for the second factor, have a code mailed to the recovery address (the code by mail must be on) instead of typing the app's")

@@ -266,7 +266,7 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
     # with the dns feature enabled here
     $app->hearth({ base_domain => 'home.test', features => { dns => { enabled => JSON::PP::true } }, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] } ] } });
     ok $app->dns_enabled, 'dns enabled as the listener reads the config';
-    $t->get_ok('/dns/challenge' => signed($pk, 'GET', '/dns/challenge'))->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/dns' => JSON::PP::true)->json_is('/base_domain' => 'home.test')->json_is('/node' => 'node1.home.test');
+    $t->get_ok('/dns/challenge' => signed($pk, 'GET', '/dns/challenge'))->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/dns' => JSON::PP::true)->json_is('/base_domain' => 'home.test')->json_is('/realm' => 'home.test')->json_is('/node' => 'node1.home.test');
     like $audit[-1], qr/GET \/dns\/challenge ok \d+ms$/, 'the probe is logged';
     @cmds = ();
     $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $body), $body)->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/what' => 'set')
