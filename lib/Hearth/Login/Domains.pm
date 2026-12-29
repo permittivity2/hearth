@@ -146,10 +146,10 @@ __DATA__
 %   }
 % }
 % for my $p (@{ $w->{problems} }) {
-<p class="banner banner--error"><%= $p =~ s/^domain \S+: //r %></p>
+<p class="banner banner--error"><%= $p =~ s/^\S+: //r %></p>
 % }
 % for my $n (@{ $w->{notes} }) {
-<p class="banner banner--info"><%= $n =~ s/^domain \S+: //r %></p>
+<p class="banner banner--info"><%= $n =~ s/^\S+: //r %></p>
 % }
 </div></section>
 <section class="panel" id="glue"><div class="panel__head"><h2 class="panel__title">The nameservers, as the public resolvers see them</h2></div><div class="panel__body">

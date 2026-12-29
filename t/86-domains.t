@@ -201,8 +201,8 @@ SKIP: {
     $other->selectrow_array("SELECT pg_advisory_unlock(hashtext('hearth.domains.check'))");
     # the doctor
     my $chk = $dm->check;
-    like "@{ $chk->{problems} }", qr/domain beta\.example: the registration expires in 1?\d days .*auto-renew is off/, 'the doctor: beta expires within two weeks';
-    like "@{ $chk->{notes} }", qr/domain example\.com: the registrar could not be asked -- fake registrar \(t\): example\.com is not in this account/, 'a note for the registrar\'s refusal';
+    like "@{ $chk->{problems} }", qr/beta\.example: the registration expires in 1?\d days .*auto-renew is off/, 'the doctor: beta expires within two weeks';
+    like "@{ $chk->{notes} }", qr/example\.com: the registrar could not be asked -- fake registrar \(t\): example\.com is not in this account/, 'a note for the registrar\'s refusal';
     # the metrics
     my $prom = slurp("$d/prom/domains.prom");
     like $prom, qr/^hearth_domain_glue_ok\{domain="beta\.example",state="active"\} 1$/m, 'domains.prom: glue';
@@ -212,7 +212,7 @@ SKIP: {
     $DNS{'8.8.8.8'}{'delta.example'}{NS} = [qw(dns1.registrar.example dns2.registrar.example)];
     $dm->check_glue($store->get('delta.example'));
     is $store->get('delta.example')->{state}, 'active', 'delta stays active';
-    like "@{ $dm->check->{problems} }", qr/domain delta\.example: the delegation is not the suite's -- 8\.8\.8\.8 sees the nameservers dns1/, 'and the doctor says why';
+    like "@{ $dm->check->{problems} }", qr/delta\.example: the delegation is not the suite's -- 8\.8\.8\.8 sees the nameservers dns1/, 'and the doctor says why';
     # the verbs
     $cli->{opt} = {};
     $out = ''; seek $o, 0, 0;

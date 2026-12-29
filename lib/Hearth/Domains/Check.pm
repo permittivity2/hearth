@@ -100,7 +100,7 @@ sub glue ($domain, $exp, %o) {
         }
         if (defined $one{error}) { push @{ $one{problems} }, $one{error} }
         else {
-            push @{ $one{problems} }, "$r sees the nameservers " . (@{ $one{ns} } ? join(', ', @{ $one{ns} }) : 'none') . ' (the suite\'s are ' . join(', ', @want_ns) . ')'
+            push @{ $one{problems} }, (@{ $one{ns} } ? "$r sees the nameservers " . join(', ', @{ $one{ns} }) : "$r sees no nameservers for it") . ' (the suite\'s are ' . join(', ', @want_ns) . ')'
                 if _set(@{ $one{ns} }) ne _set(@want_ns);
             for my $h (sort keys %want_a) {
                 my $got = $one{a}{$h} or next;
@@ -142,16 +142,16 @@ sub problems ($r, %o) {
     return ([], []) if ($r->{state} // '') eq 'removing';
     if (($r->{state} // '') eq 'active' && defined $r->{glue_ok} && !$r->{glue_ok}) {
         my @why = map { @{ $_->{problems} // [] } } values %{ ref $r->{glue} eq 'HASH' && ref $r->{glue}{resolvers} eq 'HASH' ? $r->{glue}{resolvers} : {} };
-        push @p, "domain $d: the delegation is not the suite's" . (@why ? ' -- ' . $why[0] : '');
+        push @p, "$d: the delegation is not the suite's" . (@why ? ' -- ' . $why[0] : '');
     }
-    if (defined $r->{reg_ok} && !$r->{reg_ok}) { push @p, "domain $d: not in good standing at the registrar" . (defined $r->{reg_error} && length $r->{reg_error} ? " -- $r->{reg_error}" : '') }
+    if (defined $r->{reg_ok} && !$r->{reg_ok}) { push @p, "$d: not in good standing at the registrar" . (defined $r->{reg_error} && length $r->{reg_error} ? " -- $r->{reg_error}" : '') }
     if (defined $r->{reg_days_left}) {
-        if ($r->{reg_days_left} >= 0 && $r->{reg_days_left} <= EXPIRY_PROBLEM_DAYS) { push @p, "domain $d: the registration expires in $r->{reg_days_left} day" . ($r->{reg_days_left} == 1 ? '' : 's') . " ($r->{reg_expires})" . ($r->{reg_auto_renew} ? ', auto-renew is on' : ', auto-renew is off') }
-        elsif ($r->{reg_days_left} > EXPIRY_PROBLEM_DAYS && $r->{reg_days_left} <= EXPIRY_NOTE_DAYS) { push @n, "domain $d: the registration expires in $r->{reg_days_left} days ($r->{reg_expires})" . ($r->{reg_auto_renew} ? ', auto-renew is on' : ', auto-renew is off') }
+        if ($r->{reg_days_left} >= 0 && $r->{reg_days_left} <= EXPIRY_PROBLEM_DAYS) { push @p, "$d: the registration expires in $r->{reg_days_left} day" . ($r->{reg_days_left} == 1 ? '' : 's') . " ($r->{reg_expires})" . ($r->{reg_auto_renew} ? ', auto-renew is on' : ', auto-renew is off') }
+        elsif ($r->{reg_days_left} > EXPIRY_PROBLEM_DAYS && $r->{reg_days_left} <= EXPIRY_NOTE_DAYS) { push @n, "$d: the registration expires in $r->{reg_days_left} days ($r->{reg_expires})" . ($r->{reg_auto_renew} ? ', auto-renew is on' : ', auto-renew is off') }
     }
-    push @n, "domain $d: the registrar could not be asked -- $r->{reg_error}" if !defined $r->{reg_ok} && defined $r->{reg_error} && length $r->{reg_error};
-    if (($r->{state} // '') eq 'glue-pending' && defined $r->{state_epoch} && $now - $r->{state_epoch} > PENDING_NOTE_HOURS * 3600) { push @n, "domain $d: waiting for the delegation since " . _ago($r->{state_epoch}, $now) }
-    push @n, "domain $d: the glue was last checked " . _ago($r->{glue_checked_epoch}, $now) if defined $r->{glue_checked_epoch} && $now - $r->{glue_checked_epoch} > STALE_HOURS * 3600;
+    push @n, "$d: the registrar could not be asked -- $r->{reg_error}" if !defined $r->{reg_ok} && defined $r->{reg_error} && length $r->{reg_error};
+    if (($r->{state} // '') eq 'glue-pending' && defined $r->{state_epoch} && $now - $r->{state_epoch} > PENDING_NOTE_HOURS * 3600) { push @n, "$d: waiting for the delegation since " . _ago($r->{state_epoch}, $now) }
+    push @n, "$d: the glue was last checked " . _ago($r->{glue_checked_epoch}, $now) if defined $r->{glue_checked_epoch} && $now - $r->{glue_checked_epoch} > STALE_HOURS * 3600;
     return (\@p, \@n);
 }
 
@@ -180,8 +180,9 @@ sub words ($r, %o) {
         if (!defined $r->{reg_checked_epoch}) { push @l, 'The registrar has not been asked yet (at most once an hour).' }
         elsif (!defined $r->{reg_ok} && defined $r->{reg_error}) { push @l, 'The registrar could not be asked (' . _ago($r->{reg_checked_epoch}, $now) . "): $r->{reg_error}" }
         else {
-            push @l, ($r->{reg_ok} ? 'The registrar says it is in good standing' : 'The registrar says it is NOT in good standing' . (defined $r->{reg_error} ? ": $r->{reg_error}" : ''))
-                   . (defined $r->{reg_status} ? " (status $r->{reg_status})" : '') . ', asked ' . _ago($r->{reg_checked_epoch}, $now) . '.';
+            push @l, ($r->{reg_ok} ? 'The registrar says it is in good standing' . (defined $r->{reg_status} ? " (status $r->{reg_status})" : '')
+                                   : 'The registrar says it is NOT in good standing' . (defined $r->{reg_error} ? " -- $r->{reg_error}" : defined $r->{reg_status} ? " (status $r->{reg_status})" : ''))
+                   . ', asked ' . _ago($r->{reg_checked_epoch}, $now) . '.';
             push @l, 'The registration ' . (!defined $r->{reg_days_left} ? 'has no expiry date on record' : $r->{reg_days_left} < 0 ? "expired on $r->{reg_expires}" : "runs until $r->{reg_expires} ($r->{reg_days_left} day" . ($r->{reg_days_left} == 1 ? '' : 's') . ' left)')
                    . (defined $r->{reg_auto_renew} ? '; auto-renew is ' . ($r->{reg_auto_renew} ? 'on' : 'off') : '') . '.';
             my @x;
@@ -195,7 +196,7 @@ sub words ($r, %o) {
     my ($p, $n) = problems($r, now => $now);
     my $level = @$p ? 'problem' : ($state eq 'active' && $r->{glue_ok}) ? (@$n ? 'note' : 'ok') : ($state eq 'added' || $state eq 'glue-pending') ? 'waiting' : 'unknown';
     $level = 'unknown' if $state eq 'active' && !defined $r->{glue_ok};
-    my %head = (problem => (@$p ? $p->[0] =~ s/^domain \S+: //r : 'a problem'), ok => 'ok', note => ($n->[0] // '') =~ s/^domain \S+: //r, waiting => ($state eq 'added' ? 'added, not checked yet' : 'waiting for the delegation'), unknown => 'not checked yet');
+    my %head = (problem => (@$p ? $p->[0] =~ s/^\S+: //r : 'a problem'), ok => 'ok', note => ($n->[0] // '') =~ s/^\S+: //r, waiting => ($state eq 'added' ? 'added, not checked yet' : 'waiting for the delegation'), unknown => 'not checked yet');
     return { headline => $head{$level}, level => $level, lines => \@l, problems => $p, notes => $n };
 }
 
