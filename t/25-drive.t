@@ -675,8 +675,8 @@ $bb->get_ok('/f/Batch')->status_is(200); $dom = $bb->tx->res->dom;
 # the markup: the bar is a form of its own above the table, the checkboxes belong to it, select-all in the head, one folder list
 ok $dom->at('form#sel.selbar[method="post"] input[name="back"][value="Batch"]'), 'the bar: a form, with the folder to come back to';
 is $dom->at('form#sel .selbar__count')->attr('aria-live'), 'polite', 'the count is announced'; like $dom->at('form#sel .selbar__count')->text, qr/^Tick items to act on several at once\.$/, 'and reads as an invitation without scripts';
-is_deeply [ map { $_->attr('formaction') } $dom->find('form#sel button[type="submit"]')->each ], [ '/move', '/grant', '/zip', '/delete' ], 'Move, Share, Download, Trash -- each to its endpoint';
-is_deeply [ map { $_->matches('[formnovalidate]') ? 1 : 0 } $dom->find('form#sel button[type="submit"]')->each ], [ 0, 1, 1, 1 ], 'only Move checks its box (Enter in the address box lands on Move and must not move anything)';
+is_deeply [ map { $_->attr('formaction') } $dom->find('form#sel button[type="submit"]')->each ], [ '/move', '/copy', '/grant', '/zip', '/delete' ], 'Move, Copy, Share, Download, Trash -- each to its endpoint';
+is_deeply [ map { $_->matches('[formnovalidate]') ? 1 : 0 } $dom->find('form#sel button[type="submit"]')->each ], [ 0, 0, 1, 1, 1 ], 'only Move and Copy check their box (Enter in the address box lands on Move and must not move anything)';
 ok $dom->at('form#sel button[type="reset"]'), 'and Clear, a reset: no script needed';
 is_deeply [ map { $_->attr('value') } $dom->find('table.files tbody input.sel[type="checkbox"][name="id"][form="sel"]')->each ], [ map { row($BOB, $_)->{item_id} } 'Batch/Empty', 'Batch/Sub', 'Batch/a.txt', 'Batch/b.txt', 'Batch/c.jpg' ], 'a checkbox per row (its id), in the bar\'s form';
 is $dom->at('table.files tbody input.sel[value="' . row($BOB, 'Batch/a.txt')->{item_id} . '"]')->attr('aria-label'), 'Select a.txt', 'labelled by its item'; is $dom->at('table.files thead th.col-sel input.sel-all[type="checkbox"]')->attr('aria-label'), 'Select everything here', 'select all in the head';

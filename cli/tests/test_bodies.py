@@ -16,9 +16,9 @@ from conftest import PHASE2_ABILITIES, phase2_index
 def test_the_new_groups_are_named_as_the_contract_lists_them():
     by_id = {c.ability["id"]: c.words for c in abilities.commands(phase2_index())}
     assert by_id["drive-list"] == ("drive", "ls") and by_id["drive-download"] == ("drive", "get") and by_id["drive-upload"] == ("drive", "put")
-    assert by_id["drive-move"] == ("drive", "mv") and by_id["drive-delete"] == ("drive", "rm") and by_id["drive-empty-trash"] == ("drive", "empty-trash")
+    assert by_id["drive-move"] == ("drive", "mv") and by_id["drive-copy"] == ("drive", "cp") and by_id["drive-delete"] == ("drive", "rm") and by_id["drive-empty-trash"] == ("drive", "empty-trash")
     assert by_id["drive-revoke-grant"] == ("drive", "revoke-grant") and by_id["drive-zip"] == ("drive", "zip") and by_id["drive-item"] == ("drive", "show")
-    assert {w[1] for i, w in by_id.items() if i.startswith("drive-")} == {"ls", "tree", "show", "find", "get", "put", "mkdir", "mv", "rename", "rm", "trash", "restore", "destroy",
+    assert {w[1] for i, w in by_id.items() if i.startswith("drive-")} == {"ls", "tree", "show", "find", "get", "put", "mkdir", "mv", "cp", "rename", "rm", "trash", "restore", "destroy",
                                                                        "empty-trash", "shares", "share", "unshare", "grant", "revoke-grant", "shared", "zip"}
     assert {w[1] for i, w in by_id.items() if i.startswith("notes-") or i == "notebooks"} == {"ls", "new", "show", "edit", "rm", "restore", "versions", "notebooks", "export"}
     assert by_id["search"] == ("search",), "one command at the top of the tree"
@@ -33,7 +33,8 @@ def test_the_new_groups_are_named_as_the_contract_lists_them():
 def test_the_arguments_read_as_a_command_line():
     cmds = {c.ability["id"]: c for c in abilities.commands(phase2_index())}
     assert cmds["search"].usage_words() == "search <q>... [--in <value>] [--from <value>] [--to <value>] [--ai]"
-    assert cmds["drive-move"].usage_words() == "drive mv [<paths>...] <to> [--ids <value>]"
+    assert cmds["drive-move"].usage_words() == "drive mv [<paths>...] <to> [--ids <value>] [--to-id <value>] [--on-conflict <value>]"
+    assert cmds["drive-copy"].usage_words() == "drive cp [<paths>...] <to> [--ids <value>] [--to-id <value>]"
     assert cmds["drive-zip"].usage_words() == "drive zip [<paths>...] [--ids <value>] [--dir <value>] [-o <file>]", "by paths, by ids, or both"
     assert cmds["drive-list"].usage_words() == "drive ls [<path>] [--id <value>] [--viewable <value>] [--all <value>]"   # the folder by id too; the drive app's own filters ride along
     assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--id <value>] [--tree <value>] [--folder <value>] [--chunked] [--resume <upload_id>]"   # the folder by path or by id; --chunked: in parts
@@ -432,7 +433,7 @@ def test_the_tree_help_and_man_page_show_the_new_groups():
     sub = [a for a in parser._actions if isinstance(a, cli.argparse._SubParsersAction)][0]
     assert {"drive", "notes", "mail", "search"} <= set(sub.choices)
     drive = [a for a in sub.choices["drive"]._actions if isinstance(a, cli.argparse._SubParsersAction)][0]
-    assert set(drive.choices) == {"ls", "tree", "show", "find", "get", "put", "mkdir", "mv", "rename", "rm", "trash", "restore", "destroy", "empty-trash", "shares", "share", "unshare", "grant", "revoke-grant", "shared", "zip"}
+    assert set(drive.choices) == {"ls", "tree", "show", "find", "get", "put", "mkdir", "mv", "cp", "rename", "rm", "trash", "restore", "destroy", "empty-trash", "shares", "share", "unshare", "grant", "revoke-grant", "shared", "zip"}
     get_help = sub.choices["drive"].format_help()
     assert "put" in get_help and "ls" in get_help
     put = drive.choices["put"].format_help()

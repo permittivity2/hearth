@@ -728,6 +728,12 @@ sub _copy_move ($c, $moving) {
     # the locks: the source's for a MOVE, and the destination's (what is there, or the folder it would go into)
     $c->may_write($item) or return if $moving;
     $c->may_write($have, $dparent) or return;
+    # a copy adds bytes: weighed against the quota before anything is made (the bytes in the way go to the trash, still counted)
+    if (!$moving && !($item->{is_dir} && $depth eq '0') && (my $limit = $c->app->limit_bytes($item->{account_id}))) {
+        my ($bytes) = $store->subtree_size($item);
+        my ($used) = $store->usage($item->{account_id});
+        return $c->plain(507, 'Insufficient Storage: the copy would take this folder over its quota') if $used + $bytes > $limit;
+    }
     if ($have) { eval { $store->trash($have) } or return $c->plain(500, 'the destination could not be replaced: ' . errmsg($@)) }
     my $ok = eval {
         if ($moving) {

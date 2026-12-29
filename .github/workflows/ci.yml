@@ -383,6 +383,14 @@ jobs:
           curl -sS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/two.bin -H "Host: drive.example.com" http://127.0.0.1/dav/two.bin | grep 507 >/dev/null
           sudo hearth drive quota ann@example.test default >/dev/null
           curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/two.bin -H "Host: drive.example.com" http://127.0.0.1/dav/two.bin | grep 201 >/dev/null
+          # drive copy (docs/drive.md "Copy and move"): into its own folder it is "name (2)", a new row and blob; WebDAV's COPY is the same code; the quota is weighed first (507)
+          curl -fsS -b /tmp/jar -H "Host: drive.example.com" -H "Origin: http://drive.example.com" -H "Accept: application/json" --data "path=Docs/dav.txt&to=Docs" http://127.0.0.1/copy > /tmp/copy.json
+          grep '"name":"dav (2).txt"' /tmp/copy.json >/dev/null && grep '"renamed":true' /tmp/copy.json >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: drive.example.com" "http://127.0.0.1/d/Docs/dav%20(2).txt" | grep "hello from the page" >/dev/null
+          curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -X COPY -H "Destination: http://drive.example.com/dav/Docs/dav-copy.txt" -H "Host: drive.example.com" http://127.0.0.1/dav/Docs/dav.txt | grep 201 >/dev/null
+          sudo hearth drive quota ann@example.test 1M >/dev/null
+          curl -sS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" -H "Origin: http://drive.example.com" -H "Accept: application/json" --data "path=two.bin&to=/" http://127.0.0.1/copy | grep 507 >/dev/null
+          sudo hearth drive quota ann@example.test default >/dev/null
           sudo hearth drive accounts | grep "ann@example.test" >/dev/null
           # drive shares + trash: a public link needs no cookie (and identity headers count for nothing), the page's delete goes to the trash, the usage is the rows' sum
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" -H "Origin: http://drive.example.com" --data "path=page.txt&expires=7" http://127.0.0.1/share | grep 302 >/dev/null

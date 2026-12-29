@@ -34,6 +34,8 @@ features:
     root: /srv/hearth/drive          # where the blobs live
     max_file_mb: 2048                # the biggest single upload, either door (nginx's client_max_body_size)
     max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
+    max_copy_mb: 2048                # the most one Copy may add up to (it is done while the request waits)
+    max_copy_items: 10000            # and how many files and folders it may make
     page_rows: 200                   # the rows of a folder on one page ("Large folders")
     quota: 100G                      # everyone's folder limit: 10G, 500M, 100G (the default), 1T, 0 = unlimited
     trash_days: 30                   # what the page deleted is dropped from the trash after this many days
@@ -319,7 +321,7 @@ before it has all arrived; nginx passes the header through, there is nothing to 
 ## Several at once
 
 Every row of a folder (and of the search results) has a **checkbox**, with one in the table's head to tick
-them all. Once something is ticked a bar appears above the table -- *3 selected · Move · Share · Download ·
+them all. Once something is ticked a bar appears above the table -- *3 selected · Move or copy · Share · Download ·
 Trash · Clear* -- and acts on all of it:
 
 - **Trash** moves each ticked file or folder to the trash, as the row's own *Move to trash* does
@@ -331,6 +333,8 @@ Trash · Clear* -- and acts on all of it:
   row update, so an item is moved whole or not at all. A name already in that folder, a folder moved into
   itself, an item that is there already: named in the notice, the rest move. The row menu has the same
   *Move* for one item. A link or a grant names its row, so it follows the move, and so does every address by id.
+- **Copy** sits beside Move in the same box (and in the row menu): every ticked item is copied into the folder
+  typed (`POST /copy`), the folder it is in allowed -- see "Copy and move" below.
 - **Share** takes an address and shares every ticked item with that person (`POST /grant` with several
   `id`s; each row's Shared column updates). The address is judged once, with the one answer a single
   share gives (*No account with that address*), and what was shared with them already counts as done, not
@@ -350,10 +354,48 @@ Trash · Clear* -- and acts on all of it:
 Without scripts the same works as a plain form: the bar is always there, every checkbox belongs to it
 (`form="sel"`), each button posts to its own endpoint, and the notice comes back in the folder. With the
 page's script the bar shows once something is ticked and announces the count (`aria-live="polite"`);
-Trash, Move and Share then change the page in place (asked with `Accept: application/json`, the endpoints
+Trash, Move, Copy and Share then change the page in place (a copy into the folder on screen reloads it) (asked with `Accept: application/json`, the endpoints
 answer `{ ok, done, failed: [ { path, why } ], notice, ids }` -- `ids` the rows that were done, `trashed` for the badge, and for Share
 `items`, each row's people and links with its `id`), Download is left to the browser. Each checkbox is labelled by its
 item (*Select plan.pdf*), the one in the head *Select everything here*.
+
+## Copy and move
+
+**Move** is a new parent: the row's `parent_id` (and `rel`) change, nothing else -- the same id, the same blob, the
+same links and grants (`POST /move`, the API's `drive-move`). **Copy** makes new things: a new row per file and folder
+and **a new blob per file** under a new uuid (`POST /copy`, the API's `drive-copy`, and WebDAV's `COPY`: all three are
+`Hearth::Drive::Store::copy`, one implementation).
+
+- **The folder**: `to` (a path; `/` or empty is *My Drive*) or `to_id` (its id; wins when both are given). A `to_id`
+  that is not one of your live folders is a 404.
+- **A name already there.** A copy never overwrites: when the name is taken in that folder -- always so in the
+  item's own folder -- the copy takes the next free one, `chart-090 (2).png`, `chart-090 (3).png` ... (the rule the
+  trash's Restore uses: the number goes before the last extension, `Reports (2)` for a folder; a name that ends in
+  `(2)` already gets another, `a (2) (2).png`). A move refuses the item ("there is already something called a.jpg
+  there") unless `on_conflict=rename`, which gives it the same numbering. The answer's `items` say `renamed: true`
+  for each that took another name.
+- **What a copy is.** The bytes are read and written again by the daemon (`hearth-drive`), streamed (no file is
+  read whole): never a hard link or a reflink -- the blob store is not content-addressed or reference-counted, so two
+  rows never share a blob. Where the drive encrypts (`features.drive.encrypt`, "Encryption at rest") the bytes are
+  decrypted with the original's key and encrypted again under the copy's (a blob's key is derived from its own uuid);
+  where it does not, an encrypted original is copied plain, as an upload would be stored. **A file keeps its
+  modified time**; a folder the copy makes is modified now; `created` is now for all. **Nothing else comes along**:
+  no links, no grants, no locks, no place in the trash; the metadata index reads a copied file's facts at once (a
+  folder's files at the nightly sweep). A folder is copied **whole or not at all**: everything under it (dot names
+  included, the trash not), and when anything fails half way what was made is destroyed again.
+- **Weighed first.** Before anything is copied, what was asked for is summed (`subtree_size`: every live file under
+  each item): over the account's quota is **507** (*the copy (2.3 MB) would take you over your quota of 1 GB: 1.2 MB
+  left*), over `features.drive.max_copy_mb` (2048) or `max_copy_items` (10,000 files and folders) is **413** (*copy the
+  folders inside it one at a time*); nothing is copied either way. The cap is there because a copy is done **while the
+  request waits** (the API's relay gives it the long timeout, 600 s): there is no queued copy job in v1.
+- **Each item on its own**, as Move: one that cannot be copied -- a folder into itself or under itself (409 alone),
+  the top folder, gone meanwhile -- is in `failed` with why, the rest go. The answer (JSON) is `{ ok, done (the
+  originals' paths), ids (the copies'), source_ids, count, failed, notice, items, to, to_id, files, bytes }`, each of
+  `items` the copy's row as `drive-list` spells it (`id`, `parent_id`, `name`, `path`, `rel`, `kind`, `size`,
+  `is_dir`, `modified`, `created`) with `renamed` and `source_id`. Move's answer gained `items` (the moved rows with
+  `renamed`), `to` and `to_id`; its other keys are as they were.
+- **WebDAV's COPY** keeps RFC 4918's rules (the Destination names the copy; `Overwrite: T` trashes what is there,
+  `F` answers 412), and is weighed against the quota first too (507).
 
 ## Sharing by link
 

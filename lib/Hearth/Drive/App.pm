@@ -69,7 +69,11 @@ use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 #                             the bytes of part n -> { received, missing }; POST /uploads/<id>/finish -> the
 #                             file's row; DELETE /uploads/<id>. Parts live a day under the account's tmp/uploads/ (Hearth::Drive::Store)
 #   POST /rename              id (or path) + name      POST /delete   id... (to the trash)  [all=1 folder=<rel> instead of id...: every entry of that folder]
-#   POST /move                id... + to (a folder; '' or '/' is the top): each on its own, whole or not at all
+#   POST /move                id... + to (a folder; '' or '/' is the top) or to_id (the folder's id) [+ on_conflict=rename]: each on its
+#                             own, whole or not at all; a name taken there fails that item unless on_conflict=rename ("name (2).ext")
+#   POST /copy                id... + to or to_id: a copy of each (a folder with everything in it) in that folder, new ids and new
+#                             blobs; a name taken there (the same folder too) becomes "name (2).ext", (3) ... (renamed: true); the
+#                             quota and the size cap (features.drive.max_copy_mb, 2048; max_copy_items, 10000) checked before anything is copied
 #   POST /zip                 id... + back: the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip);
 #                             a file alone is sent as itself; a selection over max_zip_mb (2048) is refused with a word
 #   GET  /trash               what is in the trash;    POST /trash/restore | /trash/destroy  id (or name);  POST /trash/empty
@@ -105,6 +109,10 @@ sub fcfg ($self) { return $self->feature('drive') }
 sub root        ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} // '/srv/hearth/drive' }
 sub max_file_mb ($self) { return $self->fcfg->{max_file_mb} // 2048 }
 sub max_zip_mb  ($self) { return $self->fcfg->{max_zip_mb} // 2048 }     # the most a Download of several items may add up to (uploads are capped alike)
+# the most one Copy may add up to: it is done while the request waits (the daemon reads and writes every byte), so a bigger one is
+# refused with the words to copy the folders inside it one at a time
+sub max_copy_mb    ($self) { my $n = $self->fcfg->{max_copy_mb};    return defined $n && $n =~ /^[1-9]\d*$/ ? $n + 0 : 2048 }
+sub max_copy_items ($self) { my $n = $self->fcfg->{max_copy_items}; return defined $n && $n =~ /^[1-9]\d*$/ ? $n + 0 : 10000 }
 sub trash_days  ($self) { return $self->fcfg->{trash_days} // 30 }
 sub upload_part_mb ($self) { my $n = $self->fcfg->{upload_part_mb}; return defined $n && $n =~ /^[1-9]\d*$/ ? $n + 0 : 32 }   # a part of an upload in parts (the API's drive-upload-start)
 sub page_rows   ($self) { my $n = $self->fcfg->{page_rows}; return defined $n && $n =~ /^[1-9]\d*$/ ? $n + 0 : 200 }   # rows of a folder on one page
@@ -336,6 +344,7 @@ sub startup ($self) {
     $act->post('/rename')->to('main#rename');
     $act->post('/delete')->to('main#delete');
     $act->post('/move')->to('main#move');
+    $act->post('/copy')->to('main#copy');
     $act->post('/zip')->to('main#zip');
     $act->post('/trash/restore')->to('main#trash_restore');
     $act->post('/trash/destroy')->to('main#trash_destroy');
@@ -941,7 +950,7 @@ sub _each ($c, $paths, $do) {
         if (eval { $do->($row); 1 }) { push @done, { rel => $row->{rel}, name => $row->{name}, dir => $row->{is_dir}, id => $row->{item_id} }; next }
         my $e = $@ =~ s/\n$//r;
         $e = "There is already something called $row->{name} there." if $e eq 'exists';
-        push @failed, { rel => $row->{rel}, name => $row->{name}, why => lcfirst($e =~ s/\.$//r), status => ($e =~ /will not do/ ? 400 : $e =~ /^No such/ ? 404 : $e =~ /already/ ? 409 : 500) };
+        push @failed, { rel => $row->{rel}, name => $row->{name}, why => lcfirst($e =~ s/\.$//r), status => ($e =~ /will not do/ ? 400 : $e =~ /^No such/ ? 404 : $e =~ /already|copied into itself/ ? 409 : 500) };
     }
     return (\@done, \@failed);
 }
@@ -976,26 +985,52 @@ sub delete ($c) {
     my $said = !@$done ? '' : (@$done == 1 ? ($done->[0]{dir} ? "Folder $done->[0]{name}" : $done->[0]{name}) : _count(scalar @$done)) . ' moved to the trash.';
     return $c->_many_done(_back_folder($c, \@paths), $done, $failed, $said, trashed => store($c)->count_trash(me($c)), ids => [ map { $_->{id} + 0 } @$done ]);
 }
-# into another folder (`to`: a path; '' or '/' is the top), one item or several, each a row update. A name already there, a
-# folder into itself, an item already there: said, the rest go. Links and grants name their rows and follow.
-sub move ($c) {
-    my @paths = paths_of($c);
-    return $c->bad unless @paths;
-    my $to = ($c->param('to') // '') =~ s/^\s+|\s+$//gr;
-    if (!length $to) {                             # the box left empty (Enter in the bar's address box lands here): nothing moves
-        return $c->render(json => { ok => \0, done => [], failed => [], notice => 'Say which folder to move to (/ is My Drive).' }) if $c->wants_json;
-        $c->flash(error => 'Say which folder to move to (/ is My Drive).');
-        return $c->_back(_back_folder($c, \@paths));
+# the folder a move or a copy goes to: `to_id` (the folder's id; wins when both are given) or `to` (a path; '' or '/' is the top;
+# `to_path` the same) -> its row, or undef with the refusal rendered. An empty `to` and no `to_id`: nothing to do -- for a move the
+# answer it always gave (ok false, the words; the page's bar), for a copy a 400.
+sub _target ($c, $verb, $paths) {
+    my $tid = $c->param('to_id') // '';
+    if (length $tid) {
+        my $t = own_item($c, $tid);
+        unless ($t && $t->{is_dir}) { $c->missing('folder'); return undef }
+        return $t;
+    }
+    my $to = ($c->param('to') // $c->param('to_path') // '') =~ s/^\s+|\s+$//gr;
+    if (!length $to) {                             # the box left empty (Enter in the bar's address box lands here): nothing happens
+        my $say = "Say which folder to $verb to (/ is My Drive).";
+        if ($verb eq 'copy') { $c->bad($say); return undef }
+        if ($c->wants_json) { $c->render(json => { ok => \0, done => [], failed => [], notice => $say }); return undef }
+        $c->flash(error => $say);
+        $c->_back(_back_folder($c, $paths));
+        return undef;
     }
     $to = '' if $to eq '/';
     my ($trel, $target) = resolve($c, $to);
-    return $c->bad('That folder will not do.') unless defined $trel;
-    return $c->missing('folder') unless $target && $target->{is_dir};
-    $trel = $target->{rel};
+    unless (defined $trel) { $c->bad('That folder will not do.'); return undef }
+    unless ($target && $target->{is_dir}) { $c->missing('folder'); return undef }
+    return $target;
+}
+# what a move or a copy made, as the answer's items: the row (row_json) with renamed (true when it took another name there) and,
+# for a copy, source_id (the item it is a copy of)
+sub _made_json ($row, $renamed, %o) { return { %{ row_json($row) }, renamed => ($renamed ? \1 : \0), (defined $o{source} ? (source_id => $o{source} + 0) : ()) } }
+sub _on_conflict ($c) { my $v = lc($c->param('on_conflict') // 'fail'); return $v eq 'rename' ? 'rename' : $v eq 'fail' ? 'fail' : undef }
+
+# into another folder (`to`: a path, or `to_id`), one item or several, each a row update. A name already there (unless
+# on_conflict=rename: then it takes "name (2).ext"), a folder into itself, an item already there: said, the rest go. Links and
+# grants name their rows and follow.
+sub move ($c) {
+    my @paths = paths_of($c);
+    return $c->bad unless @paths;
+    my $mode = _on_conflict($c) // return $c->bad('on_conflict is fail or rename.');
+    my $target = $c->_target('move', \@paths) // return;
+    my $trel = $target->{rel};
+    my @made;
     my ($done, $failed) = _each($c, \@paths, sub ($row) {
         die "It is there already.\n" if ($row->{parent_id} // -1) == $target->{item_id};
-        my $r = eval { store($c)->move($row, $target) };
-        return $r if $r;
+        die "A folder cannot be moved into itself.\n" if $row->{is_dir} && store($c)->within($row, $target);
+        my $name = $mode eq 'rename' ? store($c)->free_name($target, $row->{name}) : $row->{name};
+        my $r = eval { store($c)->move($row, $target, name => $name) };
+        if ($r) { push @made, _made_json($r, $name ne $row->{name}); return $r }
         my $e = $@ // '';
         die "A folder cannot be moved into itself.\n" if $e =~ /into itself/;
         die "There is already something called $row->{name} there.\n" if _exists_err($e);
@@ -1003,7 +1038,57 @@ sub move ($c) {
     });
     return _one_failed($c, $failed->[0]) if @paths == 1 && @$failed;
     my $said = @$done ? (@$done == 1 ? $done->[0]{name} : _count(scalar @$done)) . ' moved to ' . (length $trel ? $trel : 'the top folder') . '.' : '';
-    return $c->_many_done(_back_folder($c, \@paths), $done, $failed, $said, ids => [ map { $_->{id} + 0 } @$done ]);
+    return $c->_many_done(_back_folder($c, \@paths), $done, $failed, $said, ids => [ map { $_->{id} + 0 } @$done ], items => ($c->all_mode ? [] : \@made), to => $trel, to_id => $target->{item_id} + 0);
+}
+
+# a copy of each item (a folder whole) into another folder (`to` or `to_id`; the folder it is in is allowed: the copy takes the next
+# free name). Everything asked for is weighed first -- the account's quota and the size one copy may have (max_copy_mb, max_copy_items)
+# -- and nothing is copied when it does not fit. Each item is then copied on its own (Hearth::Drive::Store::copy: a new blob per
+# file, re-encrypted under its own key, whole or not at all); one that cannot be is in failed with why, the rest go. The copies are
+# fresh: no links, no grants, no locks; a file keeps its modified time.
+sub copy ($c) {
+    my @paths = paths_of($c);
+    return $c->bad unless @paths;
+    my $target = $c->_target('copy', \@paths) // return;
+    my $trel = $target->{rel};
+    my ($id, $store) = (me($c), store($c));
+    my ($bytes, $files, $items) = (0, 0, 0);
+    for my $p (@paths) {
+        my (undef, $row) = resolve($c, $p);
+        next unless $row && length $row->{rel};     # what will not do is said per item below
+        my ($b, $f, $i) = $store->subtree_size($row);
+        $bytes += $b; $files += $f; $items += $i;
+    }
+    my ($cap, $capn) = ($c->app->max_copy_mb, $c->app->max_copy_items);
+    return $c->refuse(413, 'That is ' . size_text($bytes / 1048576) . ' in ' . Hearth::Drive::App::commas($files) . ($files == 1 ? ' file' : ' files') . ', more than one copy may hold (' . size_text($cap) . ', ' . Hearth::Drive::App::commas($capn) . ' items): copy the folders inside it one at a time.')
+        if $bytes > $cap * 1048576 || $items > $capn;
+    my ($limit, $used) = ($c->app->limit_bytes($id), $c->app->usage($id));
+    return $c->refuse(507, 'The copy (' . size_text($bytes / 1048576) . ') would take you over your quota of ' . size_text($limit / 1048576) . ': ' . size_text(($limit > $used ? $limit - $used : 0) / 1048576) . ' left.')
+        if $limit && $used + $bytes > $limit;
+    my (@made, @new_ids);
+    ($bytes, $files) = (0, 0);                     # from here: what was copied
+    my ($done, $failed) = _each($c, \@paths, sub ($row) {
+        die "The top folder cannot be copied: copy the folders inside it.\n" unless length $row->{rel};
+        die "A folder cannot be copied into itself.\n" if $row->{is_dir} && $store->within($row, $target);
+        my $name = $store->free_name($target, $row->{name});
+        my ($b, $f) = $store->subtree_size($row);
+        my $r = eval { $store->copy($row, $target, $name) };
+        unless ($r) {
+            my $e = $@ // '';
+            die "A folder cannot be copied into itself.\n" if $e =~ /into itself/;
+            die "There is already something called $name there.\n" if _exists_err($e);
+            die 'Cannot copy it: ' . ($e =~ s/\s+$//r) . "\n";
+        }
+        push @made, _made_json($r, $name ne $row->{name}, source => $row->{item_id});
+        push @new_ids, $r->{item_id} + 0;
+        $bytes += $b; $files += $f;
+        $c->app->with_index(sub ($ix) { $ix->record_row($r, $store) }) unless $r->{is_dir};     # a file's facts at once, as an upload's (a folder's: the nightly sweep)
+        return $r;
+    });
+    return _one_failed($c, $failed->[0]) if @paths == 1 && @$failed;
+    my $said = @$done ? (@$done == 1 ? $done->[0]{name} : _count(scalar @$done)) . ' copied to ' . (length $trel ? $trel : 'the top folder') . '.' : '';
+    return $c->_many_done(_back_folder($c, \@paths), $done, $failed, $said, ids => \@new_ids, source_ids => [ map { $_->{id} + 0 } @$done ], items => \@made, to => $trel, to_id => $target->{item_id} + 0,
+                          files => $files, bytes => $bytes);
 }
 
 # ---- the zip: the rows walked, the blobs streamed under the rows' names ------------------------------------------------------------
@@ -1835,7 +1920,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       if (!badge) { badge = node('span', 'badge'); a.appendChild(document.createTextNode(' ')); a.appendChild(badge); }
       badge.textContent = n; badge.title = (n === 1 ? '1 item' : n + ' items') + ' in the trash';
     }
-    /* Trash, Move and Share go by fetch and change the page in place (rows gone, the Shared column and its panel
+    /* Trash, Move, Copy and Share go by fetch and change the page in place (rows gone, the Shared column and its panel
        redrawn); Download is left to the browser, which saves the zip without leaving the page */
     sel.addEventListener('submit', function (e) {
       var btn = e.submitter; if (!btn) return;
@@ -1846,12 +1931,22 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       if (!ids.length) return;
       btn.classList.add('is-loading');
       fetch(action, { method: 'POST', body: fd, credentials: 'same-origin', headers: { Accept: 'application/json' } })
-        .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+        .then(function (r) {
+          if (!r.ok && /\/copy$/.test(action) && /json/.test(r.headers.get('Content-Type') || '')) return r.json().then(function (d) { return { ok: false, notice: d.error ? d.error.charAt(0).toUpperCase() + d.error.slice(1) + '.' : 'The copy failed.' }; });   /* over the quota, too big: said, not a reload */
+          if (!r.ok) throw new Error(r.status); return r.json();
+        })
         .then(function (d) {
           btn.classList.remove('is-loading');
           if (wide && d.ok) {                       /* the whole folder: the page is made again, with what the server said as the notice */
             try { sessionStorage.setItem('hearth-drive-notice', d.notice || ''); } catch (x) { /* the page shows the result anyway */ }
             location.reload(); return;
+          }
+          if (/\/copy$/.test(action)) {           /* a copy leaves the rows where they are; one into the folder on screen: the page again */
+            if (d.ok && (d.to || '') === (main.dataset.dir || '')) { try { sessionStorage.setItem('hearth-drive-notice', d.notice || ''); } catch (x) { /* the page shows the copies anyway */ } location.reload(); return; }
+            if (d.notice) toast(d.notice, d.ok ? 'ok' : 'error');
+            sel.querySelectorAll('details.pop[open]').forEach(function (o) { o.open = false; });
+            if (d.ok) sel.reset(); else update();
+            return;
           }
           var done = d.ids ? d.ids.map(String) : (d.ok ? ids : []);   /* the rows that were done, by id */
           if (/\/grant$/.test(action)) {
@@ -1937,7 +2032,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 %# total: how many entries the folder has (more than the items when the listing is paged); list_url + dl_base: where the quick view asks for the whole folder's files and where a file is served
 %# A checkbox per row belongs (form="sel") to the selection bar's form above the table, so the ticked ids post together: as a
 %# plain form without scripts (the bar is always there then), in place with them (it shows once something is ticked, with the
-%# count). Each button names its endpoint (formaction); Move needs its folder (/ is My Drive), the rest skip that check. A link
+%# count). Each button names its endpoint (formaction); Move and Copy need their folder (/ is My Drive), the rest skip that check. A link
 %# is per item, so the bar has no "Add a link". The folder list for Move is one datalist, shared by the bar and the row menus.
 %# The rows are light: the Shared column and the row menu are one link each (to /share?id=, a page without scripts); the page's ONE
 %# share popup and ONE row menu (below the table, hidden) are moved into the row that asked and filled then, by the page's script.
@@ -1950,7 +2045,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
   <input type="hidden" name="folder" value="<%= $back %>"><input type="hidden" name="all" value="1" disabled>
 % }
   <span class="selbar__count" aria-live="polite">Tick items to act on several at once.</span>
-  <details class="pop"><summary class="btn btn-sm">Move</summary><div class="pop__panel"><div class="selbar__field"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" aria-label="The folder to move the ticked items to" required maxlength="4096"><button type="submit" class="btn btn-sm selbar__move" formaction="/move">Move</button></div><div class="share__meta">Type a folder's path, or pick one from the list.</div><button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></div></details>
+  <details class="pop"><summary class="btn btn-sm">Move or copy</summary><div class="pop__panel"><div class="selbar__field"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" aria-label="The folder to move or copy the ticked items to" required maxlength="4096"><button type="submit" class="btn btn-sm selbar__move" formaction="/move">Move</button><button type="submit" class="btn btn-sm selbar__copy" formaction="/copy">Copy</button></div><div class="share__meta">Type a folder's path, or pick one from the list. A copy into a folder that has the name already is called "name (2)".</div><button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></div></details>
   <details class="pop"><summary class="btn btn-sm">Share</summary><div class="pop__panel"><div class="selbar__field"><input class="form-input" type="email" name="email" placeholder="Someone's address" aria-label="Share the ticked items with the account at this address" maxlength="254"><button type="submit" class="btn btn-sm selbar__share" formaction="/grant" formnovalidate>Share</button></div><div class="share__meta">They see each item under <em>Shared with me</em>, read-only. A link is made one item at a time, in its Shared column.</div><button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></div></details>
   <button type="submit" class="btn btn-sm" formaction="/zip" formnovalidate>Download</button>
   <button type="submit" class="btn btn-sm btn-danger" formaction="/delete" formnovalidate>Trash</button>
@@ -2009,9 +2104,9 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 <div class="share__meta">Anyone with the link can <% if (!defined $is_dir || $is_dir) { %><span class="if-dir">see and download what is in the folder</span><% } %><% if (!defined $is_dir) { %><span class="if-file" hidden>download the file</span><% } elsif (!$is_dir) { %><span class="if-file">download the file</span><% } %>, no account needed.</div>
 
 @@ _itemmenu.html.ep
-%# an item's own rename, move and trash, by its id (the row menu's forms; the page's one row menu has them empty and fills them when it opens)
+%# an item's own rename, move or copy, and trash, by its id (the row menu's forms; the page's one row menu has them empty and fills them when it opens)
 <form method="post" action="/rename"><input type="hidden" name="id" value="<%= $id %>"><input class="form-input" type="text" name="name" value="<%= $name %>" required maxlength="255" aria-label="New name"><button type="submit" class="btn btn-sm">Rename</button></form>
-<form method="post" action="/move"><input type="hidden" name="id" value="<%= $id %>"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" required maxlength="4096" aria-label="The folder to move it to"><button type="submit" class="btn btn-sm">Move</button></form>
+<form method="post" action="/move"><input type="hidden" name="id" value="<%= $id %>"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" required maxlength="4096" aria-label="The folder to move or copy it to"><button type="submit" class="btn btn-sm">Move</button><button type="submit" class="btn btn-sm" formaction="/copy">Copy</button></form>
 <form method="post" action="/delete"><input type="hidden" name="id" value="<%= $id %>"><button type="submit" class="menu-item danger" title="To the trash">Move to trash</button></form>
 
 @@ _pager.html.ep

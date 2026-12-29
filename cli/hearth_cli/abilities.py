@@ -55,7 +55,7 @@ NAMES = {
     "standing": ("account", "standing"),
     # the drive: files and folders, the trash, shares by link and with a person
     "drive-list": ("drive", "ls"), "drive-tree": ("drive", "tree"), "drive-item": ("drive", "show"), "drive-find": ("drive", "find"),
-    "drive-download": ("drive", "get"), "drive-upload": ("drive", "put"), "drive-mkdir": ("drive", "mkdir"), "drive-move": ("drive", "mv"),
+    "drive-download": ("drive", "get"), "drive-upload": ("drive", "put"), "drive-mkdir": ("drive", "mkdir"), "drive-move": ("drive", "mv"), "drive-copy": ("drive", "cp"),
     # an upload in parts: `drive put` does it by itself for a big file (--chunked for any), so the four are no commands of their own
     "drive-upload-start": None, "drive-upload-part": None, "drive-upload-finish": None, "drive-upload-cancel": None,
     # ... and `drive put --resume <upload_id> <file>` asks where one stands by itself
@@ -138,7 +138,7 @@ GROUP_HELP = {
     ("apps",): "the apps and AI clients you allowed into your account through OAuth: list them, disconnect one",
     ("password",): "your password",
     ("invitation",): "an invitation or reset link",
-    ("drive",): "your drive: list, get and put files, folders, the trash, shares by link or with a person, a zip of several",
+    ("drive",): "your drive: list, get and put files, folders, move and copy, the trash, shares by link or with a person, a zip of several",
     ("notes",): "your notes: list, new, show, edit, trash and restore, versions, notebooks, an export",
     ("mail",): "your mail, as you: mailboxes, messages, what came since (a poll), one message and its attachments, send, move, flag, trash, usage, drafts",
     ("cal",): "your calendar: the calendars (make, rename, recolour, delete), the events of a range of days, one event, new, edit, rm (a series or one occurrence), guests and reminders, invitations sent and received, the settings, the AI's suggestions, an import of an .ics or a zip of them",
@@ -165,7 +165,7 @@ ARGUMENTS = {
     "set-send-limit-settings": [("per_day", "?")], "set-send-limit": [("per_day", "?")],
     "drive-list": [("path", "?")], "drive-tree": [("dir", "?")], "drive-find": [("q", "1")], "drive-item": [("path", "?")],
     "drive-download": [("path", "?")], "drive-upload": [("file", "+")], "drive-mkdir": [("name", "1")],
-    "drive-move": [("paths", "*"), ("to", "1")], "drive-zip": [("paths", "*")], "drive-delete": [("path", "?")], "drive-restore": [("name", "?")],
+    "drive-move": [("paths", "*"), ("to", "1")], "drive-copy": [("paths", "*"), ("to", "1")], "drive-zip": [("paths", "*")], "drive-delete": [("path", "?")], "drive-restore": [("name", "?")],
     "drive-share": [("path", "?")], "drive-grant": [("path", "?"), ("email", "1")], "drive-rename": [("path", "?"), ("name", "1")],
     "notes-create": [("title", "1")], "notes-update": [],
     "mail-list": [("mailbox", "?")], "mail-move": [("to", "1")], "mail-send": [],
@@ -180,7 +180,7 @@ ARGUMENTS = {
     # END pim-contacts-identities
 }
 # fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
-LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "ids"), ("drive-zip", "ids"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc"),
+LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "ids"), ("drive-zip", "ids"), ("drive-copy", "paths"), ("drive-copy", "ids"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc"),
                ("mail-draft-save", "to"), ("mail-draft-save", "cc"), ("mail-draft-save", "bcc"),
                ("contacts-create", "emails"), ("contacts-create", "tels"), ("contacts-create", "urls"), ("contacts-create", "labels"),
                ("contacts-update", "emails"), ("contacts-update", "tels"), ("contacts-update", "urls"), ("contacts-update", "labels"), ("contacts-label", "labels")}

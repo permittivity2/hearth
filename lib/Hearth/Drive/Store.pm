@@ -661,8 +661,22 @@ sub destroy ($self, $item) {
     for my $b (@$blobs) { my $p = $self->blob_path_of($r->{account_id}, $b->[0]); unlink $p if defined $p; $files++; $bytes += $b->[1] // 0 }
     return ($files, $bytes);
 }
-# a copy under $new_parent as $name (the item's own name by default): new rows, a file's bytes copied to a fresh blob
+# a copy under $new_parent as $name (the item's own name by default): new rows, a file's bytes copied to a fresh blob. One
+# implementation for every door (the page's /copy, the API's drive-copy, WebDAV's COPY). A copy is fresh and private: new
+# item_ids, a new blob uuid per file (the bytes read through open_blob and written through blob_writer, so an encrypted
+# blob is decrypted with its own key and written again under the new uuid's key -- or plain, as the store writes now;
+# never a hard link), no shares, grants, locks or index facts of the original; a file keeps its modified time, a folder
+# made by the copy is modified now. A name taken in $new_parent dies "exists\n" (the caller picks a free one: free_name).
+# A folder is copied whole or not at all: when anything under it fails, what was made so far is destroyed again.
 sub copy ($self, $item, $new_parent, $name = undef) {
+    my @made;
+    my $r = eval { $self->_copy($item, $new_parent, $name, \@made) };
+    return $r if $r;
+    my $e = $@;
+    eval { $self->destroy($made[0]) } if @made;
+    die $e;
+}
+sub _copy ($self, $item, $new_parent, $name, $made) {
     my $r = $self->_row($item) // die "no such item\n";
     my $p = $self->_row($new_parent) // die "no such folder\n";
     die "not the same account\n" unless $p->{account_id} == $r->{account_id};
@@ -670,7 +684,8 @@ sub copy ($self, $item, $new_parent, $name = undef) {
     my $n = norm_name($name // $r->{name});
     if ($r->{is_dir}) {
         my $f = $self->make_folder($p, $n);
-        $self->copy($_, $f) for @{ $self->children($r) };
+        push @$made, $f;
+        $self->_copy($_, $f, undef, $made) for @{ $self->children($r) };
         return $f;
     }
     $self->blob_path($r) // die "no bytes to copy\n";
@@ -679,6 +694,15 @@ sub copy ($self, $item, $new_parent, $name = undef) {
     unless ($ok) { my $e = $@ =~ s/\s+$//r; $self->abandon_blob($new); die "cannot copy the bytes: $e\n" }
     utime $r->{mtime}, $r->{mtime}, $self->tmp_path($new->{account_id}, $new->{blob});
     return $self->commit_blob($new);
+}
+# what a copy of the item would add: (bytes, files, items) over it and everything live under it (a folder counts as an item)
+sub subtree_size ($self, $item) {
+    my ($bytes, $files, $items) = $self->{dbh}->selectrow_array(<<'SQL', undef, _id($item));
+WITH RECURSIVE down AS (SELECT item_id, is_dir, blob, size FROM drive.items WHERE item_id = ?
+                        UNION ALL SELECT i.item_id, i.is_dir, i.blob, i.size FROM drive.items i JOIN down ON i.parent_id = down.item_id AND i.deleted_at IS NULL)
+SELECT coalesce(sum(size) FILTER (WHERE NOT is_dir AND blob IS NOT NULL), 0), count(*) FILTER (WHERE NOT is_dir AND blob IS NOT NULL), count(*) FROM down
+SQL
+    return (($bytes // 0) + 0, ($files // 0) + 0, ($items // 0) + 0);
 }
 
 # ---- usage, find ---------------------------------------------------------------------------------------------

@@ -287,7 +287,8 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
     my $u = Hearth::API::CLI::usage_of(\@shipped);
     ok scalar(keys %$u) >= 100, 'a usage line for every generated command (' . scalar(keys %$u) . ')';
     is $u->{'block-address'}, 'hearth-cli blocks add <address>', 'a required body field is a positional';
-    is $u->{'drive-move'}, 'hearth-cli drive mv [<paths>...] <to> [--ids <value>]', 'ARGUMENTS: the positionals of a command the rule would spell badly';
+    is $u->{'drive-move'}, 'hearth-cli drive mv [<paths>...] <to> [--ids <value>] [--to-id <value>] [--on-conflict <value>]', 'ARGUMENTS: the positionals of a command the rule would spell badly';
+    is $u->{'drive-copy'}, 'hearth-cli drive cp [<paths>...] <to> [--ids <value>] [--to-id <value>]', 'drive cp: the same positionals as drive mv';
     is $u->{'search'}, 'hearth-cli search <q>... [--in <value>] [--from <value>] [--to <value>] [--ai]', 'a command at the top of the tree (--ai: a switch, Ask)';
     is $u->{'drive-download'}, 'hearth-cli drive get [<path>] [--id <value>] [-o <file>]', 'a bytes ability takes -o';
     ok !exists $u->{'sign-in'} && !exists $u->{'admin-token'} && !exists $u->{'second-factor'} && !exists $u->{'refresh-token'}, 'the built-ins and the hidden paths are not generated commands';

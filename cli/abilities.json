@@ -1790,16 +1790,63 @@
           "required" : false
         },
         {
-          "about" : "The folder to move them into; \"/\" or \"\" is the top.",
+          "about" : "The folder to move them into; \"/\" or \"\" is the top (this or to_id).",
           "in" : "body",
           "name" : "to",
           "required" : true
+        },
+        {
+          "about" : "That folder's id instead of its path.",
+          "in" : "body",
+          "name" : "to_id",
+          "required" : false
+        },
+        {
+          "about" : "fail (the default: the item stays where it is) or rename (it takes \"name (2).ext\").",
+          "in" : "body",
+          "name" : "on_conflict",
+          "required" : false
         }
       ],
       "path" : "/api/v1/drive/move",
       "scope" : "write",
       "summary" : "One or more items into another folder, each whole or not at all.",
       "title" : "Move files or folders",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-copy",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The items to copy, by path.",
+          "in" : "body",
+          "name" : "paths",
+          "required" : false
+        },
+        {
+          "about" : "The items to copy, by id.",
+          "in" : "body",
+          "name" : "ids",
+          "required" : false
+        },
+        {
+          "about" : "The folder to copy them into; \"/\" or \"\" is the top (this or to_id: one of the two is required).",
+          "in" : "body",
+          "name" : "to",
+          "required" : false
+        },
+        {
+          "about" : "That folder's id instead of its path.",
+          "in" : "body",
+          "name" : "to_id",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/drive/copy",
+      "scope" : "write",
+      "summary" : "A copy of one or more items in a folder (the same one too): new ids, new bytes, a folder with everything in it.",
+      "title" : "Copy files or folders",
       "who" : "signed-in"
     },
     {

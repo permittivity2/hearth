@@ -231,6 +231,13 @@ sub copy ($self, $item, $new_parent, $name) {
     }
     return $new;
 }
+# (bytes, files, items) a copy of the item would add: it and everything live under it
+sub subtree_size ($self, $item) {
+    my ($b, $f, $n) = (0, 0, 0);
+    my @todo = ($item);
+    while (my $r = shift @todo) { $n++; if ($r->{is_dir}) { push @todo, @{ $self->children($r->{item_id}) } } else { $f++; $b += $r->{size} // 0 } }
+    return ($b, $f, $n);
+}
 # (bytes, files) over everything the account has, the trash included
 sub usage ($self, $account_id) {
     $self->_note('usage', $account_id);

@@ -98,7 +98,7 @@ $t->get_ok('/api/v1' => \%read)->status_is(200);
 my %idx = map { $_->{id} => $_ } @{ $t->tx->res->json->{abilities} };
 is $idx{'drive-list'}{path}, '/api/v1/drive/list', 'drive-list is in the index'; is $idx{'drive-destroy'}{path}, '/api/v1/drive/trash/{name}', 'the trash name placeholder in braces';
 is $idx{'notes-get'}{path}, '/api/v1/notes/{id}', 'notes-get'; is $idx{search}{path}, '/api/v1/search', 'search'; is $idx{'drive-upload'}{scope}, 'write', 'an upload is a write';
-is scalar(grep { /^drive-/ } keys %idx), 26, 'twenty-six drive abilities (the upload in parts and its status among them)'; is scalar(grep { /^note/ } keys %idx), 9, 'nine notes abilities';
+is scalar(grep { /^drive-/ } keys %idx), 27, 'twenty-seven drive abilities (the upload in parts and its status, copy, among them)'; is scalar(grep { /^note/ } keys %idx), 9, 'nine notes abilities';
 
 # ---- a GET relayed: what arrives at the app, what comes back
 $t->get_ok('/api/v1/drive/list?path=Photos' => \%read)->status_is(200)->json_is('/seen/method' => 'GET')->json_is('/seen/path' => '/api/list')->json_is('/seen/query' => 'path=Photos', 'the app\'s answer is the API\'s');

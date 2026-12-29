@@ -209,7 +209,7 @@ sub relay ($self, $c, %o) {
     my $feature = $o{feature} // die "relay: feature is required\n";
     my @nodes = $self->order($feature);
     return $c->api_error(503, "no node runs $feature in this suite") unless @nodes;
-    my $long = ($o{body} || $o{stream}) ? 1 : 0;
+    my $long = ($o{body} || $o{stream} || $o{long}) ? 1 : 0;     # long => 1: an answer that may take minutes (a copy)
     $c->render_later;
     $c->inactivity_timeout($long ? $self->body_timeout : $self->timeout);
     $self->_try($c, \%o, \@nodes, $long, [ Time::HiRes::gettimeofday ]);

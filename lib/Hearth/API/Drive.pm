@@ -23,7 +23,8 @@ use Hearth::API::Abilities ();
 #   DELETE /api/v1/drive/uploads/<upload_id>                     drive-upload-cancel -> DELETE /uploads/<id>
 #   POST   /api/v1/drive/mkdir {dir|id, name}    drive-mkdir       -> POST /mkdir           { ok, path, id, notice }
 #   POST   /api/v1/drive/rename {path, name}     drive-rename      -> POST /rename          { ok, path, notice }
-#   POST   /api/v1/drive/move {paths, to}        drive-move        -> POST /move            { ok, done, failed, notice }
+#   POST   /api/v1/drive/move {paths|ids, to|to_id, on_conflict}  drive-move  -> POST /move   { ok, done, ids, failed, notice, items, to, to_id }
+#   POST   /api/v1/drive/copy {paths|ids, to|to_id}  drive-copy    -> POST /copy            { ok, done, ids (the copies), source_ids, failed, notice, items, to, to_id, files, bytes }
 #   DELETE /api/v1/drive/item?path=              drive-delete      -> POST /delete          to the trash: { ok, done, failed, notice, trashed }
 #   GET    /api/v1/drive/trash                   drive-trash       -> GET  /trash           { items: [ { name, original_name, from, at, kind, size } ], total }
 #   POST   /api/v1/drive/trash/restore {name}    drive-restore     -> POST /trash/restore   { ok, name, restored_to, path }
@@ -113,11 +114,22 @@ sub drive_rename ($c) {
     return $c->api_error(400, 'path or id is required: the file or folder to rename') unless %w;
     return relay($c, path => '/rename', method => 'POST', form => { %w, name => str($b, 'name') });
 }
+# the folder a move or a copy goes to: to_id (an id) or to (a path; to_path the same)
+sub target ($b) { my %f; $f{to_id} = str($b, 'to_id') if length str($b, 'to_id'); my $to = length str($b, 'to') ? str($b, 'to') : str($b, 'to_path'); $f{to} = $to if length $to || !%f; return %f }
 sub drive_move ($c) {
     my $b = body($c);
     my %w = which_many($b);
     return $c->api_error(400, 'paths or ids is required: one or more items inside your folder') unless %w;
-    return relay($c, path => '/move', method => 'POST', form => { %w, to => str($b, 'to') });
+    return relay($c, path => '/move', method => 'POST', form => { %w, target($b), (length str($b, 'on_conflict') ? (on_conflict => str($b, 'on_conflict')) : ()) });
+}
+# a copy reads and writes every byte while the request waits: the relay's long timeout
+sub drive_copy ($c) {
+    my $b = body($c);
+    my %w = which_many($b);
+    return $c->api_error(400, 'paths or ids is required: one or more items inside your folder') unless %w;
+    my %t = target($b);
+    return $c->api_error(400, 'to or to_id is required: the folder to copy into ("/" is the top)') unless length($t{to} // '') || length($t{to_id} // '');
+    return relay($c, path => '/copy', method => 'POST', form => { %w, %t }, long => 1);
 }
 sub drive_delete ($c) {
     my $paths = [ grep { defined && length } @{ $c->every_param('path') } ];

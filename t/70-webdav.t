@@ -341,6 +341,7 @@ is Hearth::WebDAV::App::content_type_of({ name => 'blob.xyz123' }), 'application
     $store->set_quota(1, 0.0001);    # ~105 bytes
     $q->put_ok('/Work/toobig.bin' => ('y' x 500))->status_is(507)->content_like(qr/^Insufficient Storage/, 'over the quota: 507'); ok !$store->resolve(1, 'Work/toobig.bin'), 'nothing kept'; ok !glob("$d/root/1/tmp/*"), 'nothing in tmp/';
     $q->put_ok('/Work/fits.bin' => ('y' x 1000))->status_is(507, 'replacing with more than fits');
+    req($q, COPY => '/Work/fits.bin', { Destination => '/Work/fits-copy.bin' })->status_is(507, 'COPY: weighed against the quota first'); ok !$store->resolve(1, 'Work/fits-copy.bin'), 'nothing copied';
     $store->set_quota(1, undef);
     $q->put_ok('/Work/fits.bin' => ('y' x 10))->status_is(204, 'back to the default quota (1M here): fits');
     req($q, PROPFIND => '/', { Depth => 0 })->status_is(207); ok prop($q, '/', 'quota-available-bytes') > 0 && prop($q, '/', 'quota-used-bytes') > 0, 'with a quota: used and available';

@@ -378,6 +378,15 @@ relay streams a part's body through as it does an upload's. The drive app answer
 (`Accept: application/json`): `mkdir` and `rename` `{ok, path, notice}`, the trash actions, `GET /trash`,
 `/shares` and `/shared` as lists, and a refusal as `{error}` with its status (409 for a name taken).
 
+**Copy and move.** `drive-move` gives items a new parent (the same ids, blobs, links and grants); `drive-copy` makes new
+ones -- new ids, a new blob per file (re-encrypted under its own key where the drive encrypts), no links, grants or
+locks, a file's modified time kept. Both take `paths`/`ids` and the folder as `to` (a path) or `to_id`. A copy never
+overwrites: a name taken in that folder (the item's own folder always) becomes `name (2).ext`, `(3)` ...; a move refuses
+it unless `on_conflict=rename`. Both answer `items`, the new or moved rows as `drive-list` spells them with `renamed`
+(and `source_id` for a copy); a copy's `ids` are the copies', `source_ids` the originals. A copy is weighed before it
+starts: 507 over the quota, 413 over `features.drive.max_copy_mb`/`max_copy_items` (2048 MB, 10,000 items) -- nothing
+is copied. `docs/drive.md` "Copy and move".
+
 **Ids.** Every item the drive abilities answer carries `id`, `parent_id`, `is_dir`, `kind`, `size`, `modified` and
 `created` (ISO 8601, UTC): the row's own id (`docs/drive.md` "The layout on disk"), which a rename or a move never
 changes. A link is one row wherever it is answered (`drive-shares`, and the `links` of `drive-share`, `drive-grant`,
@@ -386,8 +395,8 @@ link that never expires), `expires` in words, `expired`, `downloads`, `since`, `
 link sees the ones the item had already, with their expiry, in the same answer; a grant likewise (`grant_id`, `address`,
 `path`, `id`, `kind`, `since`, `created_at`). `drive-list`, `drive-tree`, `drive-item`, `drive-download`, `drive-rename`,
 `drive-delete`, `drive-share` and `drive-grant` take `id` beside `path` (for `drive-list` and `drive-tree` the folder's;
-`drive-upload` and `drive-mkdir` take it beside `dir`), `drive-move` and `drive-zip` `ids` beside
-`paths`, `drive-restore` and `drive-destroy` `id` beside the trash name (two items of one name may sit in the
+`drive-upload` and `drive-mkdir` take it beside `dir`), `drive-move`, `drive-copy` and `drive-zip` `ids` beside
+`paths` (and `drive-move` and `drive-copy` the folder as `to_id` beside `to`), `drive-restore` and `drive-destroy` `id` beside the trash name (two items of one name may sit in the
 trash; a name the trash holds twice answers 409 and asks for the id); an id that is not one of
 your live items answers 404, whoever's it is. `drive-trash` rows carry `deleted_at` and `deleted_from` (the folder's
 id); `drive-shares` and `drive-shared` carry the item's id and its current path; the account answer carries
@@ -395,7 +404,7 @@ id); `drive-shares` and `drive-shared` carry the item's id and its current path;
 addresses everything by these ids too (`docs/drive.md` "Addresses": `/d/<id>`, `/f/<id>`, a link's `/s/<token>/<id>`,
 a grant's `/shared/<grant_id>/<id>`), so an id from the API is an address on the page and the other way round. In
 hearth-cli: `drive ls --id 12`, `drive tree --id 12`, `drive show --id 57`, `drive get --id 57`, `drive rename --id 57
-b.jpg`, `drive mv --ids 57 --ids 42 Albums`, `drive zip --ids 57`, `drive share --id 12`, `drive grant --id 12 ann@example.com`,
+b.jpg`, `drive mv --ids 57 --ids 42 Albums`, `drive cp --ids 57 Albums`, `drive mv a.jpg Albums --on-conflict rename`, `drive zip --ids 57`, `drive share --id 12`, `drive grant --id 12 ann@example.com`,
 `drive rm --id 57`, `drive restore --id 57`, `drive destroy - --id 57`, `drive put --id 12 a.jpg`, `drive mkdir --id 12 2027`;
 `drive ls` prints the id first. `drive put` sends a file over 60 MB in parts by itself (`--chunked` makes every file go
 that way), the progress on standard error; the upload-in-parts abilities are no commands of their own. An upload that

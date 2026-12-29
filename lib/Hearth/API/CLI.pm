@@ -40,7 +40,7 @@ my %NAMES = (
     'invites' => [qw(invites list)], 'invite-send' => [qw(invites send)], 'invite-revoke' => [qw(invites revoke)], 'invite-accept' => [qw(invitation join)],
     'standing' => [qw(account standing)],
     'drive-list' => [qw(drive ls)], 'drive-tree' => [qw(drive tree)], 'drive-item' => [qw(drive show)], 'drive-find' => [qw(drive find)],
-    'drive-download' => [qw(drive get)], 'drive-upload' => [qw(drive put)], 'drive-mkdir' => [qw(drive mkdir)], 'drive-move' => [qw(drive mv)],
+    'drive-download' => [qw(drive get)], 'drive-upload' => [qw(drive put)], 'drive-mkdir' => [qw(drive mkdir)], 'drive-move' => [qw(drive mv)], 'drive-copy' => [qw(drive cp)],
     # an upload in parts: `drive put` does it by itself for a big file (--chunked for any), so the four are no commands of their own
     'drive-upload-start' => undef, 'drive-upload-part' => undef, 'drive-upload-finish' => undef, 'drive-upload-cancel' => undef, 'drive-upload-status' => undef,
     'drive-rename' => [qw(drive rename)], 'drive-delete' => [qw(drive rm)], 'drive-trash' => [qw(drive trash)], 'drive-restore' => [qw(drive restore)],
@@ -108,7 +108,7 @@ my %ARGUMENTS = (
     'set-send-limit-settings' => [ [ per_day => '?' ] ], 'set-send-limit' => [ [ per_day => '?' ] ],
     'drive-list' => [ [ path => '?' ] ], 'drive-tree' => [ [ dir => '?' ] ], 'drive-find' => [ [ q => '1' ] ], 'drive-item' => [ [ path => '?' ] ],
     'drive-download' => [ [ path => '?' ] ], 'drive-upload' => [ [ file => '+' ] ], 'drive-mkdir' => [ [ name => '1' ] ],
-    'drive-move' => [ [ paths => '*' ], [ to => '1' ] ], 'drive-zip' => [ [ paths => '*' ] ], 'drive-delete' => [ [ path => '?' ] ], 'drive-restore' => [ [ name => '?' ] ],
+    'drive-move' => [ [ paths => '*' ], [ to => '1' ] ], 'drive-copy' => [ [ paths => '*' ], [ to => '1' ] ], 'drive-zip' => [ [ paths => '*' ] ], 'drive-delete' => [ [ path => '?' ] ], 'drive-restore' => [ [ name => '?' ] ],
     'drive-share' => [ [ path => '?' ] ], 'drive-grant' => [ [ path => '?' ], [ email => '1' ] ], 'drive-rename' => [ [ path => '?' ], [ name => '1' ] ],
     'notes-create' => [ [ title => '1' ] ], 'notes-update' => [],
     'mail-list' => [ [ mailbox => '?' ] ], 'mail-move' => [ [ to => '1' ] ], 'mail-send' => [],
@@ -122,7 +122,7 @@ my %ARGUMENTS = (
     'contacts-empty-trash' => [], 'contacts-set-photo' => [ [ file => '1' ] ], 'mail-identity-create' => [ [ email => '1' ] ], 'mail-identity-update' => [],
     # END pim-contacts-identities
 );
-my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive-move ids', 'drive-zip ids', 'mail-send to', 'mail-send cc', 'mail-send bcc',
+my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive-move ids', 'drive-zip ids', 'drive-copy paths', 'drive-copy ids', 'mail-send to', 'mail-send cc', 'mail-send bcc',
     'mail-draft-save to', 'mail-draft-save cc', 'mail-draft-save bcc',
     'contacts-create emails', 'contacts-create tels', 'contacts-create urls', 'contacts-create labels',
     'contacts-update emails', 'contacts-update tels', 'contacts-update urls', 'contacts-update labels', 'contacts-label labels');
