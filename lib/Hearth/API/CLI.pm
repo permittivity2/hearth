@@ -97,6 +97,7 @@ my %NAMES = (
     # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the suite's domains (docs/domains.md)
     'list-domains' => [qw(admin domains mail)], 'show-domain' => [qw(admin domain)],
     'domains-list' => [qw(admin domains ls)], 'domain-status' => [qw(admin domains status)], 'my-domains' => [qw(account domains)],
+    'domain-add' => [qw(admin domains add)], 'domain-assign' => [qw(admin domains assign)], 'domain-set-glue' => [qw(admin domains set-glue)], 'domain-remove' => [qw(admin domains remove)],
 );
 # abilities under these paths are hearth-cli built-ins of their own (2fa ..., the admin step-up): not generated
 my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token', '/auth/browsers', '/auth/recovery-address');
@@ -132,7 +133,7 @@ my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-pho
 # FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)
 my %FLAGS = map { $_ => 1 } ('calendar-import replace', 'set-invite-allowance default', 'set-second-factor-lifetime default',
     'set-send-limit-settings default', 'set-send-limit default', 'set-send-limit unlimited',
-    'search ai', 'domain-status fresh', 'contacts-empty-trash confirm', 'contacts-destroy confirm', 'mail-identity-create default', 'mail-identity-update default',
+    'search ai', 'domain-status fresh', 'domain-add dry_run', 'domain-remove force', 'domain-remove restore_registrar_dns', 'contacts-empty-trash confirm', 'contacts-destroy confirm', 'mail-identity-create default', 'mail-identity-update default',
     'mail-list unseen');
 # EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
 my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],

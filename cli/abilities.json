@@ -4408,6 +4408,128 @@
       "who" : "admin"
     },
     {
+      "id" : "domain-add",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain, as registered.",
+          "in" : "body",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "The registrar account's name, or `none` (by hand). Left out: the only account the suite holds.",
+          "in" : "body",
+          "name" : "registrar",
+          "required" : false
+        },
+        {
+          "about" : "The account it belongs to: an address or an id. Left out: no user.",
+          "in" : "body",
+          "name" : "owner",
+          "required" : false
+        },
+        {
+          "about" : "true: answer the steps only; nothing is written and no request is queued.",
+          "in" : "body",
+          "name" : "dry_run",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/managed-domains",
+      "scope" : "admin",
+      "summary" : "Bring a domain the suite's registrar account already holds into the suite: its zone, its mail, its DKIM key, its certificate, then the registrar's nameservers pointed at the suite. Never buys anything.",
+      "title" : "Add a domain",
+      "who" : "admin"
+    },
+    {
+      "id" : "domain-assign",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "An address or an account id, or `none` for no user.",
+          "in" : "body",
+          "name" : "owner",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/managed-domains/{domain}/owner",
+      "scope" : "admin",
+      "summary" : "Give a domain to an account -- mail to any address at it goes there -- or to nobody, so mail to it is refused when it is sent.",
+      "title" : "Assign a domain",
+      "who" : "admin"
+    },
+    {
+      "id" : "domain-set-glue",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "`suite` or `registrar`.",
+          "in" : "body",
+          "name" : "to",
+          "required" : true
+        },
+        {
+          "about" : "The domain's name typed again.",
+          "in" : "body",
+          "name" : "confirm",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/managed-domains/{domain}/nameservers",
+      "scope" : "admin",
+      "summary" : "Point a domain's nameservers at the suite (setCustom) or hand its DNS back to the registrar (setDefault), the domain typed to confirm.",
+      "title" : "Set a domain's nameservers",
+      "who" : "admin"
+    },
+    {
+      "id" : "domain-remove",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "The domain's name typed again.",
+          "in" : "body",
+          "name" : "confirm",
+          "required" : true
+        },
+        {
+          "about" : "true: drop the zone at the next check, without waiting for the resolvers.",
+          "in" : "body",
+          "name" : "force",
+          "required" : false
+        },
+        {
+          "about" : "true: ask the registrar to use its own DNS again (setDefault) as part of the removal.",
+          "in" : "body",
+          "name" : "restore_registrar_dns",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/managed-domains/{domain}",
+      "scope" : "admin",
+      "summary" : "Take a domain out of the suite, its name typed to confirm: mail to it is refused at once, its zone goes once the registrar no longer sends the world here. Mailboxes stay.",
+      "title" : "Remove a domain",
+      "who" : "admin"
+    },
+    {
       "id" : "oauth-clients",
       "method" : "GET",
       "params" : [],

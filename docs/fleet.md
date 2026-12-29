@@ -561,7 +561,13 @@ hearthd version and the one apt would install -- replaced every minute.
   the account and records progress and the result on that row; the fleet row's result is the one-line summary.
   The domains feature adds **`domains.check { domain }`** (`docs/domains.md`): the admin page's Check now and the API's
   domain-status `fresh=1` queue it for the registrar's half of a check -- a node with the domains feature asks the public
-  resolvers and the registrar (where its account is configured there) and records both.
+  resolvers and the registrar (where its account is configured there) and records both -- and **`domains.set-glue
+  { domain, to }`**: the one registrar write of Add / Set glue / Remove (setCustom to the suite's nameservers, setDefault
+  back to the registrar), served only where a registrar account is configured (a kind may name its own `serves` method in
+  `admin_requests`; otherwise the module's `serves_requests` decides).
+  Each run also calls every enabled feature's `follow_domains` (the domains table is the source of the suite's domain
+  list, `docs/domains.md`): a mail node renders its files again when its mail domains changed, the domains feature makes
+  the registrar writes that wait. Nothing changed: one query each.
 
 ```
 hearth fleet requests                         the queue, newest first: id, kind, state (* = no feature here serves it), asked, by,

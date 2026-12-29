@@ -765,8 +765,29 @@ standing, status, expiry and days left, transfer lock, auto-renew, WHOIS privacy
 once, records the answer (a pending domain whose delegation arrived becomes active) and queues the fleet request
 `domains.check` for the registrar's half: the API holds no registrar key, a node with the domains feature and the
 registrar account takes it within a minute (`request_id`; list-requests shows the result). A signed-in account's
-`GET /account/domains` (my-domains) lists the domains it owns, the same rows. Read-only in this release: adding a
-domain, assigning it, re-pointing its nameservers and removing it are the next stages (the tracker's plan).
+`GET /account/domains` (my-domains) lists the domains it owns, the same rows.
+
+The changes (docs/domains.md "Adding a domain" and after), each on the admin token and audited:
+
+- `POST /admin/managed-domains` (domain-add) `{domain, registrar?, owner?, dry_run?}` -- 201 with the row (`item`), the
+  steps and `request_id`: the suite serves the zone and takes the mail within a minute, and the one registrar write (the
+  nameservers to the suite) is the fleet request `domains.set-glue` for the node that holds the registrar account, made
+  once the suite's nameservers answer for the zone. `registrar: "none"` makes no registrar call. `dry_run: true`
+  answers the steps (200) and writes nothing. Never a purchase.
+- `PUT /admin/managed-domains/{domain}/owner` (domain-assign) `{owner: address | id | "none"}` -- the owner and the
+  catch-all `@<domain>` in one step; with no user, mail to the domain is refused at RCPT ("Nobody receives mail at
+  <domain> here: the domain has no owner in this suite").
+- `PUT /admin/managed-domains/{domain}/nameservers` (domain-set-glue) `{to: "suite" | "registrar", confirm: <domain>}`
+  -- 202: setCustom or setDefault, queued as `domains.set-glue`; the row's `pending` shows it until it is made (or
+  refused, with `pending.error`). The suite's own domain's glue stays with `hearth registrar glue`.
+- `DELETE /admin/managed-domains/{domain}` (domain-remove) `{confirm: <domain>, force?, restore_registrar_dns?}` -- 202,
+  state `removing`: refused while an account has its own address at the domain (named) and for a config domain; the
+  addresses at it go, mail is refused, the zone is dropped once the public resolvers no longer send the domain here
+  (`force`: at the next check), the registrar left alone unless `restore_registrar_dns`. Mailboxes stay.
+
+hearth-cli: `admin domains add <domain> [--registrar] [--owner] [--dry-run]`, `admin domains assign <domain> <owner>`,
+`admin domains set-glue <domain> <to> <confirm>`, `admin domains remove <domain> <confirm> [--force]
+[--restore-registrar-dns]`; the mail domains' counts and DKIM keys are `admin domains mail` (and `admin domain <d>`).
 
 ## The reference
 

@@ -2,6 +2,7 @@ package Hearth::Mail;
 use v5.36;
 use parent 'Hearth::Module';
 use File::Path qw(make_path remove_tree);
+use POSIX ();
 use File::Find ();
 use IO::Socket::INET;
 use IO::Select;
@@ -66,7 +67,7 @@ sub postfix_queue ($self) { return $self->{postfix_queue} // $ENV{HEARTH_POSTFIX
 sub grants_state_file ($self) { return $self->{grants_state} // $ENV{HEARTH_MAIL_GRANTS_STATE} // '/var/lib/hearth/mail-grants.sql' }
 sub runner        ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db tls_dir postfix_dir dovecot_dir postfix_queue probe connect migrate dns now dns_probe resolver resolv_conf oauth_tables) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db tls_dir postfix_dir dovecot_dir postfix_queue probe connect migrate dns now dns_probe resolver resolv_conf oauth_tables dkim_dir followed_file dkim_archive_dir domains_rows) }
 
 sub verbs ($self) {
     return (
@@ -245,11 +246,16 @@ sub tls_changed ($self) {
     push @c, $self->reconcile;
     return @c;
 }
+# the mail domains: base_domain, features.mail.domains, and the domains table's mail rows (Hearth::Domains::Source: a domain
+# added through the domains API is a mail domain here without a config edit; one being removed is not, so its mail is
+# refused at RCPT from then on)
 sub domains ($self) {
     my $d = $self->fcfg->{domains} // [];
     my %seen;
-    return grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $d eq 'ARRAY' ? @$d : ($d)));
+    return grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $d eq 'ARRAY' ? @$d : ($d)), $self->table_domains);
 }
+sub config_domains ($self) { my $d = $self->fcfg->{domains} // []; my %seen; return grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $d eq 'ARRAY' ? @$d : ($d))) }
+sub table_domains ($self) { require Hearth::Domains::Source; return Hearth::Domains::Source::mail(Hearth::Domains::Source::for_module($self)) }
 sub mailbox_root ($self) { return $self->fcfg->{mailbox_root} // '/var/mail/vhosts' }
 
 # ---- several mail nodes (docs/mail.md, "Several mail nodes") -------------------------------------
@@ -604,7 +610,34 @@ sub blocked_query ($self = undef) {
     my $q = "SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.aliases WHERE lower(address) = lower('%s') AND NOT enabled";
     $q .= " UNION SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.accounts WHERE standing = 'banned' AND status = 'active'"
         . " AND (lower(email) = lower('%s') OR replace(lower(email), '\@', '.') = split_part(lower('%s'), '\@', 2))" if $self && $self->standing_ready;
+    $q .= ' UNION ' . nobody_query() if $self && $self->domains_ready;
     return $q;
+}
+# A domain of the suite that belongs to no user (docs/domains.md "Assigning"): no catch-all, so nobody receives its mail --
+# and the sender is told so in a sentence of its own instead of "User unknown". An account or an alias row at the exact
+# address still decides for itself (an alias row, paused or not, answers with the arm above or the alias map); the base
+# domain and a domain being removed are not asked here. A catch-all at the domain (an import's forward outside, say) is an
+# owner in all but name: the domain is left alone.
+sub nobody_query () {
+    return "SELECT 'REJECT 5.1.1 Nobody receives mail at ' || d.domain || ' here: the domain has no owner in this suite' FROM identity.domains d"
+         . " WHERE d.domain = split_part(lower('%s'), '\@', 2) AND d.account_id IS NULL AND NOT d.base AND d.state IN ('added', 'glue-pending', 'active') AND 'mail' = ANY(d.serves)"
+         . " AND NOT EXISTS (SELECT 1 FROM identity.accounts a WHERE lower(a.email) = lower('%s') AND a.status = 'active')"
+         . " AND NOT EXISTS (SELECT 1 FROM identity.aliases x WHERE lower(x.address) = lower('%s') OR (lower(x.address) = '\@' || d.domain AND x.enabled))";
+}
+# may the mail role read the domains table (identity 022 and its grant): until then the map stays as it was (a query
+# the role may not run would refuse every message with a temporary error). Asked once per run.
+sub domains_ready ($self) {
+    return $self->{domains_ready} if defined $self->{domains_ready};
+    my ($ok) = eval { $self->dbh->selectrow_array(<<'SQL') };
+SELECT has_column_privilege('mail', 'identity.domains', 'serves', 'SELECT')
+   AND has_column_privilege('mail', 'identity.domains', 'account_id', 'SELECT')
+SQL
+    return $self->{domains_ready} = $ok ? 1 : 0;
+}
+# is identity 022 in the database (the domains table with its serves column): the grant is made once it is
+sub domains_table_ok ($self) {
+    my ($ok) = eval { $self->dbh->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'domains' AND column_name = 'serves'") };
+    return $ok ? 1 : 0;
 }
 # the submission's question about the sender (check_sasl_access): DUNNO, or REJECT for a banned account and for a limited
 # one past its daily recipients (identity.send_check counts them). Asked without proxymap: it counts, and a table of a
@@ -1029,7 +1062,8 @@ sub prepare ($self) {
         push @changed, $self->ensure_schema unless $self->dry_run;
         my $grants = "GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\nGRANT SELECT (alias_id, address, account_id, forward_to, enabled) ON identity.aliases TO mail;\n"
                   . ($self->quota_table_ok ? "GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail.quotas TO mail;\n" : '')
-                  . ($self->standing_table_ok ? "GRANT SELECT (standing) ON identity.accounts TO mail;\nGRANT SELECT (account_id, role) ON identity.account_roles TO mail;\nGRANT EXECUTE ON FUNCTION identity.send_check(text) TO mail;\n" : '');
+                  . ($self->standing_table_ok ? "GRANT SELECT (standing) ON identity.accounts TO mail;\nGRANT SELECT (account_id, role) ON identity.account_roles TO mail;\nGRANT EXECUTE ON FUNCTION identity.send_check(text) TO mail;\n" : '')
+                  . ($self->domains_table_ok ? "GRANT SELECT (domain, account_id, state, base, serves) ON identity.domains TO mail;\n" : '');
         $db->superuser_sql($grants, $s->{name}) unless $self->dry_run;
         # a grant that changed must reach Postfix's and Dovecot's open database connections:
         # their long-lived lookup processes kept failing after a new column was granted (seen
@@ -1160,6 +1194,47 @@ sub prepare ($self) {
             $self->{postfix_changed} = 1;
         }
     }
+    $self->_save_followed unless $self->dry_run;
+    return @changed;
+}
+
+# ---- following the domains table (docs/domains.md "The table is the source") ------------------------------------------
+# hearth-fleet-requests.timer calls follow_domains() every minute on every node with a database block (Hearth::Fleet's
+# requests_run): when the mail domains differ from the ones this node last rendered -- a domain added, assigned to nobody
+# or being removed through the domains API -- the mail files are rendered again and the services reloaded, as `hearth
+# apply` would. A domain being removed has its DKIM keys moved out of the signing tables into dkim_archive_dir. Nothing
+# changed: one query and nothing else.
+sub followed_file ($self) { return $self->{followed_file} // $ENV{HEARTH_MAIL_FOLLOWED} // '/var/lib/hearth/mail-domains-followed' }
+sub dkim_archive_dir ($self) { return $self->{dkim_archive_dir} // $ENV{HEARTH_DKIM_ARCHIVE} // '/var/lib/hearth/dkim-archive' }
+sub _followed_text ($self) { return join("\n", $self->domains) . "\n" }
+sub _save_followed ($self) { my $f = $self->followed_file; eval { make_path((split m{/(?=[^/]+$)}, $f)[0]); spew_atomic($f, $self->_followed_text, 0644) } }
+sub follow_domains ($self) {
+    require Hearth::Domains::Source;
+    my @rows = Hearth::Domains::Source::for_module($self);
+    my @changed = $self->archive_dkim(Hearth::Domains::Source::removing(@rows));
+    my $f = $self->followed_file;
+    my $had = -f $f ? (eval { slurp($f) } // '') : undef;
+    return @changed if defined $had && $had eq $self->_followed_text;
+    return (@changed, 'would render the mail files again: the mail domains changed') if $self->dry_run;
+    my %old = map { $_ => 1 } grep { length } split /\n/, $had // '';
+    my %new = map { $_ => 1 } $self->domains;
+    my @diff = ((map { "$_ in" } sort grep { !$old{$_} } keys %new), (map { "$_ out" } sort grep { !$new{$_} } keys %old));
+    push @changed, 'the mail domains changed' . (defined $had && @diff ? ' (' . join(', ', @diff) . ')' : '') . ': rendered again';
+    push @changed, $self->prepare, $self->reconcile;
+    return @changed;
+}
+# a domain's DKIM keys out of /etc/hearth/dkim into the archive (a removal; docs/domains.md "Removing"): the signing tables
+# are rendered without it at the same run. Never a domain the config still names.
+sub archive_dkim ($self, @domains) {
+    my %config = map { $_ => 1 } $self->config_domains;
+    my @changed;
+    for my $d (grep { !$config{$_} && Hearth::Util::valid_domain($_) } @domains) {
+        my $from = $self->dkim_dir . "/$d";
+        next unless -d $from;
+        my $to = $self->dkim_archive_dir . "/$d-" . POSIX::strftime('%Y%m%d%H%M%S', gmtime);
+        unless ($self->dry_run) { make_path($self->dkim_archive_dir); chmod 0700, $self->dkim_archive_dir; rename $from, $to or do { push @changed, "could not archive the DKIM keys of $d: $!"; next } }
+        push @changed, "archived the DKIM keys of $d (being removed) in $to";
+    }
     return @changed;
 }
 
@@ -1257,20 +1332,55 @@ sub dkim_keys_unreadable ($self) {
     return @bad;
 }
 
+# A key this node does not have on disk: the suite's (mail.dkim_keys, schema mail 007) when another mail node made it already,
+# else a new one -- recorded there for the others, so a pool signs a new domain with ONE key (docs/mail.md "DKIM in a
+# pool"). Two nodes making the same key at once: the first row wins and the other node writes the winner's key over its
+# own. A key on disk is never replaced from the database; without the table (a suite before mail 007, no database here)
+# the key is made here alone, as before.
 sub _make_dkim_key ($self, $zone, $sel) {
     my $dir  = $self->dkim_dir;
     my $priv = "$dir/$zone/$sel.private";
-    return () if -f $priv && -f "$dir/$zone/$sel.public";
+    my $pub  = "$dir/$zone/$sel.public";
+    return () if -f $priv && -f $pub;
+    my $shared = $self->dkim_shared;
+    my $took;
     unless ($self->dry_run) {
         make_path("$dir/$zone");
-        $self->_run('openssl', 'genrsa', '-out', $priv, '2048');
-        $self->_run('openssl', 'rsa', '-in', $priv, '-pubout', '-out', "$dir/$zone/$sel.public");
+        my $row = $shared ? $self->_shared_dkim_key($zone, $sel) : undef;
+        if ($row) { $self->_write_dkim_pair($zone, $sel, $row); $took = 1 }
+        else {
+            $self->_run('openssl', 'genrsa', '-out', $priv, '2048');
+            $self->_run('openssl', 'rsa', '-in', $priv, '-pubout', '-out', $pub);
+            if ($shared) {
+                my ($p, $q) = (eval { slurp($priv) }, eval { slurp($pub) });
+                if (defined $p && defined $q && length $p && length $q) {
+                    my $who = eval { $self->cli->node->hostname } // '';
+                    eval { $self->dbh->do('INSERT INTO mail.dkim_keys (domain, selector, private_pem, public_pem, made_by) VALUES (?, ?, ?, ?, ?) ON CONFLICT (domain, selector) DO NOTHING', undef, $zone, $sel, $p, $q, $who) };
+                    my $won = $self->_shared_dkim_key($zone, $sel);
+                    if ($won && $won->{private_pem} ne $p) { $self->_write_dkim_pair($zone, $sel, $won); $took = 1 }
+                }
+            }
+        }
         my $gid = (getgrnam('opendkim'))[2];
         chown 0, $gid, $priv if defined $gid && $> == 0;
-        chmod 0640, $priv; chmod 0644, "$dir/$zone/$sel.public";
+        chmod 0640, $priv; chmod 0644, $pub;
     }
     $self->{dns_changed} = 1;
-    return ("made a DKIM key for $zone (selector $sel)");
+    return ($took ? "took the suite's DKIM key for $zone (selector $sel) from the database" : "made a DKIM key for $zone (selector $sel)" . ($shared && !$self->dry_run ? ' and recorded it for the other mail nodes' : ''));
+}
+# is mail.dkim_keys there (asked once per run)
+sub dkim_shared ($self) {
+    return $self->{dkim_shared} if defined $self->{dkim_shared};
+    my $cfg = eval { $self->config->load } // {};
+    return $self->{dkim_shared} = 0 unless $self->{connect} || (ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} } && eval { Hearth::DB::Client::secret_readable($cfg) });
+    my ($ok) = eval { $self->dbh->selectrow_array("SELECT to_regclass('mail.dkim_keys') IS NOT NULL") };
+    return $self->{dkim_shared} = $ok ? 1 : 0;
+}
+sub _shared_dkim_key ($self, $zone, $sel) { return scalar eval { $self->dbh->selectrow_hashref('SELECT private_pem, public_pem FROM mail.dkim_keys WHERE domain = ? AND selector = ?', undef, $zone, $sel) } }
+sub _write_dkim_pair ($self, $zone, $sel, $row) {
+    my $dir = $self->dkim_dir;
+    spew_atomic("$dir/$zone/$sel.private", $row->{private_pem}, 0640);
+    spew_atomic("$dir/$zone/$sel.public", $row->{public_pem}, 0644);
 }
 
 # the key rotating out goes when its dkim_retire_days are up (mail signed with it has long been delivered)

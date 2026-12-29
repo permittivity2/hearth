@@ -50,6 +50,10 @@ use Hearth::Domains::Store ();
 #   GET    /api/v1/admin/domains/<domain>             show-domain: one domain, DNS asked (MX, SPF, DMARC, each selector's key)
 #   GET    /api/v1/admin/managed-domains              domains-list: the suite's domains (identity.domains): owner, registrar, state, glue, registration
 #   GET    /api/v1/admin/managed-domains/<domain>     domain-status: one of them in words; ?fresh=1 asks the resolvers now and queues domains.check
+#   POST   /api/v1/admin/managed-domains              domain-add: {domain, registrar?, owner?, dry_run?} -- the row, then domains.set-glue for the registrar's node
+#   PUT    /api/v1/admin/managed-domains/<d>/owner    domain-assign: {owner: address | id | none}: the owner and the catch-all in one step
+#   PUT    /api/v1/admin/managed-domains/<d>/nameservers  domain-set-glue: {to: suite|registrar, confirm: <d>}: queued for the registrar's node
+#   DELETE /api/v1/admin/managed-domains/<d>          domain-remove: {confirm: <d>, force?, restore_registrar_dns?}: state removing (Hearth::Domains::Manage)
 #   GET    /api/v1/admin/oauth-clients                oauth-clients: the apps registered with the login service (OAuth 2.1), each with how
 #                                                     many accounts allowed it (docs/api.md "Apps and AI clients")
 #   POST   /api/v1/admin/accounts/<id>/invites        set-invite-allowance: {left: N} invites per window (0 unlimited), {days: D}, {default: true}
@@ -558,6 +562,48 @@ sub domain_status ($c) {
         $row = $st->get($d);
     }
     return $c->render(json => { %{ Hearth::Domains::Check::item($row) }, fresh => jbool($fresh), request_id => (defined $rid ? $rid + 0 : undef) });
+}
+# the context the domains' changes run in (Hearth::Domains::Manage): this API's handles, the admin who asks
+sub manage_ctx ($c, $st) {
+    my $app = $c->app; my $me = $c->api_current;
+    require Hearth::Domains::Manage;
+    return { store => $st, identity => $app->identity, requests => requests($app), cfg => $app->hearth, facts => facts($app), by => $me->{email}, by_id => $me->{account_id}, via => 'api' };
+}
+sub _flag ($v) { return (defined $v && !ref $v && $v =~ /^(?:1|true|yes|on)$/i) || (ref $v && JSON::PP::is_bool($v) && $v) ? 1 : 0 }
+sub _refused ($c, $e) { my $m = Hearth::Util::errmsg($e) =~ s/^domains: //r; return $c->api_error(($m =~ /^\S+ is not one of the suite's domains$/ ? 404 : 400), $m) }
+sub domain_add ($c) {
+    my $st = Hearth::API::Account::domains_store($c->app) or return $c->api_error(503, NO_DOMAINS);
+    return $c->api_error(503, 'the domains table has no columns of identity 022 yet: hearth apply on an identity node after the upgrade') unless $st->has_022;
+    my $b = body($c) // return;
+    my $x = manage_ctx($c, $st);
+    my %o = (domain => $b->{domain}, registrar => $b->{registrar}, owner => $b->{owner});
+    if (_flag($b->{dry_run})) {
+        my $plan = Hearth::Domains::Manage::plan_add($x, %o);
+        return $c->api_error(400, join('; ', @{ $plan->{problems} })) if @{ $plan->{problems} };
+        return $c->render(json => { domain => $plan->{domain}, state => undef, registrar => (length($plan->{registrar} // '') ? $plan->{registrar} : undef), owner => $plan->{owner}, request_id => undef, dry_run => jbool(1), steps => $plan->{steps}, said => "Nothing was written: adding $plan->{domain} would take these steps.", item => undef });
+    }
+    my $r = eval { Hearth::Domains::Manage::add($x, %o) } or return _refused($c, $@);
+    my $row = $st->get($r->{domain});
+    return $c->render(status => 201, json => { domain => $r->{domain}, state => $row->{state}, registrar => (length($r->{registrar} // '') ? $r->{registrar} : undef), owner => $r->{owner}, request_id => (defined $r->{request_id} ? $r->{request_id} + 0 : undef), dry_run => jbool(0), steps => $r->{steps}, said => $r->{said}, item => Hearth::Domains::Check::item($row) });
+}
+sub domain_assign ($c) {
+    my $st = Hearth::API::Account::domains_store($c->app) or return $c->api_error(503, NO_DOMAINS);
+    my $b = body($c) // return;
+    return $c->api_error(400, 'owner is an address, an account id or none') unless exists $b->{owner} && !ref $b->{owner};
+    my $r = eval { Hearth::Domains::Manage::assign(manage_ctx($c, $st), $c->param('domain'), $b->{owner}) } or return _refused($c, $@);
+    return $c->render(json => { %$r, item => Hearth::Domains::Check::item($st->get($r->{domain})) });
+}
+sub domain_set_glue ($c) {
+    my $st = Hearth::API::Account::domains_store($c->app) or return $c->api_error(503, NO_DOMAINS);
+    my $b = body($c) // return;
+    my $r = eval { Hearth::Domains::Manage::set_glue(manage_ctx($c, $st), $c->param('domain'), (ref $b->{to} ? '' : $b->{to} // ''), confirm => (ref $b->{confirm} ? '' : $b->{confirm})) } or return _refused($c, $@);
+    return $c->render(status => 202, json => { domain => $r->{domain}, to => $r->{to}, request_id => (defined $r->{request_id} ? $r->{request_id} + 0 : undef), said => $r->{said}, item => Hearth::Domains::Check::item($st->get($r->{domain})) });
+}
+sub domain_remove ($c) {
+    my $st = Hearth::API::Account::domains_store($c->app) or return $c->api_error(503, NO_DOMAINS);
+    my $b = body($c) // return;
+    my $r = eval { Hearth::Domains::Manage::remove(manage_ctx($c, $st), $c->param('domain'), confirm => (ref $b->{confirm} ? '' : $b->{confirm}), force => _flag($b->{force}), restore_registrar_dns => _flag($b->{restore_registrar_dns})) } or return _refused($c, $@);
+    return $c->render(status => 202, json => { domain => $r->{domain}, state => 'removing', aliases => $r->{aliases}, request_id => (defined $r->{request_id} ? $r->{request_id} + 0 : undef), force => jbool($r->{force}), restore_registrar_dns => jbool($r->{restore_registrar_dns}), said => $r->{said} });
 }
 # the public resolvers the suite asks (features.domains.resolvers here, else 8.8.8.8 and 1.1.1.1)
 sub resolvers_of ($app) { my $r = $app->feature('domains')->{resolvers}; return ref $r eq 'ARRAY' && @$r ? [ @$r ] : [ Hearth::Domains::Check::RESOLVERS ] }

@@ -165,7 +165,12 @@ sub nameservers ($self) {
 }
 
 # base_domain and features.dns.zones (Hearth::DNS::Records::zones: the list the fleet listener reads the same way)
-sub zones ($self) { return Hearth::DNS::Records::zones($self->base_domain, $self->fcfg->{zones}) }
+# ... plus the domains table's zones (Hearth::Domains::Source: a domain added through the domains API is served here
+# without a config edit, and stays served while it is being removed, until the registrar no longer sends the world here)
+sub zones ($self) { return Hearth::DNS::Records::zones($self->base_domain, [ $self->config_zones, $self->table_zones ]) }
+sub config_zones ($self) { my $z = $self->fcfg->{zones}; return ref $z eq 'ARRAY' ? @$z : defined $z ? ($z) : () }
+sub table_rows ($self) { require Hearth::Domains::Source; return Hearth::Domains::Source::for_module($self) }
+sub table_zones ($self) { return Hearth::Domains::Source::dns($self->table_rows) }
 
 # the facts the admin page and the domains checker read (docs/fleet.md "Admin requests and facts", docs/domains.md): the
 # nameserver names, the public addresses and the zones this node serves -- a login or API node has no dns block, and the
@@ -318,6 +323,12 @@ sub desired ($self) {
     # Each record is filed by its NAME, under the longest zone served here that the name falls under -- the zone
     # the publishing node wrote is its guess (a web node does not know features.dns.zones; a mail domain under
     # base_domain may be no zone of its own); a name under none of the zones is left out and the doctor says so
+    # a domain of the domains table that asks for it ('names'; one added through the domains API): mail.<domain> at the
+    # public addresses, the name the old suite gave every domain (a config record of the same name and type still wins)
+    for my $d (Hearth::Domains::Source::names($self->table_rows)) {
+        next unless $z{$d};
+        push @{ $z{$d} }, $self->public_records("mail.$d", $ttl, [ { who => 'here', feature => 'domains' } ], @ips);
+    }
     my ($recs, $conflicts) = Hearth::DNS::Records::merge($self->sources);
     $self->{conflicts} = $conflicts;
     my %unplaced;
@@ -723,9 +734,31 @@ sub sync_zones ($self) {
                      . (@extra ? sprintf('; kept %d record%s this node cannot account for: %d node%s of the fleet never answered', scalar @extra, @extra == 1 ? '' : 's', scalar @blind, @blind == 1 ? '' : 's') : '');
         $zones_changed++;
     }
+    # a zone the domains table brought and no longer does (its removal is through: the registrar sends the world elsewhere,
+    # or the administrator forced it): its records and the zone go from the database. Only a zone this node served FROM THE
+    # TABLE is ever dropped -- a config zone left out of the config stays as it always did (docs/dns.md).
+    my %table_now = map { $_ => 1 } $self->table_zones;
+    my @dropped;
+    for my $zone (sort grep { !$want->{$_} && !$table_now{$_} } @{ $self->state->{table_zones} // [] }) {
+        my ($id) = $dbh->selectrow_array('SELECT id FROM domains WHERE name = ?', undef, $zone);
+        unless (defined $id) { push @dropped, $zone; next }
+        unless ($self->dry_run) {
+            $dbh->begin_work;
+            eval { $dbh->do('DELETE FROM records WHERE domain_id = ?', undef, $id); $dbh->do('DELETE FROM domains WHERE id = ?', undef, $id); $dbh->commit; 1 }
+                or do { my $e = $@; eval { $dbh->rollback }; die "dns: dropping zone $zone failed: " . errmsg($e) . "\n" };
+        }
+        push @changed, "dropped zone $zone (removed from the suite's domains)";
+        $zones_added++;      # pdns lists its zones again (rediscover), as for a new one
+        push @dropped, $zone;
+        $zones_changed++;
+    }
     unless ($self->dry_run) {       # what the doctor says about the kept records, until every node has answered and the zones are rewritten whole
         my $st = $self->state;
         if (%held) { $st->{held} = \%held } else { delete $st->{held} }
+        my %gone = map { $_ => 1 } @dropped;
+        my %keep = map { $_ => 1 } grep { !$gone{$_} && $want->{$_} } @{ $st->{table_zones} // [] };
+        $keep{$_} = 1 for grep { $want->{$_} } keys %table_now;
+        if (%keep) { $st->{table_zones} = [ sort keys %keep ] } else { delete $st->{table_zones} }
         $self->_write_state;
     }
     if ($zones_changed && !$self->dry_run) {
@@ -891,7 +924,15 @@ sub cmd_refresh ($self, @args) {
     my $quiet = $self->opt('quiet') || grep { $_ eq '--quiet' } @args;
     die "usage: hearth dns refresh [--quiet]\n" if grep { $_ ne '--quiet' } @args;
     my @nodes = $self->fleet_nodes;
-    unless (@nodes) { $self->say('nothing to ask: fleet.nodes names no other node (this node\'s own records are written by hearth apply)'); return 0 }
+    unless (@nodes) {
+        # nobody to ask -- but the domains table may have brought a zone or taken one away (docs/domains.md): the zones are
+        # written from what this node knows, when that changed anything
+        if ($self->dry_run) { $self->say('nothing to ask: fleet.nodes names no other node; would write the zones if the domains table changed them'); return 0 }
+        my @w = $self->sync_zones;
+        if ($quiet) { print { $self->{cli}{out} } map { "$_\n" } @w if @w; return 0 }
+        $self->say('nothing to ask: fleet.nodes names no other node (this node\'s own records are written by hearth apply)', map { "  $_" } @w);
+        return 0;
+    }
     if ($self->dry_run) { $self->say('would ask ' . join(', ', @nodes) . ' for their records and rewrite the zones if anything changed'); return 0 }
     my @asked = $self->ask_nodes;
     my @w = $self->sync_zones;

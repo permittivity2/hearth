@@ -11,12 +11,24 @@ use JSON::PP ();
 #   fill_import($domain, registrar => , account_id => , base => )   set_state($domain, $state)  set_owner($domain, $account_id|undef)
 #   save_glue($domain, ok => , glue => , expected => )   save_registrar($domain, \%standing | error => $words)
 #   due(glue_pending_minutes => 5, glue_active_minutes => 60, registrar_minutes => 60, all => 0)   delete($domain)  counts
+#   (identity 022) set_pending($domain, \%pending | undef)  set_delegate($domain, 'suite'|'registrar')  set_serves($domain, [...])
+#   start_removal($domain, \%removal)  pending_rows  removing_rows  aliases_at($domain)  accounts_at($domain)  set_owner_and_catchall(...)
+# A database before identity 022 (a login node reading ahead of the leader's apply) is read without its columns: serves
+# empty, delegate 'suite', nothing pending -- and nothing that writes them works there (has_022 says why).
 
 use constant STATES => qw(added glue-pending active removing);
 
 sub new ($class, %o) { return bless { dbh => $o{dbh} }, $class }
 sub dbh ($self) { $self->{dbh} }
 sub table_ok ($self) { my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('identity.domains') IS NOT NULL") }; return $ok ? 1 : 0 }
+# identity 022's columns (serves, delegate, pending, removal): asked once per handle
+sub has_022 ($self) {
+    return $self->{has_022} if defined $self->{has_022};
+    my ($n) = eval { $self->{dbh}->selectrow_array(q{SELECT count(*) FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'domains' AND column_name IN ('serves', 'delegate', 'pending', 'removal')}) };
+    return $self->{has_022} = (($n // 0) == 4 ? 1 : 0);
+}
+sub need_022 ($self) { die "domains: the domains table has no columns of identity 022 yet: sudo hearth apply on an identity node after the upgrade\n" unless $self->has_022; return 1 }
+use constant SERVES_ALL => qw(mail dns names);
 
 my $COLS = <<'SQL';
 d.domain, d.registrar, d.account_id, a.email AS owner, d.state, d.base, d.added_by, d.notes,
@@ -28,11 +40,17 @@ d.reg_locked, d.reg_auto_renew, d.reg_whois_privacy, array_to_json(d.reg_nameser
 d.glue_checked_at::text AS glue_checked_at, extract(epoch FROM d.glue_checked_at)::bigint AS glue_checked_epoch,
 d.glue_ok, d.glue::text AS glue, d.expected::text AS expected
 SQL
+my $COLS_022 = q{, array_to_json(d.serves)::text AS serves, d.delegate, d.pending::text AS pending, d.removal::text AS removal};
+my $COLS_021 = q{, '[]' AS serves, 'suite' AS delegate, NULL::text AS pending, NULL::text AS removal};
+sub _cols ($self) { return $COLS . ($self->has_022 ? $COLS_022 : $COLS_021) }
 
 sub _row ($r) {
     return undef unless $r;
-    for my $k (qw(glue expected reg_nameservers)) { $r->{$k} = defined $r->{$k} ? eval { JSON::PP->new->decode($r->{$k}) } : undef }
+    for my $k (qw(glue expected reg_nameservers serves pending removal)) { $r->{$k} = defined $r->{$k} ? eval { JSON::PP->new->decode($r->{$k}) } : undef }
     $r->{reg_nameservers} = [] unless ref $r->{reg_nameservers} eq 'ARRAY';
+    $r->{serves} = [] unless ref $r->{serves} eq 'ARRAY';
+    $r->{delegate} //= 'suite';
+    for my $k (qw(pending removal)) { $r->{$k} = undef unless ref $r->{$k} eq 'HASH' }
     for my $k (qw(base reg_ok reg_locked reg_auto_renew reg_whois_privacy glue_ok)) { $r->{$k} = defined $r->{$k} ? ($r->{$k} ? 1 : 0) : undef }
     $r->{base} //= 0;
     $r->{reg_days_left} += 0 if defined $r->{reg_days_left};
@@ -44,13 +62,13 @@ sub list ($self, %o) {
     if (defined $o{state})      { push @w, 'd.state = ?';      push @b, $o{state} }
     if (defined $o{account_id}) { push @w, 'd.account_id = ?'; push @b, $o{account_id} }
     if (defined $o{domains})    { push @w, 'd.domain = ANY(?::text[])'; push @b, '{' . join(',', map { '"' . (s/(["\\])/\\$1/gr) . '"' } @{ $o{domains} }) . '}' }
-    my $sql = "SELECT $COLS FROM identity.domains d LEFT JOIN identity.accounts a ON a.account_id = d.account_id"
+    my $sql = 'SELECT ' . $self->_cols . " FROM identity.domains d LEFT JOIN identity.accounts a ON a.account_id = d.account_id"
             . (@w ? ' WHERE ' . join(' AND ', @w) : '') . ' ORDER BY d.base DESC, d.domain';
     return map { _row($_) } @{ $self->{dbh}->selectall_arrayref($sql, { Slice => {} }, @b) };
 }
 
 sub get ($self, $domain) {
-    return _row($self->{dbh}->selectrow_hashref("SELECT $COLS FROM identity.domains d LEFT JOIN identity.accounts a ON a.account_id = d.account_id WHERE d.domain = ?", undef, lc($domain // '')));
+    return _row($self->{dbh}->selectrow_hashref('SELECT ' . $self->_cols . " FROM identity.domains d LEFT JOIN identity.accounts a ON a.account_id = d.account_id WHERE d.domain = ?", undef, lc($domain // '')));
 }
 
 sub counts ($self) {
@@ -58,7 +76,7 @@ sub counts ($self) {
     return { map { $_->[0] => $_->[1] + 0 } @$rows };
 }
 
-# a new row; dies when the domain is there already
+# a new row; dies when the domain is there already. serves => [...], pending => {...} need identity 022.
 sub add ($self, %o) {
     my $state = $o{state} // 'added';
     die "domains: '$state' is not a state (" . join(', ', STATES) . ")\n" unless grep { $_ eq $state } STATES;
@@ -66,7 +84,43 @@ sub add ($self, %o) {
 INSERT INTO identity.domains (domain, registrar, account_id, state, base, added_by, notes, active_since)
 VALUES (?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 'active' THEN now() END)
 SQL
+    if ($self->has_022) {
+        $self->set_serves($o{domain}, $o{serves}) if ref $o{serves} eq 'ARRAY';
+        $self->set_pending($o{domain}, $o{pending}) if ref $o{pending} eq 'HASH';
+        $self->set_delegate($o{domain}, $o{delegate}) if defined $o{delegate};
+    }
     return 1;
+}
+sub _arr (@l) { return '{' . join(',', map { '"' . (s/(["\\])/\\$1/gr) . '"' } @l) . '}' }
+sub set_serves ($self, $domain, $serves) {
+    $self->need_022;
+    my %ok = map { $_ => 1 } SERVES_ALL;
+    my %s; my @v = grep { $ok{$_} && !$s{$_}++ } @{ $serves // [] };
+    return $self->{dbh}->do('UPDATE identity.domains SET serves = ?::text[] WHERE domain = ?', undef, _arr(@v), lc $domain) + 0;
+}
+my $JP = JSON::PP->new->canonical;
+sub set_pending ($self, $domain, $p) { $self->need_022; return $self->{dbh}->do('UPDATE identity.domains SET pending = ?::jsonb WHERE domain = ?', undef, (ref $p eq 'HASH' ? $JP->encode($p) : undef), lc $domain) + 0 }
+sub set_delegate ($self, $domain, $to) {
+    $self->need_022;
+    die "domains: delegate is 'suite' or 'registrar'\n" unless ($to // '') =~ /^(?:suite|registrar)$/;
+    return $self->{dbh}->do('UPDATE identity.domains SET delegate = ? WHERE domain = ?', undef, $to, lc $domain) + 0;
+}
+sub set_notes ($self, $domain, $notes) { return $self->{dbh}->do('UPDATE identity.domains SET notes = ? WHERE domain = ?', undef, $notes // '', lc $domain) + 0 }
+# the removal starts: state removing, what it said (by, at, force, restore_registrar_dns, the alias rows it took away)
+sub start_removal ($self, $domain, $removal) {
+    $self->need_022;
+    return $self->{dbh}->do("UPDATE identity.domains SET state = 'removing', state_at = now(), removal = ?::jsonb WHERE domain = ?", undef, $JP->encode($removal // {}), lc $domain) + 0;
+}
+sub pending_rows ($self) { return $self->has_022 ? grep { $_->{pending} } $self->list : () }
+sub removing_rows ($self) { return $self->list(state => 'removing') }
+# the alias rows at the domain itself (anything@domain, the catch-all @domain among them), with the account each belongs to
+sub aliases_at ($self, $domain) {
+    return @{ $self->{dbh}->selectall_arrayref(q{SELECT l.alias_id, l.address, l.forward_to, l.enabled, a.email FROM identity.aliases l JOIN identity.accounts a USING (account_id)
+                                                WHERE lower(l.address) LIKE '%@' || ? ORDER BY lower(l.address)}, { Slice => {} }, lc $domain) };
+}
+# the accounts whose own address is at the domain (they block a removal: their mail would have nowhere to go)
+sub accounts_at ($self, $domain) {
+    return @{ $self->{dbh}->selectcol_arrayref(q{SELECT email FROM identity.accounts WHERE lower(email) LIKE '%@' || ? AND status <> 'deleted' ORDER BY lower(email)}, undef, lc $domain) };
 }
 
 # what an import fills on a row that is there already: a registrar and an owner only where the row has none, the base
@@ -77,6 +131,8 @@ sub fill_import ($self, $domain, %o) {
     if (length($o{registrar} // '') && !length($r->{registrar} // '')) { $self->{dbh}->do('UPDATE identity.domains SET registrar = ? WHERE domain = ?', undef, $o{registrar}, $r->{domain}); push @set, 'registrar' }
     if (defined $o{account_id} && !defined $r->{account_id}) { $self->{dbh}->do('UPDATE identity.domains SET account_id = ? WHERE domain = ?', undef, $o{account_id}, $r->{domain}); push @set, 'owner' }
     if (($o{base} ? 1 : 0) != $r->{base}) { $self->{dbh}->do('UPDATE identity.domains SET base = ? WHERE domain = ?', undef, ($o{base} ? 1 : 0), $r->{domain}); push @set, 'base' }
+    # what the suite does for it (identity 022): what the import found, filled once -- a row an administrator shaped stays as it is
+    if (ref $o{serves} eq 'ARRAY' && @{ $o{serves} } && $self->has_022 && !@{ $r->{serves} }) { $self->set_serves($r->{domain}, $o{serves}); push @set, 'serves' }
     return @set;
 }
 

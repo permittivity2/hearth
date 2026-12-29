@@ -60,6 +60,14 @@ writes: anything else found in them is removed on apply. Zones created by other 
 Delegation is the registrar's job: `hearth registrar ns <base_domain> set ns1.<base_domain> ...` and
 `hearth registrar glue <base_domain> ns1.<base_domain> set <public_ip>` (the registrar feature).
 
+## Zones from the domains table
+
+The zones are `base_domain`, `features.dns.zones` and the domains table's zones (docs/domains.md "The table is the
+source"): a domain added through the domains API is served within a minute -- `hearth-dns-refresh.timer` rewrites the zones
+every minute, on a dns node alone in its fleet too -- and a row that asks for it gets `mail.<domain>` at the public
+addresses (a config record of the same name and type still wins). A zone the table brought and no longer has (its removal
+is through) is dropped from the database at the next refresh; a config zone is never dropped that way.
+
 ## The CAA record
 
 When Let's Encrypt signs for the suite (`features.certificates.manager: letsencrypt`, `docs/certificates.md`), every

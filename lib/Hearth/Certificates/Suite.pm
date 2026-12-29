@@ -9,6 +9,7 @@ use POSIX ();
 use Hearth::Util qw(slurp spew_atomic errmsg valid_hostname);
 use Hearth::DNS::Records ();
 use Hearth::Certificates::Store;
+use Hearth::Domains::Source ();
 
 # Suite scope of the certificates feature (features.certificates.scope: suite; docs/certificates.md "Suite scope:
 # bundles"): one certificate set for the whole suite instead of one per node. The set is a handful of BUNDLES of
@@ -122,11 +123,16 @@ sub migrate ($self) {
 # ---- what is wanted -------------------------------------------------------------------------------
 
 sub zones ($self) { my $c = $self->certs; return () unless $c->dns_here; my @z = eval { $c->cli->module('dns')->zones }; return @z }
+# the mail domains: features.mail.domains, and the domains table's mail rows (Hearth::Domains::Source)
 sub mail_domains ($self) {
     my $f = $self->certs->config->load->{features};
     my $m = ref $f eq 'HASH' && ref $f->{mail} eq 'HASH' ? $f->{mail}{domains} : undef;
-    return map { lc } grep { defined && !ref && length } (ref $m eq 'ARRAY' ? @$m : ($m));
+    return ((map { lc } grep { defined && !ref && length } (ref $m eq 'ARRAY' ? @$m : ($m))), Hearth::Domains::Source::mail($self->table_rows));
 }
+sub table_rows ($self) { return @{ $self->{table_rows} //= [ Hearth::Domains::Source::for_module($self->certs) ] } }
+# the domains being removed (the domains table): served by the dns until the delegation has gone, but in no bundle -- a
+# removed domain leaves its certificate at the bundle's next renewal (docs/domains.md "Removing")
+sub leaving ($self) { return Hearth::Domains::Source::removing($self->table_rows) }
 # the wildcard of *.<base_domain> reaches one label deeper, no further
 sub _labels ($n) { return scalar(() = $n =~ /[^.]+/g) }
 sub under_bd ($self, $n) { my $bd = $self->bd; return $n =~ /\.\Q$bd\E$/ ? 1 : 0 }
@@ -161,6 +167,7 @@ sub wanted ($self) {
     };
     $take->($_, 1) for @zones, $self->mail_domains;
     $take->($_, 0) for grep { valid_hostname($_) } ($c->names);
+    delete $domain{$_} for $self->leaving;
     return { domains => [ sort keys %domain ], suite_extra => [ sort keys %extra ], notes => [ sort keys %note ] };
 }
 sub suite_names ($self, $extra = []) { my $bd = $self->bd; return ($bd, "*.$bd", @$extra) }

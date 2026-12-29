@@ -266,12 +266,22 @@ sub shared_secret ($self) {
 }
 # the mail domains: base_domain and the mail feature's extra domains -- an account under one of them owns
 # <local>.<domain> (Hearth::Util::own_domain), an account elsewhere has no domain of its own here
-has mail_domains => sub ($self) {
+# -- and the domains table's mail domains (Hearth::Domains::Source, read through the store's handle at most once a minute;
+# a test sets the list outright)
+sub mail_domains ($self, @set) {
+    if (@set) { $self->{mail_domains} = $set[0]; return $self }
+    return $self->{mail_domains} if $self->{mail_domains};
     my $m = $self->hearth->{features}{mail};
     my $extra = ref $m eq 'HASH' ? $m->{domains} : undef;
+    my $memo = $self->{mail_domains_memo};
+    unless ($memo && time - $memo->{at} < 60) {
+        require Hearth::Domains::Source;
+        my @t = eval { my $s = $self->store; $s->can('dbh') && $s->dbh ? Hearth::Domains::Source::mail(Hearth::Domains::Source::rows(cfg => $self->hearth, dbh => $s->dbh, cache_file => undef)) : () };
+        $memo = $self->{mail_domains_memo} = { at => time, domains => \@t };
+    }
     my %seen;
-    return [ grep { !$seen{$_}++ } map { lc } ($self->base_domain, (ref $extra eq 'ARRAY' ? @$extra : ())) ];
-};
+    return [ grep { !$seen{$_}++ } map { lc } ($self->base_domain, (ref $extra eq 'ARRAY' ? @$extra : ()), @{ $memo->{domains} }) ];
+}
 
 sub startup ($self) {
     $self->secrets([ $self->shared_secret // _random(32) ]);   # only for Mojolicious' own flash/CSRF cookie; sessions live in the database
@@ -431,6 +441,10 @@ sub startup ($self) {
     $aact->post('/accounts/delete')->to('main#admin_delete');
     $aact->post('/settings/second-factor')->to('main#admin_settings_second_factor');
     $aact->post('/domains/check')->to('domains#admin_domain_check');
+    $aact->post('/domains/add')->to('domains#admin_domain_add');
+    $aact->post('/domains/assign')->to('domains#admin_domain_assign');
+    $aact->post('/domains/glue')->to('domains#admin_domain_glue');
+    $aact->post('/domains/remove')->to('domains#admin_domain_remove');
     $aact->post('/requests')->to('main#admin_request_add');
     $aact->post('/requests/cancel')->to('main#admin_request_cancel');
     # the words templates need: a stamp (unix seconds, or a database string) as "2026-12-23 10:40", a status in words
