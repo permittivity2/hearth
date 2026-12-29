@@ -875,6 +875,12 @@
           "in" : "query",
           "name" : "seen",
           "required" : false
+        },
+        {
+          "about" : "0: leave out headers, headers_list and parts (a smaller answer); they are in by default.",
+          "in" : "query",
+          "name" : "parts",
+          "required" : false
         }
       ],
       "path" : "/api/v1/mail/messages/{uid}",
@@ -910,6 +916,99 @@
       "scope" : "read",
       "summary" : "The bytes of one attachment, by its index from mail-read.",
       "title" : "Download an attachment",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-raw",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The message's UID in the folder.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The folder; INBOX when left out.",
+          "in" : "query",
+          "name" : "mailbox",
+          "required" : false
+        },
+        {
+          "about" : "raw (the bytes, the default) or b64 (base64 in JSON).",
+          "in" : "query",
+          "name" : "format",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/messages/{uid}/raw",
+      "scope" : "read",
+      "summary" : "The message exactly as stored -- every header, every part, byte for byte (an .eml) -- or the same as base64 in JSON.",
+      "title" : "Download a whole message",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-part",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The message's UID in the folder.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The part's id from mail-read's parts: its IMAP section number, like 1 or 1.2.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The folder; INBOX when left out.",
+          "in" : "query",
+          "name" : "mailbox",
+          "required" : false
+        },
+        {
+          "about" : "utf-8: a text part converted to UTF-8.",
+          "in" : "query",
+          "name" : "charset",
+          "required" : false
+        },
+        {
+          "about" : "1: always Content-Disposition attachment.",
+          "in" : "query",
+          "name" : "download",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/messages/{uid}/parts/{id}",
+      "scope" : "read",
+      "summary" : "One MIME part's decoded bytes, by its id from mail-read's `parts`: the text, the HTML, an inline image, an attached message -- any part.",
+      "title" : "Download one part of a message",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-headers",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The message's UID in the folder.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The folder; INBOX when left out.",
+          "in" : "query",
+          "name" : "mailbox",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/messages/{uid}/headers",
+      "scope" : "read",
+      "summary" : "The header section alone, as received and as a list -- without fetching the body.",
+      "title" : "Show a message's headers",
       "who" : "signed-in"
     },
     {

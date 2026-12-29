@@ -22,7 +22,7 @@ def test_the_new_groups_are_named_as_the_contract_lists_them():
                                                                        "empty-trash", "shares", "share", "unshare", "grant", "revoke-grant", "shared", "zip"}
     assert {w[1] for i, w in by_id.items() if i.startswith("notes-") or i == "notebooks"} == {"ls", "new", "show", "edit", "rm", "restore", "versions", "notebooks", "export"}
     assert by_id["search"] == ("search",), "one command at the top of the tree"
-    assert {w[1] for i, w in by_id.items() if i.startswith("mail") and not i.startswith("mail-identity-") and i != "mail-identity"} == {"boxes", "ls", "changes", "read", "attachment", "send", "mv", "flag", "rm", "usage", "drafts", "draft-save", "draft-rm", "identities"}
+    assert {w[1] for i, w in by_id.items() if i.startswith("mail") and not i.startswith("mail-identity-") and i != "mail-identity"} == {"boxes", "ls", "changes", "read", "attachment", "raw", "part", "send", "mv", "flag", "rm", "usage", "drafts", "draft-save", "draft-rm", "identities"}
     # the webmail's identities have a group of their own (mail identities is the list of addresses one may send from)
     assert {w for i, w in by_id.items() if i.startswith("mail-identity")} == {("identities", "ls"), ("identities", "show"), ("identities", "new"), ("identities", "edit"), ("identities", "rm")}
     assert by_id["ai-consents"] == ("ai", "consents") and "ai-consent-agree" not in by_id, "the agreement is a built-in: the notice read first"

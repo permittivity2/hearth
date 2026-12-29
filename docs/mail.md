@@ -90,6 +90,26 @@ takes the XOAUTH2 and OAUTHBEARER mechanisms: a client that holds an access toke
 `/etc/dovecot/hearth-oauth2.conf.ext`). Passwords keep working for every other client. Submission goes
 through Dovecot's SASL, so the same holds for sending. `features.mail.oauth: false` turns it off.
 
+## The whole message on a phone (the API)
+
+A phone app or a script reads a person's mail through the API as that person (`docs/api.md`, "Mail"), and since
+2026-12-29 every byte of a message is reachable that way, not only the parsed pieces:
+
+- **View the source**: `mail-raw` (`GET api.<bd>/api/v1/mail/messages/<uid>/raw`) gives the message exactly as
+  Dovecot stores it -- every Received line, every header, every part -- and mail-read's `headers` the header block as
+  received (`mail-headers` gives it alone, without fetching the body).
+- **Save it as an .eml, share it, import it elsewhere**: mail-raw's answer is a `message/rfc822` file named after the
+  subject, with its SHA-256 beside it; `format=b64` wraps the same bytes in JSON for a client that cannot take bytes.
+- **Forward as an attachment**: the app sends mail-raw's bytes as a file part of mail-send (type message/rfc822).
+- **Any part**: mail-read's `parts` lists every MIME part by its IMAP section number (`1.2`), and `mail-part` serves one
+  -- the other version of a multipart/alternative, a calendar invitation, an attached message. HTML, SVG and anything
+  that could run is always served as a download, never as a page.
+
+Nothing is marked read by any of these (IMAP `BODY.PEEK`), and nothing is kept on the API node. The cap is
+`features.api.mail_raw_max_mb` (64 MB); an AI client through the MCP server gets the message only as base64 under
+`features.api.mail_raw_mcp_max_kb` (512 KB). hearth-cli: `mail raw <uid> -o msg.eml`, `mail part <uid> <id>`,
+`mail headers <uid>`.
+
 ## DKIM in a pool, and domains from the domains table
 
 The mail domains are `base_domain`, `features.mail.domains` and the domains table's mail rows (docs/domains.md "The

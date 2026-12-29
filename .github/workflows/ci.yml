@@ -95,6 +95,11 @@ jobs:
           hearth-cli -j sessions list | grep '"items"' >/dev/null
           hearth-cli blocks list
           hearth-cli profile list | grep "example.com" >/dev/null
+          # the whole message over the API (docs/api.md "Mail"; no mail server here): the commands are in ann's index, the ability answers 503 in words
+          hearth-cli mail raw --help | grep -- "--format" >/dev/null
+          hearth-cli mail part --help | grep "section" >/dev/null
+          hearth-cli mail headers --help | grep "header section" >/dev/null
+          if hearth-cli mail raw 1 -o /tmp/m.eml 2>/tmp/raw.err; then echo "mail raw answered without a mail server"; exit 1; fi; grep -i "mail server" /tmp/raw.err >/dev/null || { cat /tmp/raw.err; exit 1; }
           hearth-cli admin fleet show 2>&1 | grep -i "admin" >/dev/null   # ann is an admin, but a sign-in token is no admin token: the server's answer, relayed
           hearth-cli logout
           # the account page: no alias is made from it (every account owns <local>.<domain>); ann is not under a mail domain, so no domain of her own

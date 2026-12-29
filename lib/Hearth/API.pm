@@ -45,6 +45,8 @@ use Hearth::Util qw(table slurp spew_atomic random_token errmsg);
 #                                       # mail vip a mail node holds, else any mail node's address (Hearth::API::Mail::settings)
 #       mail_name: imap.example.com     # the name its certificate carries for IMAP (default imap.<base_domain> for an address, the host name otherwise)
 #       smtp_name: smtp.example.com     # ... and for submission (default smtp.<base_domain> for an address)
+#       mail_raw_max_mb: 64             # the biggest message mail-raw and mail-part serve whole (a bigger one: 413, never read)
+#       mail_raw_mcp_max_kb: 512        # ... and the biggest an AI client gets through the MCP server (mail-raw as base64 in JSON)
 #
 #   hearth api status | url
 #   hearth api tokens <email> [--json]       the account's personal tokens: id, name, scope, created, last used, expires
@@ -209,6 +211,7 @@ sub check ($self) {
     my $name_ok = sub ($v) { return Hearth::Util::valid_hostname($v) || Hearth::Util::valid_ipv4($v) };
     push @{ $r->{problems} }, "features.api.mail_host '$f->{mail_host}' is not an IPv4 address or a host name" if defined $f->{mail_host} && (ref $f->{mail_host} || !$name_ok->($f->{mail_host}));
     push @{ $r->{problems} }, "features.api.$_ '$f->{$_}' is not a host name" for grep { defined $f->{$_} && (ref $f->{$_} || !Hearth::Util::valid_hostname($f->{$_})) } qw(mail_name smtp_name);
+    push @{ $r->{problems} }, "features.api.$_ must be a whole number" for grep { defined $f->{$_} && (ref $f->{$_} || $f->{$_} !~ /^[1-9]\d*$/) } qw(mail_raw_max_mb mail_raw_mcp_max_kb);
     # the second factor's app keys are sealed under the realm's login secret (docs/login.md "The second factor"): without it here
     # no step-up can be checked on this node
     push @{ $r->{notes} }, 'no login secret here (' . Hearth::Daemon::secrets_dir() . '/login.secret): the second factor and the admin step-up cannot be checked on this node until hearth export | import brings it' unless -f Hearth::Daemon::secrets_dir() . '/login.secret';

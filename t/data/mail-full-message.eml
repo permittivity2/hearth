@@ -1,0 +1,57 @@
+Return-Path: <ann@example.com>
+Delivered-To: bob@example.com
+Received: from mx.example.net (mx.example.net [192.0.2.25])
+	by mail.example.com (Postfix) with ESMTPS id 4QX1Y2Z3;
+	Tue, 29 Dec 2026 10:40:12 +0000 (UTC)
+From: =?ISO-8859-1?Q?Ren=E9e?= <ann@example.com>
+To: Bob <bob@example.com>
+Subject: =?ISO-8859-1?Q?Caf=E9?=
+ =?ISO-8859-1?Q?_au_lait?=
+Date: Tue, 29 Dec 2026 10:40:12 +0000
+Message-ID: <full1@example.com>
+X-Note: na�ve latin-1 bytes
+X-Utf: été in UTF-8
+MIME-Version: 1.0
+Content-Type: multipart/mixed;
+  boundary="mix"
+
+This is a multi-part message in MIME format.
+--mix
+Content-Type: multipart/alternative; boundary="alt"
+
+--alt
+Content-Type: text/plain; charset=ISO-8859-1
+Content-Transfer-Encoding: quoted-printable
+
+Caf=E9 au lait at noon?
+--alt
+Content-Type: multipart/related; boundary="rel"
+
+--rel
+Content-Type: text/html; charset=ISO-8859-1
+Content-Transfer-Encoding: quoted-printable
+
+<p>Caf=E9 au lait at noon?</p><img src=3D"cid:logo@example.com"><script>alert(1)</script>
+--rel
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-ID: <logo@example.com>
+Content-Disposition: inline; filename="logo.png"
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==
+--rel--
+--alt--
+--mix
+Content-Type: image/svg+xml; name="chart.svg"
+Content-Disposition: attachment; filename="chart.svg"
+
+<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>
+--mix
+Content-Type: message/rfc822
+Content-Disposition: attachment
+
+From: Carl <carl@example.org>
+Subject: The forwarded one
+
+Inside.
+--mix--

@@ -100,6 +100,8 @@ NAMES = {
     "search": ("search",),
     # mail, as the person: IMAP and SMTP behind the API
     "mailboxes": ("mail", "boxes"), "mail-list": ("mail", "ls"), "mail-changes": ("mail", "changes"), "mail-read": ("mail", "read"), "mail-attachment": ("mail", "attachment"),
+    # the whole message: as stored (an .eml), one MIME part by its id; `mail headers` is a built-in (prints the header section)
+    "mail-raw": ("mail", "raw"), "mail-part": ("mail", "part"), "mail-headers": None,
     "mail-send": ("mail", "send"), "mail-move": ("mail", "mv"), "mail-flag": ("mail", "flag"), "mail-delete": ("mail", "rm"), "mail-usage": ("mail", "usage"),
     # the drafts: the Drafts folder over IMAP; `mail send --draft <uid>` sends one
     "mail-identities": ("mail", "identities"), "mail-drafts": ("mail", "drafts"), "mail-draft-save": ("mail", "draft-save"), "mail-draft-delete": ("mail", "draft-rm"),
@@ -142,7 +144,7 @@ GROUP_HELP = {
     ("invitation",): "an invitation or reset link",
     ("drive",): "your drive: list, get and put files, folders, move and copy, the trash, shares by link or with a person, a zip of several",
     ("notes",): "your notes: list, new, show, edit, trash and restore, versions, notebooks, an export",
-    ("mail",): "your mail, as you: mailboxes, messages, what came since (a poll), one message and its attachments, send, move, flag, trash, usage, drafts",
+    ("mail",): "your mail, as you: mailboxes, messages, what came since (a poll), one message and its attachments, the whole message (raw, an .eml), one part, the headers, send, move, flag, trash, usage, drafts",
     ("cal",): "your calendar: the calendars (make, rename, recolour, delete), the events of a range of days, one event, new, edit, rm (a series or one occurrence), guests and reminders, invitations sent and received, the settings, the AI's suggestions, an import of an .ics or a zip of them",
     ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import; Merge & fix (dups, merge, merge-all, not-dups, merge-suggest, ai-consent)",
     ("identities",): "your identities, the webmail's From lines: list, show, new, edit (name, reply-to, Bcc, signature, the default), rm",
@@ -191,7 +193,7 @@ LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
 TEXT_FIELDS = ("text", "body", "content")
 # abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
-BYTES = {"drive-download", "drive-zip", "mail-attachment", "notes-export", "contacts-vcard", "contacts-photo"}
+BYTES = {"drive-download", "drive-zip", "mail-attachment", "mail-raw", "mail-part", "notes-export", "contacts-vcard", "contacts-photo"}
 # abilities that take files: the positionals are local paths, streamed as multipart; the other fields are form fields
 MULTIPART = {"drive-upload", "calendar-import", "contacts-set-photo"}
 # BEGIN calendar import

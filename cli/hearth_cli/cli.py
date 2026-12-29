@@ -14,6 +14,7 @@
     hearth-cli contacts ai-consent [--agree|--withdraw]                      the contacts' AI notice: read it, agree, withdraw
     hearth-cli ai consent <use> [--agree|--withdraw]                          one use of the AI (search, calendar, calendar-auto, contacts):
                                                                             its notice read, agreed to after a yes, or withdrawn
+    hearth-cli mail headers <uid> [--mailbox <folder>]                     one message's header section, as received (-j: with headers_list)
     hearth-cli <group> <command> [<arguments>] [--<field> <value>] [--body <json>] [--body-file <path>] [-o <file>] [--attach <path>]
                                                                             every ability of the realm, from its index (--attach: a local file
                                                                             on an ability that takes one, mail send; the call goes up as multipart)
@@ -551,6 +552,19 @@ def cmd_ai_consent(args, ctx):
     ctx.say(f"you agreed: {item.get('name') or use} is on for you", body)
     return 0
 # END pim-contacts-identities
+
+
+# the header section of one message as it was received (mail-headers): printed as text, --json the whole answer
+def cmd_mail_headers(args, ctx):
+    if not str(args.uid).isdigit():
+        raise UsageError("mail headers: the uid is a whole number")
+    params = {"mailbox": args.mailbox} if args.mailbox else None
+    _, body, _ = ctx.session().call("GET", f"/api/v1/mail/messages/{args.uid}/headers", params=params)
+    if ctx.json:
+        ctx.emit(body)
+        return 0
+    sys.stdout.write(body.get("headers") or "")
+    return 0
 
 
 class UsageError(ApiError):
@@ -1140,6 +1154,12 @@ def build_parser(index=None, profile_names=None):
         g.add_argument("--withdraw", action="store_true", help="withdraw the agreement: nothing more is sent")
         p.set_defaults(func=cmd_ai_consent)
     # END pim-contacts-identities
+    if ("mail",) in parsers and "mail-headers" in ids:
+        p = parsers[("mail",)].add_parser("headers", help="print one message's header section as it was received (--json: with headers_list)",
+                                           description="The header section of one message, as the mail server stores it: folded lines kept, encoded words as written. Read without marking the message read.")
+        p.add_argument("uid", metavar="<uid>", help="the message's UID in the folder")
+        p.add_argument("--mailbox", metavar="<value>", help="the folder; INBOX when left out")
+        p.set_defaults(func=cmd_mail_headers)
     for c in cmds:
         add_ability_parser(parsers[c.group], c)
     return parser

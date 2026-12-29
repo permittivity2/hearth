@@ -312,6 +312,7 @@ sub run_ability ($c, $a, $path, $query, $body) {
     $h->accept('application/json');
     $h->user_agent('hearth-mcp/' . $Hearth::VERSION . ' (' . ($c->req->headers->user_agent // '') . ')');
     $h->header('X-Forwarded-For' => $c->tx->remote_address);
+    $h->header('X-Hearth-MCP' => 1);      # an ability may answer a tool differently (mail-raw: base64 in JSON under a smaller cap); a client sending it only gets less
     if (defined $body) { $h->content_type('application/json'); $req->body(Mojo::JSON::encode_json($body)) }
     $tx->remote_address($c->tx->remote_address);
     my ($done, $buf, $off) = (0, '', 0);

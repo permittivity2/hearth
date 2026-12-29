@@ -8,6 +8,8 @@ use JSON::PP ();
 use Encode ();
 use MIME::Base64 ();
 use Mojo::Util ();
+use Mojo::Asset::Memory ();
+use Digest::SHA ();
 
 # The mailbox through the API (docs/api.md, "Mail"): not a relay to another daemon but the mail servers themselves,
 # asked as the person -- IMAP over TLS on 993 for the folders, the messages, the flags and the moves, submission on
@@ -27,6 +29,9 @@ use Mojo::Util ();
 #                                                                       delivered_to / original_to (the Delivered-To / X-Original-To lines) and reply_from (the
 #                                                                       masked address a reply goes out from by default, as the reply identity recorded it)
 #   GET    /api/v1/mail/messages/:uid/attachments/:n   mail-attachment  the bytes, with their type and name
+#   GET    /api/v1/mail/messages/:uid/raw?format=      mail-raw         the message as stored (message/rfc822, Range served); format=b64: base64 in JSON
+#   GET    /api/v1/mail/messages/:uid/parts/:id        mail-part        one MIME part's decoded bytes by its section number (mail-read's parts); charset=utf-8, download=1
+#   GET    /api/v1/mail/messages/:uid/headers          mail-headers     the header section alone (BODY.PEEK[HEADER]): headers, headers_list
 #   GET    /api/v1/mail/identities                     mail-identities  the addresses the account may write from (own, the own-domain pattern, aliases, catch-all domains): no mail server asked
 #   POST   /api/v1/mail/send                           mail-send        {to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments: [{drive_id}]} -> 202; from must
 #                                                                       be the account's (Hearth::Identity::Store::address_kind: the rule Postfix enforces); or
@@ -54,6 +59,8 @@ use Mojo::Util ();
 # every mail ability answers 503 and `hearth doctor` says so.
 
 use constant OAUTH_CLIENT  => 'hearth-api';
+# every byte answer of a message's part or source: never sniffed into something else, never a page that runs (the API's origin)
+use constant PART_CSP       => "default-src 'none'; sandbox";
 use constant TOKEN_SECONDS => 120;
 use constant TIMEOUT       => 20;
 use constant MAX_RECIPIENTS => 100;
@@ -179,6 +186,9 @@ sub with_mailbox ($c, $code) {
         my $h = $c->res->headers;
         $h->content_type($r->{type} // 'application/octet-stream');
         $h->content_disposition($r->{disposition}) if defined $r->{disposition};
+        $h->header($_ => $r->{headers}{$_}) for sort keys %{ $r->{headers} // {} };
+        # served as an asset: Mojolicious answers a Range with 206 (a client resumes a big message, or asks for a slice)
+        return $c->reply->asset(Mojo::Asset::Memory->new->add_chunk($r->{data})) if $r->{ranges};
         return $c->render(data => $r->{data});
     }
     return $c->render(json => $r->{json}, status => $r->{status} // 200);
@@ -319,6 +329,7 @@ sub mail_read ($c) {
     # seen=1: the message is marked read in the same call (what opening it in a mail client does) -- a write, so a read token may not
     my $mark = bool($c->param('seen') // 0);
     return $c->api_error(403, 'this token may only read: seen=1 marks the message read, which takes a write token') if $mark && Hearth::API::App::scope_rank($c->api_current->{scope} // 'write') < Hearth::API::App::scope_rank('write');
+    my $full = bool($c->param('parts') // 1);       # parts=0: without headers, headers_list and parts (a smaller answer)
     return with_mailbox($c, sub ($imap) {
         my $folder = folder_param($c);
         my $uid = uid_param($c);
@@ -334,8 +345,21 @@ sub mail_read ($c) {
                            subject => $m->{subject}, date => iso($m->{date_epoch}), message_id => $m->{message_id}, in_reply_to => $m->{in_reply_to}, flags => flag_set($flags),
                            size => $m->{size}, text => $m->{text}, text_from => $m->{text_from}, attachments => attachments_json($m->{attachments}),
                            html => $html, html_truncated => jbool($cut),
-                           delivered_to => _addr_line($m->{delivered_to}), original_to => _addr_line($m->{original_to}), reply_from => $reply_from } };
+                           delivered_to => _addr_line($m->{delivered_to}), original_to => _addr_line($m->{original_to}), reply_from => $reply_from,
+                           ($full ? full_fields($raw, $m) : ()) } };
     });
+}
+# what mail-read adds for the whole message (all new fields; parts=0 leaves them out): `headers` -- the header section as
+# received, folding kept, LF line ends, UTF-8 where the bytes are; `headers_list` -- [{name, value}] in order, unfolded and
+# decoded; `parts` -- every MIME part with its IMAP section number (mail-part serves one by it)
+sub full_fields ($raw, $m) {
+    my $hdr = Hearth::Mail::Client::header_section($raw);
+    return (headers => Hearth::Mail::Client::headers_text($hdr), headers_list => Hearth::Mail::Client::headers_list($hdr), parts => parts_json($m->{mime}));
+}
+sub parts_json ($mime) {
+    return [ map { my $r = $_; +{ (map { $_ => $r->{$_} } qw(id parent type charset encoding disposition filename content_id role)),
+                                 size => (defined $r->{size} ? $r->{size} + 0 : undef), attachment => (defined $r->{attachment} ? $r->{attachment} + 0 : undef),
+                                 inline => jbool($r->{inline}), alternative => jbool($r->{alternative}) } } @{ $mime // [] } ];
 }
 
 # the message's HTML as mail-read gives it: (undef, 0) when it has none; past HTML_MAX characters cut there (a tag left half
@@ -388,7 +412,113 @@ sub mail_attachment ($c) {
         (my $plain = $a->{name}) =~ s/[\x00-\x1f\x7f"\\\/]/_/g;
         my $ascii = $plain =~ s/[^\x20-\x7e]/_/gr;
         my $disp = qq{attachment; filename="$ascii"} . ($plain ne $ascii ? "; filename*=UTF-8''" . Mojo::Util::url_escape(Encode::encode('UTF-8', $plain)) : '');
-        return { data => $part->body, type => $a->{type}, disposition => $disp };
+        return { data => $part->body, type => $a->{type}, disposition => $disp, headers => { 'X-Content-Type-Options' => 'nosniff', 'Content-Security-Policy' => PART_CSP } };
+    });
+}
+
+# ---- the whole message: as stored (mail-raw), one MIME part (mail-part), the header section (mail-headers) -----------------
+# The caps: features.api.mail_raw_max_mb (64) for mail-raw and mail-part -- the size the server keeps (RFC822.SIZE) is asked
+# before the bytes, so a message over it is refused without being read -- and features.api.mail_raw_mcp_max_kb (512) for a
+# call through the MCP server (Hearth::API::MCP sets X-Hearth-MCP on the request it dispatches), which gets base64 in JSON
+# whatever `format` says: a tool carries no bytes, and an AI client's context is no place for a big message.
+use constant RAW_MAX_MB     => 64;
+use constant RAW_MCP_MAX_KB => 512;
+# the types a part may be served inline as (a viewer shows them, nothing in them runs); every other type goes as an attachment
+my $INLINE_SAFE = qr{^(?:image/(?:png|jpeg|gif|webp|bmp|avif|heic|heif)|audio/[\w.+-]+|video/[\w.+-]+|application/pdf|text/plain)$};
+my %EXT = ('text/plain' => 'txt', 'text/html' => 'html', 'text/calendar' => 'ics', 'text/vcard' => 'vcf', 'text/x-vcard' => 'vcf', 'text/csv' => 'csv', 'message/rfc822' => 'eml',
+           'image/png' => 'png', 'image/jpeg' => 'jpg', 'image/gif' => 'gif', 'image/webp' => 'webp', 'image/svg+xml' => 'svg', 'application/pdf' => 'pdf', 'application/zip' => 'zip');
+
+sub via_mcp ($c) { return ($c->req->headers->header('X-Hearth-MCP') // '') eq '1' ? 1 : 0 }
+sub raw_cap ($c) {
+    my $f = $c->app->hearth->{features}{api} // {};
+    if (via_mcp($c)) { my $kb = $f->{mail_raw_mcp_max_kb}; return ((defined $kb && !ref $kb && $kb =~ /^[1-9]\d*$/) ? $kb : RAW_MCP_MAX_KB) * 1024 }
+    my $mb = $f->{mail_raw_max_mb};
+    return ((defined $mb && !ref $mb && $mb =~ /^[1-9]\d*$/) ? $mb : RAW_MAX_MB) * 1048576;
+}
+sub human_cap ($bytes) { return $bytes >= 1048576 ? int($bytes / 1048576) . ' MB' : int($bytes / 1024) . ' KB' }
+# the message's bytes under the cap: the size asked first (a server that does not say it: the bytes, then the check)
+sub capped_message ($c, $imap, $uid) {
+    my $cap = raw_cap($c);
+    my $size = $imap->can('size') ? $imap->size($uid) : undef;
+    fail(404, 'no such message') if $imap->can('size') && !defined $size;
+    my $over = sub ($n) { fail(413, "the message is $n bytes, more than the " . human_cap($cap) . (via_mcp($c) ? ' an AI client may take (features.api.mail_raw_mcp_max_kb): the API itself gives it, with mail-raw' : ' this realm serves at once (features.api.mail_raw_max_mb)')) };
+    $over->($size) if defined $size && $size > $cap;
+    my $raw = $imap->message($uid);
+    $over->(length $raw) if length $raw > $cap;
+    return $raw;
+}
+# a Content-Disposition: the name in ASCII (anything else, and the characters a file name cannot hold, as _) and the real one in filename*
+sub disposition ($kind, $name) {
+    (my $plain = $name) =~ s/[\x00-\x1f\x7f"\\\/:*?<>|]/_/g;
+    my $ascii = $plain =~ s/[^\x20-\x7e]/_/gr;
+    return qq{$kind; filename="$ascii"} . ($plain ne $ascii ? "; filename*=UTF-8''" . Mojo::Util::url_escape(Encode::encode('UTF-8', $plain)) : '');
+}
+# the .eml's name: the subject (its first 80 characters, trimmed), else message-<uid>
+sub eml_name ($raw, $uid) {
+    my %h = Hearth::Mail::Client::parse_headers(Hearth::Mail::Client::header_section($raw));
+    my $s = Hearth::Mail::Client::decode_header(defined $h{subject} ? Hearth::Mail::Client::to_chars($h{subject}) : undef) // '';
+    $s =~ s/[\x00-\x1f\x7f]+/ /g; $s =~ s/^[\s.]+|\s+$//g; $s = substr($s, 0, 80) =~ s/\s+$//r;
+    return (length $s ? $s : "message-$uid") . '.eml';
+}
+
+sub mail_raw ($c) {
+    my $format = lc($c->param('format') // 'raw');
+    return $c->api_error(400, 'format is raw (the bytes, the default) or b64 (base64 in JSON)') unless $format =~ /^(?:raw|b64|base64)$/;
+    $format = 'b64' if via_mcp($c);         # a tool carries no bytes
+    return with_mailbox($c, sub ($imap) {
+        my $folder = folder_param($c);
+        my $uid = uid_param($c);
+        $imap->open($folder);                # read-only: BODY.PEEK[], \Seen stays as it was
+        my $raw = capped_message($c, $imap, $uid);
+        if ($format ne 'raw') {
+            return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), size => length($raw), content_type => 'message/rfc822', filename => eml_name($raw, $uid),
+                               sha256 => Digest::SHA::sha256_hex($raw), encoding => 'base64', data => MIME::Base64::encode_base64($raw, '') } };
+        }
+        return { data => $raw, type => 'message/rfc822', disposition => disposition('attachment', eml_name($raw, $uid)), ranges => 1,
+                 headers => { 'X-Content-Type-Options' => 'nosniff', 'Content-Security-Policy' => PART_CSP, 'Cache-Control' => 'private, no-store', 'X-Hearth-Sha256' => Digest::SHA::sha256_hex($raw) } };
+    });
+}
+
+sub mail_part ($c) {
+    my $id = $c->param('id') // '';
+    return $c->api_error(400, 'the part id is its section number from mail-read\'s parts, like 1 or 1.2') unless $id =~ /^[1-9]\d{0,3}(?:\.[1-9]\d{0,3}){0,15}$/;
+    my $download = bool($c->param('download') // 0);
+    my $utf8 = lc($c->param('charset') // '');
+    return $c->api_error(400, 'charset is utf-8 (the text converted) or left out (the bytes as the part carries them)') if length $utf8 && $utf8 !~ /^utf-?8$/;
+    return with_mailbox($c, sub ($imap) {
+        my $folder = folder_param($c);
+        my $uid = uid_param($c);
+        $imap->open($folder);
+        my $m = Hearth::Mail::Client::parse_message(capped_message($c, $imap, $uid));
+        my ($row) = grep { $_->{id} eq $id } @{ $m->{mime} };
+        fail(404, "the message has no part $id (mail-read's parts lists them)") unless $row;
+        fail(400, "part $id is a $row->{type} container: ask for one of its parts (" . join(', ', map { $_->{id} } grep { ($_->{parent} // '') eq $id } @{ $m->{mime} }) . ')') if $row->{role} eq 'multipart';
+        my $p = $m->{part_by_id}{$id};
+        my $body = $p->body // '';
+        my $type = $row->{type};
+        my $ctype = $type;
+        if ($type =~ m{^text/} && length $utf8) {
+            my $enc = defined $row->{charset} ? Encode::find_encoding($row->{charset}) : undef;
+            my $chars = $enc ? eval { $enc->decode(my $copy = $body) } // Hearth::Mail::Client::to_chars($body) : Hearth::Mail::Client::to_chars($body);
+            $body = Encode::encode('UTF-8', $chars);
+            $ctype = "$type; charset=utf-8";
+        }
+        elsif (defined $row->{charset} && $type =~ m{^text/}) { $ctype = "$type; charset=$row->{charset}" }
+        my $name = $row->{filename} // ("part-$id." . ($EXT{$type} // ($type =~ m{^text/} ? 'txt' : 'bin')));
+        my $kind = (!$download && $type =~ $INLINE_SAFE) ? 'inline' : 'attachment';
+        return { data => $body, type => $ctype, disposition => disposition($kind, $name), ranges => 1,
+                 headers => { 'X-Content-Type-Options' => 'nosniff', 'Content-Security-Policy' => PART_CSP, 'Cache-Control' => 'private, no-store' } };
+    });
+}
+
+sub mail_headers ($c) {
+    return with_mailbox($c, sub ($imap) {
+        my $folder = folder_param($c);
+        my $uid = uid_param($c);
+        $imap->open($folder);
+        my $hdr = $imap->can('header_block') ? $imap->header_block($uid) : Hearth::Mail::Client::header_section($imap->message($uid));
+        $hdr = Hearth::Mail::Client::header_section($hdr);       # the empty line after it left out
+        return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), headers => Hearth::Mail::Client::headers_text($hdr), headers_list => Hearth::Mail::Client::headers_list($hdr) } };
     });
 }
 

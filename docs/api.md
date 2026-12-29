@@ -629,7 +629,48 @@ What a client sees:
   Cc, else the envelope, so a Bcc to an alias counts -- while it is still the account's and not blocked; null: the own
   address), and `delivered_to` / `original_to`, the addresses of the Delivered-To / X-Original-To lines as one line like `to` (`a@x, b@y`), null when there are none.
 - `GET /mail/messages/{uid}/attachments/{n}?mailbox=` -- **the bytes**, not JSON: the attachment's own
-  `Content-Type` and a `Content-Disposition` naming it (`curl -OJ`, or `hearth-cli mail attachment -o`).
+  `Content-Type` and a `Content-Disposition` naming it (`curl -OJ`, or `hearth-cli mail attachment -o`), with
+  `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox` beside them.
+- **The whole message** (2026-12-29: everything a mail program can do with a message, an app can do through the API).
+  mail-read answers three more fields (additions: every earlier field keeps its name and JSON type; `parts=0` leaves
+  the three out): `headers` (string: the header section as received -- folded lines kept, LF line ends, each line
+  UTF-8 when its bytes are, else Latin-1, encoded words as written: a "show the headers" view), `headers_list` (the
+  same as `[{name, value}]` in order, each value unfolded and its encoded words decoded), and `parts` -- every MIME
+  part, the multipart containers too, each `{id, parent, type, charset, encoding, size, disposition, filename,
+  content_id, inline, role, attachment, alternative}`: `id` is the part's IMAP section number (`1`, `1.2`, `1.2.1`; a
+  message that is not multipart is part `1`; the top multipart itself is not listed, the Content-Type header names it),
+  `parent` the containing part's id (null at the top), `size` the decoded bytes (null for a container), `role`
+  `text` (where `text` comes from), `html` (where `html` comes from), `attachment` (in `attachments`; `attachment` is
+  its index there) or `multipart`, `alternative` true for one version of a multipart/alternative. An attached message
+  (message/rfc822) is one part: its bytes are that message.
+  - `GET /mail/messages/{uid}/raw?mailbox=` (mail-raw) -- **the message exactly as stored**, byte for byte:
+    `Content-Type: message/rfc822`, `Content-Disposition: attachment; filename="<subject>.eml"` (ASCII, the real name in
+    `filename*`; `message-<uid>.eml` without a subject), `X-Hearth-Sha256` (the bytes' SHA-256), nosniff and the
+    sandbox CSP; a `Range` header gets 206 and the slice (`Accept-Ranges: bytes`). Read with `BODY.PEEK[]`: never
+    marked read. `format=b64` answers JSON for a client that cannot take bytes: `{uid, mailbox, size, content_type,
+    filename, sha256, encoding: "base64", data}`. The cap is `features.api.mail_raw_max_mb` (64): the size the server
+    keeps (RFC822.SIZE) is asked first, so a bigger message is a 413 with the sizes in a sentence and never read. The
+    MCP tool `mail-raw` always answers `format=b64`, under `features.api.mail_raw_mcp_max_kb` (512) -- the MCP server
+    marks the request it dispatches (`X-Hearth-MCP: 1`; a client sending the header itself only gets the smaller cap).
+    hearth-cli: `mail raw <uid> [--mailbox] [-o file.eml]` (`-o -` to standard output; `--format b64` prints the JSON).
+  - `GET /mail/messages/{uid}/parts/{id}?mailbox=&charset=utf-8&download=1` (mail-part) -- **one part's decoded
+    bytes** (the transfer encoding undone) with its own Content-Type (`; charset=` for text as the part says it;
+    `charset=utf-8` converts a text part and says so). Safe by rule, whatever the part claims: nosniff and
+    `Content-Security-Policy: default-src 'none'; sandbox` on every answer, and `Content-Disposition: inline` only for
+    images (png, jpeg, gif, webp, bmp, avif, heic), audio, video, PDF and text/plain -- HTML, SVG, XML and every other
+    type always go as `attachment`, so nothing of a message runs on the API's address; `download=1` makes any part an
+    attachment. Range as above; the same cap as mail-raw (the message is read whole, with `BODY.PEEK[]`). An id the
+    message lacks is 404, a container's id 400 naming its parts. Not an MCP tool (bytes). hearth-cli: `mail part <uid>
+    <id> [-o file]`.
+  - `GET /mail/messages/{uid}/headers?mailbox=` (mail-headers) -- `{uid, mailbox, headers, headers_list}` from
+    `BODY.PEEK[HEADER]` alone: the headers of a big message without its body, as mail-read spells them. hearth-cli:
+    `mail headers <uid> [--mailbox]` prints the header section (`-j`: the answer).
+
+  What an app builds on it: "view source" (mail-raw, or `headers` for the header block), "save as .eml" and "share"
+  (mail-raw's bytes and name), "forward as attachment" (mail-raw's bytes as a `file` part of mail-send, named
+  `<subject>.eml`, type message/rfc822), an import into another mail program (the .eml), and any part the parsed
+  fields leave out -- the second HTML of an alternative, a calendar invitation, an attached message -- by its id.
+  `API: in (mail-raw, mail-part, mail-headers; mail-read headers, headers_list, parts, ?parts=0)`.
 - `GET /mail/identities` (mail-identities, a read token) -- **the addresses the account may write from**, for a
   client's From menu, read from the realm's accounts (no mail server asked): `{default, own_domain, items, total, rule}`,
   each item `{address, kind, name, default, note, identity}`. The kinds: `own` (the account's address, `default: true`),

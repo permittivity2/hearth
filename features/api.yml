@@ -17,6 +17,8 @@ footprint:
 #       apt_source: "deb [signed-by=...] https://<where>/apt unstable main"   # the realm's apt line hearth-cli installs from (the
 #                                       # account page, getting-started); unset: the line this node installed hearthd from
 #       apt_key_url: https://<where>/apt/<name>.asc   # where the key that line names is published
+#       mail_raw_max_mb: 64             # the biggest message mail-raw and mail-part serve (a bigger one: 413, never read)
+#       mail_raw_mcp_max_kb: 512        # ... and the biggest an AI client gets through the MCP server (base64 in JSON)
 # the daemon's own counters at /metrics on its site, through nginx, for the metrics node (docs/metrics-exposed.md)
 metrics:
   - { job: hearth, via: web, site: api }

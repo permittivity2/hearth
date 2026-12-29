@@ -78,6 +78,7 @@ my %NAMES = (
     # END pim-contacts-identities
     'search' => [qw(search)],
     'mailboxes' => [qw(mail boxes)], 'mail-list' => [qw(mail ls)], 'mail-changes' => [qw(mail changes)], 'mail-read' => [qw(mail read)], 'mail-attachment' => [qw(mail attachment)],
+    'mail-raw' => [qw(mail raw)], 'mail-part' => [qw(mail part)], 'mail-headers' => undef,
     'mail-send' => [qw(mail send)], 'mail-move' => [qw(mail mv)], 'mail-flag' => [qw(mail flag)], 'mail-delete' => [qw(mail rm)], 'mail-usage' => [qw(mail usage)],
     'mail-identities' => [qw(mail identities)], 'mail-drafts' => [qw(mail drafts)], 'mail-draft-save' => [qw(mail draft-save)], 'mail-draft-delete' => [qw(mail draft-rm)],
     'list-accounts' => [qw(admin accounts list)], 'show-account' => [qw(admin accounts show)], 'invite' => [qw(admin accounts invite)],
@@ -129,7 +130,7 @@ my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive
     'contacts-create emails', 'contacts-create tels', 'contacts-create urls', 'contacts-create labels',
     'contacts-update emails', 'contacts-update tels', 'contacts-update urls', 'contacts-update labels', 'contacts-label labels');
 my %TEXT_FIELDS = map { $_ => 1 } qw(text body content);
-my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment notes-export contacts-vcard contacts-photo);
+my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment mail-raw mail-part notes-export contacts-vcard contacts-photo);
 my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-photo);
 # BEGIN calendar import
 # FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)
@@ -152,6 +153,7 @@ my %BUILTIN = (
     'drive-upload-finish' => '(no command: hearth-cli drive put finishes the upload by itself once every part is up)',
     'drive-upload-cancel' => '(no command: a part hearth-cli could not send leaves the upload for a day, its id on standard error; the server drops it then)',
     'drive-upload-status' => 'hearth-cli drive put --resume m3Kq8vZ2pL0xR7tWb4Yn6Qa1 holiday.mp4   # asks where the upload stands, sends the missing parts, finishes',
+    'mail-headers' => 'hearth-cli mail headers 4120 --mailbox INBOX   # prints the header section as received; --json gives the answer with headers_list',
     'refresh-token' => '(no command: hearth-cli refreshes the token by itself when a call answers 401)',
     'admin-token' => '(no command: hearth-cli asks for the authenticator code by itself when an admin command needs the token; `hearth-cli admin status` says how long it has left)',
     'second-factor' => 'hearth-cli 2fa status', 'enrol-totp' => 'hearth-cli 2fa enrol', 'confirm-totp' => 'hearth-cli 2fa confirm', 'remove-totp' => 'hearth-cli 2fa disable',

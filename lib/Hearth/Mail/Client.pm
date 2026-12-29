@@ -26,6 +26,8 @@ use Time::Local qw(timegm);
 #   $m->uids(before => $uid, q => $words);   # the open folder's UIDs newest first: all, those below `before`, or the TEXT matches of the words
 #   $m->summaries(@uids);               # ({ uid, internal, size, flags => [..], subject, from, to, cc, bcc (a draft's), date, message_id, content_type }, ...) raw header values
 #   $m->message($uid);                  # the whole message, bytes (BODY.PEEK[]: the \Seen flag is not touched)
+#   $m->size($uid);                     # RFC822.SIZE, or undef for no such message (a cap checked before the bytes)
+#   $m->header_block($uid);             # the header section, bytes as stored (BODY.PEEK[HEADER])
 #   $m->flags($uid);                    # [ '\Seen', ... ] or undef for no such message
 #   $m->set_flags($uid, add => ['\Seen'], remove => ['\Flagged']);
 #   $m->move($uid, $folder);            # to another folder (made when missing): the new UID when the server says it (COPYUID), else undef
@@ -198,6 +200,23 @@ sub message ($self, $uid) {
     $self->_fail('no such message') unless defined $s && length $s;
     return $s;
 }
+# the message's size as the server keeps it (RFC822.SIZE), or undef for no such message: asked before the bytes, for a cap
+sub size ($self, $uid) {
+    my $c = $self->_client;
+    my $h = $c->fetch_hash([$uid], 'RFC822.SIZE') or $self->_fail('the mail server did not answer');
+    my $e = $h->{$uid} or return undef;
+    return defined $e->{'RFC822.SIZE'} && $e->{'RFC822.SIZE'} =~ /^\d+$/ ? $e->{'RFC822.SIZE'} + 0 : undef;
+}
+# the header section of a message, bytes as stored (BODY.PEEK[HEADER]: never sets \Seen), the blank line after it included
+sub header_block ($self, $uid) {
+    my $c = $self->_client;
+    my $h = $c->fetch_hash([$uid], 'BODY.PEEK[HEADER]') or $self->_fail('the mail server did not answer');
+    my $e = $h->{$uid} or $self->_fail('no such message');
+    my ($k) = grep { /^BODY\[HEADER\]$/ } keys %$e;
+    $self->_fail('no such message') unless $k && defined $e->{$k};
+    return $e->{$k};
+}
+
 sub flags ($self, $uid) {
     my $c = $self->_client;
     my $f = $c->flags($uid);
@@ -419,16 +438,29 @@ sub parse_message ($raw) {
     my %dest = map { my $n = $_->[1]; ($_->[0] => do { my %s; [ grep { !$s{$_}++ } map { addresses_of($_) } $msg->header_raw($n) ] }) } ([ delivered_to => 'Delivered-To' ], [ original_to => 'X-Original-To' ]);
     my ($plain, $html, @att, @parts);
     my $n = 0;
-    # the leaves in walk_parts' order (a part, then its subparts), each with whether a multipart/related holds it
-    my @leaves;
-    my $walk; $walk = sub ($p, $related) {
+    # the leaves in walk_parts' order (a part, then its subparts), each with whether a multipart/related holds it; and every
+    # part with its IMAP section number (RFC 3501 6.4.5: a multipart's children 1, 2 ..., theirs 1.1, 1.2 ...; a message that is
+    # not multipart is part 1) -- the tree `mime` describes and mail-part serves by id
+    my (@leaves, @mime, %by_id);
+    my $walk; $walk = sub ($p, $related, $id, $parent, $ptype) {
         my @sub = $p->subparts;
+        my $ct = lc($p->content_type // 'text/plain');
+        my ($type) = $ct =~ /^\s*([^;\s]+)/;
+        $type //= 'text/plain';
+        if (length $id) {
+            my $row = { id => $id, parent => (length $parent ? $parent : undef), type => $type, multipart => (@sub ? 1 : 0), alternative => ($ptype eq 'multipart/alternative' ? 1 : 0) };
+            push @mime, $row; $by_id{$id} = $p;
+            $row->{leaf} = scalar @leaves unless @sub;
+        }
         return push @leaves, [ $p, $related ] unless @sub;
-        my $rel = $related || (lc($p->content_type // '') =~ m{^\s*multipart/related\b} ? 1 : 0);
-        $walk->($_, $rel) for @sub;
+        my $rel = $related || ($type eq 'multipart/related' ? 1 : 0);
+        my $i = 0;
+        $walk->($_, $rel, (length $id ? "$id." : '') . ++$i, $id, $type) for @sub;
     };
-    $walk->($msg, 0);
+    my @top = $msg->subparts;
+    $walk->($msg, 0, (@top ? '' : '1'), '', '');
     undef $walk;
+    my %leaf_role;      # leaf number -> [ role, attachment index ]
     for my $leaf (@leaves) {
         my ($p, $related) = @$leaf;
         $n++;
@@ -439,8 +471,8 @@ sub parse_message ($raw) {
         my $name = eval { $p->filename };
         $name = undef if defined $name && !length $name;
         my $is_text = $type =~ m{^text/(?:plain|html)$} && $disp !~ /^\s*attachment/i && !defined $name;
-        if ($is_text && $type eq 'text/plain' && !defined $plain) { $plain = eval { $p->body_str } // $p->body }
-        elsif ($is_text && $type eq 'text/html' && !defined $html) { $html = eval { $p->body_str } // to_chars($p->body) }
+        if ($is_text && $type eq 'text/plain' && !defined $plain) { $plain = eval { $p->body_str } // $p->body; $leaf_role{ $n - 1 } = ['text'] }
+        elsif ($is_text && $type eq 'text/html' && !defined $html) { $html = eval { $p->body_str } // to_chars($p->body); $leaf_role{ $n - 1 } = ['html'] }
         else {
             my $body = $p->body // '';
             push @parts, $p;
@@ -449,6 +481,7 @@ sub parse_message ($raw) {
             $cid = undef if defined $cid && !length $cid;
             my $inline = ($disp =~ /^\s*inline\b/i || ($related && (defined $cid || $disp !~ /^\s*attachment\b/i))) ? 1 : 0;
             push @att, { index => scalar(@att) + 1, name => (defined $name ? decode_header($name) : "part-$n"), type => $type, size => length $body, content_id => $cid, inline => $inline };
+            $leaf_role{ $n - 1 } = [ 'attachment', $att[-1] ];
         }
     }
     # a part the HTML shows by cid: is inline whatever its Content-Disposition says (a sender may mark the image attachment)
@@ -458,7 +491,59 @@ sub parse_message ($raw) {
     }
     my $text = defined $plain ? $plain : defined $html ? strip_html($html) : '';
     $text =~ s/\r\n/\n/g;
-    return { %h, %raw, %dest, date_epoch => parse_date($raw{date}), text => $text, text_from => (defined $plain ? 'plain' : defined $html ? 'html' : 'none'), html => $html, attachments => \@att, parts => \@parts, size => length $raw };
+    return { %h, %raw, %dest, date_epoch => parse_date($raw{date}), text => $text, text_from => (defined $plain ? 'plain' : defined $html ? 'html' : 'none'), html => $html, attachments => \@att, parts => \@parts, size => length $raw,
+             mime => [ map { mime_row($_, $by_id{ $_->{id} }, $leaf_role{ $_->{leaf} // -1 }) } @mime ], part_by_id => \%by_id };
+}
+
+# one row of the MIME tree (mail-read's `parts`): id (the IMAP section number), parent (null at the top), type, charset,
+# encoding (the Content-Transfer-Encoding), size (the decoded bytes of a leaf; null for a multipart), disposition (inline,
+# attachment or null), filename, content_id (without the angle brackets), inline, role (text: the part mail-read's `text`
+# comes from; html: `html`'s; attachment: listed in `attachments`, `attachment` its index there; multipart: a container),
+# alternative (a child of multipart/alternative: one of the same content's versions)
+sub mime_row ($r, $p, $role) {
+    my $ctype = $p->header_raw('Content-Type') // '';
+    my ($cs) = $ctype =~ /\bcharset\s*=\s*"?([^";\s]+)/i;
+    my $cte = $p->header_raw('Content-Transfer-Encoding');
+    $cte = lc($cte =~ s/^\s+|\s+$//gr) if defined $cte;
+    my $disp = $p->header_raw('Content-Disposition') // '';
+    my ($d) = $disp =~ /^\s*(inline|attachment)\b/i;
+    my $name = $r->{multipart} ? undef : eval { $p->filename };
+    $name = undef if defined $name && !length $name;
+    my $cid = $p->header_raw('Content-ID');
+    $cid =~ s/^\s*<?\s*|\s*>?\s*$//g if defined $cid;
+    $cid = undef if defined $cid && !length $cid;
+    my ($rl, $att) = @{ $role // [] };
+    $rl //= $r->{multipart} ? 'multipart' : 'attachment';
+    return { id => $r->{id}, parent => $r->{parent}, type => $r->{type}, charset => (defined $cs ? lc $cs : undef), encoding => (defined $cte && length $cte ? $cte : undef),
+             size => ($r->{multipart} ? undef : length($p->body // '')), disposition => (defined $d ? lc $d : undef), filename => (defined $name ? decode_header($name) : undef),
+             content_id => $cid, inline => ($rl eq 'html' || $rl eq 'text' ? 1 : $att ? $att->{inline} : 0), role => $rl, attachment => ($att ? $att->{index} : undef),
+             alternative => $r->{alternative} };
+}
+
+# the header section of a message's bytes: everything up to the first empty line (that line left out); the whole when there is none
+sub header_section ($raw) {
+    $raw //= '';
+    return $raw =~ /\A(.*?\r?\n)\r?\n/s ? $1 : ($raw =~ /\A\r?\n/ ? '' : $raw);
+}
+# the header section as text, as received: folded lines kept, line ends LF, each line UTF-8 when its bytes are, else Latin-1
+# (an encoded word stays as it was written: headers_list decodes)
+sub headers_text ($hdr) {
+    $hdr //= '';
+    $hdr =~ s/\r\n/\n/g;
+    return join '', map { to_chars($_) } split /(?<=\n)/, $hdr;
+}
+# the header section as a list, in order: { name, value } -- the value unfolded, its encoded words decoded, trimmed
+sub headers_list ($hdr) {
+    my $t = headers_text($hdr);
+    $t =~ s/\n(?=[ \t])//g;
+    my @l;
+    for my $line (split /\n/, $t) {
+        next unless $line =~ /^([^:\s][^:]*?)[ \t]*:[ \t]*(.*?)\s*$/;
+        my ($name, $v) = ($1, $2);
+        my $d = eval { Encode::decode('MIME-Header', $v) };
+        push @l, { name => $name, value => $d // $v };
+    }
+    return \@l;
 }
 
 # a message to send: text/plain in UTF-8, the headers encoded, Date and Message-ID set; returns ($raw, $message_id).
