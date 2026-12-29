@@ -14,6 +14,8 @@ features:
                             # site (default true)
     landing_redirect: www   # the landing answers example.com only with a 301 to www.example.com (same
                             # path); `apex` the other way round; default off: both names serve the page
+    listen: [127.0.0.1, 192.0.2.10, "::"]   # the addresses the sites answer on (default: every address);
+                            # see "Addresses to answer on"
     sites:
       wiki:                 # -> /etc/nginx/sites-available/hearth-wiki.conf
         host: wiki          # a bare word is a name under base_domain (wiki.example.com);
@@ -171,6 +173,27 @@ every site also listens on **:443** with it (TLS 1.2/1.3). `features.web.https_r
 only with a redirect to https; the default is on with `manager: letsencrypt` and off with the internal CA (not
 every device trusts it yet). The sign-in link of sites behind the login becomes https too. See
 `docs/certificates.md`.
+
+## Addresses to answer on
+By default every site listens on the wildcards (`listen 80` and `listen [::]:80`, the same for 443 and the
+edge port). Linux will not give a program the IPv4 wildcard of a port while another program listens on one
+address of that port -- a GitHub runner's egress proxy on `127.0.0.2:443` is one, a second web server bound to
+one address another. nginx then cannot open the port: a reload logs `bind() to 0.0.0.0:443 failed (98: Address
+already in use)` and `still could not bind()`, keeps serving its previous configuration, and systemd still calls
+the reload done. `hearth apply` sees it in nginx's error log, puts the site files back to what nginx serves,
+and fails with the line and the holder (from `ss`); `hearth doctor` says when a port the sites need is held by
+another program and not by nginx. The remedy is to free the port, or to name the addresses the sites answer on:
+
+```yaml
+features:
+  web:
+    listen: [127.0.0.1, 192.0.2.10, "::"]   # IPv4 addresses as they are; IPv6 with or without brackets; "::" = every IPv6 address
+```
+
+Every port the sites use (80, 443, the edge port) is then opened on each address named, and on no other.
+A reload cannot move nginx's listener between the wildcard and named addresses (the old socket stays open while
+the new one is bound), so when the only holder in the way is nginx itself -- `listen` set or cleared, or nginx's
+stock site still on the wildcard when the first sites are written -- the apply restarts nginx once and says so.
 
 ## Verbs
 
