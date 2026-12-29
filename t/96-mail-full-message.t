@@ -206,4 +206,16 @@ ok((grep { $_->{name} eq 'parts' && $_->{in} eq 'query' } @{ $idx{'mail-read'}{p
 my $resp = JSON::PP->new->decode($idx{'mail-read'}{response});
 ok exists $resp->{headers} && exists $resp->{headers_list} && exists $resp->{parts}, 'mail-read\'s example shows the additions';
 
+# a forwarded message (message/rfc822) is attached as it is: 7bit or 8bit, never base64 (RFC 2046 5.2.1); a very long line makes it octet-stream
+{
+    my $inner = "From: a\@example.com\nSubject: inner\n\nhello\n";
+    my ($raw) = Hearth::Mail::Client::compose(from => 'ann@example.com', to => ['b@example.net'], subject => 'Fwd', text => 'see', attachments => [ { name => 'inner.eml', type => 'message/rfc822', body => $inner } ]);
+    like $raw, qr{Content-Type: message/rfc822.*?Content-Transfer-Encoding: 7bit}si, 'message/rfc822 part: 7bit for ASCII';
+    unlike $raw, qr{Content-Type: message/rfc822[^\n]*\n(?:[^\n]+\n)*?[^\n]*base64}i, 'message/rfc822 part: never base64';
+    my ($raw8) = Hearth::Mail::Client::compose(from => 'ann@example.com', to => ['b@example.net'], subject => 'Fwd', text => 'see', attachments => [ { name => 'i.eml', type => 'message/rfc822', body => "Subject: \xc3\xa9\n\nx\n" } ]);
+    like $raw8, qr{Content-Transfer-Encoding: 8bit}i, '...8bit when the message has 8-bit bytes';
+    my ($rawl) = Hearth::Mail::Client::compose(from => 'ann@example.com', to => ['b@example.net'], subject => 'Fwd', text => 'see', attachments => [ { name => 'l.eml', type => 'message/rfc822', body => ("x" x 1200) . "\n" } ]);
+    like $rawl, qr{Content-Type: application/octet-stream}i, '...a line past 998 bytes: octet-stream (base64)';
+}
+
 done_testing;

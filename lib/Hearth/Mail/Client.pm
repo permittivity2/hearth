@@ -577,7 +577,14 @@ sub compose (%m) {
     for my $a (@att) {
         my $type = ($a->{type} // '') =~ m{^[\w.+-]+/[\w.+-]+$} ? lc $a->{type} : 'application/octet-stream';
         my ($plain, $disp) = disposition_of($a->{name});
-        push @parts, Email::MIME->create(header => [ 'Content-Disposition' => $disp ], attributes => { content_type => $type, name => $plain, encoding => 'base64' }, body => $a->{body} // '');
+        # a forwarded message (message/rfc822) is carried as it is: RFC 2046 5.2.1 allows only 7bit, 8bit or binary for it
+        # (base64 makes Dovecot and other programs show an empty envelope); a line past 998 bytes cannot be 8bit: octet-stream
+        my ($enc, $body) = ('base64', $a->{body} // '');
+        if ($type eq 'message/rfc822') {
+            if (grep { length($_) > 998 } split /\r?\n/, $body, -1) { $type = 'application/octet-stream' }
+            else { $enc = $body =~ /[^\x00-\x7f]/ ? '8bit' : '7bit' }
+        }
+        push @parts, Email::MIME->create(header => [ 'Content-Disposition' => $disp ], attributes => { content_type => $type, name => $plain, encoding => $enc }, body => $body);
     }
     my $mime = Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'multipart/mixed' }, parts => \@parts);
     return ($mime->as_string, $mid);
