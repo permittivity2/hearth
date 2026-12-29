@@ -1,3 +1,17 @@
+hearthd (0.126.0) unstable; urgency=medium
+
+  * API: the entire email -- `mail-raw` (the message as stored, an .eml
+    download, or base64 JSON; never marks it read), `mail-part` (any one
+    MIME part, HTML always as an attachment with safety headers),
+    `mail-headers`, and `mail-read` gains `headers`, `headers_list` and
+    `parts` (all additions). hearth-cli `mail raw|part|headers`.
+  * chat: stage M0 of the end-to-end encrypted chat -- the relay for
+    ciphertext, devices and key packages (schema chat/001, 14 abilities,
+    no MCP, no AI), behind `features.chat.preview` (off: users still see
+    the placeholder page).
+  * billing (0.125.0, carried here): the billing feature, off by default.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 29 Dec 2026 12:19:42 -0600
 hearthd (0.125.0) unstable; urgency=medium
 
   * billing: stages 1 and 2 -- a new feature `billing`, OFF by default
