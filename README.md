@@ -67,6 +67,10 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 ```
 
 ## What it is
+
+The words: a **realm** is one Hearth installation, named by its base domain; a **domain** is always a DNS
+domain name. Every term is in `docs/glossary.md`.
+
 - **One package (`hearthd`), one version** for the whole suite.
 - **Config-gated:** `/etc/hearth/hearth.conf` + `/etc/hearth/config.d/`; everything off by default; no debconf.
 - **systemd-native:** `hearth.target` is the boot handle; `hearth-apply.service` reconciles the config before
