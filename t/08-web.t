@@ -9,6 +9,7 @@ use lib "$FindBin::Bin/../lib";
 use Hearth::Config;
 use Hearth::Util qw(spew_atomic slurp);
 use Hearth::Web;
+use POSIX ();
 
 my $root = "$FindBin::Bin/..";
 my $d = tempdir(CLEANUP => 1);
@@ -34,11 +35,13 @@ my (@cmds, $nginx_rc, $active, $web_http);
 ($nginx_rc, $active) = (0, 1);
 my $on_reload;                                 # the settle test: what the fake nginx does when told to reload
 my $ss_holder = '';                            # what the fake ss says holds a port
+my $restart_rc = 0;                            # what the fake systemctl restart answers
 my $runner = sub (@cmd) {
     pop @cmd if ref $cmd[-1];
     push @cmds, join ' ', @cmd;
     $on_reload->() if $on_reload && "@cmd" =~ /reload/;
     return (0, $ss_holder ? "$ss_holder\n" : '', '') if $cmd[0] eq 'ss';
+    return ($restart_rc, '', $restart_rc ? 'Job for nginx.service failed.' : '') if "@cmd" =~ /restart -- nginx/;
     return ($nginx_rc, '', $nginx_rc ? 'nginx: [emerg] unexpected "}" in /etc/nginx/sites-enabled/hearth-bad.conf:3' : 'nginx: configuration file /etc/nginx/nginx.conf test is successful') if "@cmd" eq 'nginx -t';
     return ($active ? 0 : 3, $active ? "active\n" : "inactive\n", '') if "@cmd" =~ /is-active/;
     return (0, '', '');
@@ -167,12 +170,39 @@ $spawn->(4242);
     like "@c5", qr/reloaded nginx \(its workers have not swapped yet after two reloads: the new sites answer once they have; nginx said: nothing \(no readable error log\)\)/, 'no new worker within the wait, twice: says so';
     cmp_ok time - $t0, '>=', 2, 'it did wait, twice';
     is scalar(grep { /reload -- nginx/ } @cmds[ @saved .. $#cmds ]), 2, 'the reload was asked twice';
+    # an [emerg] from before this reload is history, not this reload's word
     spew_atomic("$d/nginx-error.log", "2026/12/13 03:22:46 [notice] 1#1: signal process started\n2026/12/13 03:22:46 [emerg] 1#1: bind() to 0.0.0.0:443 failed (98: Address already in use)\n");
     my $w5b = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } }); $w5b->{reload_wait} = 1; $w5b->{nginx_error_log} = "$d/nginx-error.log";
-    like "@{[ $w5b->reconcile ]}", qr/nginx said: 1#1: bind\(\) to 0\.0\.0\.0:443 failed \(98: Address already in use\); held by: nobody now\)/, 'and quotes the error log, asking ss who holds the port';
-    $ss_holder = 'LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=7115,fd=9))';
-    my $w5d = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' }, late => { root => '/srv/late' } }); $w5d->{reload_wait} = 1; $w5d->{nginx_error_log} = "$d/nginx-error.log";
-    like "@{[ $w5d->reconcile ]}", qr/held by: LISTEN 0 511 0\.0\.0\.0:443 0\.0\.0\.0:\* users:\(\("nginx",pid=7115,fd=9\)\)\)/, 'and names the holder when ss shows one';
+    like "@{[ $w5b->reconcile ]}", qr/nginx said: nothing \(no emerg line in the error log since the reload\)\)/, 'an old emerg line is not blamed on this reload';
+    # this reload's: nginx tried a busy port five times and gave up -- the master kept its old configuration
+    my $now = POSIX::strftime('%Y/%m/%d %H:%M:%S', localtime);
+    spew_atomic("$d/nginx-error.log", join '', ("$now [emerg] 12250#12250: bind() to 0.0.0.0:443 failed (98: Address already in use)\n") x 5, "$now [emerg] 12250#12250: still could not bind()\n");
+    $ss_holder = 'LISTEN 0 4096 127.0.0.2:443 0.0.0.0:* users:(("outbound-proxy",pid=1881,fd=4))';
+    my $before = slurp("$d/nginx/sites-available/hearth-wiki.conf");
+    my $w5d = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki', autoindex => 1 } }); $w5d->{reload_wait} = 1; $w5d->{nginx_error_log} = "$d/nginx-error.log";
+    my @n0 = @cmds; my $t1 = time;
+    eval { $w5d->reconcile };
+    like $@, qr/^nginx refused the new configuration and still serves the previous one: 12250#12250: bind\(\) to 0\.0\.0\.0:443 failed \(98: Address already in use\); held by: LISTEN 0 4096 127\.0\.0\.2:443 0\.0\.0\.0:\* users:\(\("outbound-proxy",pid=1881,fd=4\)\) -- free the port, or name the addresses the sites answer on \(features\.web\.listen, docs\/web\.md\); the previous files were put back$/,
+        'a port nginx could not open fails the apply, names the bind() line (not "still could not bind()") and the holder';
+    is slurp("$d/nginx/sites-available/hearth-wiki.conf"), $before, '... and the files nginx still serves are put back, so the next apply tries again';
+    is scalar(grep { /reload -- nginx/ } @cmds[ @n0 .. $#cmds ]), 1, '... after one reload: a second cannot open the port either';
+    cmp_ok time - $t1, '<', 4, '... without waiting out a second wait';
+    { my $wt = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } }); $wt->{reload_wait} = 1; $wt->{nginx_error_log} = "$d/nginx-error.log";
+      eval { $wt->tls_changed }; like $@, qr/^nginx refused the new configuration .*outbound-proxy/, 'a certificate renewal\'s reload says the same'; }
+    # held by nginx alone: its own old wildcard listener in the way of named addresses (or the other way round) -- restarted
+    $ss_holder = 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=512,fd=25))';
+    $now = POSIX::strftime('%Y/%m/%d %H:%M:%S', localtime);
+    spew_atomic("$d/nginx-error.log", "$now [emerg] 512#512: bind() to 10.20.3.51:80 failed (98: Address already in use)\n$now [emerg] 512#512: still could not bind()\n");
+    my $wr = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } }, listen => [ '127.0.0.1', '10.20.3.51' ]); $wr->{reload_wait} = 1; $wr->{nginx_error_log} = "$d/nginx-error.log";
+    @n0 = @cmds;
+    my @cr = $wr->reconcile;
+    like "@cr", qr/restarted nginx \(a reload could not open 80: 512#512: bind\(\) to 10\.20\.3\.51:80 failed \(98: Address already in use\), held by its own old listener; a reload cannot move a listener between addresses\)/, 'nginx in its own way: restarted, and said';
+    is scalar(grep { /restart -- nginx/ } @cmds[ @n0 .. $#cmds ]), 1, '... one restart';
+    $restart_rc = 1;
+    my $wr2 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } }, listen => [ '127.0.0.1' ]); $wr2->{reload_wait} = 1; $wr2->{nginx_error_log} = "$d/nginx-error.log";
+    eval { $wr2->reconcile }; like $@, qr/^nginx did not start again after a restart: Job for nginx\.service failed\.; nginx said: nothing \(no emerg line in the error log since the reload\); the previous files were put back$/, 'a restart that fails: said (the restart logged nothing new: the reload\'s lines are not its), files put back';
+    $restart_rc = 0; $ss_holder = '';
+    unlink "$d/nginx-error.log";
     $ss_holder = '';
     # inside an apply that reconciles web later, a certificate change does not reload on its own: web's turn does, once
     { my $w9 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } }); $w9->{reconcile_ahead} = 1;
@@ -434,6 +464,23 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is_deeply $we->status_extra, { hosts => [ 'app.home.test', 'home.test', 'shop.home.test', 'www.home.test' ], edge_port => 8443 }, 'status --json tells the edge the port';
     is_deeply [ $we->firewall_ports ], [ { port => 80, proto => 'tcp' }, { port => 443, proto => 'tcp' }, { port => 8443, proto => 'tcp', from => ['10.0.0.2/32', '10.0.0.3/32'] } ], 'firewall: 8443 from the edges only';
     is_deeply $we->check->{problems}, [], 'edges valid';
+    # features.web.listen: named addresses in place of the wildcards, on every port the sites use
+    my $wl = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } }, listen => [ '127.0.0.1', '192.0.2.10', '::', '[2001:db8::1]' ]);
+    ($s) = $wl->sites; %b = map { $_->{name} => $_ } @$s;
+    $r = $wl->render($b{landing});
+    like $r, qr/    listen 127\.0\.0\.1:443 ssl default_server;\n    listen 192\.0\.2\.10:443 ssl default_server;\n    listen \[::\]:443 ssl default_server;\n    listen \[2001:db8::1\]:443 ssl default_server;\n    listen 127\.0\.0\.1:8443 ssl proxy_protocol default_server;\n/, 'listen: 443 and the edge port on each address' or diag $r;
+    like $r, qr/    listen 127\.0\.0\.1:80 default_server;\n    listen 192\.0\.2\.10:80 default_server;\n    listen \[::\]:80 default_server;\n/, '... and 80';
+    unlike $r, qr/listen (80|443|8443)[ ;]/, '... and no wildcard left';
+    is_deeply $wl->check->{problems}, [], 'valid addresses: no problem';
+    like "@{ web(listen => [ '127.0.0.1', 'eth0' ])->check->{problems} }", qr/listen: 'eth0' is not an IPv4 or IPv6 address/, 'a name is no address';
+    like "@{ web(listen => { a => 1 })->check->{problems} }", qr/listen must be a list of addresses/, 'a map is no list';
+    is_deeply [ web(listen => '10.0.0.5')->listen_addrs ], [ '10.0.0.5' ], 'one address as a plain value';
+    # the doctor: a port the sites need held by another program, not by nginx (a reload that could not open it)
+    $ss_holder = 'LISTEN 0 4096 127.0.0.2:443 0.0.0.0:* users:(("outbound-proxy",pid=1881,fd=4))';
+    like "@{ $we->check->{problems} }", qr/nginx does not listen on :443: LISTEN 0 4096 127\.0\.0\.2:443 .*outbound-proxy.* holds it -- free the port, or name the addresses/, 'the doctor names a foreign holder of :443';
+    $ss_holder = 'LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=7115,fd=9))';
+    is_deeply $we->check->{problems}, [], 'nginx holding it: fine';
+    $ss_holder = '';
     spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  edges: [nope]\n");
     like "@{ web()->check->{problems} }", qr/fleet\.edges: 'nope' is not an IPv4 address/, 'a bad edge address';
     unlink "$d/config.d/certificates.yml";

@@ -3,6 +3,7 @@ use v5.36;
 use parent 'Hearth::Module';
 use File::Path qw(make_path remove_tree);
 use File::Basename qw(dirname);
+use POSIX ();
 use Hearth;
 use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 use Hearth::DNS::Records ();
@@ -21,6 +22,9 @@ use Hearth::Exporters ();
 #                               # stock "default" site (default true)
 #       landing_redirect: www   # the landing answers <base_domain> with a 301 to www.<base_domain> (apex:
 #                               # the other way round; default off: both names serve the page)
+#       listen: [127.0.0.1, 192.0.2.10, "::"]   # the addresses the sites answer on (default: every address,
+#                               # `listen 80` + `listen [::]:80`); for a machine where another program holds
+#                               # :443 or :80 on one address of its own, which keeps nginx off the wildcard
 #       sites:
 #         wiki:                 # -> hearth-wiki.conf
 #           host: wiki          # a bare word is a name under base_domain; a dotted name is used as is
@@ -182,6 +186,7 @@ sub sites ($self) {
     if (my $tls = $self->tls) { my $redirect = $self->https_redirect; for (@s) { $_->{tls} = $self->tls_for($_, $tls); $_->{https_redirect} = $redirect } }
     my %seen;
     for my $site (@s) { push @problems, "two sites are named '$site->{name}'" if $seen{ $site->{name} }++ }
+    push @problems, $self->listen_problems;
     my %host;
     for my $site (grep { !$_->{yield} } @s) { for (@{ $site->{hosts} }) { push @problems, "host $_ is claimed by both $host{$_} and $site->{name}" if $host{$_} && $host{$_} ne $site->{name}; $host{$_} //= $site->{name} } }
     # a yielding site steps aside for whoever claimed one of its hosts
@@ -333,6 +338,28 @@ sub login_listen ($self) {
 # listen on :8443 with the PROXY protocol, so the edge passes the client's address along and the
 # logs, the login's throttle and bad-ips see the client, not the edge.
 sub edges ($self) { return $self->config->edges }
+
+# features.web.listen: the addresses nginx answers on. Unset, every address (`listen 80` and `listen [::]:80`: the
+# IPv4 wildcard and IPv6's own). Linux refuses the IPv4 wildcard of a port while any program listens on one address
+# of that port -- a GitHub runner's egress proxy on 127.0.0.2:443 is one -- and nginx then keeps its previous
+# configuration; naming the addresses sidesteps it. IPv6 addresses with or without brackets; "::" = every IPv6 one.
+sub listen_addrs ($self) {
+    my $l = $self->fcfg->{listen};
+    my @l = ref $l eq 'ARRAY' ? @$l : (defined $l && !ref $l && length $l) ? ($l) : ();
+    return map { defined $_ ? s/^\[(.*)\]$/$1/r : '' } @l;
+}
+sub listen_problems ($self) {
+    my $l = $self->fcfg->{listen};
+    return ('listen must be a list of addresses') if ref $l && ref $l ne 'ARRAY';
+    return map { "listen: '$_' is not an IPv4 or IPv6 address" } grep { !Hearth::Util::valid_ipv4($_) && !_valid_ipv6($_) } $self->listen_addrs;
+}
+sub _valid_ipv6 ($a) { return $a =~ /:/ && $a =~ /^[0-9A-Fa-f:.]+$/ && $a !~ /:::/ && ($a =~ tr/:// ) <= 7 ? 1 : 0 }
+# the listen lines of a server block for one port (params: " ssl default_server" and the like)
+sub listen_lines ($self, $port, $params = '') {
+    my @a = $self->listen_addrs;
+    return "    listen $port$params;\n    listen [::]:$port$params;\n" unless @a;
+    return join '', map { /:/ ? "    listen [$_]:$port$params;\n" : "    listen $_:$port$params;\n" } @a;
+}
 sub edge_port { 8443 }
 
 sub login_url ($self) { return ($self->tls ? 'https' : 'http') . '://login.' . $self->base_domain . '/login' }
@@ -508,7 +535,7 @@ $auth_in        try_files $try;
 $root_lines$nested    }
 $php$extra
 EOT
-    my $listen = "    listen 80$default;\n    listen [::]:80$default;\n";
+    my $listen = $self->listen_lines(80, $default);
     my ($ssl, $redirect) = ('', '');
     my $headers = join '', map { "    $_\n" } @safety[0..2];
     my $safety_lines = join '', map { "    $_\n" } @safety;   # for the landing's one-name redirect block: it answers on 443 too, so HSTS rides with it
@@ -523,9 +550,9 @@ EOT
         my $port = $self->edge_port;
         # behind an edge: a second TLS listener the edge talks to with the PROXY protocol (the client's
         # address rides in front of the bytes); only the edges may claim a client address that way
-        my $edge = !@edges ? '' : "    listen $port ssl proxy_protocol$default;\n    listen [::]:$port ssl proxy_protocol$default;\n"
+        my $edge = !@edges ? '' : $self->listen_lines($port, " ssl proxy_protocol$default")
                  . join('', map { "    set_real_ip_from $_;\n" } @edges) . "    real_ip_header proxy_protocol;\n";
-        $ssl = "    listen 443 ssl$default;\n    listen [::]:443 ssl$default;\n$edge    ssl_certificate $tls->{crt};\n    ssl_certificate_key $tls->{key};\n"
+        $ssl = $self->listen_lines(443, " ssl$default") . "$edge    ssl_certificate $tls->{crt};\n    ssl_certificate_key $tls->{key};\n"
              . "    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_prefer_server_ciphers off;\n    ssl_session_cache shared:hearth_ssl:10m;\n    ssl_session_timeout 1d;\n";
         if ($site->{https_redirect} && $site->{kind} ne 'redirect') {     # plain HTTP only says "go to https"
             $redirect = "server {\n$listen    server_name $server_name;\n" . ($metrics ? "$metrics    location / {\n        return 301 https://\$host\$request_uri;\n    }\n" : "    return 301 https://\$host\$request_uri;\n") . "}\n";
@@ -539,7 +566,7 @@ EOT
         $server_name = $nr->{to};
         $redirect =~ s/^(    server_name) .*;$/$1 $nr->{to};/m;
         my $scheme = $tls && $site->{https_redirect} ? 'https' : '$scheme';
-        my $plain = "    listen 80;\n    listen [::]:80;\n" . ($ssl =~ s/ default_server;/;/gr);
+        my $plain = $self->listen_lines(80) . ($ssl =~ s/ default_server;/;/gr);
         $redirect = "server {\n$plain    server_name $nr->{from};\n    access_log $access_log;\n    error_log  $error_log;\n$safety_lines    return 301 $scheme://$nr->{to}\$request_uri;\n}\n$redirect";
     }
     return <<"EOT";
@@ -729,7 +756,12 @@ sub reconcile ($self) {
             for my $p (sort keys %backup) { defined $backup{$p} ? spew_atomic($p, $backup{$p}) : unlink $p }
             die "nginx rejected the new configuration; the previous files were put back: " . errmsg($err || $out) . "\n";
         }
-        push @changed, $self->_reload_nginx;
+        my @r = eval { $self->_reload_nginx };
+        if (my $e = $@) {           # nginx kept its previous configuration: the files go back to what it serves, so the next apply tries again
+            for my $p (sort keys %backup) { defined $backup{$p} ? spew_atomic($p, $backup{$p}) : unlink $p }
+            die $e =~ s/\n\z//r . "; the previous files were put back\n";
+        }
+        push @changed, @r;
     }
     elsif ($pending && !$self->dry_run) { push @changed, $self->_reload_nginx }
     unless ($self->dry_run) { my $f = $self->followed_file; eval { make_path(dirname($f)); spew_atomic($f, $self->_followed_text($sites), 0644) } }   # what follow_domains compares
@@ -791,6 +823,7 @@ sub _reload_nginx ($self) {
     my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'nginx.service');
     return () unless $arc == 0;
     my %old = map { $_ => 1 } $self->_workers;
+    my $since = POSIX::strftime('%Y/%m/%d %H:%M:%S', localtime(time - 1));   # nginx's error log stamps, local time: what this reload logged
     my ($rrc, $rout, $rerr) = $self->runner->('systemctl', '--no-ask-password', 'reload', '--', 'nginx.service');
     die "nginx reload failed: " . errmsg($rerr || $rout) . "\n" if $rrc != 0;
     return 'reloaded nginx' unless %old;        # no worker in sight to watch (a /proc not ours): nothing to wait on
@@ -803,6 +836,9 @@ sub _reload_nginx ($self) {
     my ($live, $settled) = $self->_swap_wait(\%old);
     return 'reloaded nginx' if $settled;
     return 'reloaded nginx (old workers still finishing requests)' if $live;
+    # A port nginx could not open is no lost signal: the master refused the whole new configuration and serves the old
+    # one; another reload cannot change that (_bind_refused restarts nginx or fails).
+    if (defined(my $r = $self->_bind_refused($since))) { return $r }
     # No new worker in the whole wait. A SIGHUP that lands while the master is still busy with the
     # previous one is lost (signals do not queue), and systemd folds a reload asked while one is
     # running into it: either way the new sites sit unserved (CI met it right after the certificates
@@ -812,7 +848,8 @@ sub _reload_nginx ($self) {
     ($live, $settled) = $self->_swap_wait(\%old);
     return 'reloaded nginx (asked twice: the first reload spawned no workers)' if $settled;
     return 'reloaded nginx (asked twice; old workers still finishing requests)' if $live;
-    return 'reloaded nginx (its workers have not swapped yet after two reloads: the new sites answer once they have; nginx said: ' . $self->_nginx_emerg . ')';
+    if (defined(my $r = $self->_bind_refused($since))) { return $r }
+    return 'reloaded nginx (its workers have not swapped yet after two reloads: the new sites answer once they have; nginx said: ' . $self->_nginx_emerg($since) . ')';
 }
 
 # wait up to reload_wait seconds for a worker that is not in %$old (the new config is live from then),
@@ -830,21 +867,56 @@ sub _swap_wait ($self, $old) {
     return ($live, $settled);
 }
 
-# the last [emerg] line of nginx's error log, or a word saying there is none; a bind() failure
-# names the port, and who holds it is asked of ss right then (the holder may be gone later)
-sub _nginx_emerg ($self) {
+# the last [emerg] line of nginx's error log (stamped at or after $since when given: this reload's), or a word saying
+# there is none. nginx tries a busy port five times and ends with "still could not bind()": the bind() line before it
+# names the address. Who holds the port is asked of ss right then (the holder may be gone later).
+sub _nginx_emerg ($self, $since = undef) {
+    my ($msg, $port) = $self->_emerg_line($since);
+    return $msg unless defined $port;
+    return $msg . '; held by: ' . $self->_port_holders($port);
+}
+sub _emerg_line ($self, $since = undef) {
     my $log = $self->{nginx_error_log} // '/var/log/nginx/error.log';
-    open my $fh, '<', $log or return 'nothing (no readable error log)';
-    my $last;
-    while (my $l = <$fh>) { $last = $l if $l =~ /\[emerg\]/ }
-    return 'nothing (no emerg line in the error log)' unless defined $last;
-    my $msg = $last =~ s/^.*\[emerg\]\s*//r =~ s/\s+$//r;
-    if (my ($port) = $msg =~ /bind\(\) to \S+:(\d+) failed/) {
-        my ($rc, $out) = $self->runner->('ss', '-ltnpH', "sport = :$port");
-        my @held = grep { /\S/ } split /\n/, $out // '';
-        $msg .= '; held by: ' . (@held ? join(' | ', map { s/^\s+|\s+$//gr } @held) : 'nobody now') if $rc == 0;
+    open my $fh, '<', $log or return ('nothing (no readable error log)');
+    my ($last, $bind);
+    while (my $l = <$fh>) {
+        next unless $l =~ /\[emerg\]/;
+        next if defined $since && (($l =~ m{^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)})[0] // '') lt $since;
+        $last = $l;
+        $bind = $l if $l =~ /bind\(\) to \S+:\d+ failed/;
     }
-    return $msg;
+    return ('nothing (no emerg line in the error log' . (defined $since ? ' since the reload' : '') . ')') unless defined $last;
+    $last = $bind if defined $bind && $last =~ /still could not bind\(\)/;
+    my $msg = $last =~ s/^.*\[emerg\]\s*//r =~ s/\s+$//r;
+    my ($port) = $msg =~ /bind\(\) to \S+:(\d+) failed/;
+    return ($msg, $port);
+}
+sub _port_holders ($self, $port) {
+    my ($rc, $out) = $self->runner->('ss', '-ltnpH', "sport = :$port");
+    return wantarray ? (undef) : 'unknown (ss failed)' if $rc != 0;
+    my @held = map { s/^\s+|\s+$//gr } grep { /\S/ } split /\n/, $out // '';
+    return @held if wantarray;
+    return @held ? join(' | ', @held) : 'nobody now';
+}
+# this reload's last word in the error log is a port nginx could not open: undef when it is not. Held by another
+# program: fail, naming it. Held by nginx alone: its own old listener is in the way -- a reload cannot move a
+# listener between the wildcard and named addresses (features.web.listen changed, or the package's stock site still
+# held the wildcard), as the old socket stays open while the new one is bound -- so nginx is restarted, a moment
+# without answers, and what the restart says is the answer.
+sub _bind_refused ($self, $since) {
+    my ($msg, $port) = $self->_emerg_line($since);
+    return undef unless defined $port;
+    my @held = $self->_port_holders($port);
+    my $who = !@held ? 'nobody now' : !defined $held[0] ? 'unknown (ss failed)' : join(' | ', @held);
+    if (!grep { defined && !/"nginx"/ } @held) {
+        my $t = POSIX::strftime('%Y/%m/%d %H:%M:%S', localtime(time - 1));
+        my ($rc, $out, $err) = $self->runner->('systemctl', '--no-ask-password', 'restart', '--', 'nginx.service');
+        return "restarted nginx (a reload could not open $port: $msg, held by its own old listener; a reload cannot move a listener between addresses)" if $rc == 0;
+        my ($m2, $p2) = $self->_emerg_line($t);
+        die "nginx did not start again after a restart: " . (defined $p2 ? "$m2; held by: " . $self->_port_holders($p2) : errmsg($err || $out) . "; nginx said: $m2") . "\n";
+    }
+    die "nginx refused the new configuration and still serves the previous one: $msg; held by: $who"
+      . ' -- free the port, or name the addresses the sites answer on (features.web.listen, docs/web.md)' . "\n";
 }
 
 # the certificates feature (re)issued the node certificate: nginx must re-read it. Inside an apply
@@ -907,6 +979,16 @@ sub check ($self) {
     if ($arc == 0) {
         my $res = $self->{http} ? $self->{http}->($self->base_domain) : Hearth::Util::http_get(host => $self->base_domain, path => '/', peer => '127.0.0.1', port => 80);
         push @$problems, q(nginx is running but ) . ($res->{status} == 599 ? q(not answering on 127.0.0.1:80) : "answers HTTP $res->{status} for " . $self->base_domain) if !$res->{success} && $res->{status} >= 500;
+        # a port the sites need, held by another program and not by nginx: nginx could not open it and kept an older
+        # configuration (a reload never says so to systemd). Only when ss lists someone: nobody at all is the probe's to say.
+        for my $port (80, ($self->tls ? 443 : ())) {
+            my ($rc, $out) = $self->runner->('ss', '-ltnpH', "sport = :$port");
+            next if $rc != 0;
+            my @held = grep { /\S/ } split /\n/, $out // '';
+            next if !@held || grep { /"nginx"/ } @held;
+            push @$problems, "nginx does not listen on :$port: " . join(' | ', map { s/^\s+|\s+$//gr } @held)
+              . ' holds it -- free the port, or name the addresses the sites answer on (features.web.listen, docs/web.md)';
+        }
     }
     return Hearth::Exporters::merge_check($self, { problems => $problems, notes => \@notes });
 }
