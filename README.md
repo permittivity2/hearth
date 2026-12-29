@@ -82,6 +82,9 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Feature modules:** a feature can bring commands of its own (`hearth <feature> <verb>`); the first is the
   **registrar** -- your domains at Namecheap: list them, set nameservers, create glue records, edit contacts,
   check availability (`docs/registrar.md`). How to write one: `docs/modules.md`.
+- **Domains:** `hearth enable domains` keeps one table of the suite's domains -- owner, registrar, state -- and checks
+  each from the outside every few minutes: the delegation at the public resolvers, the registration at the registrar;
+  the admin page's Domains, the API and `hearth domains list|status|check|import` (`docs/domains.md`).
 - **Database:** `hearth enable db` installs PostgreSQL and provisions the suite's role, database and schema
   migrations; `manager: patroni` with a `cluster: { name, vip, members }` block makes a node a member of a Patroni +
   etcd cluster of two to seven nodes -- Hearth writes etcd's and Patroni's configuration in Debian's layout, the

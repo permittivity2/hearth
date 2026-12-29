@@ -554,6 +554,16 @@
       "who" : "signed-in"
     },
     {
+      "id" : "my-domains",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/account/domains",
+      "scope" : "read",
+      "summary" : "The domains of the suite that are yours: each with its state, whether its delegation is right and when the registration runs out.",
+      "title" : "List my domains",
+      "who" : "signed-in"
+    },
+    {
       "id" : "my-addresses",
       "method" : "GET",
       "params" : [],
@@ -4307,6 +4317,52 @@
       "scope" : "admin",
       "summary" : "One mail domain with its counts, its DKIM keys and what DNS publishes for it now.",
       "title" : "Show a mail domain",
+      "who" : "admin"
+    },
+    {
+      "id" : "domains-list",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "One state: added, glue-pending, active, removing.",
+          "in" : "query",
+          "name" : "state",
+          "required" : false
+        },
+        {
+          "about" : "One owner's domains: an address or an account id; `none` the domains with no user.",
+          "in" : "query",
+          "name" : "owner",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/managed-domains",
+      "scope" : "admin",
+      "summary" : "Every domain the suite serves or is bringing in: its owner (or no user), its registrar account, its state, the glue as two public resolvers see it and the registration as the registrar last said.",
+      "title" : "List the suite's domains",
+      "who" : "admin"
+    },
+    {
+      "id" : "domain-status",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "true: ask the resolvers now and queue the registrar's check.",
+          "in" : "query",
+          "name" : "fresh",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/managed-domains/{domain}",
+      "scope" : "admin",
+      "summary" : "One domain's row and its status in words; with fresh=1 the public resolvers are asked now and the registrar is asked by a node that holds its account.",
+      "title" : "Show a domain's status",
       "who" : "admin"
     },
     {

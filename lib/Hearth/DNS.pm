@@ -167,6 +167,11 @@ sub nameservers ($self) {
 # base_domain and features.dns.zones (Hearth::DNS::Records::zones: the list the fleet listener reads the same way)
 sub zones ($self) { return Hearth::DNS::Records::zones($self->base_domain, $self->fcfg->{zones}) }
 
+# the facts the admin page and the domains checker read (docs/fleet.md "Admin requests and facts", docs/domains.md): the
+# nameserver names, the public addresses and the zones this node serves -- a login or API node has no dns block, and the
+# domains checker compares the delegation of every domain with these
+sub admin_facts ($self) { return { nameservers => [ $self->nameservers ], public_ip => [ $self->public_ips ], zones => [ $self->zones ] } }
+
 # the web feature's host names, when it is enabled (every host, whatever the zone; the zone gets the ones
 # under it through the web feature's dns_records, like every module's)
 sub site_hosts ($self) {

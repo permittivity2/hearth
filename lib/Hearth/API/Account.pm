@@ -57,6 +57,8 @@ sub blocklinks ($app) { return scalar eval { $app->store_for('blocklinks', 'Hear
 sub quotas     ($app) { return scalar eval { $app->store_for('quotas', 'Hearth::Quotas') } }
 sub requests   ($app) { my $rq = scalar eval { $app->store_for('requests', 'Hearth::Fleet::Requests') }; return $rq && eval { $rq->table_ok } ? $rq : undef }
 sub fleet_store ($app) { return scalar eval { $app->store_for('fleet', 'Hearth::Fleet::Store') } }
+# the suite's domains (identity.domains, schema identity 021; docs/domains.md), or undef before that table is there
+sub domains_store ($app) { my $s = scalar eval { require Hearth::Domains::Store; $app->store_for('domains', 'Hearth::Domains::Store') }; return $s && eval { $s->table_ok } ? $s : undef }
 # the mail domains: base_domain and features.mail.domains -- an account under one owns <local>.<domain>
 sub mail_domains ($app) {
     my $m = $app->feature('mail');
@@ -382,6 +384,15 @@ sub standing ($c) {
     my $me = $c->api_current; my $st = standing_store($c) or return no_invites($c);
     my $sum = $st->summary($me->{account_id}) or return $c->api_error(404, 'no such account');
     return $c->render(json => standing_json($sum));
+}
+
+# ---- my domains (docs/domains.md): the domains an administrator assigned to this account ---------------------------------
+sub my_domains ($c) {
+    my $me = $c->api_current;
+    require Hearth::Domains::Check;
+    my $st = domains_store($c->app);
+    my @items = $st ? map { Hearth::Domains::Check::item($_) } $st->list(account_id => $me->{account_id}) : ();
+    return $c->render(json => { items => \@items, total => scalar @items });
 }
 
 1;

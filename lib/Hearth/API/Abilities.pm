@@ -327,6 +327,13 @@ my @ACCOUNT = (
         response => '{"score": 52.5, "standing": "good", "standing_reason": null, "standing_at": null, "changes": [{"event_id": 40, "kind": "good-day", "day": "2026-12-26", "points": 5, "now": 5, "streak": 20, "depth": null, "words": "a day in good standing (day 20 in a row)"}], "bands": [{"from": null, "to": 0, "words": "Below 0: the account is limited"}, {"from": 0, "to": 100, "words": "5 invites"}], "invites": {"open": true, "left": 5}, "whathappened": "whathappened@example.com"}',
     },
     {
+        id => 'my-domains', title => 'List my domains', method => 'GET', path => '/account/domains', who => 'signed-in', scope => 'read',
+        summary => 'The domains of the suite that are yours: each with its state, whether its delegation is right and when the registration runs out.',
+        description => 'An administrator assigns a whole domain to an account (mail to anything at it comes to you, through its catch-all). This lists those domains with the same fields domains-list gives an administrator: '
+                     . 'the state, the glue as the public resolvers see it, the registration\'s expiry and standing, and the words. An account that owns no domain gets an empty list -- its own <local>.<base_domain> is not a domain of this list (my-addresses shows it).',
+        response => '{"items": [{"domain": "example.org", "state": "active", "level": "ok", "headline": "ok", "glue": {"ok": true}, "registration": {"ok": true, "expires": "2027-12-20", "days_left": 356}}], "total": 1}',
+    },
+    {
         id => 'my-addresses', title => 'List my addresses', method => 'GET', path => '/addresses', who => 'signed-in', scope => 'read',
         summary => 'The own domain and every masked address known, with whether each is blocked.',
         description => 'Every account owns <local>.<base_domain> (you@example.com owns everything at you.example.com): the addresses listed are the ones mail has come to, as the block links recorded them, plus the alias rows an administrator made and the catch-alls pointed at you. Each says its kind (domain, alias, forward, catchall), whether it is blocked and since when, and when mail last came.',
@@ -1674,6 +1681,30 @@ my @ADMIN = (
         params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.com' } ],
         response => '{"domain": "example.com", "base": true, "accounts": 8, "aliases": 120, "blocked": 14, "mail_host": "mail.example.com", "dmarc_policy": "quarantine", "dkim_selector": "hearth1", "dkim": [{"selector": "hearth1", "state": "signing", "signing": true, "nodes": ["mail-a", "mail-b"], "key_everywhere": true, "published": true}], "dns": {"resolver": "127.0.0.53", "checked_at": "2026-12-25T10:00:00Z", "mx": {"records": ["10 mail.example.com"], "points_here": true}, "spf": {"present": true, "record": "v=spf1 mx -all"}, "dmarc": {"present": true, "policy": "quarantine", "record": "v=DMARC1; p=quarantine; rua=mailto:postmaster@example.com"}, "error": null}}',
         notes => [ 'A domain that is not one of the suite\'s mail domains answers 404.', 'Read-only: the catch-all and the DKIM rotation stay with `hearth account alias` and `hearth mail dkim rotate` for now.' ],
+    },
+# ---- the suite's domains (docs/domains.md): owners, registrars, states, the delegation and the registration ----------------------
+    {
+        id => 'domains-list', title => 'List the suite\'s domains', method => 'GET', path => '/admin/managed-domains', who => 'admin',
+        summary => 'Every domain the suite serves or is bringing in: its owner (or no user), its registrar account, its state, the glue as two public resolvers see it and the registration as the registrar last said.',
+        description => 'The rows of the domains table (identity.domains, `hearth domains import` made them): `state` is added, glue-pending (waiting for the public resolvers to send the domain to the suite\'s nameservers), active or removing; '
+                     . '`glue` per resolver (8.8.8.8 and 1.1.1.1 unless features.domains.resolvers says otherwise) with the nameservers and addresses each saw and when, against `expected` (the suite\'s nameservers at their public addresses); '
+                     . '`registration` what the registrar said at its last ask (at most hourly): good standing, status, expiry and the days left, the transfer lock, auto-renew, WHOIS privacy, the nameservers it holds. '
+                     . '`level` (ok, note, waiting, problem, unknown), `headline` and `words` say the same for a person, as the admin page\'s Domains does. Nothing is asked here: domain-status with `fresh=1` asks now.',
+        params => [ { name => 'state', in => 'query', about => 'One state: added, glue-pending, active, removing.', example => 'active' },
+                    { name => 'owner', in => 'query', about => 'One owner\'s domains: an address or an account id; `none` the domains with no user.', example => 'ann@example.com' } ],
+        response => '{"items": [{"domain": "example.org", "base": false, "owner": "ann@example.com", "account_id": 12, "registrar": "main", "state": "active", "state_since": "2026-12-20T13:30:00Z", "active_since": "2026-12-20T13:30:00Z", "added_by": "import", "notes": "", "glue": {"ok": true, "checked_at": "2026-12-29T10:00:00Z", "resolvers": {"1.1.1.1": {"ok": true, "nameservers": ["ns1.example.com", "ns2.example.com"], "addresses": {"ns1.example.com": ["203.0.113.4"], "ns2.example.com": ["203.0.113.5"]}, "error": null, "problems": [], "checked_at": "2026-12-29T10:00:00Z"}, "8.8.8.8": {"ok": true, "nameservers": ["ns1.example.com", "ns2.example.com"], "addresses": {"ns1.example.com": ["203.0.113.4"], "ns2.example.com": ["203.0.113.5"]}, "error": null, "problems": [], "checked_at": "2026-12-29T10:00:00Z"}}, "expected": {"nameservers": ["ns1.example.com", "ns2.example.com"], "addresses": {"ns1.example.com": ["203.0.113.4"], "ns2.example.com": ["203.0.113.5"]}}}, "registration": {"ok": true, "checked_at": "2026-12-29T09:12:00Z", "status": "Ok", "expires": "2027-12-20", "days_left": 356, "locked": true, "auto_renew": true, "whois_privacy": true, "nameservers": ["ns1.example.com", "ns2.example.com"], "error": null}, "level": "ok", "headline": "ok", "words": ["example.org belongs to ann@example.com.", "It is registered through the registrar account \"main\"."], "problems": [], "warnings": []}], "total": 1, "counts": {"active": 1}}',
+        notes => [ 'The checks run on the nodes with the domains feature (hearth-domains-check.timer, every 5 minutes; the registrar only where its account is configured). A suite whose database has no domains table yet answers 503.' ],
+    },
+    {
+        id => 'domain-status', title => 'Show a domain\'s status', method => 'GET', path => '/admin/managed-domains/#domain', who => 'admin',
+        summary => 'One domain\'s row and its status in words; with fresh=1 the public resolvers are asked now and the registrar is asked by a node that holds its account.',
+        description => 'What domains-list says of the domain. `fresh=1` asks 8.8.8.8 and 1.1.1.1 from the API node for the domain\'s nameservers and their addresses, records the answer (a pending domain becomes active once both agree), '
+                     . 'and queues the fleet request `domains.check` for the registrar half -- the API holds no registrar key: a node with the domains feature and the registrar account takes it within a minute and records the standing. '
+                     . '`request_id` names that request (list-requests shows its result); null when no request could be queued (no registrar recorded for the domain, or no request queue).',
+        params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.org' },
+                    { name => 'fresh', in => 'query', about => 'true: ask the resolvers now and queue the registrar\'s check.', example => 'true' } ],
+        response => '{"domain": "example.org", "state": "active", "level": "ok", "headline": "ok", "glue": {"ok": true}, "registration": {"ok": true, "expires": "2027-12-20", "days_left": 356}, "words": ["example.org belongs to ann@example.com."], "fresh": true, "request_id": 41}',
+        notes => [ 'A domain that is not in the table answers 404.', 'Read-only in this release: adding, assigning, re-pointing and removing domains come with the next stages (docs/domains.md).' ],
     },
 # ---- the OAuth clients: the apps that registered themselves (docs/api.md "Apps and AI clients") --------------------
     {

@@ -617,7 +617,7 @@ signed-out visitors go to the sign-in form and back; an administrator's session 
 the suite's lifetime** (an hour by default; above) -- a stale session is sent to `/second-factor` and back, one without an enrolled app to the account
 page's Security block. One shell for every page: a **menu at the left** (the notes
 pane's pattern, a drawer behind a Menu button on a phone) with the active item marked -- Home, Fleet, Accounts,
-Invite, Features (with Certificates, Backups, Mail and Fleet upgrades under it when the suite has those features),
+Invite, Domains, Features (with Certificates, Backups, Mail and Fleet upgrades under it when the suite has those features),
 Settings, Activity, Requests (with the number of requests in flight) -- and the page at the right. The page never lists
 every account: that list grows for ever; it is searched.
 
@@ -685,6 +685,12 @@ every account: that list grows for ever; it is searched.
     (the candidate), and when a candidate is newer than some node's version, **Upgrade the fleet to <version>**: a
     master runs the roll-out, each node's line goes to its journal (`journalctl -t hearth` there) and the result
     shows under Requests.
+- **Domains** (`/admin/domains`) -- every domain of the suite (docs/domains.md): its owner (the account, linked, or
+  "no user"), its registrar account, its state, when the registration runs out and whether auto-renew is on, the glue
+  per public resolver (ok or no, and when it was checked) and a headline in words; a **Check now** button per row asks
+  the resolvers at once from the login node and queues `domains.check` for the registrar's half. A domain's own page
+  (`/admin/domains/show?domain=`) says its status in plain words, what each resolver named and at which addresses, and
+  the recent registrar checks with their results.
 - **Activity** (`/admin/activity`) -- the identity audit log, newest first, in words ("signed in", "sign-in
   failed", "password set", "suspended", "archived", "deleted", "removed for good", "role granted: admin", "address
   blocked shop@ann.example.com via page", "footer link in mail turned off", "a mail could not be sent (reset)"...),

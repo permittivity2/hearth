@@ -85,6 +85,41 @@ first_name, last_name, address1, city, state, postal_code, country, phone (`+1.5
 email. Known fields: organization, first_name, last_name, job_title, address1, address2, city, state,
 state_choice, postal_code, country, phone, phone_ext, fax, email.
 
+## The standing of a domain
+
+`standing($domain)` -- every driver has it from the base class, built on `info` (and on the account's list entry when
+the caller has it, where Namecheap keeps the lock and auto-renew flags) -- is what the domains feature records
+(docs/domains.md): `ok` (registered, not expired, an ordinary status -- Ok, Active, Locked -- and owned by the
+account), `problems` in words, `status`, `expires` and `days_left`, `locked` (the transfer lock: reported, never a
+fault), `auto_renew`, `whois_privacy`, the `nameservers` the registrar holds.
+
+## Adding a registrar
+
+The registrar feature talks to one interface, `Hearth::Registrar::Provider` (its header lists the methods). A new
+registrar is a class `Hearth::Registrar::Provider::<Name>` that
+
+1. says its `type` and checks its config entry in `validate_cfg($class, $name, $cfg)` (a list of problems in words);
+2. implements what the registrar's API can do -- `domains`, `info`, `nameservers` for reading (the domains checks need
+   these three), `set_nameservers`, `set_default_nameservers`, `glue`, `glue_set`, `glue_delete`, `contacts`,
+   `set_contacts`, `check_available`, `verify`; a method it leaves out dies "not supported by <type> accounts";
+3. never takes a secret from the command line (a key file read at call time) and never puts one in an error;
+4. is named in `%TYPES` in `Hearth::Registrar::Provider`.
+
+There is no method for buying, renewing or paying, by design: a purchase stays a step at the registrar's own site.
+
+`type: fake` (`Hearth::Registrar::Provider::Fake`) is the test driver: its domains live in a JSON file
+(`state_file`), every write is recorded in the file's `writes` instead of going anywhere, and a domain with `fail`
+makes every call about it die with those words. It is how the domains checks are proven on a sandbox:
+
+```yaml
+features:
+  registrar:
+    providers:
+      test:
+        type: fake
+        state_file: /var/lib/hearth/registrar-fake.json
+```
+
 ## Namecheap notes
 
 - Every call is an HTTPS POST to `https://api.namecheap.com/xml.response` with `ApiUser`, `UserName`,

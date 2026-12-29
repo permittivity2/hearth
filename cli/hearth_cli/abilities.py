@@ -118,7 +118,9 @@ NAMES = {
     "list-requests": ("admin", "requests", "list"), "add-request": ("admin", "requests", "add"), "cancel-request": ("admin", "requests", "cancel"),
     "admin-activity": ("admin", "activity"),
     "second-factor-lifetime": ("admin", "2fa-lifetime", "show"), "set-second-factor-lifetime": ("admin", "2fa-lifetime", "set"),
-    "list-domains": ("admin", "domains"), "show-domain": ("admin", "domain"),
+    # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the suite's domains (docs/domains.md)
+    "list-domains": ("admin", "domains", "mail"), "show-domain": ("admin", "domain"),
+    "domains-list": ("admin", "domains", "ls"), "domain-status": ("admin", "domains", "status"), "my-domains": ("account", "domains"),
 }
 
 # abilities whose paths start with these are built-ins of their own (2fa ..., the admin step-up): not generated
@@ -146,6 +148,7 @@ GROUP_HELP = {
     ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete, standing (limit, ban, reinstate) and its history, invites (how many it has left)",
     ("admin", "fleet"): "the fleet: the overview, one node, problems, features, certificates, backups, mail, versions",
     ("admin", "requests"): "the requests the admin page's buttons make: list, add, cancel",
+    ("admin", "domains"): "the suite's domains: ls (owner, registrar, state, glue, expiry), status <domain> [--fresh]; mail (the mail domains' counts and DKIM keys)",
 }
 
 # How a few commands take their arguments, where the record's rule (a required body field is a positional, the
@@ -190,7 +193,7 @@ MULTIPART = {"drive-upload", "calendar-import", "contacts-set-photo"}
 # a body field that is a switch on the command line: `--replace` with no value sends true; left out, nothing is sent
 FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default"), ("set-second-factor-lifetime", "default"),
          ("set-send-limit-settings", "default"), ("set-send-limit", "default"), ("set-send-limit", "unlimited"),
-         ("search", "ai"), ("contacts-empty-trash", "confirm"), ("contacts-destroy", "confirm"), ("mail-identity-create", "default"), ("mail-identity-update", "default")}
+         ("search", "ai"), ("domain-status", "fresh"), ("contacts-empty-trash", "confirm"), ("contacts-destroy", "confirm"), ("mail-identity-create", "default"), ("mail-identity-update", "default")}
 # options of hearth-cli's own on a command, no field of the record's: (name, help) for a switch, (name, help, metavar) for one that
 # takes a value; `--wait` polls calendar-import-status until done, `--resume <upload_id>` goes on with an upload in parts that stopped
 EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],
@@ -219,6 +222,7 @@ TABLE_COLUMNS = {
     "contacts-duplicates": ("keep", "keep_name", "drop", "drop_name", "tier", "why"),
     # ---- end contacts-merge ----
     "list-domains": ("domain", "accounts", "aliases", "blocked", "dkim_selector", "mail_host", "dmarc_policy"),
+    "domains-list": ("domain", "owner", "registrar", "state", "level", "headline"), "my-domains": ("domain", "state", "level", "headline"),
     "list-apps": ("client_id", "name", "scope", "granted_at", "last_used_at", "tokens"),
     "oauth-clients": ("client_id", "name", "accounts", "tokens", "registered_by", "created_at", "last_used_at"),
 }

@@ -10,6 +10,8 @@ use Hearth::Identity::Invites ();
 use Hearth::Identity::Standing ();
 use Hearth::Fleet::Overview ();
 use Hearth::API::Account ();
+use Hearth::Domains::Check ();
+use Hearth::Domains::Store ();
 
 # The administrator's half of the API (docs/api.md): every page and every button of the admin page at
 # login.<base_domain>/admin (docs/login.md "The admin page"), as JSON. The records are Hearth::API::Abilities' (admin():
@@ -46,6 +48,8 @@ use Hearth::API::Account ();
 #   GET    /api/v1/admin/activity                     admin-activity: the audit log in words (?q= one address, ?limit=, ?before=)
 #   GET    /api/v1/admin/domains[?check=1]            list-domains: the mail domains with their counts and DKIM keys (the facts); check=1 asks DNS
 #   GET    /api/v1/admin/domains/<domain>             show-domain: one domain, DNS asked (MX, SPF, DMARC, each selector's key)
+#   GET    /api/v1/admin/managed-domains              domains-list: the suite's domains (identity.domains): owner, registrar, state, glue, registration
+#   GET    /api/v1/admin/managed-domains/<domain>     domain-status: one of them in words; ?fresh=1 asks the resolvers now and queues domains.check
 #   GET    /api/v1/admin/oauth-clients                oauth-clients: the apps registered with the login service (OAuth 2.1), each with how
 #                                                     many accounts allowed it (docs/api.md "Apps and AI clients")
 #   POST   /api/v1/admin/accounts/<id>/invites        set-invite-allowance: {left: N} invites per window (0 unlimited), {days: D}, {default: true}
@@ -515,6 +519,48 @@ sub show_domain ($c) {
     return $c->api_error(404, 'no such mail domain') unless grep { $_ eq $d } @{ Hearth::API::Account::mail_domains($app) };
     return $c->render(json => domain_item($c, $d, facts($app), domain_counts($app), 1));
 }
+
+# ---- the suite's domains (docs/domains.md) ---------------------------------------------------------------------------------
+use constant NO_DOMAINS => 'the domains table is not in the suite\'s database yet (identity 021: hearthd with the domains release on an identity node, then hearth apply)';
+sub domains_list ($c) {
+    my $app = $c->app;
+    my $st = Hearth::API::Account::domains_store($app) or return $c->api_error(503, NO_DOMAINS);
+    my $state = $c->param('state');
+    return $c->api_error(400, 'state is one of: ' . join(', ', Hearth::Domains::Store::STATES())) if defined $state && !grep { $_ eq $state } Hearth::Domains::Store::STATES();
+    my $owner = $c->param('owner');
+    my %o = (defined $state ? (state => $state) : ());
+    my $none = 0;
+    if (defined $owner && length $owner) {
+        if (lc $owner eq 'none') { $none = 1 }
+        elsif ($owner =~ /^\d+$/) { $o{account_id} = $owner + 0 }
+        else { my $a = eval { $app->identity->find(lc $owner) } or return $c->api_error(404, 'no such account'); $o{account_id} = $a->{account_id} }
+    }
+    my @rows = $st->list(%o);
+    @rows = grep { !defined $_->{account_id} && !$_->{base} } @rows if $none;
+    my %counts; $counts{ $_->{state} }++ for @rows;
+    return $c->render(json => { items => [ map { Hearth::Domains::Check::item($_) } @rows ], total => scalar @rows, counts => \%counts });
+}
+sub domain_status ($c) {
+    my $app = $c->app;
+    my $st = Hearth::API::Account::domains_store($app) or return $c->api_error(503, NO_DOMAINS);
+    my $d = lc($c->param('domain') // '');
+    my $row = $st->get($d) or return $c->api_error(404, 'no such domain: it is not one of the suite\'s domains');
+    my $fresh = ($c->param('fresh') // '') =~ /^(?:1|true|yes)$/i ? 1 : 0;
+    my $rid;
+    if ($fresh) {
+        my $exp = Hearth::Domains::Check::expected_for(cfg => $app->hearth, facts => facts($app));
+        my $g = Hearth::Domains::Check::glue($d, $exp, probe => $app->{domains_probe}, resolvers => resolvers_of($app));
+        Hearth::Domains::Check::record_glue($st, $row, $g, $exp);
+        if (length($row->{registrar} // '') && (my $rq = requests($app))) {
+            $rid = eval { $rq->add(kind => 'domains.check', args => { domain => $d }, target => undef, asked_by => $c->api_current->{email}) };
+            $c->audit('request.added', request_id => $rid + 0, kind => 'domains.check') if defined $rid;
+        }
+        $row = $st->get($d);
+    }
+    return $c->render(json => { %{ Hearth::Domains::Check::item($row) }, fresh => jbool($fresh), request_id => (defined $rid ? $rid + 0 : undef) });
+}
+# the public resolvers the suite asks (features.domains.resolvers here, else 8.8.8.8 and 1.1.1.1)
+sub resolvers_of ($app) { my $r = $app->feature('domains')->{resolvers}; return ref $r eq 'ARRAY' && @$r ? [ @$r ] : [ Hearth::Domains::Check::RESOLVERS ] }
 
 # ---- the OAuth clients (the apps; docs/api.md "Apps and AI clients") ---------------------------------------------------------
 

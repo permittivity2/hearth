@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth domains -- the delegation at the public resolvers and the registration at the registrar
+Documentation=man:hearth(8)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/hearth --quiet domains check

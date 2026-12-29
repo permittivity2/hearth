@@ -740,6 +740,21 @@ null when the nodes' facts carry no key -- hearthd before this version on the ma
 is changed through these two: the catch-all and the DKIM rotation stay with `hearth account alias` and `hearth mail
 dkim rotate` for now.
 
+## The suite's domains
+
+`GET /admin/managed-domains` (domains-list) and `GET /admin/managed-domains/{domain}` (domain-status) read the suite's
+domains table (`identity.domains`, docs/domains.md): every domain the suite serves or is bringing in, its owner (an
+account, or no user), its registrar account, its state (added, glue-pending, active, removing), the delegation as the
+public resolvers 8.8.8.8 and 1.1.1.1 saw it at the last check (`glue`, per resolver, against `expected`: the suite's
+nameservers at their public addresses) and the registration as the registrar last said (`registration`: good
+standing, status, expiry and days left, transfer lock, auto-renew, WHOIS privacy, its nameservers), with `level`,
+`headline` and `words` saying it for a person. `fresh=1` on domain-status asks the two resolvers from the API node at
+once, records the answer (a pending domain whose delegation arrived becomes active) and queues the fleet request
+`domains.check` for the registrar's half: the API holds no registrar key, a node with the domains feature and the
+registrar account takes it within a minute (`request_id`; list-requests shows the result). A signed-in account's
+`GET /account/domains` (my-domains) lists the domains it owns, the same rows. Read-only in this release: adding a
+domain, assigning it, re-pointing its nameservers and removing it are the next stages (the tracker's plan).
+
 ## The reference
 
 The records are the documentation, and the reference is **per login, behind the token**: every page
@@ -862,7 +877,7 @@ are in; `cal import family.ics --calendar family --replace`; `cal imports` is th
 `contacts merge-all [--tier sure|likely] [--yes]` (a built-in: shows the pairs and asks first), `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
 `contacts ai-consent [--agree|--withdraw]` (a built-in: prints the notice and asks before agreeing); and for an administrator `admin accounts
 list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
-show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains [--check 1]`, `admin domain <domain>`, `admin 2fa-lifetime show|set [<minutes>] [--default]`.
+show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains ls [--state <s>] [--owner <address|none>]`, `admin domains status <domain> [--fresh]`, `admin domains mail [--check 1]` (the mail domains' counts and DKIM; it was `admin domains` before the suite's domains came), `admin domain <domain>`, `admin 2fa-lifetime show|set [<minutes>] [--default]`; `account domains` lists the domains an account owns.
 A placeholder in the path (`{address}`) is an argument, a required body field is one too (`blocks add <address>`),
 the other fields and the query parameters are `--name value` options (`admin accounts list --q ann`), a password
 is asked for at the prompt, `--body '{...}'` sends a raw body and `--body-file <path>` reads one from a file. Two

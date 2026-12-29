@@ -163,3 +163,32 @@ groups:
         annotations:
           summary: "{{ $labels.host }}: the API's sign-in throttle refused {{ $value | printf \"%.0f\" }} attempts in ten minutes"
           description: "On {{ $labels.host }}: hearth account audit shows the login.throttled rows (which address, which client); journalctl -u hearth-api.service has the same lines; the badips rules ban a client whose own failures reached the limit."
+
+      # The suite's domains (hearth_domain_*: domains.prom, written by every node with the domains feature after each check run;
+      # docs/domains.md). The same series come from each such node, so the alerts take the max (or min) by domain. A live domain
+      # whose delegation is not the suite's at the public resolvers is mail and web gone for it; a registration that runs out
+      # within two weeks, or that the registrar says is not in good standing, will be.
+      - alert: DomainDelegationWrong
+        expr: min by (domain) (hearth_domain_glue_ok{state="active"}) == 0
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.domain }}: the public resolvers do not send it to the suite's nameservers"
+          description: "hearth domains status {{ $labels.domain }} --fresh (on a node with the domains feature) says what each resolver sees; the admin page's Domains says the same. hearth registrar ns {{ $labels.domain }} shows what the registrar holds."
+      - alert: DomainRegistrationNotInGoodStanding
+        expr: max by (domain) (hearth_domain_registrar_ok) == 0
+        for: 2h
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.domain }}: the registrar says the registration is not in good standing"
+          description: "hearth domains status {{ $labels.domain }} names the registrar's status; hearth registrar info {{ $labels.domain }} the details."
+      - alert: DomainExpiresSoon
+        expr: min by (domain) (hearth_domain_expiry_days) < 14
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.domain }}: the registration runs out in {{ $value | printf \"%.0f\" }} days"
+          description: "Renew it at the registrar (Hearth buys and renews nothing itself); hearth domains status {{ $labels.domain }} says whether auto-renew is on."

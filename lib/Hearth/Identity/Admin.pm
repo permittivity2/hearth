@@ -80,6 +80,7 @@ my %KIND = (
     'drive.purge-account'    => { words => "remove a deleted account's drive folder" },
     'calendar.purge-account' => { words => "remove a deleted account's calendars and contacts" },
     'webmail.purge-account'  => { words => "remove a deleted account's webmail rows (identities, settings)" },
+    'domains.check'          => { words => 'check a domain now (its glue and its registration)' },     # the Domains page's Check now (docs/domains.md)
 );
 sub kinds () { return { map { $_ => { %{ $KIND{$_} } } } keys %KIND } }
 sub button_kinds () { return sort grep { $KIND{$_}{button} } keys %KIND }
@@ -90,6 +91,7 @@ sub request_words ($kind, $args = {}, $target = undef) {
     return (defined $args->{bundle} ? "renew the certificate bundle $args->{bundle}" : 'renew every certificate bundle that is due') . ($args->{force} ? ' (forced)' : '') if $kind eq 'certificates.renew';
     return 'back up ' . ($target // 'a node') . ' now' if $kind eq 'backup.run';
     return 'upgrade the fleet' . ($target ? " from $target" : '') if $kind eq 'fleet.upgrade';
+    return 'check the domain ' . ($args->{domain} // '?') . ' now (glue and registration)' if $kind eq 'domains.check';
     if ($kind =~ /^(\w+)\.purge-account$/) {
         my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts', webmail => 'webmail identities and settings');
         return 'remove the ' . ($what{$1} // "$1 data") . ' of ' . ($args->{email} // ('account ' . ($args->{account_id} // '?')));

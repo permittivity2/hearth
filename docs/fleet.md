@@ -559,6 +559,9 @@ hearthd version and the one apt would install -- replaced every minute.
   import of a calendar file too big for its request (`docs/calendar.md`, "Importing a calendar"): the calendar page or the API
   queues the row with the file's bytes in `calendar.imports`, and any calendar node's worker writes the events over CalDAV as
   the account and records progress and the result on that row; the fleet row's result is the one-line summary.
+  The domains feature adds **`domains.check { domain }`** (`docs/domains.md`): the admin page's Check now and the API's
+  domain-status `fresh=1` queue it for the registrar's half of a check -- a node with the domains feature asks the public
+  resolvers and the registrar (where its account is configured there) and records both.
 
 ```
 hearth fleet requests                         the queue, newest first: id, kind, state (* = no feature here serves it), asked, by,

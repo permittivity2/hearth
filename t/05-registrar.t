@@ -84,6 +84,18 @@ my $i = $nc->info('alpha.test');
 is $i->{dns}{provider_type}, 'CUSTOM', 'info dns type';
 is_deeply $i->{dns}{nameservers}, [qw(ns1.alpha.test ns2.alpha.test)], 'info nameservers lower-cased';
 is $i->{created}, '2020-01-02', 'info created'; ok $i->{whois_guard}, 'whoisguard'; ok $i->{can_modify}, 'modification rights';
+# the standing every driver derives from info() and the list's entry (the domains checker's word; docs/domains.md)
+{
+    require Time::Local;
+    my $now = Time::Local::timegm(0, 0, 12, 1, 11, 2026);       # 2026-12-01 12:00 UTC
+    my $s = $nc->standing('alpha.test', listed => $dom[0], now => $now);
+    ok $s->{ok}, 'standing: Ok, owned, not expired -> good' or diag explain $s;
+    is $s->{expires}, '2027-01-02', 'the expiry'; is $s->{days_left}, 31, 'the days left (the expiry date at midnight UTC)';
+    ok $s->{locked} && $s->{auto_renew} && $s->{whois_privacy}, 'lock and auto-renew from the list, privacy from the info';
+    is_deeply $s->{nameservers}, [qw(ns1.alpha.test ns2.alpha.test)], 'the nameservers the registrar holds';
+    $s = $nc->standing('alpha.test', listed => $dom[0], now => Time::Local::timegm(0, 0, 12, 3, 0, 2027));
+    ok !$s->{ok} && $s->{expired} && $s->{days_left} == -2, 'two days after the expiry date: expired, not ok';
+}
 
 @requests = ();
 my $n = $nc->nameservers('alpha.test');

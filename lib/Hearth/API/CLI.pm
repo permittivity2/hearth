@@ -94,7 +94,9 @@ my %NAMES = (
     'list-requests' => [qw(admin requests list)], 'add-request' => [qw(admin requests add)], 'cancel-request' => [qw(admin requests cancel)],
     'admin-activity' => [qw(admin activity)],
     'second-factor-lifetime' => [qw(admin 2fa-lifetime show)], 'set-second-factor-lifetime' => [qw(admin 2fa-lifetime set)],
-    'list-domains' => [qw(admin domains)], 'show-domain' => [qw(admin domain)],
+    # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the suite's domains (docs/domains.md)
+    'list-domains' => [qw(admin domains mail)], 'show-domain' => [qw(admin domain)],
+    'domains-list' => [qw(admin domains ls)], 'domain-status' => [qw(admin domains status)], 'my-domains' => [qw(account domains)],
 );
 # abilities under these paths are hearth-cli built-ins of their own (2fa ..., the admin step-up): not generated
 my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token', '/auth/browsers', '/auth/recovery-address');
@@ -130,7 +132,7 @@ my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-pho
 # FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)
 my %FLAGS = map { $_ => 1 } ('calendar-import replace', 'set-invite-allowance default', 'set-second-factor-lifetime default',
     'set-send-limit-settings default', 'set-send-limit default', 'set-send-limit unlimited',
-    'search ai', 'contacts-empty-trash confirm', 'contacts-destroy confirm', 'mail-identity-create default', 'mail-identity-update default');
+    'search ai', 'domain-status fresh', 'contacts-empty-trash confirm', 'contacts-destroy confirm', 'mail-identity-create default', 'mail-identity-update default');
 # EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
 my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],
              'drive-upload' => [ [ chunked => 'send every file in parts of part_size (drive-upload-start, -part, -finish); a file over 60 MB goes that way by itself' ],

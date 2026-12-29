@@ -1,0 +1,10 @@
+name: domains
+summary: The suite's domains -- owners, registrars, states; the delegation checked at public resolvers and the registration at the registrar
+module: Hearth::Domains
+requires: [identity]
+packages: []
+units: [hearth-domains-check.timer]
+ports: []
+footprint:
+  ram_mb: 0
+  disk_mb: 1

@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth domains -- the glue and registrar checks, every 5 minutes
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the domains feature. Every node with the feature
+# runs it; the first to take the database's lock does the run and the others find nothing due (docs/domains.md).
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s

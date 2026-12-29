@@ -226,6 +226,18 @@ sub quotas ($self, @set) {
     require Hearth::Quotas;
     return $self->{quotas} = Hearth::Quotas->new(dbh => $dbh);
 }
+# the suite's domains (Hearth::Domains::Store on the store's dbh, following it when the store reconnects; docs/domains.md):
+# undef while the database has no identity.domains (schema identity 021), looked for again after a minute; a fake in tests
+sub domains ($self, @set) {
+    if (@set) { $self->{domains} = $set[0]; $self->{domains_set} = 1; return $self }
+    return $self->{domains} if $self->{domains_set};
+    my $dbh = eval { my $s = $self->store; $s->can('dbh') ? $s->dbh : undef } or return undef;
+    my $r = $self->{domains_state} //= {};
+    return $r->{obj} if $r->{dbh} && $r->{dbh} == $dbh && ($r->{obj} || time - $r->{checked} < 60);
+    my $obj = eval { require Hearth::Domains::Store; my $q = Hearth::Domains::Store->new(dbh => $dbh); $q->table_ok ? $q : undef };
+    %$r = (dbh => $dbh, obj => $obj, checked => time);
+    return $obj;
+}
 # the admin requests and the features' facts (Hearth::Fleet::Requests on the store's dbh, following it when the store
 # reconnects; docs/fleet.md "Admin requests"): undef while the suite's database has no fleet.requests table (nodes
 # before 0.89.0, a suite whose fleet feature has no database) or the module is not installed -- every page then says so
@@ -291,6 +303,9 @@ sub startup ($self) {
     # invites and standing: their own controller (Hearth::Login::Invites) with its pages
     require Hearth::Login::Invites;
     push @{ $self->renderer->classes }, 'Hearth::Login::App::Controller::Invites';
+    # the suite's domains on the admin page (docs/domains.md): their own controller (Hearth::Login::Domains)
+    require Hearth::Login::Domains;
+    push @{ $self->renderer->classes }, 'Hearth::Login::App::Controller::Domains';
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
     $r->get('/')->to('main#index');
@@ -396,6 +411,8 @@ sub startup ($self) {
     $adm->get('/features/:name')->to('main#admin_feature');
     $adm->get('/limits')->to('main#admin_limits_page');
     $adm->get('/settings')->to('main#admin_settings');
+    $adm->get('/domains')->to('domains#admin_domains');
+    $adm->get('/domains/show')->to('domains#admin_domain');
     $adm->get('/activity')->to('main#admin_activity');
     $adm->get('/requests')->to('main#admin_requests');
     my $aact = $adm->under('/')->to('main#same_origin');
@@ -413,6 +430,7 @@ sub startup ($self) {
     $aact->post('/accounts/send-limit')->to('invites#admin_send_limit');
     $aact->post('/accounts/delete')->to('main#admin_delete');
     $aact->post('/settings/second-factor')->to('main#admin_settings_second_factor');
+    $aact->post('/domains/check')->to('domains#admin_domain_check');
     $aact->post('/requests')->to('main#admin_request_add');
     $aact->post('/requests/cancel')->to('main#admin_request_cancel');
     # the words templates need: a stamp (unix seconds, or a database string) as "2026-12-23 10:40", a status in words
@@ -1344,7 +1362,7 @@ sub api_in_suite ($c) {
 # ---- the admin page ---------------------------------------------------------------------
 #
 # One shell for every page under /admin (docs/login.md, "The admin page"): the menu at the left -- Home, Fleet,
-# Accounts, Invite, Features (with Certificates, Backups, Mail and Fleet upgrades when the suite has them), Activity,
+# Accounts, Invite, Domains, Features (with Certificates, Backups, Mail and Fleet upgrades when the suite has them), Activity,
 # Requests -- and the page at the right. A handler gathers its stash and calls admin_render, which adds what every
 # page shares: the visitor, the menu with its active item, the flash notice or error. Nothing here asks a node
 # anything: the fleet overview and the features' facts are read from the suite's database, and a button that needs a
@@ -1414,6 +1432,7 @@ sub admin_nav ($c, $active) {
         { key => 'fleet',    href => '/admin/fleet',    label => 'Fleet' },
         { key => 'accounts', href => '/admin/accounts', label => 'Accounts' },
         { key => 'invite',   href => '/admin/invite',   label => 'Invite' },
+        { key => 'domains',  href => '/admin/domains',  label => 'Domains' },
         { key => 'features', href => '/admin/features', label => 'Features' },
         ($have->{certificates} ? { key => 'certificates', href => '/admin/features/certificates', label => 'Certificates', sub => 1 } : ()),
         ($have->{backup}       ? { key => 'backups',      href => '/admin/features/backups',      label => 'Backups', sub => 1 } : ()),
