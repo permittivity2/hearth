@@ -197,7 +197,7 @@ sub _file_hit ($self, $h) {
 }
 # what a file hit's line may say about the file: the camera, the picture's size, the length, a document's title, author and
 # pages. A key the catalogue marks sensitive is dropped here whatever the drive sent (defence in depth: Ask mode builds
-# its prompt from these lines, and a place never leaves the suite).
+# its prompt from these lines, and a place never leaves the realm).
 sub _file_facts ($f) {
     return () unless ref $f eq 'HASH';
     my %f = map { $_ => $f->{$_} } grep { !Hearth::Drive::Extract::is_sensitive($_) && defined $f->{$_} && !ref $f->{$_} } keys %$f;

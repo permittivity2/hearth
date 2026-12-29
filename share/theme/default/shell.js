@@ -148,7 +148,7 @@
   document.addEventListener('click', function (e) { var b = e.target.closest('.pop__close'); if (b) { var d = b.closest('details'); if (d) d.open = false; } });
 
   /* --- the invite box (docs/invites.md) -------------------------------------
-     form[data-invite] posts to the login (another site of the suite: the cookie is the suite's, the login answers
+     form[data-invite] posts to the login (another site of the realm: the cookie is the realm's, the login answers
      this origin); the answer comes back as a toast and the placeholder counts down. Without a script, or when the
      request cannot be made, the form posts the plain way and the login answers a page with a link back. */
   document.addEventListener('submit', function (e) {

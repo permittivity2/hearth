@@ -400,7 +400,7 @@ is $store->{dropped}[-1], $store->{minted}[-1]{token}, 'the token is dropped on 
     sub overview ($self) { return $self->{ov} }
     sub fetch ($self, $c, %o) {
         push @{ $self->{fetched} }, { %o, auth => $c->req->headers->authorization };
-        die "no node runs drive in this suite\n" if $self->{no_node};
+        die "no node runs drive in this realm\n" if $self->{no_node};
         die "drive is not reachable: Connection refused\n" if $self->{dead};
         my ($id) = $o{path} =~ m{^/i/(\d+)$} or return { code => 400, headers => Mojo::Headers->new, body => '{"error":"bad"}' };
         my $f = $self->{files}{$id} or return { code => 404, headers => Mojo::Headers->new->content_type('application/json'), body => '{"error":"no such file"}' };
@@ -446,7 +446,7 @@ $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text
 $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', attachments => [ 57 ] })->status_is(400)->json_is('/error', 'attachments is a list of {"drive_id": <id>}');
 $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', attachments => { drive_id => 57 } })->status_is(400)->json_like('/error', qr/^attachments is a list/);
 $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', drive_id => [ 1 .. 51 ] })->status_is(400)->json_is('/error', 'at most 50 attachments');
-{ local $drive->{no_node} = 1; $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', drive_id => 57 })->status_is(503)->json_is('/error', 'no node runs drive in this suite') }
+{ local $drive->{no_node} = 1; $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', drive_id => 57 })->status_is(503)->json_is('/error', 'no node runs drive in this realm') }
 { local $drive->{dead} = 1; $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x', drive_id => 57 })->status_is(502)->json_is('/error', 'the drive did not answer for the file 57: drive is not reachable: Connection refused') }
 # the caps: a part too big for what the mail server takes once encoded (50 MB), a drive file the relay would not read whole
 is Hearth::API::Mail::room_for(0), int((50 * 1048576 - 4096) * 57 / 78), 'the room for files: 36 MB in a 50 MB message';

@@ -1,5 +1,5 @@
 # The webmail feature: the PHP version and unit known before install, debconf
-# seeded before the packages, Roundcube provisioned on the suite's cluster, the
+# seeded before the packages, Roundcube provisioned on the realm's cluster, the
 # generated config, the PHP site through the web feature, status.
 use v5.36;
 use Test::More;
@@ -97,10 +97,10 @@ is_deeply [ wm()->prepare ], [], 'second prepare: nothing' or diag explain [ wm(
 like $conf, qr/^\$config\['plugins'\] = \['archive', 'zipdownload', 'password'\];$/m, 'the password plugin is on';
 like "@ch", qr/let the roundcube role call identity\.set_password\(\).*wrote \Q$d\E\/rc\/plugins\/password\/config\.inc\.php \(Settings > Password changes the account password in identity\)/s, 'grant, then the plugin config' or diag explain \@ch;
 my ($grant) = grep { $_->[1] =~ /set_password/ } @{ $fakedb->{sql} };
-is $grant->[0], 'hearth', 'granted in the suite database'; is $grant->[1], "GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.set_password(text, text) TO roundcube;\n", 'EXECUTE on the function and nothing else';
+is $grant->[0], 'hearth', 'granted in the realm database'; is $grant->[1], "GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.set_password(text, text) TO roundcube;\n", 'EXECUTE on the function and nothing else';
 my $pconf = slurp("$d/rc/plugins/password/config.inc.php");
 like $pconf, qr/^\$config\['password_driver'\] = 'sql';$/m, 'sql driver'; like $pconf, qr/^\$config\['password_query'\] = 'SELECT identity\.set_password\(%u, %P\)';$/m, 'through the function';
-like $pconf, qr/^\$config\['password_db_dsn'\] = 'pgsql:\/\/roundcube:\Q$pw\E\@127\.0\.0\.1:5432\/hearth';$/m, 'the suite database, as roundcube';
+like $pconf, qr/^\$config\['password_db_dsn'\] = 'pgsql:\/\/roundcube:\Q$pw\E\@127\.0\.0\.1:5432\/hearth';$/m, 'the realm database, as roundcube';
 like $pconf, qr/password_algorithm'\] = 'sha512-crypt'.*password_crypt_rounds'\] = 100000.*password_algorithm_prefix'\] = ''/s, 'hashed like hearth hashes, no scheme prefix';
 like $pconf, qr/password_minimum_length'\] = 10/, 'ten characters, like the account page'; like $pconf, qr/password_confirm_current'\] = true/, 'the current password is asked';
 is((stat "$d/rc/plugins/password/config.inc.php")[2] & 0777, 0640, 'plugin config 0640');
@@ -189,16 +189,16 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like $conf, qr/^\$config\['oauth_token_uri'\] = 'http:\/\/login\.home\.test\/oauth\/token';$/m, 'login not here: Roundcube talks to the public address';
     like $conf, qr/^\$config\['oauth_login_redirect'\] = true;$/m, 'no form of its own: straight to the login';
     like $conf, qr/^\$config\['oauth_identity_fields'\] = \['email'\];$/m, 'the email is the identity';
-    # the identities (docs/webmail.md "Identities"): the sync in the roundcube database, the two functions granted, the suite's database for the plugin
+    # the identities (docs/webmail.md "Identities"): the sync in the roundcube database, the two functions granted, the realm's database for the plugin
     like "@ch", qr/made hearth_sync_identities\(\) in database roundcube.*let the roundcube role call identity\.from_addresses\(\) and identity\.may_send_from\(\)/s, 'the sync made, the functions granted' or diag explain \@ch;
     my ($ddl) = grep { $_->[1] =~ /hearth_sync_identities/ } @{ $fakedb->{sql} };
     is $ddl->[0], 'roundcube', 'the sync in the roundcube database'; like $ddl->[1], qr/^SET ROLE roundcube;\n-- Managed by hearth.*CREATE TABLE IF NOT EXISTS hearth_identities.*-- hearth-identities v3\n/s, 'as the roundcube role, versioned';
     my ($gr) = grep { $_->[1] =~ /identity\.from_addresses/ } @{ $fakedb->{sql} };
     is $gr->[1], "GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.from_addresses(text, text[]) TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.may_send_from(text, text, text[]) TO roundcube;\n", 'EXECUTE on the two functions and nothing else';
     my $rpw = slurp("$d/secrets/webmail.password") =~ s/\s+$//r;
-    like $conf, qr/^\$config\['hearth_identity_dsn'\] = 'pgsql:\/\/roundcube:\Q$rpw\E\@127\.0\.0\.1:5432\/hearth';$/m, 'the suite\'s database as the roundcube role, for the plugin';
-    # hearth's own plugin (sign-out through the suite, the account menu behind the logo, dark by default), linked where Roundcube looks
-    like "@ch", qr/wrote the hearth_sso plugin in \Q$d\E\/plugins\/hearth_sso \(hearth_contacts\.php, hearth_sso\.css, hearth_sso\.js, hearth_sso\.php, localization\/en_US\.inc\): sign-out through the suite, the account menu behind the logo, dark by default, the suite's address book.*linked \Q$d\E\/plugin-links\/hearth_sso/s, 'the plugin written and linked' or diag explain \@ch;
+    like $conf, qr/^\$config\['hearth_identity_dsn'\] = 'pgsql:\/\/roundcube:\Q$rpw\E\@127\.0\.0\.1:5432\/hearth';$/m, 'the realm\'s database as the roundcube role, for the plugin';
+    # hearth's own plugin (sign-out through the realm, the account menu behind the logo, dark by default), linked where Roundcube looks
+    like "@ch", qr/wrote the hearth_sso plugin in \Q$d\E\/plugins\/hearth_sso \(hearth_contacts\.php, hearth_sso\.css, hearth_sso\.js, hearth_sso\.php, localization\/en_US\.inc\): sign-out through the realm, the account menu behind the logo, dark by default, the realm's address book.*linked \Q$d\E\/plugin-links\/hearth_sso/s, 'the plugin written and linked' or diag explain \@ch;
     my $php = slurp("$d/plugins/hearth_sso/hearth_sso.php");
     like $php, qr/^<\?php\n\/\/ Managed by hearth \(webmail feature\)/, 'php, marked ours';
     like $php, qr/class hearth_sso extends rcube_plugin.*add_hook\('logout_after'.*config->get\('hearth_logout_uri'\)/s, 'the plugin: logout_after -> the login';
@@ -212,14 +212,14 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like $js, qr/rcmail\.addEventListener\('init'.*\$\('#logo'\).*\$\('#hearth-account-menu'\).*<button type="button" class="hearth-logo-btn">.*'data-popup': 'hearth-account-menu'.*rcmail\.gettext\('hearth_sso\.account'\).*rcmail\.env\.hearth_email.*logo\.wrap\(btn\).*UI\.popup_init\(btn\.get\(0\)\)/s, 'the logo wrapped in a button that opens the menu through the skin\'s popup_init';
     like $js, qr/if \(!wired && rcmail\.env\.hearth_account_url\) \{.*window\.location\.href = rcmail\.env\.hearth_account_url;/s, 'fallback without the skin\'s popups: the logo goes to the account page';
     # the database cannot be asked right now (a handle another step killed, the server away): nothing flips --
-    # the plugin and the sign-in through the suite stay, prepare says so; a dead store is replaced on the next ask
+    # the plugin and the sign-in through the realm stay, prepare says so; a dead store is replaced on the next ask
     $id->{table} = undef;
     is_deeply [ $m->reconcile ], [], 'reconcile with the database away: nothing changes';
     ok -f "$d/plugins/hearth_sso/hearth_sso.php", 'the plugin stays';
-    like slurp("$d/rc/config.inc.php"), qr/^\$config\['oauth_provider'\] = 'generic';$/m, 'and the config keeps the sign-in through the suite';
+    like slurp("$d/rc/config.inc.php"), qr/^\$config\['oauth_provider'\] = 'generic';$/m, 'and the config keeps the sign-in through the realm';
     my $m_away = wm(); $m_away->{identity} = $id;
     my @away = $m_away->prepare;
-    like "@away", qr/the database could not be asked about the login's OAuth tables: Roundcube keeps signing in through the suite as before/, 'prepare says the database could not be asked' or diag explain \@away;
+    like "@away", qr/the database could not be asked about the login's OAuth tables: Roundcube keeps signing in through the realm as before/, 'prepare says the database could not be asked' or diag explain \@away;
     ok -f "$d/plugins/hearth_sso/hearth_sso.php", 'and keeps the plugin';
     unlike "@away", qr/removed .*hearth_sso/, 'nothing removed';
     $id->{table} = 1;
@@ -258,13 +258,13 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like $conf, qr/^\$config\['hearth_account_url'\] = 'http:\/\/account\.home\.test\/';$/m, 'the account page (the account site) for the menu';
     like $conf, qr/^\$config\['hearth_sites'\] = \[\];$/m, 'no other apps in this config: an empty list';
     like $conf, qr/^\$config\['hearth_dark_default'\] = true;$/m, 'dark by default';
-    # the suite's look is not tied to the sign-in: the logo and tab icon are the theme's, by full URL on this site
+    # the realm's look is not tied to the sign-in: the logo and tab icon are the theme's, by full URL on this site
     like $conf, qr/^\$config\['skin_logo'\] = \['\*' => 'http:\/\/webmail\.home\.test\/_theme\/logo\.svg', '\[favicon\]' => 'http:\/\/webmail\.home\.test\/_theme\/favicon\.svg'\];$/m, 'skin_logo: the theme\'s logo for every template, the theme\'s favicon for the tab';
     my $m2 = wm(); $m2->{identity} = $id;
     is_deeply [ $m2->prepare ], [], 'second prepare: nothing' or diag explain [ $m2->prepare ];
     is $id->{sets}, 1, 'registered once';
 
-    # ---- the suite's address book as a Roundcube source: hearth_contacts.php, wired by hearth_sso.php when
+    # ---- the realm's address book as a Roundcube source: hearth_contacts.php, wired by hearth_sso.php when
     # config.inc.php says where Radicale is -- which it does when the calendar feature runs here (or
     # features.webmail.carddav says so), and not otherwise
     my $cphp = slurp("$d/plugins/hearth_sso/hearth_contacts.php");
@@ -296,7 +296,7 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like $cphp, qr/\$vcf = \$this->compose\(\$body, \$save_cols, null\);\n\s+list\(\$status, , \$headers\) = \$this->request\('PUT', \$rec\['href'\], \$vcf, null, \['If-Match: ' \. \$etag\], 'text\/vcard; charset=utf-8'\);\n\s+if \(\$status == 412\) \{.*return \$this->conflict\(\$rec\);/s, 'the edit rewrites the stored card with If-Match; a 412 is a conflict too';
     like $cphp, qr/set_error\(self::ERROR_SAVING, 'This contact was changed somewhere else after webmail last looked at it; nothing was overwritten\. Open it again to see the saved version, then make your change on that\.'\)/, 'and the form says so';
     like $cphp, qr/const OWNED = \['FN', 'N', 'NICKNAME', 'ORG', 'TITLE', 'EMAIL', 'TEL', 'ADR', 'BDAY', 'URL', 'NOTE',\n\s+'X-DEPARTMENT', 'X-GENDER', 'X-MAIDENNAME', 'X-ANNIVERSARY', 'X-ASSISTANT', 'X-MANAGER', 'X-SPOUSE',\n\s+'X-JABBER', 'X-ICQ', 'X-MSN', 'X-AIM', 'X-YAHOO', 'X-SKYPE', 'X-SKYPE-USERNAME'\];/, 'the properties Roundcube\'s form owns: its fields as rcube_vcard writes them, FN, N, ORG, TITLE';
-    unlike $cphp, qr/const OWNED = \[[^\]]*(?:CATEGORIES|X-HEARTH|UID|PRODID|KEY|GEO)/s, 'labels, the suite\'s own lines, the UID and what a phone wrote are never Roundcube\'s to rewrite';
+    unlike $cphp, qr/const OWNED = \[[^\]]*(?:CATEGORIES|X-HEARTH|UID|PRODID|KEY|GEO)/s, 'labels, the realm\'s own lines, the UID and what a phone wrote are never Roundcube\'s to rewrite';
     like $cphp, qr/if \(in_array\(\$name, \$owned, true\) \|\| \$name === 'REV'\) \{.*\$keep\[\] = \$line;/s, 'every other line goes back out as it came in';
     like $cphp, qr/\$card = new rcube_vcard\(\);.*\$card->set\(\$field, \$value, \$section\);.*self::card_lines\(\$card->export\(false\)\)/s, 'Roundcube\'s own rcube_vcard renders its fields';
     like $cphp, qr/\$org_tail = self::structured_tail\(self::prop_value\(\$line\)\);.*\$line \.= ';' \. \$org_tail;/s, 'the units a phone wrote after the company stay on ORG';
@@ -329,7 +329,7 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     my $c2 = slurp("$d/rc/config.inc.php");
     like $c2, qr/^\$config\['hearth_carddav_url'\] = 'http:\/\/127\.0\.0\.1:5232';$/m, 'Radicale where the calendar feature listens by default';
     like $c2, qr/^\$config\['hearth_contacts_name'\] = 'Contacts';$/m, 'named after the contacts app';
-    like $c2, qr/^\$config\['autocomplete_addressbooks'\] = \['sql', 'hearth_contacts'\];$/m, 'autocomplete from Roundcube\'s own book and the suite\'s';
+    like $c2, qr/^\$config\['autocomplete_addressbooks'\] = \['sql', 'hearth_contacts'\];$/m, 'autocomplete from Roundcube\'s own book and the realm\'s';
     spew_atomic("$d/config.d/calendar.yml", "features:\n  calendar:\n    enabled: true\n    listen: http://127.0.0.1:5999/\n");
     my $ml = wm(); $ml->{identity} = $id; $ml->prepare;
     like slurp("$d/rc/config.inc.php"), qr/^\$config\['hearth_carddav_url'\] = 'http:\/\/127\.0\.0\.1:5999';$/m, 'the calendar\'s listen, without the trailing slash';
@@ -422,15 +422,15 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
 }
 
 # the identity rule in the plugin: an identity may use an address the account may write from (identity.may_send_from in the
-# suite's database; without it, the account's address or any address at its own domain), nothing else; the identities filled in at
+# realm's database; without it, the account's address or any address at its own domain), nothing else; the identities filled in at
 # sign-in (docs/webmail.md "Identities"; the SQL itself is t/80-identities.t's)
 {
     my $php = Hearth::Webmail::sso_plugin_php();
-    like $php, qr/if \(\(\$db = \$this->suite_db\(\)\) !== null\) \{\n\s+\$res = \$db->query\('SELECT identity\.may_send_from\(\?, \?\) AS ok', \$me, \$email\);.*if \(self::truthy\(\$row\['ok'\]\)\) \{\n\s+return \$args;\n\s+\}\n\s+\$args\['abort'\] = true;\n\s+\$args\['message'\] = \$this->refusal\(\);/s, 'the suite\'s database decides, and a refusal names what is allowed';
+    like $php, qr/if \(\(\$db = \$this->suite_db\(\)\) !== null\) \{\n\s+\$res = \$db->query\('SELECT identity\.may_send_from\(\?, \?\) AS ok', \$me, \$email\);.*if \(self::truthy\(\$row\['ok'\]\)\) \{\n\s+return \$args;\n\s+\}\n\s+\$args\['abort'\] = true;\n\s+\$args\['message'\] = \$this->refusal\(\);/s, 'the realm\'s database decides, and a refusal names what is allowed';
     like $php, qr/add_hook\('login_after', \[\$this, 'login_after'\]\);/, 'the sign-in fills in the identities';
     like $php, qr/function login_after\(\$args\)\n\s+\{\n\s+try \{\n\s+\$this->sync_identities\(\);\n\s+\} catch \(\\Throwable \$e\) \{\n\s+rcube::raise_error\(.*\n\s+\}\n\s+return \$args;/, 'a failure is logged, never in the way of the sign-in';
-    like $php, qr/\$db = \$this->rc->get_dbh\(\);\n\s+\$db->query\('SELECT hearth_sync_identities\(\?, CAST\(\? AS jsonb\)\)', \$me, json_encode\(\$want\)\);.*FROM identity\.from_addresses\(\?\)'/s, 'the list from the suite, the sync in Roundcube\'s own database';
-    like $php, qr/config->get\('hearth_identity_dsn', ''\).*rcube_db::factory\(\$dsn, '', false\)/s, 'the suite\'s database through hearth_identity_dsn';
+    like $php, qr/\$db = \$this->rc->get_dbh\(\);\n\s+\$db->query\('SELECT hearth_sync_identities\(\?, CAST\(\? AS jsonb\)\)', \$me, json_encode\(\$want\)\);.*FROM identity\.from_addresses\(\?\)'/s, 'the list from the realm, the sync in Roundcube\'s own database';
+    like $php, qr/config->get\('hearth_identity_dsn', ''\).*rcube_db::factory\(\$dsn, '', false\)/s, 'the realm\'s database through hearth_identity_dsn';
     like $php, qr/gettext\(\['name' => 'identityanyat', 'vars' => \['domain' => substr\(\$a, 2\)\]\]\).*gettext\('identityor'\).*gettext\(\['name' => 'identityallowed', 'vars' => \['allowed' => \$list\]\]\)/s, 'the refusal: the addresses, "any address at" for a pattern, "or" before the last';
     my $labels = Hearth::Webmail::sso_plugin_labels();
     like $labels, qr/^\$labels\['identityallowed'\] = 'An identity here can only use an address that is yours: \$allowed\.';$/m, 'the refusal\'s label';

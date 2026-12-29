@@ -4,8 +4,8 @@ use POSIX qw(strftime);
 use MIME::Base64 qw(encode_base64);
 use Hearth::Util qw(bool);
 
-# One message to the suite's own Postfix over SMTP: 127.0.0.1:25 on a node that runs the
-# mail feature, else the mail host's port 25 (features.login.smtp overrides). A suite
+# One message to the realm's own Postfix over SMTP: 127.0.0.1:25 on a node that runs the
+# mail feature, else the mail host's port 25 (features.login.smtp overrides). A realm
 # account is a local recipient there, so no relaying and no credentials are involved.
 # Not sendmail(1): the login daemon runs with NoNewPrivileges, where Postfix's setgid
 # sendmail cannot queue anything. `transport` is injectable (tests).
@@ -20,7 +20,7 @@ sub new ($class, %o) {
                    transport => $o{transport}, timeout => $o{timeout} // 10 }, $class;
 }
 
-# the mailer for a suite, from its effective config
+# the mailer for a realm, from its effective config
 sub for_suite ($class, $cfg, %o) {
     my $bd    = $cfg->{base_domain} // 'localhost';
     my $login = ref $cfg->{features}{login} eq 'HASH' ? $cfg->{features}{login} : {};

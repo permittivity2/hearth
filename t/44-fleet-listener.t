@@ -266,7 +266,7 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
     # with the dns feature enabled here
     $app->hearth({ base_domain => 'home.test', features => { dns => { enabled => JSON::PP::true } }, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] } ] } });
     ok $app->dns_enabled, 'dns enabled as the listener reads the config';
-    $t->get_ok('/dns/challenge' => signed($pk, 'GET', '/dns/challenge'))->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/dns' => JSON::PP::true)->json_is('/base_domain' => 'home.test')->json_is('/node' => 'node1.home.test');
+    $t->get_ok('/dns/challenge' => signed($pk, 'GET', '/dns/challenge'))->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/dns' => JSON::PP::true)->json_is('/base_domain' => 'home.test')->json_is('/realm' => 'home.test')->json_is('/node' => 'node1.home.test');
     like $audit[-1], qr/GET \/dns\/challenge ok \d+ms$/, 'the probe is logged';
     @cmds = ();
     $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $body), $body)->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/what' => 'set')
@@ -342,7 +342,7 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
     $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
 }
 
-# ---- the suite's certificate bundles: GET /cert/bundles, GET /cert/bundle/<name>, POST /cert/refresh ---------
+# ---- the realm's certificate bundles: GET /cert/bundles, GET /cert/bundle/<name>, POST /cert/refresh ---------
 {
     $app->tls_dir("$d/tls");
     my $masters = [ { key => $line, from => ['127.0.0.1'] } ];
@@ -372,13 +372,13 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
     $t->get_ok('/cert/bundle/suite')->status_is(401, 'the key is signed for too');
     # the refresh: nothing to do where scope is not suite, a pull in a unit of its own where it is
     @cmds = ();
-    $t->post_ok('/cert/refresh' => signed($pk, 'POST', '/cert/refresh', '{}'), '{}')->status_is(200)->json_like('/ignored' => qr/does not run the suite scope/);
+    $t->post_ok('/cert/refresh' => signed($pk, 'POST', '/cert/refresh', '{}'), '{}')->status_is(200)->json_like('/ignored' => qr/does not run the certificates feature with scope suite/);
     ok !(grep { $_->[0] eq 'systemd-run' } @cmds), 'scope node: nothing started';
     $app->hearth({ base_domain => 'home.test', features => { certificates => { enabled => JSON::PP::true, manager => 'letsencrypt', scope => 'suite' } }, fleet => { masters => $masters } });
     $t->get_ok('/cert/bundles' => signed($pk, 'GET', '/cert/bundles'))->json_is('/scope' => 'suite');
     $t->post_ok('/cert/refresh' => signed($pk, 'POST', '/cert/refresh', '{}'), '{}')->status_is(202)->json_is('/ok' => JSON::PP::true)->json_like('/unit' => qr/^hearth-cert-pull-[0-9a-f]{6}$/);
     my ($sr) = grep { $_->[0] eq 'systemd-run' } @cmds;
-    like join(' ', @$sr), qr/^systemd-run --quiet --unit hearth-cert-pull-[0-9a-f]{6} --description Hearth: pull the suite's certificate bundles --no-block --collect --service-type exec -- \Q$d\E\/hearth cert pull$/, 'a transient unit running hearth cert pull' or diag "@$sr";
+    like join(' ', @$sr), qr/^systemd-run --quiet --unit hearth-cert-pull-[0-9a-f]{6} --description Hearth: pull the realm's certificate bundles --no-block --collect --service-type exec -- \Q$d\E\/hearth cert pull$/, 'a transient unit running hearth cert pull' or diag "@$sr";
     like $audit[-1], qr/POST \/cert\/refresh ok \d+ms unit=hearth-cert-pull-/, 'logged';
     $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
 }
@@ -705,7 +705,7 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     is_deeply [ $by_hand->reconcile ], [], 'reconcile stops nothing where the timer belongs';
     spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
     is_deeply [ $mod->units ], ['hearth-fleet-refresh.timer'], 'the login feature enabled here: tied (the admin page shows the grid)';
-    is_deeply [ $mod->overview_consumed ], [ 1, 'the login feature is enabled here: the admin page shows the grid, and the suite\'s database carries it to every login node' ];
+    is_deeply [ $mod->overview_consumed ], [ 1, 'the login feature is enabled here: the admin page shows the grid, and the realm\'s database carries it to every login node' ];
     my $off = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1, overview => 0 }, runner => $runner, probe => sub ($m) { $probe });
     is_deeply [ $off->units ], [], 'features.fleet.overview: false: not tied even with the login feature here';
     is_deeply [ $off->overview_consumed ], [ 0, 'features.fleet.overview: false' ];
@@ -737,7 +737,7 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     is $mod->status_text, 'answering on 198.51.100.8:8470, 1 master', 'status text with the masters';
     { local $ENV{HEARTH_FLEET_INSIDE} = 1; is_deeply $mod->health, { up => 1, answers => 1, hearthd => $Hearth::VERSION, inside => 1 }, 'inside the listener: answering, no probe' }
     is_deeply [ $mod->data ], [ { what => 'the pinned node names, the job logs and who asked', path => "$d/fleetstate" }, { what => 'the fleet overview the admin page shows', path => "$d/fleetstate/overview.json" } ], 'what forget keeps: the state, and the overview';
-    # the suite's database: with a database block here the fleet schema is migrated on prepare (a stand-in), the
+    # the realm's database: with a database block here the fleet schema is migrated on prepare (a stand-in), the
     # overview row is data forget names, and the doctor says when the refresh does not reach the database
     our $fleet_db_fail;
     {
@@ -751,13 +751,13 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     is $mod->has_database, 1, 'a database block';
     my $with_db = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1 }, runner => $runner, probe => sub ($m) { $probe }, migrate => sub ($self) { ('migrated fleet to 001') });
     is_deeply [ $with_db->prepare ], ['migrated fleet to 001'], 'prepare migrates the fleet schema (the directories are there already)';
-    is_deeply [ grep { $_->{db} } $with_db->data ], [ { what => 'the fleet overview in the suite\'s database (schema fleet)', db => 1 } ], 'the overview row is data forget names (hearth forget db --data drops it)';
+    is_deeply [ grep { $_->{db} } $with_db->data ], [ { what => 'the fleet overview in the realm\'s database (schema fleet)', db => 1 } ], 'the overview row is data forget names (hearth forget db --data drops it)';
     $fleet_db_fail = "DBD::Pg::st execute failed: ERROR:  relation \"fleet.overview\" does not exist\n";
     $c = $with_db->check;
-    like join('|', @{ $c->{problems} }), qr/the fleet overview does not reach the suite's database: ERROR: relation "fleet\.overview" does not exist -- the fleet schema is not in the suite's database yet: sudo hearth apply \(or hearth db migrate fleet\) on a node with a database block/, 'the table missing: a problem with what to do' or diag explain $c;
+    like join('|', @{ $c->{problems} }), qr/the fleet overview does not reach the realm's database: ERROR: relation "fleet\.overview" does not exist -- the fleet schema is not in the realm's database yet: sudo hearth apply \(or hearth db migrate fleet\) on a node with a database block/, 'the table missing: a problem with what to do' or diag explain $c;
     $fleet_db_fail = undef;
     $c = $with_db->check;
-    like join('|', @{ $c->{problems} }), qr/the fleet overview is in the file here but not in the suite's database -- the refresh is not writing it there \(journalctl -u hearth-fleet-refresh\); the other login nodes read the database/, 'a file here and no row: the refresh is not reaching the database' or diag explain $c;
+    like join('|', @{ $c->{problems} }), qr/the fleet overview is in the file here but not in the realm's database -- the refresh is not writing it there \(journalctl -u hearth-fleet-refresh\); the other login nodes read the database/, 'a file here and no row: the refresh is not reaching the database' or diag explain $c;
     unlink "$d/config.d/database.yml";
     # reconcile (Hearth::Daemon's): an old daemon is restarted
     @runs = ();
@@ -900,7 +900,7 @@ SKIP: {
     my @masters = ({ key => $line, from => ['127.0.0.1'] });
     $serve->('node1', $ports[0], \@masters, { dns => { enabled => 1, zones => ['other.test'] } });     # node1 runs the dns feature, for home.test and other.test
     $serve->('node2', $ports[1], \@masters);     # the "rebuilt" node: another certificate name on the same address
-    $serve->('wild', $ports[3], \@masters);     # the suite scope's certificate: *.home.test, no name of its own
+    $serve->('wild', $ports[3], \@masters);     # the scope suite's certificate: *.home.test, no name of its own
     my $cnow = time;
     my %copts = (key_file => "$d/keys/master.key", ca_file => "$ssl/ca.crt", base_domain => 'home.test', pins_file => "$d/state/nodes.yml", timeout => 5);
     my $c = Hearth::Fleet::Client->new(%copts, port => $ports[0]);
@@ -915,7 +915,7 @@ SKIP: {
     is $a->{exit}, 1, 'doctor: exit 1 rides along'; ok !$a->{healthy}, 'and its JSON';
     $a = $c->ask('ops@127.0.0.1', 'features');
     is_deeply $a->{features}, [], 'features (a list); a user@ prefix from the ssh days is dropped';
-    # the suite's certificate bundles through the real listener (docs/certificates.md): the list, one bundle with its key, a refusal, the refresh
+    # the realm's certificate bundles through the real listener (docs/certificates.md): the list, one bundle with its key, a refusal, the refresh
     mkdir "$d/tls/bundles"; mkdir "$d/tls/bundles/suite";
     spew_atomic("$d/tls/bundles/suite/meta.json", '{"name":"suite","names":["home.test","*.home.test"],"fingerprint":"cafe","issued_at":1,"not_after":2}'); spew_atomic("$d/tls/bundles/suite/fullchain.crt", "CHAIN\n"); spew_atomic("$d/tls/bundles/suite/key", "KEY\n", 0600);
     my $bl = $c->cert_bundles('127.0.0.1');
@@ -923,7 +923,7 @@ SKIP: {
     my $bg = $c->cert_bundle('127.0.0.1', 'suite');
     ok $bg->{ok} && $bg->{fullchain} eq "CHAIN\n" && $bg->{key} eq "KEY\n" && $bg->{names}[1] eq '*.home.test', 'cert_bundle: the chain and the key' or diag explain $bg;
     like $c->cert_bundle('127.0.0.1', 'domains-3')->{error}, qr/holds no bundle domains-3/, 'a bundle the node does not hold: said';
-    like $c->cert_refresh('127.0.0.1')->{ignored}, qr/does not run the suite scope/, 'cert_refresh: a node that does not run the suite scope ignores it';
+    like $c->cert_refresh('127.0.0.1')->{ignored}, qr/does not run the certificates feature with scope suite/, 'cert_refresh: a node that does not run the scope suite ignores it';
     ok eval { $c->cert_bundle('127.0.0.1', '../etc'); 0 } || $@ =~ /not a bundle name/, 'a name that is no bundle name is refused before anything is sent';
     my $h = $c->healthz('127.0.0.1');
     is $h->{name}, 'node1.home.test', 'healthz: unsigned, the pinned name'; is $h->{hearthd}, $Hearth::VERSION, '... the version'; is_deeply $h->{names}, ['home.test', 'node1.home.test'], '... the certificate\'s names';
@@ -989,12 +989,12 @@ SKIP: {
     like $a->{error}, qr/^127\.0\.0\.1: certificate not trusted here \(.*certificate verify failed.*\) -- the fleet's CA: sudo hearth cert ca export/, 'another CA: not trusted, and what to do' or diag $a->{error};
     my $c7 = Hearth::Fleet::Client->new(%copts, port => $ports[1], base_domain => 'elsewhere.test', pins_file => "$d/state/nodes2.yml");
     $a = $c7->ask('127.0.0.1', 'status');
-    like $a->{error}, qr/^127\.0\.0\.1: the certificate carries no name of this node under \.elsewhere\.test \(home\.test, node2\.home\.test; it calls itself node2\.home\.test\) -- is that a Hearth node of this suite\? \(a node of another suite: sudo hearth fleet trust 127\.0\.0\.1 <its name>\)$/, 'a certificate of another suite: refused, and how to trust it by hand' or diag $a->{error};
+    like $a->{error}, qr/^127\.0\.0\.1: the certificate carries no name of this node under \.elsewhere\.test \(home\.test, node2\.home\.test; it calls itself node2\.home\.test\) -- is that a Hearth node of this realm\? \(a node of another realm: sudo hearth fleet trust 127\.0\.0\.1 <its name>\)$/, 'a certificate of another realm: refused, and how to trust it by hand' or diag $a->{error};
     # ... trusted by hand: the pinned name wins over the base_domain rule
     my $tp = $c7->trust('127.0.0.1', 'Node2.Home.Test');
     is_deeply [ @$tp{qw(name by_hand)} ], [ 'node2.home.test', 1 ], 'trust: the pin, lower-cased, marked by hand';
     $a = $c7->ask('127.0.0.1', 'status');
-    ok !$a->{error}, 'a node of another suite answers once its name is trusted by hand' or diag $a->{error}; is $a->{hostname}, 'node2', '... with its answer';
+    ok !$a->{error}, 'a node of another realm answers once its name is trusted by hand' or diag $a->{error}; is $a->{hostname}, 'node2', '... with its answer';
     ok $c7->pin('127.0.0.1')->{by_hand}, 'the contact keeps the hand mark'; is $c7->pin('127.0.0.1')->{hearthd}, $Hearth::VERSION, '... and records the version';
     $c7->trust('127.0.0.1', 'node3.home.test');
     $a = $c7->ask('127.0.0.1', 'status');

@@ -1,5 +1,5 @@
 name: identity
-summary: Accounts, roles and sessions -- the suite's identity schema and the `hearth account` verbs
+summary: Accounts, roles and sessions -- the realm's identity schema and the `hearth account` verbs
 module: Hearth::Identity
 command: account
 units: [hearth-identity-purge.timer, hearth-identity-standing.timer]

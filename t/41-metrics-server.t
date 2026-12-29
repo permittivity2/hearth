@@ -131,7 +131,7 @@ is metrics(fcfg => { listen => '10.0.0.99' })->listen, '10.0.0.99', 'or where th
 is $c->metrics_node, undef, 'no metrics node yet';
 is $c->mail_to, 'hostmaster@home.test', 'alerts to the hostmaster by default';
 is $c->mail_from, 'hearth@home.test', 'from hearth';
-is $c->smtp, 'mail.home.test:25', "through the suite's mail host, as the monitor";
+is $c->smtp, 'mail.home.test:25', "through the realm's mail host, as the monitor";
 spew_atomic("$d/config.d/monitor.yml", "features:\n  monitor:\n    enabled: true\n    mail_to: ops\@home.test\n");
 is metrics()->mail_to, 'ops@home.test', "the monitor's mail_to when it has one";
 unlink "$d/config.d/monitor.yml";
@@ -297,7 +297,7 @@ is_deeply JSON::PP->new->decode(slurp("$d/prom/targets/blackbox-http.json")), $s
 ok -f "$d/prom/rules/$_.yml", "rules/$_.yml copied" for qw(fleet sites hearth);
 like slurp("$d/prom/rules/fleet.yml"), qr/^# Managed by hearth.*\n# The plain ones/, 'a copied rule file carries the mark and the original';
 my $am = slurp("$d/prom/alertmanager.yml");
-like $am, qr/^global:\n  resolve_timeout: 5m\n  smtp_smarthost: 'mail\.home\.test:25'\n  smtp_from: 'hearth\@home\.test'\n  smtp_hello: 'node-a'\n  smtp_require_tls: false/m, "Alertmanager mails through the suite's server, plain, as the monitor";
+like $am, qr/^global:\n  resolve_timeout: 5m\n  smtp_smarthost: 'mail\.home\.test:25'\n  smtp_from: 'hearth\@home\.test'\n  smtp_hello: 'node-a'\n  smtp_require_tls: false/m, "Alertmanager mails through the realm's server, plain, as the monitor";
 like $am, qr/^templates:\n  - '\Q$d\E\/prom\/alertmanager\.tmpl'/m, 'with the template';
 like $am, qr/^route:\n  receiver: mail\n  group_by: \['alertname', 'host'\]\n  group_wait: 30s\n  group_interval: 5m\n  repeat_interval: 4h\n  routes:\n    - matchers: \['alertname="Watchdog"'\]\n      receiver: 'null'/m, 'group wait 30 s, repeat 4 h, the Watchdog to null';
 like $am, qr/^receivers:\n  - name: 'null'\n  - name: mail\n    email_configs:\n      - to: 'hostmaster\@home\.test'\n        send_resolved: true\n        headers:\n          Subject: '\{\{ template "hearth\.subject" \. \}\}'\n        text: '\{\{ template "hearth\.text" \. \}\}'/m, 'one mail receiver, worded by the template';

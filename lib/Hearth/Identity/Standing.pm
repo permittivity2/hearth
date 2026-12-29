@@ -7,7 +7,7 @@ use Hearth::Util ();
 use Hearth::Identity::Invites ();
 use Hearth::Identity::Credit ();
 
-# Invites, the account's standing and the social credit score in the suite's database (schema identity 015;
+# Invites, the account's standing and the social credit score in the realm's database (schema identity 015;
 # docs/invites.md). One object per database handle, like Hearth::Identity::Store; the login, the API, the apps' page
 # header and `hearth account` all go through here, so they never disagree. The rules themselves are plain functions
 # (Hearth::Identity::Invites: the similar-address key and the refusals; Hearth::Identity::Credit: the arithmetic).
@@ -18,9 +18,9 @@ use Hearth::Identity::Credit ();
 #                                                   reason, score, unlimited, own, own_window_days, default_quota, admin, wait_days_left }: may this
 #                                                   account invite now -- at most `quota` invites in any trailing `window_days` days (identity 018)
 #   set_invite_limit($id, limit => N|''|undef, days => D|0|undef, by => ..., via => ...)   the account's own count per window
-#                                                 (0 = unlimited) and window; empty = the suite's; audited; { from, to, from_days, to_days, state }
-#   set_invite_allowance($id, $left | undef, days => D, ...)   the same, the older way: $left the count, undef (no days) = both the suite's
-#   settings  invite_settings  set_invite_settings(quota => N, window_days => D, by => ...)   the suite's numbers (config, then identity 018's table)
+#                                                 (0 = unlimited) and window; empty = the realm's; audited; { from, to, from_days, to_days, state }
+#   set_invite_allowance($id, $left | undef, days => D, ...)   the same, the older way: $left the count, undef (no days) = both the realm's
+#   settings  invite_settings  set_invite_settings(quota => N, window_days => D, by => ...)   the realm's numbers (config, then identity 018's table)
 #   invite_bar($id)                               the page header's few facts (undef before the migration)
 #   send_invite($id, $address, via => ...)        { invite_id, address, link, mailed, expires_at, left } or dies { status, error }
 #   invites_of($id)  revoke_invite($id, $invite_id)  invite_by_token($raw)
@@ -78,7 +78,7 @@ sub account_by_email ($self, $email) {
     my ($id) = $self->{dbh}->selectrow_array('SELECT account_id FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email // '');
     return defined $id ? $self->account($id) : undef;
 }
-# the constants (identity.scs_rules over Credit's defaults), with limited_daily_sends the suite's number an administrator
+# the constants (identity.scs_rules over Credit's defaults), with limited_daily_sends the realm's number an administrator
 # set (identity 020, identity.settings) when there is one -- what the mails and pages say to everyone; rules_daily_sends
 # keeps the table's own number (the default "Back to the default" goes back to)
 sub rules ($self) {
@@ -130,8 +130,8 @@ sub expire_invites ($self) {
     my $n = $self->{dbh}->do("UPDATE identity.invites SET status = 'expired' WHERE status = 'sent' AND expires_at <= now()");
     return $n eq '0E0' ? 0 : $n + 0;
 }
-# the domains no invite may go to: the base domain, the mail domains, the zones of the config and the zones the suite's
-# DNS serves (PowerDNS's table in the suite's database, when it is there and readable)
+# the domains no invite may go to: the base domain, the mail domains, the zones of the config and the zones the realm's
+# DNS serves (PowerDNS's table in the realm's database, when it is there and readable)
 sub managed ($self) {
     my @zones = eval { map { $_->[0] } @{ $self->{dbh}->selectall_arrayref("SELECT lower(name) FROM pdns.domains") } };
     return Hearth::Identity::Invites::managed_domains($self->cfg, @zones);
@@ -165,11 +165,11 @@ sub _has ($self, $key, $sql) {
     my ($ok) = eval { $self->{dbh}->selectrow_array($sql) };
     return $self->{"has_$key"} = $ok ? 1 : 0;
 }
-# the administrator's own number for the account (identity 016): undef = the suite's, -1 = unlimited, N = its count per window
+# the administrator's own number for the account (identity 016): undef = the realm's, -1 = unlimited, N = its count per window
 sub quota_column_ok ($self) { return $self->_has(quota_col => "SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'invite_quota'") }
-# its own window (identity 018): undef = the suite's, D = days
+# its own window (identity 018): undef = the realm's, D = days
 sub window_column_ok ($self) { return $self->_has(window_col => "SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'invite_window_days'") }
-# the suite's numbers an administrator set (identity 018)
+# the realm's numbers an administrator set (identity 018)
 sub settings_table_ok ($self) { return $self->_has(settings_tab => "SELECT to_regclass('identity.invite_settings') IS NOT NULL") }
 sub invite_override ($self, $id) {
     return undef unless defined $id && $id =~ /^\d+$/ && $self->quota_column_ok;
@@ -185,24 +185,24 @@ sub invite_window_override ($self, $id) {
 # ---- mail out while limited (identity 020; docs/invites.md "Mail out while limited") ------------------------------
 # An account in good standing has no limit on mail out: none of this applies to it. A limited account may send to at
 # most N recipients a day: its own number (identity.accounts.send_limit: -1 = no limit even while limited), else the
-# suite's (identity.settings 'limited_daily_sends'), else the rules' (identity.scs_rules, 20). identity.send_check, which
+# realm's (identity.settings 'limited_daily_sends'), else the rules' (identity.scs_rules, 20). identity.send_check, which
 # Postfix asks at RCPT, reads the same three in the same order.
 use constant SENDS_MAX => 100000;
 sub send_column_ok ($self) { return $self->_has(send_col => "SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'send_limit'") }
 sub suite_settings_ok ($self) { return $self->_has(suite_settings => "SELECT to_regclass('identity.settings') IS NOT NULL") }
-# the suite's number as an administrator set it, or undef
+# the realm's number as an administrator set it, or undef
 sub site_send_value ($self) {
     return undef unless $self->suite_settings_ok;
     my ($v) = eval { $self->{dbh}->selectrow_array("SELECT value FROM identity.settings WHERE name = 'limited_daily_sends'") };
     return (defined $v && $v =~ /^\d{1,6}$/) ? $v + 0 : undef;
 }
-# the account's own number: undef = the suite's, -1 = no limit even while limited, N
+# the account's own number: undef = the realm's, -1 = no limit even while limited, N
 sub send_override ($self, $id) {
     return undef unless defined $id && $id =~ /^\d+$/ && $self->send_column_ok;
     my ($v) = eval { $self->{dbh}->selectrow_array('SELECT send_limit FROM identity.accounts WHERE account_id = ?', undef, $id) };
     return defined $v ? $v + 0 : undef;
 }
-# the suite's number for the page, the API and the CLI: { per_day, default (the rules' number), min, max, custom,
+# the realm's number for the page, the API and the CLI: { per_day, default (the rules' number), min, max, custom,
 # updated_at, updated_by, editable }
 sub send_settings ($self) {
     my $r = $self->rules;
@@ -219,7 +219,7 @@ sub _send_number ($v) {
     refuse(400, 'The number is a whole number of recipients a day, 0 to ' . SENDS_MAX . ' (0 = nothing goes out).') unless $v =~ /^\d{1,6}$/ && $v <= SENDS_MAX;
     return $v + 0;
 }
-# Set the suite's number (undef, '' or 'default' = back to the rules' number). Audited settings.changed on the administrator.
+# Set the realm's number (undef, '' or 'default' = back to the rules' number). Audited settings.changed on the administrator.
 sub set_send_settings ($self, $per_day, %o) {
     refuse(503, 'The mail-out number is not in the database yet (identity 020): sudo hearth apply on an identity node.') unless $self->suite_settings_ok && $self->send_column_ok;
     my $to = _send_number($per_day);
@@ -233,7 +233,7 @@ sub set_send_settings ($self, $per_day, %o) {
     return $after;
 }
 # one account's mail out: { standing, own (undef|-1|N), unlimited (no limit even while limited), per_day (what holds for
-# it while limited; undef when unlimited), suite (the suite's number), custom, applies (limited now and a number
+# it while limited; undef when unlimited), suite (the realm's number), custom, applies (limited now and a number
 # holds), sent_today, editable }
 sub send_state ($self, $id, $a = undef) {
     $a //= $self->account($id) or return undef;
@@ -246,16 +246,16 @@ sub send_state ($self, $id, $a = undef) {
              applies => (($a->{standing} // '') eq 'limited' && !$unl) ? 1 : 0, sent_today => ($sent // 0) + 0, editable => $s->{editable} };
 }
 # the account's mail out in a few words: "no limit now (good standing); at most 20 recipients a day while limited (the
-# suite's number)"
+# realm's number)"
 sub send_words ($v) {
     my $while = $v->{unlimited} ? 'no limit even while limited (set by an administrator)'
               : ((!$v->{per_day} ? 'nothing goes out while limited' : "at most $v->{per_day} recipient" . ($v->{per_day} == 1 ? '' : 's') . ' a day while limited')
-                 . ($v->{custom} ? ' (its own number)' : " (the suite's number)"));
+                 . ($v->{custom} ? ' (its own number)' : " (the realm's number)"));
     my $now = $v->{standing} eq 'limited' ? 'limited now' : $v->{standing} eq 'banned' ? 'banned now: nothing goes out' : 'no limit now (good standing)';
     return "$now; $while";
 }
 # An administrator sets the account's own number: per_day => N (0..100000), unlimited => 1 (no limit even while
-# limited), or neither / per_day '' = the suite's again. Audited on the account (send.limit), not mailed. { from, to, state }
+# limited), or neither / per_day '' = the realm's again. Audited on the account (send.limit), not mailed. { from, to, state }
 sub set_send_limit ($self, $id, %o) {
     my $a = $self->account($id) or refuse(404, 'No such account.');
     refuse(503, 'The mail-out number is not in the database yet (identity 020): sudo hearth apply on an identity node.') unless $self->send_column_ok;
@@ -267,7 +267,7 @@ sub set_send_limit ($self, $id, %o) {
     $self->_audit($id, 'send.limit', { from => $words->($from), to => $words->($to), (defined $by->{email} ? (by => $by->{email}) : ()), ($o{via} ? (via => $o{via}) : ()) });
     return { from => $from, to => $to, state => $self->send_state($id, $a) };
 }
-# the sentence after a change of the suite's number (the admin page, the API)
+# the sentence after a change of the realm's number (the admin page, the API)
 sub sends_said ($r) {
     my $n = $r->{per_day};
     return 'A limited account now ' . ($n ? "may send to at most $n recipient" . ($n == 1 ? '' : 's') . ' a day' : 'sends nothing out (but to whathappened)')
@@ -282,7 +282,7 @@ sub out_words ($r) {
     return $n == 1 ? 'at most 1 recipient a day goes out' : "at most $n recipients a day go out";
 }
 
-# the suite's invite numbers: features.login.invites with its defaults (Hearth::Identity::Invites::settings), the
+# the realm's invite numbers: features.login.invites with its defaults (Hearth::Identity::Invites::settings), the
 # administrator's quota and window_days from identity.invite_settings over them; config_quota/config_window_days say
 # what the config alone gives, quota_set/window_days_set whether an administrator's number holds
 sub settings ($self) {
@@ -294,11 +294,11 @@ sub settings ($self) {
 }
 sub invite_settings ($self) { my $s = $self->settings; return { %$s, settings_ok => $self->settings_table_ok } }
 
-# Set the suite's numbers (the admin page's Invite, `hearth account invite-settings`, the API's set-invite-settings):
+# Set the realm's numbers (the admin page's Invite, `hearth account invite-settings`, the API's set-invite-settings):
 # quota => N (1..100000) and/or window_days => D (1..3650); '' or undef for either = back to the config's (or its
 # default). A key left out is not touched. Audited (invite.settings) on the administrator's account when known.
 sub set_invite_settings ($self, %o) {
-    refuse(503, 'The suite\'s invite numbers are not in the database yet (identity 018): sudo hearth apply on an identity node.') unless $self->settings_table_ok;
+    refuse(503, 'The realm\'s invite numbers are not in the database yet (identity 018): sudo hearth apply on an identity node.') unless $self->settings_table_ok;
     my %max = (quota => 100000, window_days => 3650);
     my %what = (quota => 'The number of invites per window', window_days => 'The window');
     my %to;
@@ -333,8 +333,8 @@ sub allowance_words ($i) {
 # An account may send at most `quota` invites within any trailing `window_days` days: `used` counts the invites out or
 # accepted that were SENT in the window, `left` what remains, and when none does `next_free_in_days` says when the
 # oldest of them leaves the window (next_free_at, unix seconds). `quota` (= `limit`) is the account's own number
-# (identity 016; -1 unlimited) or the suite's plus the score's extra invites; `window_days` the account's own window
-# (identity 018) or the suite's.
+# (identity 016; -1 unlimited) or the realm's plus the score's extra invites; `window_days` the account's own window
+# (identity 018) or the realm's.
 sub invite_state ($self, $id, $a = undef) {
     $a //= $self->account($id) or return { open => 0, left => 0, reason => 'No such account.' };
     my $s = $self->settings;
@@ -361,7 +361,7 @@ sub invite_state ($self, $id, $a = undef) {
               unlimited => $unlimited, own => $own, own_window_days => $own_days, window_days => $window, default_window_days => $s->{window_days},
               next_free_in_days => $next_in, next_free_at => $next_at,
               default_quota => $default, suite_quota => $s->{quota}, admin => ($is_admin ? 1 : 0), wait_days => $s->{wait_days}, wait_days_left => $wait_left);
-    return { %st, reason => 'Invites are off on this suite.' } unless $s->{enabled};
+    return { %st, reason => 'Invites are off on this realm.' } unless $s->{enabled};
     return { %st, reason => 'Your account is banned: it cannot invite anyone.' } if $a->{standing} eq 'banned';
     return { %st, reason => 'Your account is limited: no invites while it lasts.' } if $a->{standing} eq 'limited';
     return { %st, reason => 'Your account is not active.' } unless ($a->{status} // '') eq 'active';
@@ -380,7 +380,7 @@ sub invite_bar ($self, $id) {
 }
 
 # An administrator sets the account's own numbers: limit => N invites per window (0 = unlimited; '' or undef = the
-# suite's), days => D its own window in days (1..3650; 0, '' or undef = the suite's). A key left out is not touched.
+# realm's), days => D its own window in days (1..3650; 0, '' or undef = the realm's). A key left out is not touched.
 # Audited on the account (invite.allowance, with who did it); the account is not mailed. { from, to, from_days,
 # to_days, state } or dies { status, error }.
 sub set_invite_limit ($self, $id, %o) {
@@ -394,7 +394,7 @@ sub set_invite_limit ($self, $id, %o) {
         refuse(400, 'At most 100000 invites; 0 is unlimited.') if $limit > 100000;
     }
     if (exists $o{days} && length $days) {
-        refuse(400, 'The window is a whole number of days, 1 to 3650 (0 for the suite\'s).') unless $days =~ /^\d{1,6}$/ && $days <= 3650;
+        refuse(400, 'The window is a whole number of days, 1 to 3650 (0 for the realm\'s).') unless $days =~ /^\d{1,6}$/ && $days <= 3650;
         refuse(503, 'The invite window is not in the database yet (identity 018): sudo hearth apply on an identity node.') unless $self->window_column_ok;
     }
     my $from = $self->invite_override($id);
@@ -411,10 +411,10 @@ sub set_invite_limit ($self, $id, %o) {
     return { from => $from, to => $to, from_days => $from_days, to_days => $to_days, state => $state };
 }
 # the older call (the admin page's form, the API's set-invite-allowance, `hearth account invites --set`): $left = N
-# invites per window (0 = unlimited), days => D beside it when given; undef with no days = both back to the suite's
+# invites per window (0 = unlimited), days => D beside it when given; undef with no days = both back to the realm's
 sub set_invite_allowance ($self, $id, $left, %o) {
     my %set = (!defined $left && !exists $o{days}) ? (limit => undef, days => undef) : ((defined $left ? (limit => $left) : ()), (exists $o{days} ? (days => $o{days}) : ()));
-    # a suite before identity 018: "back to the default" touches the count alone
+    # a realm before identity 018: "back to the default" touches the count alone
     delete $set{days} if exists $set{days} && !(defined $set{days} && length $set{days} && $set{days} ne '0') && !$self->window_column_ok;
     return $self->set_invite_limit($id, %set, by => $o{by}, via => $o{via});
 }
@@ -724,7 +724,7 @@ SQL
     return \%n;
 }
 
-# a banned (or limited) account's words to the administrators: whathappened@<base_domain>, from the suite's sender, with
+# a banned (or limited) account's words to the administrators: whathappened@<base_domain>, from the realm's sender, with
 # the account's recovery address to answer; three a day
 sub write_to_admins ($self, $id, $text) {
     my $a = $self->account($id) or refuse(404, 'No such account.');

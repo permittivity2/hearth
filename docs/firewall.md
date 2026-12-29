@@ -33,8 +33,8 @@ fleet listener, the exporters) keeps its own `from`; a port the edge never route
 trusted/admin networks`, and the doctor notes in one line which ports are limited. `features.firewall.public: true`
 keeps the old behaviour (every port open to everyone, for a node that is reached directly as well). The **edge
 feature's own ports stay public** -- it is the front door; its module marks them `public => 1` and the firewall never
-limits such an entry -- so an edge that is a member of the suite (and therefore has `fleet.edges` in its config too)
-answers the world as before. A suite without `fleet.edges` sees no change.
+limits such an entry -- so an edge that is a member of the realm (and therefore has `fleet.edges` in its config too)
+answers the world as before. A realm without `fleet.edges` sees no change.
 
 ## VRRP for a floating address
 When a feature on this node carries a `vip:` (`docs/redundancy.md`), the ruleset accepts VRRP (IP protocol

@@ -12,23 +12,23 @@ use Hearth::Certificates::Store;
 use Hearth::Domains::Source ();
 
 # Suite scope of the certificates feature (features.certificates.scope: suite; docs/certificates.md "Suite scope:
-# bundles"): one certificate set for the whole suite instead of one per node. The set is a handful of BUNDLES of
+# bundles"): one certificate set for the whole realm instead of one per node. The set is a handful of BUNDLES of
 # wildcard pairs:
 #
 #   suite       <base_domain> and *.<base_domain> -- every app name, every node's own name, mail./imap./smtp.
-#   domains-N   the other domains the suite serves (the dns zones, the mail domains, the sites' hosts), each as the
+#   domains-N   the other domains the realm serves (the dns zones, the mail domains, the sites' hosts), each as the
 #               apex and *.<domain>, at most features.certificates.bundle_domains (40) domains -- 80 names -- a bundle
 #
-# A domain keeps its bundle for life (certificates.bundle_domains in the suite's database); a new one fills the
+# A domain keeps its bundle for life (certificates.bundle_domains in the realm's database); a new one fills the
 # emptiest bundle, the 41st opens the next; additions are batched (one reissue per bundle per batch_minutes) and
 # a removed domain falls off at the bundle's next renewal. An order fails if ONE name fails validation, so the
-# issuer pre-flights every domain first -- the zone is served by this suite's dns, the TLD's delegation names our
+# issuer pre-flights every domain first -- the zone is served by this realm's dns, the TLD's delegation names our
 # nameservers -- and sets aside the ones that fail (named in the doctor, retried every run).
 #
 # The ISSUERS are the dns nodes (they hold the zones, the fleet trusts their keys, every node's key is allowed
 # on them): a node claims a bundle in the database (certificates.bundles, FOR UPDATE SKIP LOCKED), orders it with
 # certbot (manual DNS-01 hooks, the proofs in the database so any dns node's zone refresh keeps them) and publishes
-# the certificate; one ACME account per suite travels by `hearth export | import`. Everyone else PULLS over the
+# the certificate; one ACME account per realm travels by `hearth export | import`. Everyone else PULLS over the
 # fleet listener (GET /cert/bundles, GET /cert/bundle/<name>; the issuer pushes POST /cert/refresh to every fleet
 # node after an order, and the 30-minute timer is the safety net) and installs under
 # /etc/hearth/tls/bundles/<name>/ -- fullchain.crt, cert.crt, key, postfix.pem (key then chain, the one file
@@ -42,7 +42,7 @@ use Hearth::Domains::Source ();
 use constant NAME_RE     => qr/^(?:suite|domains-[1-9][0-9]*)$/;
 use constant CLAIM_STALE => 5400;       # a claim older than this (90 minutes) is a node that died ordering: another may take over
 use constant RETRY_AFTER => 10800;      # after a failed order the next try waits this long (Let's Encrypt allows five failures an hour per name)
-use constant OLD_AFTER   => 7200;       # an installed bundle this long behind the suite's newest is a problem for the doctor
+use constant OLD_AFTER   => 7200;       # an installed bundle this long behind the realm's newest is a problem for the doctor
 
 sub new ($class, %o) { return bless { certs => $o{certs} }, $class }
 sub certs ($self) { $self->{certs} }
@@ -98,11 +98,11 @@ sub store ($self) {
     return $self->{store_obj} if exists $self->{store_obj};
     my $st = exists $c->{store} ? $c->{store} : eval { Hearth::Certificates::Store->for_config($c->config->load) };
     $self->{store_why} = $st ? undef : (exists $c->{store} ? 'no database' : errmsg($@ || 'this node has no database block'));
-    if ($st && !$st->table_ok) { $self->{store_why} = 'the certificates schema is not in the suite\'s database yet (sudo hearth apply, or hearth db migrate certificates)'; $st = undef }
+    if ($st && !$st->table_ok) { $self->{store_why} = 'the certificates schema is not in the realm\'s database yet (sudo hearth apply, or hearth db migrate certificates)'; $st = undef }
     return $self->{store_obj} = $st;
 }
 sub store_why ($self) { $self->store; return $self->{store_why} }
-sub need_store ($self) { return $self->store // die 'certificates: suite scope needs the suite\'s database here: ' . ($self->store_why // 'no database') . "\n" }
+sub need_store ($self) { return $self->store // die 'certificates: scope suite needs the realm\'s database here: ' . ($self->store_why // 'no database') . "\n" }
 
 sub migrate ($self) {
     my $c = $self->certs;
@@ -221,14 +221,14 @@ sub sync_domains ($self, $wanted) {
 
 # ---- the pre-flight: will Let's Encrypt be able to validate this domain ----------------------------------------
 #
-# An order for 80 names fails whole if one of them does. A domain passes when this suite's dns serves its zone and
+# An order for 80 names fails whole if one of them does. A domain passes when this realm's dns serves its zone and
 # the delegation the TLD gives names our nameservers -- every one of them: a foreign nameserver in the set would be
 # asked by Let's Encrypt and have no proof. ($ok, $why). The delegation is asked of Net::DNS (libnet-dns-perl)
 # through certs->{resolver} when a test supplies one: sub ($domain) -> { ns => [names] } or { error }.
 sub preflight ($self, $domain) {
     my $c = $self->certs;
     my @zones = $self->zones;
-    return (0, "this suite's dns does not serve $domain (features.dns.zones)") unless grep { $_ eq $domain } @zones;
+    return (0, "this realm's dns does not serve $domain (features.dns.zones)") unless grep { $_ eq $domain } @zones;
     my $dns = eval { $c->cli->module('dns') };
     my %ours = map { $_ => 1 } ($dns ? $dns->nameservers : ());
     my $r = $c->{resolver} ? $c->{resolver}->($domain) : delegation($domain);
@@ -471,7 +471,7 @@ sub install ($self, $name, %b) {
     return 1;
 }
 
-# node.crt, node-fullchain.crt and node.key as symlinks to the suite bundle (relative, so a copy of the tree still works);
+# node.crt, node-fullchain.crt and node.key as symlinks to the realm bundle, suite (relative, so a copy of the tree still works);
 # 1 when something was re-pointed
 sub link_node_files ($self) {
     my $dir = $self->tls_dir;
@@ -494,9 +494,9 @@ sub link_node_files ($self) {
 # happened; sets $self->{dirty} when a certificate changed (the caller tells the consumers once).
 sub renew ($self, %o) {
     my $c = $self->certs;
-    die "certificates: this node does not issue (the dns feature is not enabled here): hearth cert pull fetches the suite's certificates\n" unless $self->issuer;
+    die "certificates: this node does not issue (the dns feature is not enabled here): hearth cert pull fetches the realm's certificates\n" unless $self->issuer;
     my $st = $c->dry_run ? $self->store : $self->need_store;
-    return ('would migrate the certificates schema, then order the suite bundle and the customer bundles (nothing is ordered before the schema is there)') unless $st;
+    return ('would migrate the certificates schema, then order the realm bundle (suite) and the customer bundles (nothing is ordered before the schema is there)') unless $st;
     die "certificates: no bundle '$o{bundle}' (suite, domains-1, ...)\n" if defined $o{bundle} && !$self->bundle_names_ok($o{bundle});
     my $dry = $c->dry_run;
     my @c;
@@ -605,11 +605,11 @@ sub pull ($self, %o) {
         # what is here is newer than what the node lists (the certificates' own notBefore, then when they were issued): kept,
         # force or not -- an issuer's `renew --force` once pulled a peer's older copy over the certificate it had just ordered
         if ($have && _newer_here($have, $b)) { push @c, "bundle $b->{name}: $from lists an older certificate (issued " . _when($b->{not_before} // $b->{issued_at}) . ") than the one here (" . _when($have->{not_before} // $have->{issued_at}) . '): kept ours'; next }
-        # a node that sees the suite's database takes its word for what the newest is: a peer listing another certificate
+        # a node that sees the realm's database takes its word for what the newest is: a peer listing another certificate
         # than the row names is behind (or ahead of a row not written yet) and is not followed; the peers only say where to fetch
         if (my $st = eval { $self->store }) {
             my $row = eval { $st->bundle($b->{name}) };
-            if ($row && length($row->{fingerprint} // '') && $row->{fingerprint} ne ($b->{fingerprint} // '')) { push @c, "bundle $b->{name}: $from lists a certificate that is not the one the suite's database names as newest: not installed from it"; next }
+            if ($row && length($row->{fingerprint} // '') && $row->{fingerprint} ne ($b->{fingerprint} // '')) { push @c, "bundle $b->{name}: $from lists a certificate that is not the one the realm's database names as newest: not installed from it"; next }
         }
         if ($c->dry_run) { push @c, "would install bundle $b->{name} from $from"; next }
         # from the node that listed it first, then the others
@@ -652,7 +652,7 @@ sub _lock ($self) {
 
 # ---- the whole round: what apply, the timer and `hearth cert renew|pull` do ---------------------------------------
 
-# an issuer orders what is due, then everyone pulls what the other dns nodes hold; the node files linked to the suite
+# an issuer orders what is due, then everyone pulls what the other dns nodes hold; the node files linked to the realm
 # bundle; the consumers told once when anything changed; the other nodes told after an order. Lines for what changed.
 sub sync ($self, %o) {
     my $c = $self->certs;
@@ -665,7 +665,7 @@ sub sync ($self, %o) {
     if ($@) { my $e = errmsg($@); push @c, "pull: $e"; push @{ $self->{errors} }, $e unless $self->issuer }
     unless ($c->dry_run) {
         my $linked = $self->link_node_files;       # idempotent: a node switching scope has the files linked at its first round
-        push @c, 'the node certificate is the suite bundle now (' . $self->tls_dir . '/node.crt -> bundles/suite)' if $linked;
+        push @c, 'the node certificate is the realm bundle (suite) now (' . $self->tls_dir . '/node.crt -> bundles/suite)' if $linked;
         push @c, $c->notify if $self->{dirty} || $linked;
         push @c, $self->push_refresh if $self->{ordered};
         $c->write_metrics;

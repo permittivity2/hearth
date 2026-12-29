@@ -276,7 +276,7 @@ sub logout ($self) { my $c = delete $self->{c}; eval { $c->logout } if $c; retur
 sub DESTROY ($self) { eval { $self->logout } }
 
 # ---- submission --------------------------------------------------------------------------------------------------
-# A message out through the suite's submission port as the person: STARTTLS with the certificate verified (the
+# A message out through the realm's submission port as the person: STARTTLS with the certificate verified (the
 # name smtp_name, smtp.<base_domain> by default), AUTH XOAUTH2 with the same kind of token IMAP takes, then the
 # envelope and the message. Postfix checks the sender against the account's own addresses (smtpd_sender_login_maps)
 # and refuses one that is not theirs; the caller checks first, this is the net. Dies with plain words -- and with the

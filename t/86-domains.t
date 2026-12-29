@@ -1,4 +1,4 @@
-# The suite's domains (docs/domains.md): the expected delegation, the glue check against a fake resolver, the state
+# The realm's domains (docs/domains.md): the expected delegation, the glue check against a fake resolver, the state
 # machine, the words; the fake registrar and the standing every driver derives; then, on a throwaway PostgreSQL, the
 # table (identity 021), the import (owners from the catch-all, the base domain, idempotent), the periodic check (glue
 # every run while pending, the registrar at most hourly, one node at a time), the doctor's lines, the metrics and the
@@ -20,7 +20,7 @@ use Hearth::Registrar::Provider;
 my $d = tempdir(CLEANUP => 1);
 my $C = 'Hearth::Domains::Check';
 
-# ---- what the suite expects ---------------------------------------------------------------------------------------------
+# ---- what the realm expects ---------------------------------------------------------------------------------------------
 my $exp = Hearth::Domains::Check::expected(base_domain => 'example.com', nameservers => [qw(ns1 ns2)], public_ip => [qw(203.0.113.4 203.0.113.5 203.0.113.6)]);
 is_deeply $exp, { nameservers => [qw(ns1.example.com ns2.example.com)], addresses => { 'ns1.example.com' => ['203.0.113.4'], 'ns2.example.com' => ['203.0.113.5'] } }, 'the i-th nameserver at the i-th public address, as the zone and the glue have it';
 is_deeply Hearth::Domains::Check::expected(base_domain => 'example.com', nameservers => ['ns.example.net', 'ns1'], public_ip => ['203.0.113.4'])->{addresses}, { 'ns1.example.com' => ['203.0.113.4'] }, 'a nameserver outside base_domain has no address of ours';
@@ -43,7 +43,7 @@ my $probe = sub ($server, $name, $type) {
 my $good = sub ($domain) { for my $r (qw(8.8.8.8 1.1.1.1)) { $DNS{$r}{$domain}{NS} = [qw(ns1.example.com. ns2.example.com.)]; $DNS{$r}{'ns1.example.com'}{A} = ['203.0.113.4']; $DNS{$r}{'ns2.example.com'}{A} = ['203.0.113.5'] } };
 $good->('alpha.example');
 my $g = Hearth::Domains::Check::glue('alpha.example', $exp, probe => $probe, now => 1000);
-ok $g->{ok}, 'both resolvers name the suite\'s nameservers at its addresses: ok' or diag explain $g;
+ok $g->{ok}, 'both resolvers name the realm\'s nameservers at its addresses: ok' or diag explain $g;
 is_deeply $g->{resolvers}{'8.8.8.8'}{ns}, [qw(ns1.example.com ns2.example.com)], 'the NS set, trailing dots gone';
 is_deeply $g->{resolvers}{'1.1.1.1'}{a}{'ns2.example.com'}, ['203.0.113.5'], 'each nameserver\'s address recorded';
 $DNS{'1.1.1.1'}{'beta.example'}{NS} = [qw(dns1.registrar.example. dns2.registrar.example.)];
@@ -51,12 +51,12 @@ $DNS{'8.8.8.8'}{'beta.example'}{NS} = [qw(ns1.example.com ns2.example.com)];
 $g = Hearth::Domains::Check::glue('beta.example', $exp, probe => $probe);
 ok !$g->{ok}, 'one resolver still on the registrar\'s nameservers: not ok';
 ok $g->{resolvers}{'8.8.8.8'}{ok} && !$g->{resolvers}{'1.1.1.1'}{ok}, 'per resolver: 8.8.8.8 ok, 1.1.1.1 not';
-like $g->{problems}[0], qr/^1\.1\.1\.1 sees the nameservers dns1\.registrar\.example, dns2\.registrar\.example \(the suite's are ns1\.example\.com, ns2\.example\.com\)$/, 'the reason in words';
+like $g->{problems}[0], qr/^1\.1\.1\.1 sees the nameservers dns1\.registrar\.example, dns2\.registrar\.example \(the realm's are ns1\.example\.com, ns2\.example\.com\)$/, 'the reason in words';
 $g = Hearth::Domains::Check::glue('gamma.example', $exp, probe => $probe);
 like $g->{resolvers}{'8.8.8.8'}{error}, qr/does not know gamma\.example \(NXDOMAIN\)/, 'an unknown domain: NXDOMAIN said';
 $good->('delta.example'); $DNS{'8.8.8.8'}{'ns2.example.com'}{A} = ['192.0.2.99'];
 $g = Hearth::Domains::Check::glue('delta.example', $exp, probe => $probe);
-like join("\n", @{ $g->{problems} }), qr/8\.8\.8\.8 sees ns2\.example\.com at 192\.0\.2\.99 \(the suite answers at 203\.0\.113\.5\)/, 'a nameserver at the wrong address is wrong glue';
+like join("\n", @{ $g->{problems} }), qr/8\.8\.8\.8 sees ns2\.example\.com at 192\.0\.2\.99 \(the realm answers at 203\.0\.113\.5\)/, 'a nameserver at the wrong address is wrong glue';
 $DNS{'8.8.8.8'}{'ns2.example.com'}{A} = ['203.0.113.5'];
 $DNS{'1.1.1.1'}{'eps.example'}{NS} = 'timeout'; $DNS{'8.8.8.8'}{'eps.example'}{NS} = 'SERVFAIL';
 $g = Hearth::Domains::Check::glue('eps.example', $exp, probe => $probe);
@@ -107,14 +107,14 @@ my $row = { domain => 'alpha.example', base => 0, owner => 'ann@example.com', re
             reg_checked_epoch => $today - 600, reg_ok => 1, reg_status => 'Ok', reg_expires => $ymd->(400), reg_days_left => 399, reg_auto_renew => 1, reg_locked => 1, reg_whois_privacy => 1, reg_nameservers => [qw(ns1.example.com ns2.example.com)] };
 my $w = Hearth::Domains::Check::words($row, now => $today);
 is $w->{level}, 'ok', 'a live domain with good glue and standing: ok'; is $w->{headline}, 'ok';
-like join("\n", @{ $w->{lines} }), qr/alpha\.example belongs to ann\@example\.com\.\nIt is registered through the registrar account "t"\.\nIt is live since 1970-01-01\.\nBoth public resolvers \(1\.1\.1\.1 and 8\.8\.8\.8\) send it to the suite's nameservers \(ns1\.example\.com, ns2\.example\.com\), checked 2 min ago\./, 'the words of the detail page';
+like join("\n", @{ $w->{lines} }), qr/alpha\.example belongs to ann\@example\.com\.\nIt is registered through the registrar account "t"\.\nIt is live since 1970-01-01\.\nBoth public resolvers \(1\.1\.1\.1 and 8\.8\.8\.8\) send it to the realm's nameservers \(ns1\.example\.com, ns2\.example\.com\), checked 2 min ago\./, 'the words of the detail page';
 like join("\n", @{ $w->{lines} }), qr/runs until \S+ \(399 days left\); auto-renew is on\.\nTransfer lock on, WHOIS privacy on\./, 'expiry, auto-renew, lock, privacy';
 $w = Hearth::Domains::Check::words({ %$row, reg_days_left => 9, reg_auto_renew => 0 }, now => $today);
 is $w->{level}, 'problem', 'nine days left: a problem'; like $w->{headline}, qr/^the registration expires in 9 days .*auto-renew is off$/, 'the headline says it';
 $w = Hearth::Domains::Check::words({ %$row, reg_days_left => 25 }, now => $today);
 is $w->{level}, 'note', 'twenty-five days: a note';
-$w = Hearth::Domains::Check::words({ %$row, glue_ok => 0, glue => { resolvers => { '1.1.1.1' => { ok => 0, problems => ['1.1.1.1 sees the nameservers x (the suite\'s are y)'] } } } }, now => $today);
-is $w->{level}, 'problem', 'a live domain whose glue went wrong: a problem'; like $w->{headline}, qr/the delegation is not the suite's -- 1\.1\.1\.1 sees/, 'with the resolver\'s words';
+$w = Hearth::Domains::Check::words({ %$row, glue_ok => 0, glue => { resolvers => { '1.1.1.1' => { ok => 0, problems => ['1.1.1.1 sees the nameservers x (the realm\'s are y)'] } } } }, now => $today);
+is $w->{level}, 'problem', 'a live domain whose glue went wrong: a problem'; like $w->{headline}, qr/the delegation is not the realm's -- 1\.1\.1\.1 sees/, 'with the resolver\'s words';
 $w = Hearth::Domains::Check::words({ domain => 'new.example', state => 'glue-pending', state_epoch => $today - 3600, registrar => '', glue_checked_epoch => $today - 60, glue_ok => 0, glue => { resolvers => {} } }, now => $today);
 is $w->{level}, 'waiting', 'pending: waiting'; like join("\n", @{ $w->{lines} }), qr/new\.example belongs to no user\.\nNo registrar account is recorded/, 'no owner, no registrar in words';
 my ($p, $n) = Hearth::Domains::Check::problems({ domain => 'new.example', state => 'glue-pending', state_epoch => $today - 2 * 86400, registrar => '' }, now => $today);
@@ -163,7 +163,7 @@ SKIP: {
     is $row{'alpha.example'}{owner}, 'ann@example.com', 'the owner from the catch-all';
     is $row{'beta.example'}{owner}, 'bob@example.com', 'another owner';
     ok !defined $row{'paused.example'}{owner}, 'a paused catch-all makes nobody the owner';
-    ok $row{'example.com'}{base} && !defined $row{'example.com'}{owner}, 'the base domain: the suite\'s, no owner';
+    ok $row{'example.com'}{base} && !defined $row{'example.com'}{owner}, 'the base domain: the realm\'s, no owner';
     is $row{'alpha.example'}{registrar}, 't', 'the only registrar account';
     is $row{'alpha.example'}{state}, 'active', 'its glue checked out at import: active';
     is $row{'beta.example'}{state}, 'glue-pending', 'beta: one resolver disagrees: glue-pending';
@@ -212,14 +212,14 @@ SKIP: {
     $DNS{'8.8.8.8'}{'delta.example'}{NS} = [qw(dns1.registrar.example dns2.registrar.example)];
     $dm->check_glue($store->get('delta.example'));
     is $store->get('delta.example')->{state}, 'active', 'delta stays active';
-    like "@{ $dm->check->{problems} }", qr/delta\.example: the delegation is not the suite's -- 8\.8\.8\.8 sees the nameservers dns1/, 'and the doctor says why';
+    like "@{ $dm->check->{problems} }", qr/delta\.example: the delegation is not the realm's -- 8\.8\.8\.8 sees the nameservers dns1/, 'and the doctor says why';
     # the verbs
     $cli->{opt} = {};
     $out = ''; seek $o, 0, 0;
     my $rc = $dm->cmd_list;
     like $out, qr/^DOMAIN\s+OWNER\s+REGISTRAR\s+STATE\s+EXPIRES\s+GLUE 8\.8\.8\.8\s+GLUE 1\.1\.1\.1\s+CHECKED\s+SAYS/m, 'hearth domains list: the columns';
     like $out, qr/^alpha\.example\s+ann\@example\.com\s+t\s+active\s+\S+ \(400d\)\s+ok\s+ok/m, 'a row';
-    like $out, qr/^example\.com\s+\(the suite\)/m, 'the base domain first';
+    like $out, qr/^example\.com\s+\(the realm\)/m, 'the base domain first';
     is $rc, 1, 'a problem anywhere: exit 1';
     $out = ''; seek $o, 0, 0;
     $dm->cmd_status('beta.example');
@@ -227,7 +227,7 @@ SKIP: {
     # Check now: the fleet request
     my @l = $dm->request_check({ domain => 'alpha.example' });
     like $l[0], qr/^alpha\.example: glue ok$/, 'domains.check: the glue'; like "@l", qr/alpha\.example: registrar ok, expires/, 'and the registrar, asked now';
-    like((eval { $dm->request_check({ domain => 'nope.example' }) } // $@), qr/nope\.example is not one of the suite's domains/, 'an unknown domain is refused');
+    like((eval { $dm->request_check({ domain => 'nope.example' }) } // $@), qr/nope\.example is not one of the realm's domains/, 'an unknown domain is refused');
     # the owner goes: the domain stays, with nobody
     $ids->purge($ann);
     ok !defined $store->get('alpha.example')->{account_id}, 'a deleted owner leaves the domain with no user';

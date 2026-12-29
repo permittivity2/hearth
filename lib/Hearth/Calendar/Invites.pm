@@ -3,7 +3,7 @@ use v5.36;
 
 # The SQL behind invitations (schema/calendar/004_invites.sql; docs/calendar.md "Guests and invitations"). Three callers:
 #   * the calendar's web view (Hearth::Calendar::App): an event with guests saved -> sent() records it; deleted -> gone();
-#     a guest of the suite -> deliver() puts the invitation in that account's inbox; the inbox's list and answers;
+#     a guest of the realm -> deliver() puts the invitation in that account's inbox; the inbox's list and answers;
 #   * the reply runner (Hearth::Calendar::Replies, `hearth calendar invite-replies`): the organizers with open events, the
 #     cursor in each one's INBOX, the event a REPLY names;
 #   * the doctor (counts).
@@ -15,7 +15,7 @@ use v5.36;
 #   $s->moved($account_id, $uid, $cal_slug, $file)   $s->gone($account_id, $uid)   $s->event($account_id, $uid)
 #   $s->open_organizers(days => 7)                  [ { account_id, email } ]: an event with guests not ended `days` ago
 #   $s->cursor($account_id)  $s->set_cursor($account_id, $uidvalidity, $last_uid)
-#   $s->resolve($address)                            { account_id, email } of the suite account mail to it reaches, or undef
+#   $s->resolve($address)                            { account_id, email } of the realm account mail to it reaches, or undef
 #   $s->deliver(account_id =>, address =>, organizer_id =>, organizer =>, uid =>, sequence =>, ics =>, summary =>, starts_at =>, method =>)
 #   $s->inbox($account_id, all => 0|1)  $s->inbox_item($account_id, $invite_id)  $s->inbox_by_uid($account_id, $uid)
 #   $s->answered($account_id, $invite_id, $state, cal_slug =>, file =>)   $s->inbox_count($account_id)

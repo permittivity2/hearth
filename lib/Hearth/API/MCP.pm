@@ -16,14 +16,14 @@ use Hearth::API::Reference ();
 use Hearth::Util ();
 use Scalar::Util ();
 
-# The suite's MCP server for one person's own data, at https://api.<base_domain>/mcp (docs/api.md "Apps and AI clients",
+# The realm's MCP server for one person's own data, at https://api.<base_domain>/mcp (docs/api.md "Apps and AI clients",
 # docs/mcp.md): a Model Context Protocol server over the Streamable HTTP transport -- JSON-RPC 2.0 messages POSTed to one
 # URL, plain JSON answers -- whose tools are the abilities of the API, one tool per ability the caller's token may use,
 # run as the account the token belongs to. A Claude on a phone, a laptop or claude.ai adds the URL, gets a 401 that names
 # the protected-resource metadata, registers itself with the login service, sends the person to sign in and consent,
 # and from then on lists the person's notes and mail, files a document in their drive, makes an event -- within the
 # scopes the person allowed. It is not `hearth mcp` (Hearth::MCP, the operator's server on stdin/stdout over ssh, whose
-# tools are the CLI's verbs on a node): that one runs the suite, this one acts as one account.
+# tools are the CLI's verbs on a node): that one runs the realm, this one acts as one account.
 #
 #   POST /mcp     a JSON-RPC request, notification or (2025-03-26) batch, with Authorization: Bearer <token>; the answer is
 #                 application/json (one response, or an array for a batch), 202 and no body for notifications alone. Without

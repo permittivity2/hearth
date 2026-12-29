@@ -42,11 +42,11 @@ use Mojo::Util ();
 #   POST   /api/v1/mail/messages/:uid/move             mail-move        {mailbox, to}
 #   POST   /api/v1/mail/messages/:uid/flags            mail-flag        {seen, flagged, answered}
 #   DELETE /api/v1/mail/messages/:uid?mailbox=         mail-delete      to the Trash; from the Trash, gone (audited)
-#   GET    /api/v1/mail/usage                          mail-usage       the quota live from the server, the counts, and the suite's own numbers
+#   GET    /api/v1/mail/usage                          mail-usage       the quota live from the server, the counts, and the realm's own numbers
 #
 # Where the mail is (settings): features.api.mail_host, else features.search.mail_host, else features.webmail.mail_host
 # (a webmail node knows the mail server), else -- when the mail feature runs on this node -- its vip or the loopback,
-# else what the fleet overview says (Hearth::API::Relay->overview: the row a master keeps in the suite's database, else
+# else what the fleet overview says (Hearth::API::Relay->overview: the row a master keeps in the realm's database, else
 # a master's file) -- the mail vip a mail node reports holding, else any mail node's address -- kept for a minute between
 # reads. So the API on a login node finds the mail pool by itself, with nothing set by hand. The certificate is verified
 # against the Hearth CA with the system store beside it (as Roundcube's connection) under features.api.mail_name for
@@ -87,7 +87,7 @@ sub settings ($cfg, %o) {
     return { host => $host, name => $name, smtp_name => $smtp, ca_file => $ca, ca_path => '/etc/ssl/certs' };
 }
 # the daemon's settings: its config, and the fleet overview the relay reads (Hearth::API::Relay->overview: the row in
-# the suite's database, else a master's file) for when the config names no mail server
+# the realm's database, else a master's file) for when the config names no mail server
 sub settings_of ($app) { return settings($app->hearth, overview => sub { $app->relay->overview }) }
 
 # the mail server the fleet overview knows (overview_mail_host), read through $get and kept FLEET_SECONDS -- a found
@@ -357,7 +357,7 @@ sub attachments_json ($list) {
 # The address a reply to this message goes out from by default: the masked address it came to, as the reply identity
 # recorded it on arrival (mail.reply_identity: first on To, else Cc, else the envelope -- so a Bcc to an alias counts),
 # while that address is still the account's and not blocked; undef when nothing is recorded (the own address, then), the
-# record is past its days, or the suite's database cannot say. The same answer the milter's rewrite would give.
+# record is past its days, or the realm's database cannot say. The same answer the milter's rewrite would give.
 sub reply_from ($c, $message_id) {
     my $me = $c->api_current;
     return undef unless defined $message_id && defined $me->{account_id};
@@ -468,7 +468,7 @@ sub text_fields ($me, $b, %o) {
 }
 # Was the From the person's choice? from_chosen when given (true/false, a JSON boolean or a form's word), else true when the
 # request names a from at all -- the apps send the From the picker shows, and a person who left it alone left it on what the
-# app chose; an app that only defaulted it sends from_chosen: false (or no from) and the suite's reply identity decides.
+# app chose; an app that only defaulted it sends from_chosen: false (or no from) and the realm's reply identity decides.
 sub from_chosen ($b) {
     my $v = $b->{from_chosen};
     return (defined $b->{from} && !ref $b->{from} && $b->{from} =~ /\S/) ? 1 : 0 unless defined $v;
@@ -496,7 +496,7 @@ sub from_rows ($c, $me) {
     return Hearth::Identity::Account::from_addresses($app->identity, { account_id => $me->{account_id}, email => $me->{email}, display_name => $acct->{display_name} // $me->{display_name} },
                                                      Hearth::API::Account::mail_domains($app));
 }
-# mail-identities: the list, from the suite's accounts (no mail server asked)
+# mail-identities: the list, from the realm's accounts (no mail server asked)
 sub mail_identities ($c) {
     my $me = $c->api_current;
     my @rows = from_rows($c, $me);

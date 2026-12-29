@@ -65,7 +65,7 @@ sub hearth_startup ($self, $class) {
     Hearth::App::Metrics::install($self, app => lc(($class =~ /^Hearth::([A-Za-z]+)/)[0] // 'hearth'));
     $self->hook(before_server_start => sub ($server, $app) { require Hearth::Util; Hearth::Util::close_listeners_on_exec($server) });   # the listening sockets close on exec
     # who this is: the login's cookie, or `Authorization: Bearer <...>` -- a session id first (as a page's script sends it),
-    # else an API token (docs/api.md): a sign-in, personal or admin token of the suite's API is good at every app, so a
+    # else an API token (docs/api.md): a sign-in, personal or admin token of the realm's API is good at every app, so a
     # script downloads a file from the drive with its token, and the API's relay reaches the app through its own site
     $self->helper(current => sub ($c) {
         return $c->stash->{current} if exists $c->stash->{current};
@@ -88,7 +88,7 @@ sub hearth_startup ($self, $class) {
     $self->helper(human_size => sub ($c, $n) { return human_size($n) });
     $self->helper(size_text => sub ($c, $mb) { return size_text($mb) });
     # the shared look: theme_head / theme_header / theme_footer in the templates, /_theme/<file> served
-    # ...and the invite box in its header (docs/invites.md): the signed-in account's invites, from the suite's database
+    # ...and the invite box in its header (docs/invites.md): the signed-in account's invites, from the realm's database
     Hearth::Theme::install($self, config => sub { $self->hearth }, invite => sub ($c) { my $s = $c->current; return ($s && !$s->{api_token}) ? $self->invite_bar($s->{account_id}) : undef });
     return $self;
 }

@@ -2,12 +2,12 @@
 
 Three places, kept apart on purpose:
 
-    ~/.config/hearth-cli/config.yml         the profile in use and one entry per suite, named after its base domain:
-                                            the API's address, the account's email, a CA file when the suite runs its
+    ~/.config/hearth-cli/config.yml         the profile in use and one entry per realm, named after its base domain:
+                                            the API's address, the account's email, a CA file when the realm runs its
                                             own CA. Nothing secret, still mode 0600 in a directory of mode 0700.
     ~/.config/hearth-cli/tokens/<bd>.json   that profile's tokens, mode 0600: token, refresh_token, expires_at, and
                                             after a step-up admin_token and admin_expires_at.
-    ~/.cache/hearth-cli/<bd>.json           the suite's ability index (GET /api/v1) with when it was fetched; the
+    ~/.cache/hearth-cli/<bd>.json           the realm's ability index (GET /api/v1) with when it was fetched; the
                                             command tree is built from it, so it is refreshed when a day old and by
                                             `hearth-cli update`.
 
@@ -193,7 +193,7 @@ INDEX_MAX_AGE = 86400   # a day: the tree follows a new hearthd within that, and
 
 
 def load_index(name):
-    """The cached index of the suite, {"version", "abilities", ...}, or None."""
+    """The cached index of the realm, {"version", "abilities", ...}, or None."""
     if not name:
         return None
     path = cache_dir() / f"{name}.json"

@@ -1,5 +1,5 @@
 name: db
-summary: PostgreSQL -- the suite's database (a local instance, or a Patroni cluster of two to seven nodes)
+summary: PostgreSQL -- the realm's database (a local instance, or a Patroni cluster of two to seven nodes)
 module: Hearth::DB
 ports: [5432]
 footprint:

@@ -43,11 +43,11 @@ sub new ($class, %o) { return bless { cfg => $o{config} // {}, dir => $o{dir}, o
 
 sub cfg      ($self) { return ref $self->{cfg} eq 'CODE' ? $self->{cfg}->() : $self->{cfg} }
 
-# The apps of the SUITE, from the fleet overview the masters keep (docs/fleet.md, "The fleet screen": the suite's
+# The apps of the REALM, from the fleet overview the masters keep (docs/fleet.md, "The fleet screen": the realm's
 # database, else the file on this node): { feature => 1 } for every feature enabled on any node that answered, or undef
 # when this node is in no fleet (no fleet.nodes) or no overview is kept anywhere -- the launcher then shows this node's
 # own apps, as a node on its own always did. With one trio per app the drive node offered Drive and Account alone until
-# this (the suite's seven apps had to be listed in theme.sites on every node by hand). The overview is read at most every
+# this (the realm's seven apps had to be listed in theme.sites on every node by hand). The overview is read at most every
 # SUITE_TTL seconds: a daemon renders the header on every page. `overview => sub ($cfg) { ... }` injects one (tests).
 use constant SUITE_TTL => 60;
 sub suite_features ($self) {
@@ -155,7 +155,7 @@ sub footer_html ($self) {
     return join '', map { m{^https?://} ? '<a href="' . $esc->($_) . '">' . $esc->($_) . '</a>' : $esc->($_) } split m{(https?://[^\s<>"]+)}, $f;
 }
 
-# the launcher's tiles: the suite's apps -- enabled anywhere in the fleet (suite_features) or in this config
+# the launcher's tiles: the realm's apps -- enabled anywhere in the fleet (suite_features) or in this config
 # (scheme-relative, so http and https alike) -- or theme.sites; alphabetical by label
 sub sites ($self) {
     my $s = $self->settings->{sites};
@@ -271,7 +271,7 @@ sub install ($app, %o) {
     # X-Hearth-Roles into its `current`), asked only once somebody is signed in: the sign-in page has no menu
     my $email = $o{email} // sub ($c) { my $s = eval { $c->current }; return ref $s eq 'HASH' ? ($s->{email} // '') : '' };
     my $roles = $o{roles} // sub ($c) { my $s = eval { $c->current }; return ref $s eq 'HASH' ? ($s->{roles} // '') : '' };
-    # the invite box (docs/invites.md): sub ($c) { { open, left, opens_in_days, reason } or undef } -- the app asks the suite's
+    # the invite box (docs/invites.md): sub ($c) { { open, left, opens_in_days, reason } or undef } -- the app asks the realm's
     # database; undef (nobody signed in, no such table yet) shows no box
     my $invite = $o{invite} // sub ($c) { undef };
     $app->helper(theme => sub ($c) { $theme });

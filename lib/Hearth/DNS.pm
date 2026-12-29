@@ -13,7 +13,7 @@ use Hearth::Exporters ();
 use JSON::PP ();
 
 # Feature module `dns`: PowerDNS, authoritative for base_domain (and any zones
-# you list), with the generic PostgreSQL backend on the suite's database. The
+# you list), with the generic PostgreSQL backend on the realm's database. The
 # records are not edited by hand: they are derived from base_domain, the
 # nameservers, this node's public address, what the features publish (the web
 # feature's sites, the mail feature's MX/SPF/DKIM/DMARC) -- on this node and on
@@ -47,7 +47,7 @@ use JSON::PP ();
 #
 # The daemon runs as the distribution's pdns user with its own database role
 # (pdns, password in /etc/hearth/secrets/dns.password, schema pdns in the
-# suite's database). Hearth owns the zones it writes: records it did not
+# realm's database). Hearth owns the zones it writes: records it did not
 # derive are removed from those zones.
 #
 # Records from the whole fleet (docs/dns.md): the mail pool and the web pool run on other nodes, so
@@ -98,7 +98,7 @@ sub base_domain ($self) { return lc $self->config->load->{base_domain} }
 sub ttl ($self) { return $self->fcfg->{ttl} // 300 }
 sub hostmaster ($self) { return ($self->fcfg->{hostmaster} // 'hostmaster') . '.' . $self->base_domain }
 # pdns's packet and query caches, seconds (0: none; docs/dns.md, "Caches and a pool of dns nodes"): several dns nodes serve
-# the same zones from the suite database behind round-robin edges, and a DNS-01 proof written there reaches a node whose
+# the same zones from the realm database behind round-robin edges, and a DNS-01 proof written there reaches a node whose
 # cache holds the older answer only when that expires -- or when the node that published it asks it (cmd_challenge). 20 s,
 # pdns's own default for the first two, stays under the certbot hook's settle (20 s before Let's Encrypt is told to look).
 sub cache_ttl ($self) { my $v = $self->fcfg->{cache_ttl}; return defined $v && $v =~ /^\d+$/ ? $v + 0 : 20 }
@@ -136,7 +136,7 @@ sub health_port  ($self) { return $self->fcfg->{health_port} // 443 }
 sub health_ttl   ($self) { return $self->fcfg->{health_ttl} // 120 }
 # LUA records are in use: health_aware, and more than one public address to choose between
 sub lua_active ($self) { my @ips = $self->public_ips; return ($self->health_aware && @ips > 1) ? 1 : 0 }
-# CAA (docs/dns.md, "The CAA record"): with Let's Encrypt signing for the suite (features.certificates.manager), every zone's
+# CAA (docs/dns.md, "The CAA record"): with Let's Encrypt signing for the realm (features.certificates.manager), every zone's
 # apex says so -- `0 issue "letsencrypt.org"`, so no other authority issues for the domain -- unless features.dns.caa is off;
 # nothing with the Hearth CA, which is no public authority to name. A config CAA record at the apex replaces it, as every
 # config record replaces the derived one of its name and type.
@@ -265,7 +265,7 @@ sub unplaced ($self) { eval { $self->desired } unless $self->{unplaced}; return 
 # `hearth dns challenge set <name> <value>` publishes "<value>" as a TXT record at
 # _acme-challenge.<name> (several values per name coexist); `clear <name>` removes
 # them. They are pending state, never derived, and every sync re-reads them so the derived record set
-# stays the one source of truth. Where they live: in the suite's database (schema dns, table challenges,
+# stays the one source of truth. Where they live: in the realm's database (schema dns, table challenges,
 # Hearth::DNS::Challenges) when this node has a database block and the dns schema is migrated -- every dns
 # node's zone refresh then includes a proof another node was asked for, instead of erasing it -- else in a
 # small state file on this node, as before.
@@ -324,7 +324,7 @@ sub desired ($self) {
     # the publishing node wrote is its guess (a web node does not know features.dns.zones; a mail domain under
     # base_domain may be no zone of its own); a name under none of the zones is left out and the doctor says so
     # a domain of the domains table that asks for it ('names'; one added through the domains API): mail.<domain> at the
-    # public addresses, the name the old suite gave every domain (a config record of the same name and type still wins)
+    # public addresses, the name the old realm gave every domain (a config record of the same name and type still wins)
     for my $d (Hearth::Domains::Source::names($self->table_rows)) {
         next unless $z{$d};
         push @{ $z{$d} }, $self->public_records("mail.$d", $ttl, [ { who => 'here', feature => 'domains' } ], @ips);
@@ -449,7 +449,7 @@ sub check ($self) {
         }
     }
     my $cfg = eval { $self->config->load };
-    push @problems, 'dns needs a database: the db feature here, or a database: block pointing at the suite\'s cluster (hearth import carries it)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    push @problems, 'dns needs a database: the db feature here, or a database: block pointing at the realm\'s cluster (hearth import carries it)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     if (my $dbm = eval { $self->db_module }) { push @problems, $dbm->role_doctor('pdns', file => password_file()) }   # a database elsewhere: does the role open it?
     push @notes, 'no public_ip set and no global IPv4 address found' unless $self->public_ips;
     # the other nodes' records: a node that has never answered (no key allowed there yet, no listener), one that
@@ -569,7 +569,7 @@ sub prepare ($self) {
     my ($pw, $new_pw);
     if (-f $pwf) { $pw = read_secret($pwf) }
     else { $pw = _random(32); write_secret($pwf, $pw) unless $self->dry_run; push @changed, "wrote $pwf"; $new_pw = 1 }
-    # the pdns role and schema, on the suite's database wherever it is (Hearth::DB, "for other modules";
+    # the pdns role and schema, on the realm's database wherever it is (Hearth::DB, "for other modules";
     # docs/db.md "Roles of the features on a shared database"): the role with this node's password, or the
     # proof that the password opens it; the schema as the superuser, when this node reaches one
     my $db = $self->db_module;
@@ -582,7 +582,7 @@ sub prepare ($self) {
             my $file = $self->schema_file;
             die "dns: the PowerDNS schema file $file is missing (is pdns-backend-pgsql installed?)\n" unless -f $file;
             $db->superuser_sql("CREATE SCHEMA IF NOT EXISTS pdns AUTHORIZATION pdns;\nSET ROLE pdns;\nSET search_path TO pdns;\n" . slurp($file), $s->{name}) unless $self->dry_run;
-            push @changed, 'created the pdns schema in the suite database' . ($su->{via} eq 'remote' ? " on $su->{host}" : '');
+            push @changed, 'created the pdns schema in the realm database' . ($su->{via} eq 'remote' ? " on $su->{host}" : '');
         }
     }
     else { push @changed, "remote database: the pdns schema must exist already (the node that made the pdns role made it); not checked from here: $why" }
@@ -642,7 +642,7 @@ sub data ($self) {
             { what => 'the zones and their records (schema pdns) and the pdns role', db => 1 });
 }
 
-# the dns schema (the pending DNS-01 proofs) migrated on the suite database, as the suite role; a database that cannot
+# the dns schema (the pending DNS-01 proofs) migrated on the realm database, as the realm role; a database that cannot
 # be reached now leaves the proofs in the state file here, which still works
 sub migrate ($self) {
     return $self->{migrate}->($self) if $self->{migrate};
@@ -747,7 +747,7 @@ sub sync_zones ($self) {
             eval { $dbh->do('DELETE FROM records WHERE domain_id = ?', undef, $id); $dbh->do('DELETE FROM domains WHERE id = ?', undef, $id); $dbh->commit; 1 }
                 or do { my $e = $@; eval { $dbh->rollback }; die "dns: dropping zone $zone failed: " . errmsg($e) . "\n" };
         }
-        push @changed, "dropped zone $zone (removed from the suite's domains)";
+        push @changed, "dropped zone $zone (removed from the realm's domains)";
         $zones_added++;      # pdns lists its zones again (rediscover), as for a new one
         push @dropped, $zone;
         $zones_changed++;
@@ -974,7 +974,7 @@ sub fleet_dns_nodes ($self) { return Hearth::Util::fleet_dns_nodes($self->config
 sub fleet_dns ($self) { my @n = $self->fleet_dns_nodes; return @n ? $n[0] : undef }
 
 # the proof published on (or removed from) a dns node fleet.dns names, through its listener: the nodes are tried in
-# order and the first that takes it is it (every dns node serves the same zones from the suite database); one line
+# order and the first that takes it is it (every dns node serves the same zones from the realm database); one line
 # that says what to do when none can, and a non-zero exit so certbot fails cleanly
 sub challenge_remote ($self, @args) {
     my ($verb, $name, $value) = $self->_challenge_args(@args);
@@ -996,7 +996,7 @@ sub challenge_remote ($self, @args) {
 sub cmd_challenge ($self, @args) {
     my ($verb, $name, $value) = $self->_challenge_args(@args);
     die "challenge: '$name' is not under a zone hearth serves here (" . join(', ', $self->zones) . ")\n" unless Hearth::DNS::Records::zone_for($name, $self->zones);
-    if (my $st = $self->challenge_store) {              # the suite's database: every dns node sees it, a refresh anywhere keeps it
+    if (my $st = $self->challenge_store) {              # the realm's database: every dns node sees it, a refresh anywhere keeps it
         if ($verb eq 'set') { $st->set($name, $value, eval { $self->cli->node->hostname } // '') } else { $st->clear($name) }
     }
     else {
@@ -1013,7 +1013,7 @@ sub cmd_challenge ($self, @args) {
 }
 
 # the other dns nodes of the pool: fleet.dns without this node's own addresses (a dns node carries the same fleet.dns as the
-# rest of the suite, itself included)
+# rest of the realm, itself included)
 sub peer_dns_nodes ($self) {
     my %mine = map { $_ => 1 } $self->node_ips;
     return grep { !$mine{ s/^[^@]+@//r } } $self->fleet_dns_nodes;

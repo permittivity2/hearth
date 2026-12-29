@@ -7,10 +7,10 @@ own an exporter -- mail, db, dns, antispam, web, edge, badips, every Hearth daem
 when this feature is; what each exposes is in `metrics-exposed.md`.
 
 One node adds **`server: true`** and becomes the fleet's metrics server: stock **Prometheus** scrapes every
-exporter the nodes' features declare, **Alertmanager** mails the suite's hostmaster when a rule fires,
+exporter the nodes' features declare, **Alertmanager** mails the realm's hostmaster when a rule fires,
 the **blackbox** prober asks every site the fleet serves over https (and reads the certificate's expiry
 off the connection), and **Grafana** shows the dashboards -- all on the loopback, behind nginx at
-`https://metrics.<base_domain>/` for the suite's admins. Prometheus alerts on trends; the doctor
+`https://metrics.<base_domain>/` for the realm's admins. Prometheus alerts on trends; the doctor
 (`hearth doctor`, the monitor feature) stays the alarm for "broken or not".
 
 ```yaml
@@ -23,7 +23,7 @@ features:
     listen: 198.51.100.11           # the node exporter's address (default: this node's fleet address)
     mail_to: you@example.com        # alerts go here (default: the monitor's mail_to, else hostmaster@<base_domain>)
     mail_from: hearth@example.com   # (default: the monitor's mail_from, else hearth@<base_domain>)
-    smtp: 198.51.100.12:25          # the mail server (default: the suite's own, as the monitor mails -- no password)
+    smtp: 198.51.100.12:25          # the mail server (default: the realm's own, as the monitor mails -- no password)
     smtp_user: alerts@example.com   # a server that wants a password: the user, and the password in
     smtp_password_file: /etc/hearth/secrets/metrics-smtp.password     # a 0600 file, never in the config
     targets_extra:                  # scrape targets outside the fleet (a NAS with a node exporter)
@@ -79,7 +79,7 @@ answered is not scraped yet. A daemon scraped `via: web` is `<node>:80` with `__
 (`metrics-exposed.md`): no name to resolve, no certificate to trust, and two nodes serving the same site are two
 targets (by a name they would be one address, scraped twice while the other never was). Only the **probes** go by
 name, since a site's name is what they check: those must resolve from the metrics node (they do wherever the
-suite's users resolve them; a lab without DNS puts them in `/etc/hosts`).
+realm's users resolve them; a lab without DNS puts them in `/etc/hosts`).
 
 **Prometheus** listens on `127.0.0.1:9090` under `/prometheus/`, keeps `retention` of samples in
 `/var/lib/prometheus/metrics2` -- and at most `retention_size` of disk for them, whichever bites first. The
@@ -113,25 +113,25 @@ the pace of the last six hours the filesystem is full within three days and alre
 node: the journal is capped, a syslog daemon's copy of it rotates weekly and is not, so a daemon that logs every
 request fills a small root in a week -- the blackbox exporter did (it logs every probe step at info) and runs with
 `--log.level=warn` since 0.89.2. **Alertmanager** on `127.0.0.1:9093` under `/alertmanager/`. **Grafana** on
-`127.0.0.1:3000`, configured through `GF_*` variables in its unit drop-in: the signed-in suite account from the
+`127.0.0.1:3000`, configured through `GF_*` variables in its unit drop-in: the signed-in account of the realm from the
 `X-Remote-User` header the login's auth_request sets (trusted from this box only), auto sign-up, no login form
 of its own, no anonymous access, no analytics, update checks or news, cookies Secure when the site is https.
-Everyone who reaches the site is a suite admin, so everyone is a Grafana admin (`GF_USERS_AUTO_ASSIGN_ORG_ROLE=Admin`).
+Everyone who reaches the site is a realm admin, so everyone is a Grafana admin (`GF_USERS_AUTO_ASSIGN_ORG_ROLE=Admin`).
 
 ## The site
 
 `metrics.<base_domain>` (the name joins the node certificate like every site's): `/` is Grafana, `/prometheus/`
 Prometheus's own UI and API, `/alertmanager/` Alertmanager's. Every path is behind the login **for the admin
-role**: a browser signed in to the suite rides the cookie, a stranger is sent to the sign-in page as on every app
+role**: a browser signed in to the realm rides the cookie, a stranger is sent to the sign-in page as on every app
 site, and the login answers 403 to any account without the `admin` role -- nginx then refuses the request (the web
 feature's `role => 'admin'` on the site; the login's `/whoami?role=admin`). A script wanting Prometheus's API signs
 in the same way (the login cookie); HTTP Basic is not offered here.
 
 ## Alerts and where they go
 
-Alertmanager mails `mail_to` from `mail_from` through `smtp`: by default the suite's own mail server, found as the
+Alertmanager mails `mail_to` from `mail_from` through `smtp`: by default the realm's own mail server, found as the
 monitor finds it (the local Postfix on a mail node, else the mail host, or what `features.login.smtp` names),
-plain SMTP on the fleet plane with no password -- a suite address is a local recipient there. With `smtp_user`
+plain SMTP on the fleet plane with no password -- a realm address is a local recipient there. With `smtp_user`
 set, the password comes from `smtp_password_file` (0600) and TLS is required. The mail reads like the monitor's:
 `[hearth] 1 alert firing: HostDown on node-b`, a line per alert with its summary, since when, what to do; a
 "resolved" mail when it clears. Critical alerts go after 30 s and repeat every 4 h; warnings wait 5 min, batch for
@@ -156,7 +156,7 @@ The rules (`/usr/share/hearth/metrics/rules/`):
 | `HearthVersionSkew` | more than one hearthd version across the fleet for an hour | warning |
 | `HearthMonitorSilent` | the monitor on a node has not run the doctor for an hour | warning |
 | `HearthCertBundleExpiring` | a certificate bundle installed on a node ends in under 14 days, for an hour (`hearth_cert_bundle_not_after_seconds`) | warning |
-| `HearthCertNodeStale` | a node holds an older certificate of a bundle than the suite's newest for 2 h | warning |
+| `HearthCertNodeStale` | a node holds an older certificate of a bundle than the realm's newest for 2 h | warning |
 | `HearthCertDomainSetAside` | a domain has been set aside from its certificate bundle for 24 h | warning |
 | `HearthMailboxOverQuota` | a mailbox has been over its limit for 30 min: it can neither receive nor move mail (`hearth_mail_quota_used_bytes` vs `hearth_mail_quota_bytes`, from `mail.prom`) | warning |
 | `HearthMailboxNearlyFull` | a mailbox has used nine tenths of its limit for an hour | warning |

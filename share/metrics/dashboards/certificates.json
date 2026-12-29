@@ -2,7 +2,7 @@
   "annotations": {
     "list": []
   },
-  "description": "Every domain of the suite, the bundle its certificate is in, when it ends, and whether each node runs the newest one. From certificates.prom on every node (hearth cert metrics) and the public probe.",
+  "description": "Every domain of the realm, the bundle its certificate is in, when it ends, and whether each node runs the newest one. From certificates.prom on every node (hearth cert metrics) and the public probe.",
   "editable": false,
   "id": null,
   "panels": [
@@ -70,7 +70,7 @@
         "type": "prometheus",
         "uid": "hearth-prometheus"
       },
-      "description": "Node and bundle pairs where the installed certificate is not the suite's newest (HearthCertNodeStale fires after two hours).",
+      "description": "Node and bundle pairs where the installed certificate is not the realm's newest (HearthCertNodeStale fires after two hours).",
       "fieldConfig": {
         "defaults": {
           "thresholds": {
@@ -117,11 +117,11 @@
           },
           "expr": "count(hearth_cert_bundle_current == 0) or vector(0)",
           "instant": true,
-          "legendFormat": "Nodes behind the suite",
+          "legendFormat": "Nodes behind the realm",
           "refId": "A"
         }
       ],
-      "title": "Nodes behind the suite",
+      "title": "Nodes behind the realm",
       "type": "stat"
     },
     {
@@ -247,7 +247,7 @@
         "type": "prometheus",
         "uid": "hearth-prometheus"
       },
-      "description": "Each domain of the suite: the bundle (group) its certificate is in, the state, when that certificate ends, and what the public probe sees on the domain's sites (the earliest expiry of any probed host under the domain; matched by the last two labels of the host).",
+      "description": "Each domain of the realm: the bundle (group) its certificate is in, the state, when that certificate ends, and what the public probe sees on the domain's sites (the earliest expiry of any probed host under the domain; matched by the last two labels of the host).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -837,7 +837,7 @@
         "type": "prometheus",
         "uid": "hearth-prometheus"
       },
-      "description": "Each node's installed certificate: whether it is the suite's newest (a node under scope node shows its own certificate as bundle node) and the days left on it.",
+      "description": "Each node's installed certificate: whether it is the realm's newest (a node under scope node shows its own certificate as bundle node) and the days left on it.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1175,7 +1175,7 @@
         "type": "prometheus",
         "uid": "hearth-prometheus"
       },
-      "description": "Days left on each bundle's certificate over time: a sawtooth that climbs back at every renewal (the suite renews 30 days before the end).",
+      "description": "Days left on each bundle's certificate over time: a sawtooth that climbs back at every renewal (the realm renews 30 days before the end).",
       "fieldConfig": {
         "defaults": {
           "color": {

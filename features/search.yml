@@ -9,7 +9,7 @@ footprint:
   ram_mb: 48
   disk_mb: 10
 # Ask mode (docs/search.md, "Ask mode"): an AI answers a question from what the live search finds. Off
-# unless set in /etc/hearth/hearth.conf; needs the suite's AI service (the `ai` feature somewhere, listed
+# unless set in /etc/hearth/hearth.conf; needs the realm's AI service (the `ai` feature somewhere, listed
 # in fleet.ai). Nothing is sent before the person agrees to the notice on the page.
 #   features:
 #     search:

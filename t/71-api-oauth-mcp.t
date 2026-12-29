@@ -272,12 +272,12 @@ $L->get_ok($auth->(state => 'limited'))->status_is(302)->header_like(Location =>
 $L->post_ok('/oauth/authorize' => \%origin => form => { %{ Mojo::URL->new($auth->(state => 'limited'))->query->to_hash }, decision => 'allow' })->status_is(302)->header_like(Location => qr{^/login\?next=}, 'nor may it consent');
 delete $_->{enrol_only} for values %{ $store->{sessions} };
 $L->get_ok($auth->(state => 'again'))->status_is(200)->text_is('h1' => 'Allow Claude?', 'a full session again: the consent page');
-# the suite's own client keeps the plain flow (no PKCE, no consent page, the secret required)
+# the realm's own client keeps the plain flow (no PKCE, no consent page, the secret required)
 {
     $store->{clients}{roundcube} = { client_id => 'roundcube', name => 'Roundcube', secret_hash => Digest::SHA::sha256_hex('rc-s3cret'), redirect_uri => 'https://webmail.example.com/index.php/login/oauth' };
     $L->get_ok('/oauth/authorize?response_type=code&client_id=roundcube&redirect_uri=https%3A%2F%2Fwebmail.example.com%2Findex.php%2Flogin%2Foauth&state=s')->status_is(302)->header_like(Location => qr{^https://webmail\.example\.com/index\.php/login/oauth\?code=[A-Za-z0-9]+&state=s$}, 'Roundcube: a code at once, as before');
     my ($rc) = $L->tx->res->headers->location =~ /code=([A-Za-z0-9]+)/;
-    $L->post_ok('/oauth/token' => \%from => form => { grant_type => 'authorization_code', code => $rc, redirect_uri => 'https://webmail.example.com/index.php/login/oauth', client_id => 'roundcube' })->status_is(401)->json_is('/error' => 'invalid_client', 'the suite client needs its secret');
+    $L->post_ok('/oauth/token' => \%from => form => { grant_type => 'authorization_code', code => $rc, redirect_uri => 'https://webmail.example.com/index.php/login/oauth', client_id => 'roundcube' })->status_is(401)->json_is('/error' => 'invalid_client', 'the realm client needs its secret');
     $L->post_ok('/oauth/token' => \%from => form => { grant_type => 'authorization_code', code => $rc, redirect_uri => 'https://webmail.example.com/index.php/login/oauth', client_id => 'roundcube', client_secret => 'rc-s3cret' })->status_is(200)->json_is('/scope' => 'email', 'and works as it did');
     $L->post_ok('/oauth/authorize' => \%origin => form => { response_type => 'code', client_id => 'roundcube', redirect_uri => 'https://webmail.example.com/index.php/login/oauth', decision => 'allow' })->status_is(400)->content_like(qr/no consent page/);
 }
@@ -327,10 +327,10 @@ $A->get_ok('/api/v1/admin/oauth-clients' => $bearer->('a' x 48))->status_is(200)
 {
     my ($cl) = grep { $_->{client_id} eq $CID } @{ $A->tx->res->json->{items} };
     is $cl->{accounts}, 1, 'Claude: one account allowed it'; is $cl->{public}, Mojo::JSON->true; is $cl->{redirect_uris}[0], $CB; is $cl->{registered_by}, '203.0.113.9'; is $cl->{name}, 'Claude';
-    ok !(grep { $_->{client_id} eq 'roundcube' } @{ $A->tx->res->json->{items} }), 'the suite\'s own client is not an app';
+    ok !(grep { $_->{client_id} eq 'roundcube' } @{ $A->tx->res->json->{items} }), 'the realm\'s own client is not an app';
 }
 $A->get_ok('/api/v1/admin/oauth-clients' => $bearer->('b' x 48))->status_is(403, 'the admin token is needed');
-$A->delete_ok('/api/v1/admin/oauth-clients/roundcube' => $bearer->('a' x 48))->status_is(409)->json_like('/error' => qr/one of the suite's own/, 'a suite client is not removed');
+$A->delete_ok('/api/v1/admin/oauth-clients/roundcube' => $bearer->('a' x 48))->status_is(409)->json_like('/error' => qr/one of the realm's own/, 'a realm client is not removed');
 $A->delete_ok('/api/v1/admin/oauth-clients/nope' => $bearer->('a' x 48))->status_is(404);
 $A->delete_ok("/api/v1/admin/oauth-clients/$LOOP" => $bearer->('a' x 48))->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/accounts_disconnected' => 0);
 ok !$store->{clients}{$LOOP}, 'the app is gone';

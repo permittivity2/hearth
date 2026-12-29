@@ -16,7 +16,7 @@ use Hearth::Mailer;
 use Hearth::Login::Connect ();
 # ---- end app connect ----
 
-# Feature module `identity`: the suite's accounts, roles and sessions. No daemon
+# Feature module `identity`: the realm's accounts, roles and sessions. No daemon
 # yet -- the schema (schema/identity/*.sql, applied on enable) and the
 # `hearth account` verbs. Every account-owned table cascades from
 # identity.accounts, so deprovisioning is one delete and `check-schema` proves
@@ -56,21 +56,21 @@ sub verbs ($self) {
         { name => 'check-schema', summary => 'every table with an account_id must cascade from identity.accounts', code => 'cmd_check_schema', root => 1, read => 1 },
         # invites, standing and the score (docs/invites.md)
         { name => 'invites', args => '[<email>]', summary => 'the invites an account sent (or every account\'s), with their state; and whether it may invite now', code => 'cmd_invites', root => 1, read => 1 },
-        { name => 'invites', args => 'send <email> <address> [--link]', summary => 'send an invite as the account, under the same rules as its page (the 14-day wait, the quota, similar addresses, the suite\'s domains); --link prints the link too, to hand over by another way', code => 'cmd_invites', root => 1 },
+        { name => 'invites', args => 'send <email> <address> [--link]', summary => 'send an invite as the account, under the same rules as its page (the 14-day wait, the quota, similar addresses, the realm\'s domains); --link prints the link too, to hand over by another way', code => 'cmd_invites', root => 1 },
         { name => 'invites', args => 'revoke <email> <invite_id>', summary => 'withdraw an invite the account has out', code => 'cmd_invites', root => 1 },
-        { name => 'invites', args => '<email> [--set <N>] [--days <D>] [--default]', mcp_words => 'set', summary => 'the account\'s own invite numbers: --set N lets it send N invites in any D days (0 = unlimited), --days D its own window (0 = the suite\'s), --default puts both back to the suite\'s (invite-settings, plus what its score earns); audited', code => 'cmd_invites', root => 1 },
-        { name => 'invite-settings', summary => 'the suite\'s invite numbers: how many invites every account may send in any so many days (identity 018\'s, else features.login.invites: 5 in 30)', code => 'cmd_invite_settings', root => 1, read => 1 },
-        { name => 'invite-settings', args => '[--limit <N>] [--days <D>] [--default]', mcp_words => 'set', summary => 'set the suite\'s invite numbers: --limit N invites in any --days D days, for every account without its own; --default = the config\'s again; audited', code => 'cmd_invite_settings', root => 1 },
+        { name => 'invites', args => '<email> [--set <N>] [--days <D>] [--default]', mcp_words => 'set', summary => 'the account\'s own invite numbers: --set N lets it send N invites in any D days (0 = unlimited), --days D its own window (0 = the realm\'s), --default puts both back to the realm\'s (invite-settings, plus what its score earns); audited', code => 'cmd_invites', root => 1 },
+        { name => 'invite-settings', summary => 'the realm\'s invite numbers: how many invites every account may send in any so many days (identity 018\'s, else features.login.invites: 5 in 30)', code => 'cmd_invite_settings', root => 1, read => 1 },
+        { name => 'invite-settings', args => '[--limit <N>] [--days <D>] [--default]', mcp_words => 'set', summary => 'set the realm\'s invite numbers: --limit N invites in any --days D days, for every account without its own; --default = the config\'s again; audited', code => 'cmd_invite_settings', root => 1 },
         # mail out while limited (identity 020): good standing has no limit at all
-        { name => 'send-settings', summary => 'the suite\'s mail-out number for a LIMITED account: recipients a day (identity 020\'s, else the rules\' 20); good standing has no limit', code => 'cmd_send_settings', root => 1, read => 1 },
+        { name => 'send-settings', summary => 'the realm\'s mail-out number for a LIMITED account: recipients a day (identity 020\'s, else the rules\' 20); good standing has no limit', code => 'cmd_send_settings', root => 1, read => 1 },
         { name => 'send-settings', args => '[--limit <N>] [--default]', mcp_words => 'set', summary => 'set it: --limit N recipients a day for every limited account without its own number (0 = nothing goes out but to whathappened), --default = the rules\' number again; audited', code => 'cmd_send_settings', root => 1 },
-        { name => 'send-limit', args => '<email>', summary => 'the account\'s mail out: no limit in good standing; while limited its own number, the suite\'s, or no limit even while limited; and today\'s count', code => 'cmd_send_limit', root => 1, read => 1 },
-        { name => 'send-limit', args => '<email> [--set <N>] [--unlimited] [--default]', mcp_words => 'set', summary => 'the account\'s own number while limited: --set N recipients a day (0 = nothing goes out), --unlimited = no limit even while limited, --default = the suite\'s; audited', code => 'cmd_send_limit', root => 1 },
+        { name => 'send-limit', args => '<email>', summary => 'the account\'s mail out: no limit in good standing; while limited its own number, the realm\'s, or no limit even while limited; and today\'s count', code => 'cmd_send_limit', root => 1, read => 1 },
+        { name => 'send-limit', args => '<email> [--set <N>] [--unlimited] [--default]', mcp_words => 'set', summary => 'the account\'s own number while limited: --set N recipients a day (0 = nothing goes out), --unlimited = no limit even while limited, --default = the realm\'s; audited', code => 'cmd_send_limit', root => 1 },
         { name => 'standing', args => '<email>', summary => 'the account\'s standing (good, limited, banned), its score and changes, the history of limits, bans and reinstatements, who invited it and its tree', code => 'cmd_standing', root => 1, read => 1 },
         { name => 'limit', args => '<email> --reason <words> [--not-abuse]', summary => 'limit the account: mail out capped per day, shared links paused, no invites; for abuse (the default) the accounts above it in the invite tree lose points', code => 'cmd_limit', root => 1 },
         { name => 'ban', args => '<email> --reason <words> [--not-abuse]', summary => 'ban the account: no mail in, none out but to whathappened@<base_domain>, links off, sign-in shows why; the tree above loses points', code => 'cmd_ban', root => 1 },
         { name => 'reinstate', args => '<email> --reason <words>', summary => 'good standing again; every point its limit or ban took from the tree above is given back', code => 'cmd_reinstate', root => 1 },
-        { name => 'credit', args => 'run [--day <YYYY-MM-DD>]', summary => 'the daily job (hearth-identity-standing.timer): good days, expired invites, the score\'s limits, the reviews -- once a day across the suite, whichever node runs it first', code => 'cmd_credit', root => 1 },
+        { name => 'credit', args => 'run [--day <YYYY-MM-DD>]', summary => 'the daily job (hearth-identity-standing.timer): good days, expired invites, the score\'s limits, the reviews -- once a day across the realm, whichever node runs it first', code => 'cmd_credit', root => 1 },
         { name => 'credit', args => 'rules [<name> <value>]', summary => 'the score\'s constants (identity.scs_rules), or set one: the score is replayed from the log with the new value', code => 'cmd_credit', root => 1 },
     );
 }
@@ -149,11 +149,11 @@ sub cmd_add ($self, @args) {
 sub login_fcfg ($self) { my $f = $self->config->load->{features}{login}; return ref $f eq 'HASH' ? $f : {} }
 sub reset_hours ($self) { return $self->login_fcfg->{reset_hours} // 2 }
 sub invite_days ($self) { return $self->login_fcfg->{invite_days} // 7 }
-# the second factor's requirement as the suite sets it (docs/login.md "The second factor"): does the admin role bring it,
+# the second factor's requirement as the realm sets it (docs/login.md "The second factor"): does the admin role bring it,
 # and the days of grace to enrol
 sub admin_factor_on ($self) { return Hearth::Identity::Admin::admin_second_factor($self->config->load) }
 sub grace_days ($self) { return Hearth::Identity::Admin::grace_days($self->config->load) }
-# the line said after the admin role is granted: what the account must do now ('' when the suite asks nothing)
+# the line said after the admin role is granted: what the account must do now ('' when the realm asks nothing)
 sub required_line ($self, $email) {
     return () unless $self->admin_factor_on && $self->store->can('grace_cols') && eval { $self->store->grace_cols };
     my $a = eval { $self->store->find($email) } or return ();
@@ -308,7 +308,7 @@ sub object_modules ($self) {
     return @m;
 }
 
-# the suite's features that keep an account's things outside the database (Hearth::Identity::Admin::store_features: the
+# the realm's features that keep an account's things outside the database (Hearth::Identity::Admin::store_features: the
 # fleet overview's columns, else the quota tables, else all of mail, drive, calendar and webmail)
 sub store_features ($self) {
     my $dbh = eval { my $s = $self->store; $s->can('dbh') ? $s->dbh : undef };
@@ -317,7 +317,7 @@ sub store_features ($self) {
     my $quotas = $dbh ? eval { require Hearth::Quotas; Hearth::Quotas->new(dbh => $dbh) } : undef;
     return Hearth::Identity::Admin::store_features($ov, $quotas);
 }
-# the suite's request queue (fleet.requests), or undef when it is not there; a test sets $self->{requests}
+# the realm's request queue (fleet.requests), or undef when it is not there; a test sets $self->{requests}
 sub requests ($self) {
     return $self->{requests} if exists $self->{requests};
     my $dbh = eval { my $s = $self->store; $s->can('dbh') ? $s->dbh : undef };
@@ -328,7 +328,7 @@ sub requests ($self) {
 sub queue_purges ($self, $a, @features) {
     my $rq = $self->requests;
     unless ($rq) {
-        $self->say("$_: the account's things stay on the nodes that run $_ (the request queue is not in the suite's database): run this command there too") for @features;
+        $self->say("$_: the account's things stay on the nodes that run $_ (the request queue is not in the realm's database): run this command there too") for @features;
         return;
     }
     for my $f (@features) {
@@ -351,7 +351,7 @@ sub cmd_deprovision ($self, @args) {
     # the hooks take the id too: a store names its things by it (the drive), and the admin page's purge runs them
     # once the account row is gone
     my @objects = map { my $m = $_; map { { %$_, feature => $m->name } } eval { $m->account_objects($email, account_id => $a->{account_id}) } } $self->object_modules;
-    # the store features of the suite that do not run here: their nodes remove the account's things by request, as after
+    # the store features of the realm that do not run here: their nodes remove the account's things by request, as after
     # the admin page's Delete (<feature>.purge-account { email, account_id }, docs/fleet.md "Admin requests")
     my %here = map { $_->name => 1 } $self->object_modules;
     my @remote = $o->{purge} ? grep { !$here{$_} } $self->store_features : ();
@@ -516,7 +516,7 @@ sub cmd_2fa ($self, $action = '', @args) {
     return 0;
 }
 
-# hearth account 2fa lifetime [<minutes>|default]: the suite's second-factor lifetime (identity 019), shown or set
+# hearth account 2fa lifetime [<minutes>|default]: the realm's second-factor lifetime (identity 019), shown or set
 sub cmd_2fa_lifetime ($self, @args) {
     die "usage: hearth account 2fa lifetime [<minutes>|default]\n" if @args > 1;
     my $store = $self->store;
@@ -528,7 +528,7 @@ sub cmd_2fa_lifetime ($self, @args) {
         return 0;
     }
     my $v = Hearth::Identity::Store::parse_step_up_minutes($args[0]);
-    die "identity: the suite's settings are not in the database yet (identity 019): sudo hearth apply\n" unless $store->settings_cols;
+    die "identity: the realm's settings are not in the database yet (identity 019): sudo hearth apply\n" unless $store->settings_cols;
     if ($self->dry_run) { $self->say('identity: would set the second factor\'s lifetime to ' . ($v // "the default ($st->{default})") . ' minutes'); return 0 }
     my $r = $store->set_step_up_minutes($v, by => { email => 'an operator (' . ($ENV{SUDO_USER} // 'root') . ')' }, via => 'cli');
     $self->say('identity: a step-up holds for ' . $words->($r) . ' from now on (the admin page and the API\'s admin token); step-ups made before keep their expiry');
@@ -566,17 +566,17 @@ sub cmd_invites ($self, @args) {
     my $st = $self->_standing_ready;
     my $sub = $args[0] // '';
     if (defined $o->{set} || defined $o->{days} || $o->{default}) {
-        die "usage: hearth account invites <email> --set <N> [--days <D>] | --days <D> | --default   (N invites in any D days; N 0 = unlimited, D 0 = the suite's)\n"
+        die "usage: hearth account invites <email> --set <N> [--days <D>] | --days <D> | --default   (N invites in any D days; N 0 = unlimited, D 0 = the realm's)\n"
             unless @args == 1 && ($o->{default} xor (defined $o->{set} || defined $o->{days}));
         my $a = $self->_account_or_die($args[0]);
-        my $what = $o->{default} ? "the suite's numbers" : join(', ', (defined $o->{set} ? ($o->{set} =~ /^\s*0+\s*$/ ? 'unlimited' : "$o->{set} per window") : ()), (defined $o->{days} ? ($o->{days} =~ /^\s*0+\s*$/ ? "the suite's window" : "a window of $o->{days} days") : ()));
+        my $what = $o->{default} ? "the realm's numbers" : join(', ', (defined $o->{set} ? ($o->{set} =~ /^\s*0+\s*$/ ? 'unlimited' : "$o->{set} per window") : ()), (defined $o->{days} ? ($o->{days} =~ /^\s*0+\s*$/ ? "the realm's window" : "a window of $o->{days} days") : ()));
         if ($self->dry_run) { $self->say("identity: would set the invites of $a->{email} to $what"); return 0 }
         my $who = $ENV{SUDO_USER} // getpwuid($<) // 'root';
         my $by = { email => "$who (hearth account)" };
         my $r = eval { $o->{default} ? $st->set_invite_allowance($a->{account_id}, undef, by => $by, via => 'cli')
                                      : $st->set_invite_limit($a->{account_id}, (defined $o->{set} ? (limit => $o->{set}) : ()), (defined $o->{days} ? (days => $o->{days}) : ()), by => $by, via => 'cli') } or die _refusal($@);
         my $i = $r->{state};
-        $self->say("identity: $a->{email}: " . (!defined $r->{to} && !defined $r->{to_days} ? "invites by the suite's numbers again, " : '') . Hearth::Identity::Standing::allowance_words($i)
+        $self->say("identity: $a->{email}: " . (!defined $r->{to} && !defined $r->{to_days} ? "invites by the realm's numbers again, " : '') . Hearth::Identity::Standing::allowance_words($i)
                    . ($i->{open} ? '' : " -- but now: $i->{reason}"));
         return 0;
     }
@@ -620,14 +620,14 @@ sub _invite_words ($s, $open) {
          . (defined $s->{own} || defined $s->{own_window_days} ? ' (' . (defined $s->{own} && defined $s->{own_window_days} ? 'numbers' : 'a number') . ' set by an administrator)' : '');
 }
 
-# the suite's numbers: how many invites every account may send in any so many days (identity 018's table over the config)
+# the realm's numbers: how many invites every account may send in any so many days (identity 018's table over the config)
 sub cmd_invite_settings ($self, @args) {
     my $o = $self->getopts(\@args, 'limit=s', 'days=s', 'default');
     die "usage: hearth account invite-settings [--limit <N>] [--days <D>] | --default\n" if @args || ($o->{default} && (defined $o->{limit} || defined $o->{days}));
     my $st = $self->_standing_ready;
     if (defined $o->{limit} || defined $o->{days} || $o->{default}) {
         my %set = $o->{default} ? (quota => undef, window_days => undef) : ((defined $o->{limit} ? (quota => $o->{limit}) : ()), (defined $o->{days} ? (window_days => $o->{days}) : ()));
-        if ($self->dry_run) { $self->say('identity: would set the suite\'s invite numbers: ' . join(', ', map { "$_ " . ($set{$_} // 'the config\'s') } sort keys %set)); return 0 }
+        if ($self->dry_run) { $self->say('identity: would set the realm\'s invite numbers: ' . join(', ', map { "$_ " . ($set{$_} // 'the config\'s') } sort keys %set)); return 0 }
         my $who = $ENV{SUDO_USER} // getpwuid($<) // 'root';
         eval { $st->set_invite_settings(%set, by => { email => "$who (hearth account)" }, via => 'cli'); 1 } or die _refusal($@);
     }
@@ -636,12 +636,12 @@ sub cmd_invite_settings ($self, @args) {
     $self->say("identity: every account may send $s->{quota} invite" . ($s->{quota} == 1 ? '' : 's') . " in any $s->{window_days} days (plus what its score earns), from its $s->{wait_days}th day");
     $self->say('  ' . ($s->{quota_set} ? 'the number set by an administrator' : 'the number from the config') . " (config: $s->{config_quota}); "
                . ($s->{window_days_set} ? 'the window set by an administrator' : 'the window from the config') . " (config: $s->{config_window_days})"
-               . ($s->{enabled} ? '' : '; invites are OFF on this suite (features.login.invites.enabled)'));
+               . ($s->{enabled} ? '' : '; invites are OFF on this realm (features.login.invites.enabled)'));
     $self->say('  to change them here the database needs identity 018: sudo hearth apply on an identity node') unless $s->{settings_ok};
     return 0;
 }
 
-# mail out while limited (identity 020; docs/invites.md "Mail out while limited"): the suite's number
+# mail out while limited (identity 020; docs/invites.md "Mail out while limited"): the realm's number
 sub cmd_send_settings ($self, @args) {
     my $o = $self->getopts(\@args, 'limit=s', 'default');
     die "usage: hearth account send-settings [--limit <N> | --default]   (recipients a day for a limited account; 0 = nothing goes out)\n" if @args || ($o->{default} && defined $o->{limit});
@@ -660,7 +660,7 @@ sub cmd_send_settings ($self, @args) {
     return 0;
 }
 
-# one account's mail out while limited: its own number, the suite's, or no limit even while limited
+# one account's mail out while limited: its own number, the realm's, or no limit even while limited
 sub cmd_send_limit ($self, @args) {
     my $o = $self->getopts(\@args, 'set=s', 'unlimited', 'default');
     my $n = grep { $_ } (defined $o->{set}, $o->{unlimited}, $o->{default});
@@ -668,7 +668,7 @@ sub cmd_send_limit ($self, @args) {
     my $st = $self->_standing_ready;
     my $a = $self->_account_or_die($args[0]);
     if ($n) {
-        my $what = $o->{default} ? "the suite's number" : $o->{unlimited} ? 'no limit even while limited' : "$o->{set} recipients a day while limited";
+        my $what = $o->{default} ? "the realm's number" : $o->{unlimited} ? 'no limit even while limited' : "$o->{set} recipients a day while limited";
         if ($self->dry_run) { $self->say("identity: would set the mail out of $a->{email} to $what"); return 0 }
         my $who = $ENV{SUDO_USER} // getpwuid($<) // 'root';
         eval { $st->set_send_limit($a->{account_id}, ($o->{default} ? () : $o->{unlimited} ? (unlimited => 1) : (per_day => $o->{set})), by => { email => "$who (hearth account)" }, via => 'cli'); 1 } or die _refusal($@);
@@ -741,10 +741,10 @@ sub cmd_credit ($self, $action = '', @args) {
         die "usage: hearth account credit rules [<name> <value>]\n" if @args;
         my $r = { %{ $st->rules } };
         my %about = map { $_->[0] => $_->[1] } @{ $self->dbh->selectall_arrayref('SELECT name, about FROM identity.scs_rules') };
-        # the table's own number; the suite's number over it (identity 020) is send-settings'
+        # the table's own number; the realm's number over it (identity 020) is send-settings'
         my $site = $r->{limited_daily_sends};
         $r->{limited_daily_sends} = delete $r->{rules_daily_sends};
-        $about{limited_daily_sends} = ($about{limited_daily_sends} // '') . " -- the suite's number now: $site (hearth account send-settings)" if $site != $r->{limited_daily_sends} || defined $st->site_send_value;
+        $about{limited_daily_sends} = ($about{limited_daily_sends} // '') . " -- the realm's number now: $site (hearth account send-settings)" if $site != $r->{limited_daily_sends} || defined $st->site_send_value;
         if ($self->opt('json')) { $self->json($r); return 0 }
         $self->say(table([ 'NAME', 'VALUE', 'WHAT' ], map { [ $_, $r->{$_}, $about{$_} // '' ] } sort keys %$r));
         return 0;
@@ -813,7 +813,7 @@ sub cmd_import ($self, @args) {
         push @bad, 'not a JSON object' unless ref $r eq 'HASH';
         if (ref $r eq 'HASH') {
             push @bad, "email '" . ($r->{email} // '') . "' is not an email address" unless _email_ok($r->{email});
-            push @bad, 'password_hash is not a hash this suite can check (sha512-crypt, sha256-crypt, bcrypt, yescrypt, argon2)' if defined $r->{password_hash} && !Hearth::Identity::Password::kind_of($r->{password_hash});
+            push @bad, 'password_hash is not a hash this realm can check (sha512-crypt, sha256-crypt, bcrypt, yescrypt, argon2)' if defined $r->{password_hash} && !Hearth::Identity::Password::kind_of($r->{password_hash});
             push @bad, "status '$r->{status}' is not active, disabled or archived" if defined $r->{status} && $r->{status} !~ /^(active|disabled|archived)$/;
             push @bad, 'roles must be a list' if defined $r->{roles} && ref $r->{roles} ne 'ARRAY';
             push @bad, "unknown role '$_' (hearth account roles)" for grep { !$known{$_} } @{ ref $r->{roles} eq 'ARRAY' ? $r->{roles} : [] };

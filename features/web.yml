@@ -1,5 +1,5 @@
 name: web
-summary: HTTP server (nginx); serves the landing site and the suite's web apps from base_domain
+summary: HTTP server (nginx); serves the landing site and the realm's web apps from base_domain
 module: Hearth::Web
 packages: [nginx]
 units: [nginx.service]

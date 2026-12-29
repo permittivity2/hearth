@@ -31,10 +31,10 @@ use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 # internal location over the blobs, Hearth::Drive::Store::ACCEL_PREFIX, when the request came through nginx -- the
 # site says so with X-Hearth-Accel: 1) with the name in Content-Disposition, the type from the name and ETag
 # "<uuid>-<mtime>", or streamed here when there is no nginx (tests). An account whose folder is still in the old tree
-# layout (a suite upgraded from 0.98 that never ran `hearth drive convert`) is answered 503 everywhere but the health
+# layout (a realm upgraded from 0.98 that never ran `hearth drive convert`) is answered 503 everywhere but the health
 # check, with the words to run.
 #
-# The page is laid out like a desktop file manager, on the suite's shared look (Hearth::Theme): the folder tree down
+# The page is laid out like a desktop file manager, on the realm's shared look (Hearth::Theme): the folder tree down
 # the left (opened along the current path, the rest fetched by /api/tree when an arrow is clicked), Shared with me,
 # Sharing, Trash and Storage under it, and the current folder's sub-folders and files on the right -- Name, Size,
 # Shared (who the item is shared with: people and public links, made and taken back from the row), Uploaded, Type.
@@ -130,7 +130,7 @@ sub store ($self, @set) {
 sub schema_ok ($self) { return $self->{schema_ok} ||= eval { $self->store->table_ok } ? 1 : 0 }    # once there, it stays
 sub tree_ok   ($self) { return $self->{tree_ok}   ||= eval { $self->store->tree_ok } ? 1 : 0 }     # the row model (007) likewise
 # the layout of an account's folder (Hearth::Drive::Store::layout_of): 'blobs-v1' is what this page serves, 'tree' a folder a
-# suite upgraded from 0.98 never converted (every request about it is answered 503), 'unknown' before the schema is in place
+# realm upgraded from 0.98 never converted (every request about it is answered 503), 'unknown' before the schema is in place
 sub layout ($self, $id) {
     return 'unknown' unless defined $id && $self->schema_ok && $self->tree_ok;
     my $c = $self->{layouts} //= {};
@@ -399,7 +399,7 @@ sub refuse ($c, $status, $msg) {
 sub wants_json ($c) { return ($c->req->headers->accept // '') =~ m{application/json} ? 1 : 0 }
 
 # under every signed-in route: the account's folder is in the blobs-v1 layout, or every answer is 503 with the words to run
-# (a folder a suite upgraded from 0.98 never converted); the webdav daemon and the API say the same
+# (a folder a realm upgraded from 0.98 never converted); the webdav daemon and the API say the same
 sub converted ($c) {
     return 1 if $c->app->converted($c->current->{account_id});
     $c->not_converted;
@@ -1463,7 +1463,7 @@ sub sync ($c) {
     my $url = $c->req->url->to_abs;
     frame($c, undef);
     my $webdav = $c->app->on('webdav') ? 1 : 0;
-    my ($label) = split /\./, $c->app->base_domain;      # the mount point's name on a Linux box: /mnt/<the suite's first label>
+    my ($label) = split /\./, $c->app->base_domain;      # the mount point's name on a Linux box: /mnt/<the realm's first label>
     $c->stash(dav => ($url->scheme // 'https') . '://webdav.' . $c->app->base_domain . '/', webdav => $webdav, email => $c->current->{email}, mount => '/mnt/' . ($label // 'drive'), name => 'Sync to a device');
     return $c->render('sync');
 }

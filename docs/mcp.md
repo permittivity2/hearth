@@ -4,12 +4,12 @@ Hearth has **two MCP servers**, for two different people:
 
 | | the operator's: `hearth mcp` | the account's: `https://api.<base_domain>/mcp` |
 |---|---|---|
-| for whom | the person who runs the suite, and their Claude | any account of the suite, and their own Claude |
+| for whom | the person who runs the realm, and their Claude | any account of the realm, and their own Claude |
 | transport | stdio, started by the client over ssh (`ssh <node> sudo hearth mcp`) | Streamable HTTP, behind nginx on the API nodes |
-| authorisation | being allowed to `sudo` on the node | OAuth 2.1 with the suite's login as the consent screen (or any API token) |
+| authorisation | being allowed to `sudo` on the node | OAuth 2.1 with the realm's login as the consent screen (or any API token) |
 | the tools | every verb of every enabled feature on that node (`drive_grants`, `mail_queue`, `hearth_doctor`) | every ability of the API the token may use, run as the account (`notes-list`, `calendar-events`, `mail-send`) |
 | scope | the whole node; writes behind `mcp.writes` / `mcp.allow` | one account's own things, within the scopes the person allowed; never the administrator's abilities without the one-hour admin token |
-| where it is described | this page | `docs/api.md` "Apps and AI clients", the page `https://api.<bd>/apps-and-ai-clients` behind the suite login, and every ability's reference page (`https://api.<bd>/reference/<id>`), whose MCP tab shows the tool and a `tools/call` body |
+| where it is described | this page | `docs/api.md` "Apps and AI clients", the page `https://api.<bd>/apps-and-ai-clients` behind the realm login, and every ability's reference page (`https://api.<bd>/reference/<id>`), whose MCP tab shows the tool and a `tools/call` body |
 
 The rest of this page is the operator's server. The account's is part of the `api` feature (`Hearth::API::MCP`): one
 `claude mcp add --transport http hearth https://api.<bd>/mcp` connects a Claude to a person's own mail, files, notes,
@@ -101,7 +101,7 @@ offer it in the error message. A top-level block, like `theme:`, not a feature.
 | `registrar buy`, `registrar ns set`, `registrar ns default`, `registrar glue set`, `registrar glue delete`, `registrar contacts set` | a wrong nameserver or glue record takes a domain offline for everyone; buying costs money |
 | `backup extract` | a restore writes an archive's files onto the machine |
 | `hearth disable`, `hearth forget`, `hearth fleet upgrade`, `hearth fleet apply` | taking features off, changing every node |
-| `hearth export`, `hearth import` | the bundle carries the suite's secrets; import reads stdin |
+| `hearth export`, `hearth import` | the bundle carries the realm's secrets; import reads stdin |
 
 `cert ca` is offered without its `export`/`import` words (the export prints the CA's private key).
 
@@ -156,7 +156,7 @@ descriptor level while it runs; the server's own notes go to stderr, which MCP c
 
 The second cut, once "what comes next" here, is built and lives with the API (`docs/api.md`, "Apps and AI clients"):
 **Streamable HTTP at `https://api.<base_domain>/mcp`** on the API nodes (no daemon of its own: the API's), **OAuth
-2.1** with the suite's login as the authorisation server (PKCE, self-registration of public clients, a consent page
+2.1** with the realm's login as the authorisation server (PKCE, self-registration of public clients, a consent page
 "Allow Claude?", refresh tokens with the API's grace window, a "Connected apps" block on the account page), and
 **one tool per ability** the token may use, run in-process as the account -- notes, drive, calendar, contacts, mail,
 search, the account's addresses and blocks; the administrator's abilities with the one-hour admin token. It speaks

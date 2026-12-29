@@ -1,6 +1,6 @@
 # The chat feature's placeholder: the manifest, the module (its site behind the login), the page
-# (Hearth::Chat::App under Test::Mojo with a fake identity store) in the suite's look with the Chat
-# tile in the launcher, and the tile derived from the feature anywhere in the suite.
+# (Hearth::Chat::App under Test::Mojo with a fake identity store) in the realm's look with the Chat
+# tile in the launcher, and the tile derived from the feature anywhere in the realm.
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -68,7 +68,7 @@ $ids->{dead} = 1; $t->get_ok('/healthz')->status_is(503, 'no database: 503'); $i
 $t->get_ok('/')->status_is(302)->header_like(Location => qr{^http://login\.example\.com/login\?next=http%3A%2F%2Fchat\.example\.com%2F$}, 'a stranger goes to sign in and comes back');
 my $a = fresh(as => 'a' x 48);
 $a->get_ok('/')->status_is(200)->header_is('Cache-Control' => 'no-store')
-  ->text_like('title' => qr/^Chat .{1,2} example\.com$/, 'the title in the suite\'s form')
+  ->text_like('title' => qr/^Chat .{1,2} example\.com$/, 'the title in the realm\'s form')
   ->text_is('main p.soon' => $SOON, 'the body says exactly when')
   ->element_exists('header.topbar', 'the shared header')->text_is('header .topbar__app' => 'Chat')
   ->element_exists('link[href="/_theme/theme.css"]', 'the skin\'s stylesheet')
@@ -88,7 +88,7 @@ my $labels = sub ($c, %o) { [ map { $_->{label} } @{ Hearth::Theme->new(config =
 is_deeply $labels->({ base_domain => 'example.com', features => { login => { enabled => 1 } } }), ['Account'], 'chat off: no tile';
 is_deeply $labels->({ base_domain => 'example.com', features => { login => { enabled => 1 }, chat => { enabled => 1 } } }), [ 'Account', 'Chat' ], 'chat on here: a tile';
 is_deeply $labels->({ base_domain => 'example.com', fleet => { nodes => ['192.0.2.7'] }, features => { login => { enabled => 1 } } },
-                    overview => sub ($c) { { nodes => [ { reachable => 1, features => { chat => { state => 'ok' } } } ] } }), [ 'Account', 'Chat' ], 'chat on another node of the suite: a tile here too';
+                    overview => sub ($c) { { nodes => [ { reachable => 1, features => { chat => { state => 'ok' } } } ] } }), [ 'Account', 'Chat' ], 'chat on another node of the realm: a tile here too';
 is_deeply $labels->({ base_domain => 'example.com', fleet => { nodes => ['192.0.2.7'] }, features => { login => { enabled => 1 } } },
                     overview => sub ($c) { { nodes => [ { reachable => 1, features => { chat => { state => 'off' } } } ] } }), ['Account'], 'off everywhere: none';
 my ($tile) = grep { $_->{label} eq 'Chat' } @{ Hearth::Theme->new(config => { base_domain => 'example.com', features => { chat => { enabled => 1 } } })->sites };

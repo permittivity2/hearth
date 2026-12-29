@@ -21,10 +21,10 @@ use Hearth::Util ();
 #
 # A row: { id, email, name, organization, reply_to, bcc, signature, html_signature, default, made_by (hearth | you), changed }.
 #
-# How it reaches Roundcube's rows. Through the suite's own database role (the hearth role, db.password -- every node has
+# How it reaches Roundcube's rows. Through the realm's own database role (the hearth role, db.password -- every node has
 # it), connected to the database `roundcube` of the same cluster: `hearth apply` on a webmail node that reaches the
 # superuser grants that role what this needs there (Hearth::Webmail::identities_prepare: CONNECT, SELECT/INSERT/UPDATE on
-# users and identities, SELECT/INSERT/DELETE on hearth_identities, the two sequences). No webmail secret travels. A suite
+# users and identities, SELECT/INSERT/DELETE on hearth_identities, the two sequences). No webmail secret travels. A realm
 # without the webmail has no `roundcube` database: every call answers 404 in words.
 #
 # The rules, the same as the sign-in's sync (hearth_sync_identities, docs/webmail.md "Identities filled in by Hearth"):
@@ -36,7 +36,7 @@ use Hearth::Util ();
 #     sync never makes it again; the default identity is not removed (another is made the default first);
 #   * an account that never opened the webmail has no Roundcube user yet: one is made for it, under the mail server
 #     Roundcube itself would file it under at the first sign-in (users.mail_host: the bare host of its imap_host) -- the
-#     suite's configured one (mail_host below), else the server the webmail's users signed in to last, else the mail
+#     realm's configured one (mail_host below), else the server the webmail's users signed in to last, else the mail
 #     server the API opens (hint below); refused with 409, in words, only when none of the three is known;
 #   * made_by: 'hearth' for the rows nobody typed -- the ones the sync made (tagged in hearth_identities) and the account's
 #     own address, which Roundcube makes by itself at the first sign-in; 'you' for the rows the person added.
@@ -47,7 +47,7 @@ use constant MAX_LIMIT     => 500;
 my $ADDR = qr/^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
 
 # mail_host => the host Roundcube files its users under (roundcube_host of the config), hint => a code ref giving the mail
-# server the API opens (the last resort for a suite whose webmail nobody opened yet)
+# server the API opens (the last resort for a realm whose webmail nobody opened yet)
 sub new ($class, %o) { return bless { rc => $o{rc}, store => $o{store}, mail_host => $o{mail_host}, hint => $o{hint} }, $class }
 
 # the host Roundcube files a user under (users.mail_host), as the webmail's config makes it: features.webmail.mail_host (the
@@ -73,7 +73,7 @@ sub failure ($e) {
 
 # The handle for an app (the API daemon, the login daemon): made on first use, checked before each, with the app's identity
 # store beside it. $app->{webmail_identities} set by hand (a test) is used as it is. Dies with { status, error } in words:
-# 404 for a suite without the webmail, 503 when the database cannot be reached or the role was not granted.
+# 404 for a realm without the webmail, 503 when the database cannot be reached or the role was not granted.
 sub for_app ($class, $app, @set) {
     if (@set) { $app->{webmail_identities} = $set[0]; $app->{webmail_identities_pinned} = 1; return $app }
     my $w = $app->{webmail_identities};
@@ -89,8 +89,8 @@ sub for_app ($class, $app, @set) {
 # a failed connection to the roundcube database, in words: dies { status, error }
 sub connect_failure ($e) {
     $e = Hearth::Util::errmsg($e);
-    fail(404, 'This suite has no webmail: the identities are the webmail\'s (its From lines, names and signatures).') if $e =~ /database "?roundcube"? does not exist/;
-    fail(503, 'The webmail\'s identities cannot be reached from here: run sudo hearth apply on a webmail node (it lets the suite\'s database role reach them).') if $e =~ /permission denied|not permitted|no pg_hba/i;
+    fail(404, 'This realm has no webmail: the identities are the webmail\'s (its From lines, names and signatures).') if $e =~ /database "?roundcube"? does not exist/;
+    fail(503, 'The webmail\'s identities cannot be reached from here: run sudo hearth apply on a webmail node (it lets the realm\'s database role reach them).') if $e =~ /permission denied|not permitted|no pg_hba/i;
     fail(503, "The webmail's database did not answer: $e");
 }
 
@@ -99,7 +99,7 @@ sub connect_failure ($e) {
 sub _regclass ($self, $name) { my ($ok) = $self->{rc}->selectrow_array('SELECT to_regclass(?) IS NOT NULL', undef, $name); return $ok ? 1 : 0 }
 sub ready ($self) {
     my $ok = eval { $self->_regclass('public.identities') && $self->_regclass('public.users') };
-    fail(503, 'The webmail\'s identities cannot be read from here: run sudo hearth apply on a webmail node (it lets the suite\'s database role reach them).') if $@ && Hearth::Util::errmsg($@) =~ /permission denied/i;
+    fail(503, 'The webmail\'s identities cannot be read from here: run sudo hearth apply on a webmail node (it lets the realm\'s database role reach them).') if $@ && Hearth::Util::errmsg($@) =~ /permission denied/i;
     fail(404, 'The webmail has not made its tables yet (sudo hearth apply on a webmail node).') unless $ok;
     return 1;
 }
@@ -111,7 +111,7 @@ sub user_row ($self, $email) {
     return $self->{rc}->selectrow_hashref('SELECT user_id, mail_host FROM users WHERE lower(username) = lower(?) ORDER BY last_login DESC NULLS LAST, user_id LIMIT 1', undef, $email);
 }
 # ...made when there is none, under the mail server Roundcube will look it up by at the first sign-in (it finds this row then:
-# the same username and mail server): the suite's configured one, else the one the webmail's users signed in to last, else
+# the same username and mail server): the realm's configured one, else the one the webmail's users signed in to last, else
 # the mail server the API opens
 sub ensure_user ($self, $email) {
     $self->ready;
@@ -128,7 +128,7 @@ sub ensure_user ($self, $email) {
     return $id // $self->user_row($email)->{user_id};
 }
 
-# the rows the sign-in's sync takes for an account: [ { address, name, default } ] from identity.from_addresses in the suite's
+# the rows the sign-in's sync takes for an account: [ { address, name, default } ] from identity.from_addresses in the realm's
 # database (only the ones with an identity address); Hearth::Webmail::identity_rows is this
 sub sync_rows ($dbh, $email) {
     my $rows = $dbh->selectall_arrayref('SELECT identity, name, is_default FROM identity.from_addresses(?)', { Slice => {} }, $email);

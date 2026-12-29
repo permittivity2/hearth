@@ -264,7 +264,7 @@ sub _stamp ($t = undef) { my @g = gmtime($t // time); return sprintf('%04d%02d%0
 my @MONTHS = qw(January February March April May June July August September October November December);
 my @DAYS = qw(Monday Tuesday Wednesday Thursday Friday Saturday Sunday);
 sub _day_words (@w) { return $DAYS[ weekday(days_from_ymd(@w[0 .. 2])) ] . " $w[2] " . $MONTHS[ $w[1] - 1 ] . " $w[0]" }
-# the event's time in words, in the suite's zone: start and end as wall clocks of $tz ([y, m, d] for whole days, the end exclusive)
+# the event's time in words, in the realm's zone: start and end as wall clocks of $tz ([y, m, d] for whole days, the end exclusive)
 sub when_words (%o) {
     my ($s, $e, $tz) = @o{qw(start end tz)};
     if (@$s == 3) {

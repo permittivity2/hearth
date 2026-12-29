@@ -4,9 +4,9 @@
 nginx probes), drops the offending addresses with nftables, and shares every ban through one
 PostgreSQL list so that an address caught on one node is dropped on every node. It is its own
 project and package; `hearth enable badips` installs it (from the Hearth apt repo), writes its
-**role-mode** configuration from the suite's config and the enabled features, gives it a login and
-a schema on the suite database, and gates `bad_ips.service` like every other feature. Every Hearth
-node that points at the same suite database shares one list.
+**role-mode** configuration from the realm's config and the enabled features, gives it a login and
+a schema on the realm database, and gates `bad_ips.service` like every other feature. Every Hearth
+node that points at the same realm database shares one list.
 
 ```yaml
 features:
@@ -31,9 +31,9 @@ Under `/usr/local/etc/badips.d/`, root:badips 0640, alongside the package's own 
 - `95-hearth-never-block.conf` -- what is never banned: the private and loopback ranges, the
   firewall feature's `admin_nets` and `trusted_nets`, every address in `fleet.nodes`, the database
   host, and `never_block` / `never_block_v6`.
-- `96-hearth-db.conf` -- the suite database as the `badips` login (password in
+- `96-hearth-db.conf` -- the realm database as the `badips` login (password in
   `/etc/hearth/secrets/badips.password`; the role and the `badips` schema -- bad-ips's own
-  `schema.sql` -- are created on the suite's database wherever it is, as the cluster's superuser when
+  `schema.sql` -- are created on the realm's database wherever it is, as the cluster's superuser when
   it is on another node). Not written for `role: off`. Every node that bans carries the same
   `badips.password` (`hearth export | hearth import`): one whose file does not open the existing role
   is told to import it, never to overwrite it (`docs/db.md`, "Roles of the features on a shared database").
@@ -51,7 +51,7 @@ detects nothing (three production days, no ban). Run it on **every node that see
 blocking node drops the address within a minute. In the `report` role bad-ips touches no firewall, so a
 node behind the edges needs no interface list -- `features.badips.enabled: true` and `role: report` in
 `/etc/hearth/config.d/badips.yml`, then `hearth enable badips` (or `hearth apply`); the `badips.password`
-travels with `hearth export | hearth import` like every suite secret, so a pool member joins with it.
+travels with `hearth export | hearth import` like every realm secret, so a pool member joins with it.
 
 What a node detects follows from the features it runs; `97-hearth-rules.conf` carries the rules:
 - **web** -- the shipped nginx rules over every site's log the web feature writes here (asked of the web
@@ -85,7 +85,7 @@ What a node detects follows from the features it runs; `97-hearth-rules.conf` ca
   weighted by their attempts (5 in 10 minutes, an hour). They read `/var/log/mail.log` where rsyslog writes
   it (Ubuntu's default, RFC 3339 stamps); without the file, the journals of `postfix.service` and
   `dovecot.service`.
-- **webmail** -- Roundcube signs in through the suite login, so its failures are the login nodes' to see;
+- **webmail** -- Roundcube signs in through the realm login, so its failures are the login nodes' to see;
   a webmail node contributes the nginx rules over its sites.
 - ssh, everywhere: the package's own rules on `ssh.service`'s journal, untouched.
 

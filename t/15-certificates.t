@@ -169,7 +169,7 @@ like $x, qr/deploy is for manager letsencrypt/, 'deploy refused for internal';
 like $x, qr/^usage: hearth cert status/, 'usage error';
 
 # ---- the admin page's facts and the renew request (docs/fleet.md "Admin requests and facts"): scope node has one certificate,
-# no bundles, and serves no request -- certificates.renew is for a node that orders the suite's bundles
+# no bundles, and serves no request -- certificates.renew is for a node that orders the realm's bundles
 {
     my $c = certs();
     my $f = $c->admin_facts;
@@ -183,7 +183,7 @@ like $x, qr/^usage: hearth cert status/, 'usage error';
     ok !$c->serves_requests, 'scope node serves no request';
     my %k = $c->admin_requests; is_deeply [ keys %k ], ['certificates.renew'], 'but declares certificates.renew'; is $k{'certificates.renew'}{code}, 'request_renew', 'its method';
     eval { $c->request_renew({ bundle => 'suite', force => 1 }) };
-    like $@, qr/^certificates\.renew: this node does not order the suite's bundles \(scope is node: hearth cert renew --force on the node itself reissues its certificate\)$/, 'asked anyway: dies with the reason' or diag $@;
+    like $@, qr/^certificates\.renew: this node does not order the realm's bundles \(scope is node: hearth cert renew --force on the node itself reissues its certificate\)$/, 'asked anyway: dies with the reason' or diag $@;
     is_deeply JSON::PP->new->canonical->decode(JSON::PP->new->canonical->encode($f)), $f, 'the facts are JSON-able';
     # no certificate yet: an empty list
     my $bare = certs(); $bare->{tls_dir} = "$d/none";

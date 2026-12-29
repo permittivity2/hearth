@@ -103,7 +103,7 @@ my $related = join "\r\n",
     sub overview ($self) { return {} }
     sub fetch_p ($self, $c, %o) {
         push @{ $self->{asked} }, $o{path};
-        return Mojo::Promise->reject("no node runs calendar in this suite\n") if $self->{down};
+        return Mojo::Promise->reject("no node runs calendar in this realm\n") if $self->{down};
         my $h = Mojo::Headers->new; $h->content_type($self->{type} // 'application/json');
         return Mojo::Promise->resolve({ code => $self->{code} // 200, headers => $h, body => $self->{body} });
     }

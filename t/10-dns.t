@@ -173,11 +173,11 @@ like "@ch", qr/wrote .*dns\.password/, 'password written'; like "@ch", qr/create
 like "@ch", qr/wrote .*pdns\.d\/hearth\.conf/, 'pdns config written';
 my $pw = slurp("$d/secrets/dns.password") =~ s/\s+$//r;
 like $fakedb->{sql}[0][1], qr/CREATE ROLE pdns LOGIN PASSWORD '\Q$pw\E';\nALTER ROLE pdns SET search_path = pdns;/, 'role SQL (password via stdin, not argv)';
-is $fakedb->{sql}[1][0], 'hearth', 'schema loaded into the suite database';
+is $fakedb->{sql}[1][0], 'hearth', 'schema loaded into the realm database';
 like $fakedb->{sql}[1][1], qr/CREATE SCHEMA IF NOT EXISTS pdns AUTHORIZATION pdns;\nSET ROLE pdns;\nSET search_path TO pdns;\nCREATE TABLE domains/, 'the distribution\'s schema file, in schema pdns, as pdns';
 my $conf = slurp("$d/pdns/pdns.d/hearth.conf");
 like $conf, qr/^launch=gpgsql$/m, 'gpgsql backend'; like $conf, qr/^gpgsql-password=\Q$pw\E$/m, 'password in the config pdns reads';
-like $conf, qr/^local-address=10\.50\.0\.5$/m, 'binds the configured address only'; like $conf, qr/^gpgsql-user=pdns$/m, 'as pdns'; like $conf, qr/^gpgsql-dbname=hearth$/m, 'the suite database';
+like $conf, qr/^local-address=10\.50\.0\.5$/m, 'binds the configured address only'; like $conf, qr/^gpgsql-user=pdns$/m, 'as pdns'; like $conf, qr/^gpgsql-dbname=hearth$/m, 'the realm database';
 is((stat "$d/pdns/pdns.d/hearth.conf")[2] & 0777, 0640, 'config 0640');
 ok $pm->{config_changed}, 'remembers the config changed (pdns needs a restart)';
 ok Hearth::DNS->can('reconcile_after_others') && Hearth::DNS->reconcile_after_others, 'dns re-derives after other features change (an aggregator like web)';
@@ -195,9 +195,9 @@ is_deeply $fakedb->{tried}[-1], [ 'pdns', $pw ], 'the role was tried with this n
     spew_atomic("$d/secrets/db.superuser.password", "su-secret\n", 0600);
     $fakedb->{roles} = {}; $fakedb->{schema} = 0; $fakedb->{sql} = [];
     my @c = dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'])->prepare;
-    like "@c", qr/created database role pdns on 203\.0\.113\.30.*created the pdns schema in the suite database on 203\.0\.113\.30/, 'role and schema made on the remote database' or diag explain \@c;
+    like "@c", qr/created database role pdns on 203\.0\.113\.30.*created the pdns schema in the realm database on 203\.0\.113\.30/, 'role and schema made on the remote database' or diag explain \@c;
     like $fakedb->{sql}[0][1], qr/^CREATE ROLE pdns LOGIN PASSWORD '\Q$pw\E';\nALTER ROLE pdns SET search_path = pdns;\n$/, 'the same SQL as locally, with this node\'s password';
-    is $fakedb->{sql}[1][0], 'hearth', 'the schema into the suite database there';
+    is $fakedb->{sql}[1][0], 'hearth', 'the schema into the realm database there';
     # the role exists there with another password (another node made it; its dns.password is not here): refused, never ALTERed
     $fakedb->{connect_error} = 'FATAL: password authentication failed for user "pdns"';
     unlink "$d/secrets/dns.password";
@@ -382,7 +382,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     spew_atomic("$d/config.d/dns.yml", $dns_conf);
 }
 
-# ---- DNS-01 challenges in the suite's database (schema dns): any dns node's refresh includes them
+# ---- DNS-01 challenges in the realm's database (schema dns): any dns node's refresh includes them
 sub dnsx (%o) { my $m = dns(); $m->{$_} = $o{$_} for keys %o; return $m }
 {
     package FakeChallengeStore;
@@ -413,7 +413,7 @@ sub dnsx (%o) { my $m = dns(); $m->{$_} = $o{$_} for keys %o; return $m }
     run_with_store($store, 'dns', 'challenge', 'set', 'home.test', 'tok-f');
     ok -e "$d/challenges-db.yml", 'without the table: the state file'; is_deeply dnsx(challenge_store => $store)->challenges, { 'home.test' => ['tok-f'] }, 'and read from it';
     unlink "$d/challenges-db.yml"; $store->{ok} = 1;
-    # the migration: the dns schema, as the suite role
+    # the migration: the dns schema, as the realm role
     my @mig;
     my @c = dnsx(migrate => sub { push @mig, 1; ("migrated dns to 001") })->reconcile;
     is $c[0], 'migrated dns to 001', 'apply migrates the dns schema first'; is scalar @mig, 1, 'once';
@@ -719,7 +719,7 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
 }
 
 # ---- a record is filed by its NAME, under the longest zone served here it falls under (docs/dns.md): a web node's site
-#      with a dotted host in another zone the suite serves, a child zone, a mail domain that is no zone of its own, a
+#      with a dotted host in another zone the realm serves, a child zone, a mail domain that is no zone of its own, a
 #      zone nobody here serves (left out, the doctor says so)
 {
     require Hearth::DNS::Records;
@@ -888,7 +888,7 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     unlink "$d/config.d/fleet.yml";
 }
 
-# ---- the CAA record (docs/dns.md, "The CAA record"): with Let's Encrypt signing for the suite every zone's apex names it as
+# ---- the CAA record (docs/dns.md, "The CAA record"): with Let's Encrypt signing for the realm every zone's apex names it as
 # the one authority that may issue; nothing with the Hearth CA; features.dns.caa: false turns it off; a config CAA replaces it
 {
     my $caa = sub ($want, $zone) { return [ map { $_->{content} } grep { $_->{name} eq $zone && $_->{type} eq 'CAA' } @{ $want->{$zone} } ] };

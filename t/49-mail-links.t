@@ -54,7 +54,7 @@ my $NOW = 1_798_000_000;          # 2026-12-23 04:26 UTC: a Wednesday
     ($s) = event_score('Your receipt and tickets for the game', 'Saturday 2:00 PM at the stadium, 2026-12-26', %o, from => 'tickets@club.test'); ok $s >= 2, 'a receipt with tickets for a game still goes (a weight, not a veto)';
     ($s, $why) = event_score('Meeting Friday at 3 pm', 'agenda', %o, from => 'ann@x.test', dismissed_before => 3); like $why, qr/3 dismissed from this sender/; is $s, 5 - 2 - 0 + 0, 'three dismissals cost two';
     ($s, $why) = event_score('Reminder: Haircut at 1:30 PM today', 'x', %o, from => 'noreply@home.test', own_from => 'noreply@home.test'); is $s, -99, "the calendar's own reminder"; like $why, qr/own mail/;
-    ($s, $why) = event_score('[hearth] 2 problems on web31', 'meeting at 3 pm', %o, from => 'Hearth <noreply@home.test>', own_from => 'noreply@home.test'); is $s, -99, "the suite's own alert"; like $why, qr/alert/;
+    ($s, $why) = event_score('[hearth] 2 problems on web31', 'meeting at 3 pm', %o, from => 'Hearth <noreply@home.test>', own_from => 'noreply@home.test'); is $s, -99, "the realm's own alert"; like $why, qr/alert/;
     ($s) = event_score('Reminder: x', 'meeting 3 pm', %o, from => 'someone@else.test', own_from => 'noreply@home.test'); ok $s > 0, 'the same subject from anyone else is just mail';
     is_deeply [ event_score('', '', %o) ], [ 0, 'empty' ], 'nothing at all';
     ($s, $why) = event_score('Hello', 'how are you', %o); is $s, 0; is $why, 'nothing date-like';
@@ -221,7 +221,7 @@ SKIP: {
     # an account that opted out of the block link still gets its calendar link
     $dbh->{optout}{1} = 1; $dbh->{links} = [];
     ($ctx, $bad) = feed(bl(mail => { block_link => 'both' }), rcpt => ['ann@home.test']); is scalar @{ $dbh->{links} }, 1, 'the block-link opt-out is its own switch'; delete $dbh->{optout}{1};
-    # the calendar tables missing (a suite without the calendar): the message is untouched
+    # the calendar tables missing (a realm without the calendar): the message is untouched
     $dbh->{cal_table} = 0; $dbh->{links} = [];
     ($ctx, $bad) = feed(bl(), rcpt => ['ann@home.test']); is_deeply $bad, [], 'no calendar schema: continues'; is scalar @{ $dbh->{links} }, 0, 'no row'; is scalar @{ $ctx->{headers} }, 0, 'no header'; $dbh->{cal_table} = 1;
     # off by default: the milter does nothing for the calendar

@@ -235,7 +235,7 @@ is_deeply JSON::PP->new->decode($out)->{forwards}, [ { in => 'eth1', out => 'eth
 }
 
 # ---- behind the edges (fleet.edges): the ports the edge routes to a node open only to the edges, the trusted and the
-# admin networks; a suite without fleet.edges, and public: true, are as before; the edge's own ports (public => 1) stay public
+# admin networks; a realm without fleet.edges, and public: true, are as before; the edge's own ports (public => 1) stay public
 {
     my @p = ({ port => '80', proto => 'tcp', feature => 'web' }, { port => '443', proto => 'tcp', feature => 'web' }, { port => '53', proto => 'udp', feature => 'dns' }, { port => '53', proto => 'tcp', feature => 'dns' },
              { port => '25', proto => 'tcp', feature => 'mail' }, { port => '8443', proto => 'tcp', from => ['198.51.100.1/32'], feature => 'web' }, { port => '5432', proto => 'tcp', from => ['10.50.0.0/22'], feature => 'db' },

@@ -7,7 +7,7 @@ use Hearth::Util ();
 use Hearth::Domains::Check ();
 use Hearth::Domains::Store ();
 
-# The admin page's Domains (docs/domains.md, docs/login.md "The admin page"): every domain of the suite with its owner,
+# The admin page's Domains (docs/domains.md, docs/login.md "The admin page"): every domain of the realm with its owner,
 # registrar, state, expiry and the glue per public resolver; one domain's status in words; Check now.
 #
 #   GET  /admin/domains                 the table (?state= one state)
@@ -22,10 +22,10 @@ use Hearth::Domains::Store ();
 #   GET  /admin/domains/show?domain=&fragment=1   the status panel alone: the page repaints it every 15 s while the domain
 #                                       waits (added, glue-pending, removing, a registrar write pending)
 #
-# Read from the suite's database (identity.domains) on the login's own handle; the page never holds a registrar key: the
+# Read from the realm's database (identity.domains) on the login's own handle; the page never holds a registrar key: the
 # changes are Hearth::Domains::Manage's, the registrar write a fleet request for the node that holds the account.
 
-use constant NO_TABLE => 'The domains table is not in the suite\'s database yet: it comes with schema identity 021 (hearth apply on an identity node after the upgrade), then sudo hearth domains import on a node with the domains feature.';
+use constant NO_TABLE => 'The domains table is not in the realm\'s database yet: it comes with schema identity 021 (hearth apply on an identity node after the upgrade), then sudo hearth domains import on a node with the domains feature.';
 
 sub domains_store ($c) { return $c->app->domains }
 
@@ -46,7 +46,7 @@ sub admin_domain ($c, %o) {
     my $st = $c->domains_store or return $c->admin_domains(error => NO_TABLE);
     my $d = lc($c->param('domain') // '');
     my $row = Hearth::Util::valid_domain($d) ? eval { $st->get($d) } : undef;
-    return $c->admin_domains(error => "No such domain: $d is not one of the suite's domains.", status => 404) unless $row;
+    return $c->admin_domains(error => "No such domain: $d is not one of the realm's domains.", status => 404) unless $row;
     my $now = time;
     my $w = Hearth::Domains::Check::words($row, now => $now);
     # the status panel alone, for its repaint
@@ -109,7 +109,7 @@ sub admin_domain_remove ($c) {
     $c->flash(notice => $r->{said});
     return $c->redirect_to(_show($r->{domain}));
 }
-# the registrar accounts the suite holds (the domains feature's facts), for the Add form
+# the registrar accounts the realm holds (the domains feature's facts), for the Add form
 sub registrar_choices ($c) { require Hearth::Domains::Manage; return Hearth::Domains::Manage::registrar_names({ facts => [ $c->facts ] }) }
 
 # where Check now goes back to: the table, or the domain's own page
@@ -119,19 +119,19 @@ sub admin_domain_check ($c) {
     my $st = $c->domains_store or return $c->admin_domains(error => NO_TABLE);
     my $d = lc($c->param('domain') // '');
     my $row = Hearth::Util::valid_domain($d) ? eval { $st->get($d) } : undef;
-    return $c->admin_domains(error => 'Which domain? That is not one of the suite\'s domains.') unless $row;
+    return $c->admin_domains(error => 'Which domain? That is not one of the realm\'s domains.') unless $row;
     my $app = $c->app;
     my $exp = Hearth::Domains::Check::expected_for(cfg => $app->hearth, facts => [ $c->facts ]);
     my $r = $app->hearth->{features}{domains};
     my $res = ref $r eq 'HASH' && ref $r->{resolvers} eq 'ARRAY' && @{ $r->{resolvers} } ? $r->{resolvers} : [ Hearth::Domains::Check::RESOLVERS ];
     my $g = Hearth::Domains::Check::glue($d, $exp, probe => $app->{domains_probe}, resolvers => $res);
     my $to = eval { Hearth::Domains::Check::record_glue($st, $row, $g, $exp) } // $row->{state};
-    my @said = ($g->{ok} ? "$d: both resolvers send it to the suite's nameservers." : "$d: the resolvers do not agree with the suite yet" . (@{ $g->{problems} } ? ' -- ' . $g->{problems}[0] : '') . '.');
+    my @said = ($g->{ok} ? "$d: both resolvers send it to the realm's nameservers." : "$d: the resolvers do not agree with the realm yet" . (@{ $g->{problems} } ? ' -- ' . $g->{problems}[0] : '') . '.');
     push @said, "It is $to now." if $to ne $row->{state};
     if (length($row->{registrar} // '')) {
         my $rq = $app->requests;
         my $id = $rq ? eval { $rq->add(kind => 'domains.check', args => { domain => $d }, target => undef, asked_by => $c->current->{email}) } : undef;
-        push @said, defined $id ? "The registrar is asked by a node with the domains feature within a minute (request $id)." : 'The registrar could not be asked: ' . ($rq ? 'the request was not queued.' : 'the request queue is not set up on this suite.');
+        push @said, defined $id ? "The registrar is asked by a node with the domains feature within a minute (request $id)." : 'The registrar could not be asked: ' . ($rq ? 'the request was not queued.' : 'the request queue is not set up on this realm.');
     }
     $c->flash(notice => join(' ', @said));
     return $c->redirect_to($c->_back($d));
@@ -142,7 +142,7 @@ sub admin_domain_check ($c) {
 __DATA__
 
 @@ admin_domains.html.ep
-%# Domains: every domain of the suite -- owner, registrar, state, expiry, the glue per resolver -- and Check now per row
+%# Domains: every domain of the realm -- owner, registrar, state, expiry, the glue per resolver -- and Check now per row
 % layout 'hearth', title => 'Domains', app_name => 'Admin', menu_email => $s->{email};
 % my %pill = (ok => 'pill--ok', note => 'pill--warn', waiting => 'pill--warn', problem => 'pill--error', unknown => '');
 <div class="wide">
@@ -151,12 +151,12 @@ __DATA__
 % if (!$table_ok) {
 <p class="banner banner--info"><%= Hearth::Login::App::Controller::Domains::NO_TABLE %></p>
 % } else {
-<p class="lead">The domains the suite serves: who each belongs to, at which registrar account, and whether the world finds it. The nameservers are checked at the public resolvers <%= join(' and ', @$resolvers) %> every 5 minutes while a domain waits for its delegation and every hour once it is live; the registrar is asked at most once an hour. Check now asks the resolvers at once and the registrar within a minute.</p>
+<p class="lead">The domains the realm serves: who each belongs to, at which registrar account, and whether the world finds it. The nameservers are checked at the public resolvers <%= join(' and ', @$resolvers) %> every 5 minutes while a domain waits for its delegation and every hour once it is live; the registrar is asked at most once an hour. Check now asks the resolvers at once and the registrar within a minute.</p>
 % if ($can_022) {
 %   my $f = stash('form') // {};
 %   my @regs = $c->registrar_choices;
 <details class="panel" id="add"<%= (stash('plan') || stash('form')) ? ' open' : '' %>><summary class="panel__head"><h2 class="panel__title">Add a domain</h2></summary><div class="panel__body">
-<p>A domain the registrar account already holds -- nothing is bought here. The suite serves its zone and takes its mail within a minute; once its nameservers answer, the node that holds the registrar account points the domain at them (one write, skipped when it is so already), and the public resolvers are watched every 5 minutes until both agree.</p>
+<p>A domain the registrar account already holds -- nothing is bought here. The realm serves its zone and takes its mail within a minute; once its nameservers answer, the node that holds the registrar account points the domain at them (one write, skipped when it is so already), and the public resolvers are watched every 5 minutes until both agree.</p>
 <form method="post" action="/admin/domains/add">
   <div class="form-row"><label class="form-label" for="add-domain">Domain</label><input class="form-input" id="add-domain" name="domain" type="text" placeholder="example.org" value="<%= $f->{domain} // '' %>" autocomplete="off" spellcheck="false" required></div>
   <div class="form-row"><label class="form-label" for="add-registrar">Registrar account</label><select class="form-select" id="add-registrar" name="registrar">
@@ -192,7 +192,7 @@ __DATA__
 </form>
 <section class="panel" id="domains"><div class="panel__body">
 %   if (!@$items) {
-<p class="text-muted">No domains recorded<%= defined $state ? " in the state $state" : '' %>. <code>sudo hearth domains import</code> on a node with the domains feature makes the rows for the domains the suite serves.</p>
+<p class="text-muted">No domains recorded<%= defined $state ? " in the state $state" : '' %>. <code>sudo hearth domains import</code> on a node with the domains feature makes the rows for the domains the realm serves.</p>
 %   } else {
 <div class="table-wrap"><table class="table table--compact"><thead><tr><th>Domain</th><th>Owner</th><th>Registrar</th><th>State</th><th>Expires</th>
 %     for my $res (@$resolvers) {
@@ -203,7 +203,7 @@ __DATA__
 %       my $w = $r->{w};
 <tr class="domain domain--<%= $w->{level} %>">
 <td><a href="/admin/domains/show?domain=<%= Mojo::Util::url_escape($r->{domain}) %>"><strong><%= $r->{domain} %></strong></a></td>
-<td><% if ($r->{base}) { %><span class="text-muted">the suite</span><% } elsif (defined $r->{owner}) { %><a href="/admin/accounts/show?email=<%= Mojo::Util::url_escape($r->{owner}) %>"><%= $r->{owner} %></a><% } else { %><span class="text-muted">no user</span><% } %></td>
+<td><% if ($r->{base}) { %><span class="text-muted">the realm</span><% } elsif (defined $r->{owner}) { %><a href="/admin/accounts/show?email=<%= Mojo::Util::url_escape($r->{owner}) %>"><%= $r->{owner} %></a><% } else { %><span class="text-muted">no user</span><% } %></td>
 <td><%= length($r->{registrar} // '') ? $r->{registrar} : '–' %></td>
 <td><%= $r->{state} %></td>
 <td><% if (defined $r->{reg_expires}) { %><%= $r->{reg_expires} %><small class="sub"><%= defined $r->{reg_days_left} ? ($r->{reg_days_left} < 0 ? 'expired' : "$r->{reg_days_left} days left") : '' %><%= defined $r->{reg_auto_renew} ? ($r->{reg_auto_renew} ? ', auto-renew' : ', no auto-renew') : '' %></small><% } else { %>–<% } %></td>
@@ -243,11 +243,11 @@ __DATA__
 %   }
 %   if (length($r->{registrar} // '')) {
 <section class="panel" id="glue-set"><div class="panel__head"><h2 class="panel__title">Nameservers at the registrar</h2></div><div class="panel__body">
-<p>Its DNS is meant to be <strong><%= $r->{delegate} eq 'registrar' ? "at the registrar's own nameservers" : "at the suite's nameservers" %></strong>. The registrar account "<%= $r->{registrar} %>" is changed by the node that holds it, once, after the suite's nameservers answer for the domain -- not at all when it is so already.</p>
+<p>Its DNS is meant to be <strong><%= $r->{delegate} eq 'registrar' ? "at the registrar's own nameservers" : "at the realm's nameservers" %></strong>. The registrar account "<%= $r->{registrar} %>" is changed by the node that holds it, once, after the realm's nameservers answer for the domain -- not at all when it is so already.</p>
 <form method="post" action="/admin/domains/glue"><input type="hidden" name="domain" value="<%= $d %>">
   <div class="form-row"><label class="form-label" for="glue-to">Point it at</label><select class="form-select" id="glue-to" name="to">
 %     if ($r->{state} ne 'removing') {
-    <option value="suite"<%= $r->{delegate} eq 'suite' ? ' selected' : '' %>>the suite's nameservers</option>
+    <option value="suite"<%= $r->{delegate} eq 'suite' ? ' selected' : '' %>>the realm's nameservers</option>
 %     }
     <option value="registrar"<%= $r->{delegate} eq 'registrar' || $r->{state} eq 'removing' ? ' selected' : '' %>>the registrar's own DNS (hand it back)</option>
   </select></div>
@@ -261,15 +261,15 @@ __DATA__
 %     if (@$accounts) {
 <p>It cannot be removed while these accounts have their own address at it: <%= join(', ', @$accounts) %>. Give them another address or delete them first.</p>
 %     } else {
-<p>Mail to it is refused from the next minute on<%= @$aliases ? ' and its ' . scalar(@$aliases) . ' address' . (@$aliases == 1 ? '' : 'es') . ' (' . join(', ', map { $_->{address} } @$aliases) . ') go' : '' %>; its DKIM keys are archived and it leaves its certificate at the next renewal. Its zone stays on the suite's nameservers until the world no longer asks them, then the domain is gone. Mailboxes stay: they belong to accounts.</p>
-<p>The registrar is left alone unless you tick the box: it keeps naming the suite's nameservers until someone changes that there.</p>
+<p>Mail to it is refused from the next minute on<%= @$aliases ? ' and its ' . scalar(@$aliases) . ' address' . (@$aliases == 1 ? '' : 'es') . ' (' . join(', ', map { $_->{address} } @$aliases) . ') go' : '' %>; its DKIM keys are archived and it leaves its certificate at the next renewal. Its zone stays on the realm's nameservers until the world no longer asks them, then the domain is gone. Mailboxes stay: they belong to accounts.</p>
+<p>The registrar is left alone unless you tick the box: it keeps naming the realm's nameservers until someone changes that there.</p>
 <form method="post" action="/admin/domains/remove"><input type="hidden" name="domain" value="<%= $d %>">
 %       if (length($r->{registrar} // '')) {
   <div class="form-row"><label class="check"><input type="checkbox" name="restore_registrar_dns" value="1"> <span>Also hand its DNS back to the registrar "<%= $r->{registrar} %>" (its own nameservers)</span></label></div>
 %       }
   <div class="form-row"><label class="check"><input type="checkbox" name="force" value="1"> <span>Drop the zone at the next check, without waiting for the resolvers</span></label></div>
   <div class="form-row"><label class="form-label" for="remove-confirm">Type the domain to confirm</label><input class="form-input" id="remove-confirm" name="confirm" type="text" placeholder="<%= $d %>" autocomplete="off" spellcheck="false" required></div>
-  <div class="form-actions"><button type="submit" class="btn btn-danger" onclick="return confirm('Remove <%= $d %> from the suite?')">Remove</button></div>
+  <div class="form-actions"><button type="submit" class="btn btn-danger" onclick="return confirm('Remove <%= $d %> from the realm?')">Remove</button></div>
 </form>
 %     }
 </div></section>
@@ -278,7 +278,7 @@ __DATA__
 <section class="panel" id="glue"><div class="panel__head"><h2 class="panel__title">The nameservers, as the public resolvers see them</h2></div><div class="panel__body">
 % my $exp = ref $r->{expected} eq 'HASH' ? $r->{expected} : {};
 % if (@{ $exp->{nameservers} // [] }) {
-<p>The suite's nameservers: <% for my $h (@{ $exp->{nameservers} }) { %><code><%= $h %></code><%= @{ $exp->{addresses}{$h} // [] } ? ' at ' . join(', ', @{ $exp->{addresses}{$h} }) : '' %> <% } %></p>
+<p>The realm's nameservers: <% for my $h (@{ $exp->{nameservers} }) { %><code><%= $h %></code><%= @{ $exp->{addresses}{$h} // [] } ? ' at ' . join(', ', @{ $exp->{addresses}{$h} }) : '' %> <% } %></p>
 % }
 % my $g = ref $r->{glue} eq 'HASH' ? $r->{glue}{resolvers} // {} : {};
 % if (!%$g) {

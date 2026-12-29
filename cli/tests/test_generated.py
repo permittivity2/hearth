@@ -141,6 +141,8 @@ def test_profiles(signed_in, run, api, secrets):
     assert "ann@example.com" in out
     code, out, err = run("-p", "lab", "whoami")
     assert "bob@example.com" in out, "-p picks another profile for one command"
+    code, out, err = run("--realm", "lab", "whoami")
+    assert "bob@example.com" in out, "--realm is the same option as -p/--profile"
     code, out, err = run("profile", "use", "nowhere")
     assert code == 1 and "no profile nowhere" in err
     code, out, err = run("profile", "remove", "lab")

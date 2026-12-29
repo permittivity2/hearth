@@ -559,7 +559,7 @@
       "params" : [],
       "path" : "/api/v1/account/domains",
       "scope" : "read",
-      "summary" : "The domains of the suite that are yours: each with its state, whether its delegation is right and when the registration runs out.",
+      "summary" : "The domains of the realm that are yours: each with its state, whether its delegation is right and when the registration runs out.",
       "title" : "List my domains",
       "who" : "signed-in"
     },
@@ -657,7 +657,7 @@
       "params" : [],
       "path" : "/api/v1/ai/consents",
       "scope" : "read",
-      "summary" : "Every use of the suite's AI that needs your agreement, with the words you agree to and whether you did.",
+      "summary" : "Every use of the realm's AI that needs your agreement, with the words you agree to and whether you did.",
       "title" : "Show my AI approvals",
       "who" : "signed-in"
     },
@@ -724,7 +724,7 @@
       ],
       "path" : "/api/v1/invites",
       "scope" : "write",
-      "summary" : "Send an invite to a person outside the suite: they get a mail with a link to make an account.",
+      "summary" : "Send an invite to a person outside the realm: they get a mail with a link to make an account.",
       "title" : "Invite someone",
       "who" : "signed-in"
     },
@@ -1105,7 +1105,7 @@
       ],
       "path" : "/api/v1/mail/identities/{id}",
       "scope" : "write",
-      "summary" : "The identity goes from the From menu -- and stays gone: the suite does not fill it in again.",
+      "summary" : "The identity goes from the From menu -- and stays gone: the realm does not fill it in again.",
       "title" : "Remove an identity",
       "who" : "signed-in"
     },
@@ -1175,7 +1175,7 @@
           "required" : false
         },
         {
-          "about" : "true or false: the From is the person's choice: the suite keeps it as written. True when `from` is given, false otherwise; false lets the suite's reply identity pick the masked address the original came to.",
+          "about" : "true or false: the From is the person's choice: the realm keeps it as written. True when `from` is given, false otherwise; false lets the realm's reply identity pick the masked address the original came to.",
           "in" : "body",
           "name" : "from_chosen",
           "required" : false
@@ -2019,7 +2019,7 @@
       ],
       "path" : "/api/v1/drive/grants",
       "scope" : "write",
-      "summary" : "A file or folder shared read-only with another account of the suite, by one of its addresses.",
+      "summary" : "A file or folder shared read-only with another account of the realm, by one of its addresses.",
       "title" : "Share with a person",
       "who" : "signed-in"
     },
@@ -2753,7 +2753,7 @@
       ],
       "path" : "/api/v1/calendar/invitations",
       "scope" : "read",
-      "summary" : "Invitations to you from people of this suite: waiting for an answer, or answered.",
+      "summary" : "Invitations to you from people of this realm: waiting for an answer, or answered.",
       "title" : "List my invitations",
       "who" : "signed-in"
     },
@@ -2782,7 +2782,7 @@
       ],
       "path" : "/api/v1/calendar/invitations/{invitation_id}/answer",
       "scope" : "write",
-      "summary" : "Yes, maybe or no to an invitation from this suite: yes and maybe put the event in your calendar; the organizer's event shows your answer at once.",
+      "summary" : "Yes, maybe or no to an invitation from this realm: yes and maybe put the event in your calendar; the organizer's event shows your answer at once.",
       "title" : "Answer an invitation",
       "who" : "signed-in"
     },
@@ -2792,7 +2792,7 @@
       "params" : [],
       "path" : "/api/v1/calendar/settings",
       "scope" : "read",
-      "summary" : "The zone and the week start the suite's calendar uses, and the account's mail-links switches.",
+      "summary" : "The zone and the week start the realm's calendar uses, and the account's mail-links switches.",
       "title" : "Show my calendar settings",
       "who" : "signed-in"
     },
@@ -3736,7 +3736,7 @@
       ],
       "path" : "/api/v1/search",
       "scope" : "read",
-      "summary" : "One search over your notes, files, calendar, contacts and mail -- whatever the suite runs -- asked live.",
+      "summary" : "One search over your notes, files, calendar, contacts and mail -- whatever the realm runs -- asked live.",
       "title" : "Search everything",
       "who" : "signed-in"
     },
@@ -3925,13 +3925,13 @@
           "required" : false
         },
         {
-          "about" : "The account's own window in days, 1 to 3650; 0 = the suite's.",
+          "about" : "The account's own window in days, 1 to 3650; 0 = the realm's.",
           "in" : "body",
           "name" : "days",
           "required" : false
         },
         {
-          "about" : "true: both back to the suite's numbers (left and days are then ignored).",
+          "about" : "true: both back to the realm's numbers (left and days are then ignored).",
           "in" : "body",
           "name" : "default",
           "required" : false
@@ -3939,7 +3939,7 @@
       ],
       "path" : "/api/v1/admin/accounts/{id}/invites",
       "scope" : "admin",
-      "summary" : "What the admin page's Invites block does: how many invites the account may send in any so many days (0 = unlimited), its own window, or back to the suite's numbers.",
+      "summary" : "What the admin page's Invites block does: how many invites the account may send in any so many days (0 = unlimited), its own window, or back to the realm's numbers.",
       "title" : "Set an account's invite numbers",
       "who" : "admin"
     },
@@ -3950,7 +3950,7 @@
       "path" : "/api/v1/admin/invite-settings",
       "scope" : "admin",
       "summary" : "How many invites every account may send in any so many days, the wait of a new account, and how long a link works.",
-      "title" : "Show the suite's invite numbers",
+      "title" : "Show the realm's invite numbers",
       "who" : "admin"
     },
     {
@@ -3973,7 +3973,7 @@
       "path" : "/api/v1/admin/invite-settings",
       "scope" : "admin",
       "summary" : "How many invites every account may send (limit) in any so many days (days): what the admin page's Invite sets.",
-      "title" : "Set the suite's invite numbers",
+      "title" : "Set the realm's invite numbers",
       "who" : "admin"
     },
     {
@@ -3982,7 +3982,7 @@
       "params" : [],
       "path" : "/api/v1/admin/send-limit",
       "scope" : "admin",
-      "summary" : "How many recipients a day a limited account may send to, suite-wide. An account in good standing has no limit at all.",
+      "summary" : "How many recipients a day a limited account may send to, realm-wide. An account in good standing has no limit at all.",
       "title" : "Show the mail-out number for limited accounts",
       "who" : "admin"
     },
@@ -4022,7 +4022,7 @@
       ],
       "path" : "/api/v1/admin/accounts/{id}/send-limit",
       "scope" : "admin",
-      "summary" : "What the admin page's \"Mail out per day while limited\" block shows: the account's own number, the suite's, and what holds now.",
+      "summary" : "What the admin page's \"Mail out per day while limited\" block shows: the account's own number, the realm's, and what holds now.",
       "title" : "Show an account's mail out while limited",
       "who" : "admin"
     },
@@ -4049,7 +4049,7 @@
           "required" : false
         },
         {
-          "about" : "true: back to the suite's number.",
+          "about" : "true: back to the realm's number.",
           "in" : "body",
           "name" : "default",
           "required" : false
@@ -4057,7 +4057,7 @@
       ],
       "path" : "/api/v1/admin/accounts/{id}/send-limit",
       "scope" : "admin",
-      "summary" : "The account's own number of recipients a day while it is limited, no limit even while limited, or back to the suite's number.",
+      "summary" : "The account's own number of recipients a day while it is limited, no limit even while limited, or back to the realm's number.",
       "title" : "Set an account's mail out while limited",
       "who" : "admin"
     },
@@ -4237,7 +4237,7 @@
       "params" : [],
       "path" : "/api/v1/admin/fleet/features",
       "scope" : "admin",
-      "summary" : "One card per feature of the suite: nodes, ok/problem/down, the first problem, a headline from the facts.",
+      "summary" : "One card per feature of the realm: nodes, ok/problem/down, the first problem, a headline from the facts.",
       "title" : "List the features",
       "who" : "admin"
     },
@@ -4247,7 +4247,7 @@
       "params" : [],
       "path" : "/api/v1/admin/fleet/certificates",
       "scope" : "admin",
-      "summary" : "The suite's certificate bundles and every node's installed certificates, from the facts.",
+      "summary" : "The realm's certificate bundles and every node's installed certificates, from the facts.",
       "title" : "Show the certificates",
       "who" : "admin"
     },
@@ -4387,7 +4387,7 @@
       ],
       "path" : "/api/v1/admin/domains",
       "scope" : "admin",
-      "summary" : "The suite's mail domains: accounts and addresses at each, the DKIM keys as the mail nodes report them, and with check=1 what DNS publishes.",
+      "summary" : "The realm's mail domains: accounts and addresses at each, the DKIM keys as the mail nodes report them, and with check=1 what DNS publishes.",
       "title" : "List the mail domains",
       "who" : "admin"
     },
@@ -4427,8 +4427,8 @@
       ],
       "path" : "/api/v1/admin/managed-domains",
       "scope" : "admin",
-      "summary" : "Every domain the suite serves or is bringing in: its owner (or no user), its registrar account, its state, the glue as two public resolvers see it and the registration as the registrar last said.",
-      "title" : "List the suite's domains",
+      "summary" : "Every domain the realm serves or is bringing in: its owner (or no user), its registrar account, its state, the glue as two public resolvers see it and the registration as the registrar last said.",
+      "title" : "List the realm's domains",
       "who" : "admin"
     },
     {
@@ -4465,7 +4465,7 @@
           "required" : true
         },
         {
-          "about" : "The registrar account's name, or `none` (by hand). Left out: the only account the suite holds.",
+          "about" : "The registrar account's name, or `none` (by hand). Left out: the only account the realm holds.",
           "in" : "body",
           "name" : "registrar",
           "required" : false
@@ -4485,7 +4485,7 @@
       ],
       "path" : "/api/v1/admin/managed-domains",
       "scope" : "admin",
-      "summary" : "Bring a domain the suite's registrar account already holds into the suite: its zone, its mail, its DKIM key, its certificate, then the registrar's nameservers pointed at the suite. Never buys anything.",
+      "summary" : "Bring a domain the realm's registrar account already holds into the realm: its zone, its mail, its DKIM key, its certificate, then the registrar's nameservers pointed at the realm. Never buys anything.",
       "title" : "Add a domain",
       "who" : "admin"
     },
@@ -4537,7 +4537,7 @@
       ],
       "path" : "/api/v1/admin/managed-domains/{domain}/nameservers",
       "scope" : "admin",
-      "summary" : "Point a domain's nameservers at the suite (setCustom) or hand its DNS back to the registrar (setDefault), the domain typed to confirm.",
+      "summary" : "Point a domain's nameservers at the realm (setCustom) or hand its DNS back to the registrar (setDefault), the domain typed to confirm.",
       "title" : "Set a domain's nameservers",
       "who" : "admin"
     },
@@ -4572,7 +4572,7 @@
       ],
       "path" : "/api/v1/admin/managed-domains/{domain}",
       "scope" : "admin",
-      "summary" : "Take a domain out of the suite, its name typed to confirm: mail to it is refused at once, its zone goes once the registrar no longer sends the world here. Mailboxes stay.",
+      "summary" : "Take a domain out of the realm, its name typed to confirm: mail to it is refused at once, its zone goes once the registrar no longer sends the world here. Mailboxes stay.",
       "title" : "Remove a domain",
       "who" : "admin"
     },
@@ -4599,7 +4599,7 @@
       ],
       "path" : "/api/v1/admin/oauth-clients/{client_id}",
       "scope" : "admin",
-      "summary" : "The app is gone from the suite: every account's consent to it and every token of its go with it.",
+      "summary" : "The app is gone from the realm: every account's consent to it and every token of its go with it.",
       "title" : "Remove an OAuth client",
       "who" : "admin"
     },

@@ -55,7 +55,7 @@
   --app-lg:   1.125rem;
   --app-xl:   1.375rem;
 
-  --font-primary: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;   /* no web font: nothing leaves the suite */
+  --font-primary: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;   /* no web font: nothing leaves the realm */
 
   --weight-light: 300; --weight-normal: 400; --weight-medium: 500; --weight-semibold: 600;
   --leading-tight: 1.2; --leading-normal: 1.6; --leading-relaxed: 1.8;
@@ -482,7 +482,7 @@ summary.no-marker::-webkit-details-marker { display: none; }
 /* --- app launcher (post-cutover #94) --------------------------------------
    The dotted-grid button left of the account name; its panel is one more
    .menu (shell.js opens and closes it by data-menu id) holding a grid of
-   tiles, one per app of the suite, alphabetical. Markup: header.html.ep. */
+   tiles, one per app of the realm, alphabetical. Markup: header.html.ep. */
 .launcher { position: relative; }
 .launcher-btn {
   width: 36px; height: 36px; border-radius: 50%;
@@ -506,7 +506,7 @@ summary.no-marker::-webkit-details-marker { display: none; }
 .launcher__tile:hover .launcher__icon, .launcher__tile:focus-visible .launcher__icon { color: var(--silver-bright); }
 .launcher__label { line-height: 1.2; text-align: center; }
 /* the admin tiles (an account with the admin role: the admin page, the metrics site): a caption and a
-   second grid under the apps, set off by a line, so they never read as apps of the suite */
+   second grid under the apps, set off by a line, so they never read as apps of the realm */
 .launcher__group { margin: var(--space-3) var(--space-2) var(--space-1); padding-top: var(--space-3); border-top: 1px solid var(--border); font-size: var(--app-xs); text-transform: uppercase; letter-spacing: var(--tracking-wider); color: var(--text-muted); }
 
 @media (max-width: 860px) {
@@ -558,7 +558,7 @@ summary.no-marker::-webkit-details-marker { display: none; }
 }
 @media (max-width: 480px) {
   .topbar { gap: var(--space-2); }
-  .topbar__app { display: none; }   /* the logo alone names the suite; the page's heading names the app */
+  .topbar__app { display: none; }   /* the logo alone names the realm; the page's heading names the app */
 }
 /* fingers, not pointers: every small control grows to a thumb-sized target */
 @media (pointer: coarse) {

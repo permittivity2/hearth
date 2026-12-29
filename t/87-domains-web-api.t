@@ -1,4 +1,4 @@
-# The suite's domains through the doors people use (docs/domains.md): the API's domains-list, domain-status (fresh: the
+# The realm's domains through the doors people use (docs/domains.md): the API's domains-list, domain-status (fresh: the
 # resolvers asked from the API node, the registrar's half queued as domains.check) and a plain account's my-domains; the
 # admin page's Domains, one domain's page, Check now. On a throwaway PostgreSQL with the identity schema; the resolvers
 # are a fake, the token resolver is the store's own with the tokens' rows faked.
@@ -119,19 +119,19 @@ my $probe = sub ($server, $name, $type) {
       ->content_like(qr{<p>alpha\.example belongs to bob\@example\.com\.</p>}, 'the words')
       ->content_like(qr{The registrar says it is in good standing \(status Ok\)}, 'the registrar\'s word')
       ->content_like(qr{Transfer lock on, WHOIS privacy on\.});
-    $t->get_ok('/admin/domains/show?domain=nope.example' => $ck)->status_is(404)->content_like(qr/not one of the suite&#39;s domains/);
+    $t->get_ok('/admin/domains/show?domain=nope.example' => $ck)->status_is(404)->content_like(qr/not one of the realm&#39;s domains/);
     $t->post_ok('/admin/domains/check' => { %$ck, Origin => 'https://login.example.com' } => form => { domain => 'gamma.example', back => 'show' })->status_is(302)
       ->header_is(Location => '/admin/domains/show?domain=gamma.example', 'back to the domain');
-    $t->get_ok('/admin/domains/show?domain=gamma.example' => $ck)->status_is(200)->content_like(qr/gamma\.example: the resolvers do not agree with the suite yet -- 8\.8\.8\.8 sees the nameservers dns1/, 'the notice says what the resolvers said')
+    $t->get_ok('/admin/domains/show?domain=gamma.example' => $ck)->status_is(200)->content_like(qr/gamma\.example: the resolvers do not agree with the realm yet -- 8\.8\.8\.8 sees the nameservers dns1/, 'the notice says what the resolvers said')
       ;
     $st->add(domain => 'delta.example', state => 'added', added_by => 'test'); $NS{'delta.example'} = [qw(ns1.example.com ns2.example.com)];
     $t->post_ok('/admin/domains/check' => { %$ck, Origin => 'https://login.example.com' } => form => { domain => 'delta.example' })->status_is(302);
-    $t->get_ok('/admin/domains' => $ck)->content_like(qr/delta\.example: both resolvers send it to the suite&#39;s nameservers\. It is active now\./, 'a step of the state machine said');
+    $t->get_ok('/admin/domains' => $ck)->content_like(qr/delta\.example: both resolvers send it to the realm&#39;s nameservers\. It is active now\./, 'a step of the state machine said');
     is $st->get('delta.example')->{state}, 'active', 'and made';
     $NS{'gamma.example'} = [qw(ns1.example.com ns2.example.com)];
     my $before = scalar $RQ->list(kind => 'domains.check');
     $t->post_ok('/admin/domains/check' => { %$ck, Origin => 'https://login.example.com' } => form => { domain => 'alpha.example' })->status_is(302)->header_is(Location => '/admin/domains');
-    $t->get_ok('/admin/domains' => $ck)->content_like(qr/alpha\.example: both resolvers send it to the suite&#39;s nameservers\. The registrar is asked by a node with the domains feature within a minute \(request \d+\)\./, 'Check now: the resolvers at once, the registrar queued');
+    $t->get_ok('/admin/domains' => $ck)->content_like(qr/alpha\.example: both resolvers send it to the realm&#39;s nameservers\. The registrar is asked by a node with the domains feature within a minute \(request \d+\)\./, 'Check now: the resolvers at once, the registrar queued');
     is scalar($RQ->list(kind => 'domains.check')), $before + 1, 'one request more';
     $t->post_ok('/admin/domains/check' => $ck => form => { domain => 'alpha.example' })->status_is(403, 'a post from elsewhere is refused');
 }

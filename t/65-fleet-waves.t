@@ -99,7 +99,7 @@ sub last_wave_of_pool ($plan, $pool) { my $last; for my $i (0 .. $#{ $plan->{wav
     my @m = map { { %$_, master => 1 } } status_of(@NODES[0 .. 2]);
     is Hearth::Fleet::plan_waves(\@m, self => '10.0.0.56')->{canary}, '10.0.0.54', 'every node a master: the first that is not self';
     is_deeply Hearth::Fleet::plan_waves(\@m, self => '10.0.0.56')->{masters}, [ [ '10.0.0.55' ] ], '... the other master after';
-    # a suite where nearly every node asks the fleet (edges, web and mail trios, the ops node), the edges first in fleet.nodes:
+    # a realm where nearly every node asks the fleet (edges, web and mail trios, the ops node), the edges first in fleet.nodes:
     # the canary is the first master that is quiet -- never an edge (the front door), a vip holder or the database leader
     my @estate = map { { %$_, master => 1 } } status_of([ 61, 'edge', holder => 1 ], [ 62, 'edge' ], [ 71, 'db', leader => 1 ], [ 81, 'mail', holder => 1 ], [ 82, 'mail' ], [ 91, undef ], [ 95, 'metrics-server monitor' ]);
     is Hearth::Fleet::plan_waves(\@estate, self => '10.0.0.95')->{canary}, '10.0.0.82', 'every node a master: the first quiet one -- no edge, no holder, no leader' or diag explain Hearth::Fleet::plan_waves(\@estate, self => '10.0.0.95');
@@ -109,7 +109,7 @@ sub last_wave_of_pool ($plan, $pool) { my $last; for my $i (0 .. $#{ $plan->{wav
     is Hearth::Fleet::plan_waves([ { node => 'a', ok => 1, master => 1 } ], self => 'a')->{canary}, 'a', 'a fleet of one: the node itself is the canary';
     is Hearth::Fleet::plan_waves([ { node => 'a', ok => 1, master => 1 } ], self => 'a')->{self}, undef, '... and not self as well';
 }
-# the masters are dealt by the same pool rule: on a suite where the edges and the dns nodes are masters too (they ask the
+# the masters are dealt by the same pool rule: on a realm where the edges and the dns nodes are masters too (they ask the
 # fleet for routes and records), three edges must not restart together
 {
     my @st = map { my $n = $_->{node} =~ s/^10\.0\.0\.//r; ($n =~ /^(?:6[123]|7[456])$/) ? { %$_, master => 1 } : $_ } status_of(@NODES);

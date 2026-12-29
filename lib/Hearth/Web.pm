@@ -32,11 +32,11 @@ use Hearth::Exporters ();
 #           host: app.example.net
 #           proxy: http://127.0.0.1:3000   # ... or a reverse proxy to a local service
 #
-# The landing page's files are the suite's, like the skin: the admin's own page (index.html, css/,
+# The landing page's files are the realm's, like the skin: the admin's own page (index.html, css/,
 # images/, anything) goes under /etc/hearth/theme/landing/, and `hearth apply` builds the served root
 # /var/lib/hearth/landing/ from it over the stock page (the stock page alone when the directory is
 # absent) -- the same way the skin is merged into /var/lib/hearth/theme/. Under /etc/hearth/theme the
-# files travel with `hearth export | hearth import` (Hearth::Join), so every web node of a suite serves
+# files travel with `hearth export | hearth import` (Hearth::Join), so every web node of a realm serves
 # the same page. Earlier versions had the page edited in place in /var/www/hearth/landing/ on each node: a
 # node with files of its own there (anything but the stock page hearth wrote) and nothing under
 # /etc/hearth/theme/landing/ still serves them from there, and the doctor says to move them.
@@ -306,8 +306,8 @@ sub tls ($self) {
     return (-f $crt && -f $key) ? { crt => $crt, key => $key } : undef;
 }
 # the certificate a site is served with: the node certificate -- under scope suite of the certificates feature, the bundle that holds
-# the site's host when that is not the suite bundle (a site of another domain; docs/certificates.md "Suite scope: bundles"). The
-# suite bundle is what node.crt links to, so those sites keep the paths they always had.
+# the site's host when that is not the realm bundle (suite; a site of another domain; docs/certificates.md "Bundles for the whole realm"). The
+# realm bundle is what node.crt links to, so those sites keep the paths they always had.
 sub certs_suite ($self) {
     my $cli = $self->cli or return undef;
     return undef unless $cli->config->is_enabled('certificates');
@@ -334,7 +334,7 @@ sub tls_names ($self) { my ($sites) = $self->sites; return map { @{ $_->{hosts} 
 # address(es) -- content undef, resolved by the dns node from features.dns.public_ip. A host under base_domain is in
 # that zone; a dotted host elsewhere (www.other.example) travels under its parent domain as a guess, and the dns
 # node files it by name under the longest zone it serves (base_domain or features.dns.zones) -- or leaves it out with
-# a doctor note when the suite serves no zone for it (Hearth::DNS::Records::home). Every node answers these in
+# a doctor note when the realm serves no zone for it (Hearth::DNS::Records::home). Every node answers these in
 # `hearth --json status`, so the dns node of a fleet has the sites of the web pool too.
 sub dns_records ($self) {
     my $bd = lc $self->base_domain;

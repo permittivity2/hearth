@@ -20,7 +20,7 @@
   for anyone who has the link (below).
 
 The folder is `<root>/<account id>/` (`/srv/hearth/drive/42/`) -- the id, never the address: it is
-stable and safe in a path. **What is in it is bytes under ids**: the names and the tree are rows in the suite's
+stable and safe in a path. **What is in it is bytes under ids**: the names and the tree are rows in the realm's
 database, the files' bytes blobs under `blobs/` ("The layout on disk", below). The daemons (`hearth-drive`, and the
 webdav feature's `hearth-webdav`) run as `hearth-drive` in group `www-data` and own everything under the root;
 nginx (`www-data`) reads the blobs to serve downloads and writes nothing: the root is `2750`, the directories
@@ -41,13 +41,13 @@ features:
     trash_days: 30                   # what the page deleted is dropped from the trash after this many days
     upload_part_mb: 32               # a part of an upload in parts (the API's drive-upload-start; "Large files")
     storage: auto                    # local | shared | auto: is the root on storage other nodes share ("Several drive nodes")
-    encrypt: false                   # true: files are written encrypted at rest ("Encryption at rest"); recommended for a new suite
+    encrypt: false                   # true: files are written encrypted at rest ("Encryption at rest"); recommended for a new realm
 ```
 
 ## The page
 
-The page is laid out like a desktop file manager, on the suite's shared look (`docs/theme.md`: the top
-bar with the app launcher and the account menu, dark, nothing fetched from outside the suite), and it
+The page is laid out like a desktop file manager, on the realm's shared look (`docs/theme.md`: the top
+bar with the app launcher and the account menu, dark, nothing fetched from outside the realm), and it
 fills the window:
 
 - **Down the left, the folders** as a tree: *My Drive* and its folders, an arrow before every folder
@@ -481,9 +481,9 @@ an upload that would take the folder over (and says so; the others in the same b
 webdav daemon refuses a `PUT` that would not fit with **507 Insufficient Storage** before its bytes are kept
 (`docs/webdav.md`). Replacing a file counts its old size first. The page shows "Using 1.2 GB of 10 GB".
 
-**The default was a terabyte; it is 100 GB now, and nothing shrank.** Schema migration drive 009 (once per suite, the
+**The default was a terabyte; it is 100 GB now, and nothing shrank.** Schema migration drive 009 (once per realm, the
 first drive node's `hearth apply` after the upgrade) writes the old terabyte as the own limit of every account that
-exists then and has none, when the suite's recorded default (`drive.settings` `default_quota_mb`) is still the old
+exists then and has none, when the realm's recorded default (`drive.settings` `default_quota_mb`) is still the old
 `1048576` MB -- the same rule as the mailbox's (`docs/mail.md`, "Quotas"). Accounts made after it get 100 GB.
 `sudo hearth drive quota <email> default` moves one of the old accounts to the new default; `features.drive.quota: 1T`
 keeps a terabyte for everyone.
@@ -496,7 +496,7 @@ sudo hearth drive quota ann@example.com default  back to the common limit
 
 **From the admin page.** `login.<base_domain>/admin` shows every account's drive use and limit beside the mailbox's,
 with an edit per row (a size, `0`, or `default`; `docs/login.md`, "Limits"). The login runs on nodes without the drive and
-writes `drive.quotas` straight in the suite's database; the daemon reads the table on every request, so the new limit
+writes `drive.quotas` straight in the realm's database; the daemon reads the table on every request, so the new limit
 holds at once. For the page to know the default, every drive node records its effective `features.drive.quota` in
 `drive.settings` (`default_quota_mb`) at each `hearth apply` (migration 006); the use it shows is the rows' sum below.
 
@@ -507,7 +507,7 @@ What each folder holds is **the sum of its file rows**, the trash included (`Hea
 Storage bar, `hearth drive accounts|quota`, the doctor, the admin page, `GET /api/v1/account` -- so every reader
 agrees and nothing has to be kept in step: the page and the webdav daemon write rows, and the sum follows. A
 `PUT` under a quota is checked against the same sum. (`drive.usage`, migration 003, was the old tree layout's
-running total; it is read only for a folder a suite upgraded from 0.98 has not converted yet, and nothing writes it.)
+running total; it is read only for a folder a realm upgraded from 0.98 has not converted yet, and nothing writes it.)
 
 ```
 sudo hearth drive accounts            ACCOUNT  FILES  SIZE  QUOTA  TRASH  LAYOUT  STATUS -- from the rows, never a name
@@ -524,7 +524,7 @@ files are on this node unless the root is shared storage ("Several drive nodes",
 
 The drive is **multi-active on shared storage**: every node writes distinct blobs (a new upload is a new uuid,
 a write goes through `tmp/` and is renamed into place when whole), and what the nodes must agree on -- the names
-and the tree, how much each folder uses, the quotas, the links, the grants, the WebDAV locks -- is in the suite's
+and the tree, how much each folder uses, the quotas, the links, the grants, the WebDAV locks -- is in the realm's
 database already, where the unique index settles two writes of one name from two nodes. So two or three drive nodes behind the edge all serve
 `drive.<base_domain>` at once, provided they all see the same `root`. Hearth never mounts anything: the admin
 provides the mount (fstab, a systemd mount unit, the container's mount point on its host); Hearth checks it
@@ -552,7 +552,7 @@ fix (`usermod -u` there, or `chown -R`). A node installed before the uids were p
 (then on the node that holds it); its work is idempotent, so two nodes emptying the same trash is harmless.
 
 To add a node: mount the shared root there, at the same path (`findmnt -T /srv/hearth/drive` shows it);
-`hearth export | ssh new sudo hearth import` (the suite's database, secrets and CA come along);
+`hearth export | ssh new sudo hearth import` (the realm's database, secrets and CA come along);
 `sudo hearth enable drive` there (`storage: auto` sees the mount; `hearth doctor` there notes *is on nfs4, treated
 as shared*); put the node in the edge's `features.edge.nodes`, so the site is served from both. The database rows
 are the same from either node: `hearth drive accounts` shows the same totals on both.
@@ -612,7 +612,7 @@ the blobs `0640`, `tmp/` and `lost/` `0700` -- the daemon's, readable by nginx, 
 
 **The old tree layout** is what every folder had before 0.97.0: the names on the disk, `Work/Reports/q3.pdf` at
 `<root>/42/Work/Reports/q3.pdf`, the page's trash under `.Trash/`. Nothing serves it any more. A folder that is still
-in it -- a suite upgraded from 0.98 that never ran the conversion -- is answered **503 "this folder has not been
+in it -- a realm upgraded from 0.98 that never ran the conversion -- is answered **503 "this folder has not been
 converted yet: sudo hearth drive convert"** by the page, the API's drive abilities and the webdav daemon alike, and
 `hearth doctor`, `hearth drive status` and `hearth drive accounts` (`LAYOUT tree`) say so. A folder that does not exist
 yet is born in blobs-v1 (the daemon makes it, with the marker and the key, on the account's first visit or PUT), so a
@@ -620,7 +620,7 @@ new account never has a tree to convert. Which layout a folder is in is decided 
 `layout:<account id>` in `drive.settings`, so a verb run as root on a shared store it cannot read still knows), then the
 marker file, then: a folder that exists without either is a tree.
 
-**Converting -- once, when upgrading a suite from 0.98.** One explicit verb, never a side effect of an upgrade
+**Converting -- once, when upgrading a realm from 0.98.** One explicit verb, never a side effect of an upgrade
 (33 nodes upgrading must not rearrange the NAS):
 
 ```
@@ -675,22 +675,22 @@ container whose store is local. What it does not need to cover: **borg already e
 (`docs/backup.md`), so the nightly backups were never the gap -- the live share and the hypervisor's copies were.
 The names were never on the disk (they are rows); now the bytes are not readable there either.
 
-**The keys.** One suite key, `/etc/hearth/secrets/drive.key` -- 32 random bytes written as 64 hexadecimal characters,
+**The keys.** One realm key, `/etc/hearth/secrets/drive.key` -- 32 random bytes written as 64 hexadecimal characters,
 `0640 root:hearth-drive` (the group the drive and webdav daemons' user `hearth-drive` is in; no other daemon reads it).
-The first `hearth apply` with `encrypt: true` makes it on a node where the suite has none yet; **it is never made where
-the suite's database already holds account keys** (a new key would open nothing -- the apply says so and leaves it
+The first `hearth apply` with `encrypt: true` makes it on a node where the realm has none yet; **it is never made where
+the realm's database already holds account keys** (a new key would open nothing -- the apply says so and leaves it
 missing). `hearth export | hearth import` carries it like the login secret, so every drive and webdav node of the pool
 holds the same key; the nightly borg of `/etc/hearth` carries it too. Under it, one key per account (32 random bytes,
-made on first need), kept in `drive.keys` (schema `drive` 008) **wrapped** by the suite key with AES-256-GCM, the
-account id as the associated data -- the database alone opens nothing, and rotating the suite key means re-wrapping
+made on first need), kept in `drive.keys` (schema `drive` 008) **wrapped** by the realm key with AES-256-GCM, the
+account id as the associated data -- the database alone opens nothing, and rotating the realm key means re-wrapping
 these rows, never touching a blob. Under that, a key per blob derived with HKDF-SHA256 from the account key and the
 blob's uuid, never stored.
 
-**Losing the suite key loses every encrypted file. There is no way back without it: not for the operator, not for
+**Losing the realm key loses every encrypted file. There is no way back without it: not for the operator, not for
 Hearth.** Keep a copy where you keep the borg passphrase: on a drive node, `sudo hearth export` (the bundle carries the
-key among the suite's secrets) into the password manager, or `sudo cat /etc/hearth/secrets/drive.key` into a secure
-note. A node whose key is missing or is not the suite's: the doctor says it as a problem ("the encrypted files cannot
-be read until the key is back -- hearth export | hearth import from a node of the suite, or the backup of /etc/hearth"),
+key among the realm's secrets) into the password manager, or `sudo cat /etc/hearth/secrets/drive.key` into a secure
+note. A node whose key is missing or is not the realm's: the doctor says it as a problem ("the encrypted files cannot
+be read until the key is back -- hearth export | hearth import from a node of the realm, or the backup of /etc/hearth"),
 the page and WebDAV answer 500 for an encrypted file, and nothing is written encrypted.
 
 **The format.** A blob is a 23-byte header -- `HEARTHBLOB1`, the account key's id (4 bytes, big-endian), the chunk size
@@ -709,10 +709,10 @@ put together and encrypted in one pass), `hearth drive import`, a copy. Every re
 download, a link, the quick view and the zip (the daemon decrypts and streams in 256 KiB pieces as the client drains
 them; no X-Accel-Redirect, which stays for plain blobs), a WebDAV GET (the same), `hearth drive export` (writes plain
 files: the readable copy). The metadata index hands ExifTool a decrypted copy under the account's `tmp/` (`0600`) and
-removes it when the extraction is done. Plain and encrypted blobs are served side by side, so a suite half way through
+removes it when the extraction is done. Plain and encrypted blobs are served side by side, so a realm half way through
 `hearth drive encrypt` works the whole time.
 
-**Turning it on for a suite that has files:**
+**Turning it on for a realm that has files:**
 
 ```
 features.drive.encrypt: true  in /etc/hearth/config.d/drive-encrypt.yml on every drive and webdav node
@@ -776,10 +776,10 @@ hearth drive ungrant <id>                     take back what was shared with a p
 hearth drive purge                            drop what has sat in the trash longer than trash_days, expired links, and uploads in parts left unfinished for a day (the timer)
 hearth drive index [--account <email>] [--full] [--status] [--json]   the sweep (above): the extractor over the rows it has not reached; --status: what is read, per account
 hearth drive import <email> <dir> [--into <subfolder>] [--replace]   copy a directory tree into the drive, as rows and blobs (above)
-hearth drive convert [--account <email>] [--dry-run]   a folder still in the old tree layout (a suite upgraded from 0.98) -> blobs-v1, once
+hearth drive convert [--account <email>] [--dry-run]   a folder still in the old tree layout (a realm upgraded from 0.98) -> blobs-v1, once
 hearth drive maintenance on|off|status        while on, the page, WebDAV and the API answer 503 "Drive is being upgraded, back in a few minutes"
 hearth drive fsck [--fix] [--verify] [--account <email>] [--json]   the blobs against the rows and the modes (an encrypted blob by its header and the size arithmetic); --fix sets orphans aside under lost/, drops stale tmp writes, tightens the modes; --verify reads every byte back
-hearth drive encrypt [--account <email>] [--back] [--dry-run]   every blob encrypted with the suite's key (--back: decrypted), in place, resumable, under maintenance ("Encryption at rest")
+hearth drive encrypt [--account <email>] [--back] [--dry-run]   every blob encrypted with the realm's key (--back: decrypted), in place, resumable, under maintenance ("Encryption at rest")
 hearth drive export <email> <dir>             the account's files as files, with their names, the trash under Trash/
 ```
 
@@ -817,7 +817,7 @@ feature's (`docs/search.md`).
 The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
 class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
 to `fleet.metrics` alone as `/_hearth/metrics/drive/` on the node's default server (by address, any Host), no login.
-Its own gauges, from the last `hearth drive fsck` of the whole suite (its counts are kept in `drive.settings`; 0 until
+Its own gauges, from the last `hearth drive fsck` of the whole realm (its counts are kept in `drive.settings`; 0 until
 it has run once -- the doctor notes a converted account with no fsck yet): `hearth_drive_orphans` (blobs without a
 row), `hearth_drive_tmp_stale` (writes in progress older than a day) and `hearth_drive_fsck_timestamp_seconds` (when
 it ran). `--fix` sets the orphans aside and drops the stale writes, and the counts it records say so.

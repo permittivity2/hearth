@@ -1,5 +1,5 @@
 name: login
-summary: The login service -- sign in with a suite account at login.<base_domain>; one session cookie for every site
+summary: The login service -- sign in with a realm account at login.<base_domain>; one session cookie for every site
 module: Hearth::Login
 requires: [identity, web]
 # libimager-qrcode-perl draws the QR an authenticator app scans (the account page's Security block) and the phone

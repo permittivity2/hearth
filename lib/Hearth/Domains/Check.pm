@@ -5,7 +5,7 @@ use Hearth::Util ();
 use JSON::PP ();
 
 # The domains checks in plain functions (docs/domains.md), shared by the domains feature's verbs and timer, the API's
-# domain-status and the admin page's Check now: what the suite expects of a domain's delegation, the glue as two public
+# domain-status and the admin page's Check now: what the realm expects of a domain's delegation, the glue as two public
 # resolvers see it, the step of the state machine, and every row in words. Nothing here opens a database or a socket of
 # its own: the resolver is a code ref (Hearth::DNS::Probe::query by default; a fake in tests).
 #
@@ -26,9 +26,9 @@ use constant STALE_HOURS         => 24;
 sub _host ($h) { return lc(($h // '') =~ s/\.$//r) }
 sub _set (@l) { my %s; return join ' ', sort grep { length && !$s{$_}++ } @l }
 
-# The suite's side of a delegation, as the dns feature derives it (Hearth::DNS::desired): the NS names (a bare label is
+# The realm's side of a delegation, as the dns feature derives it (Hearth::DNS::desired): the NS names (a bare label is
 # made whole under base_domain) and, for a nameserver under base_domain, its one address -- the i-th name the i-th public
-# address, as its glue at the registrar. A nameserver outside base_domain has no address the suite answers for (none expected).
+# address, as its glue at the registrar. A nameserver outside base_domain has no address the realm answers for (none expected).
 sub expected (%o) {
     my $bd = lc($o{base_domain} // '');
     my @ns = map { my $n = _host($_); $n =~ /\./ ? $n : "$n.$bd" } grep { defined && length } @{ $o{nameservers} // [] };
@@ -73,7 +73,7 @@ sub record_glue ($store, $row, $g, $exp) {
 sub default_probe () { return sub ($server, $name, $type) { require Hearth::DNS::Probe; return Hearth::DNS::Probe::query($server, $name, $type, 3) } }
 
 # Ask each resolver for the domain's NS set and each nameserver host's A set (the hosts it named, and the expected ones it
-# did not name), and compare with the suite's: ok when every resolver names exactly the expected nameservers and every
+# did not name), and compare with the realm's: ok when every resolver names exactly the expected nameservers and every
 # expected nameserver's addresses are exactly the expected ones.
 sub glue ($domain, $exp, %o) {
     my $probe = $o{probe} // default_probe();
@@ -100,12 +100,12 @@ sub glue ($domain, $exp, %o) {
         }
         if (defined $one{error}) { push @{ $one{problems} }, $one{error} }
         else {
-            push @{ $one{problems} }, (@{ $one{ns} } ? "$r sees the nameservers " . join(', ', @{ $one{ns} }) : "$r sees no nameservers for it") . ' (the suite\'s are ' . join(', ', @want_ns) . ')'
+            push @{ $one{problems} }, (@{ $one{ns} } ? "$r sees the nameservers " . join(', ', @{ $one{ns} }) : "$r sees no nameservers for it") . ' (the realm\'s are ' . join(', ', @want_ns) . ')'
                 if _set(@{ $one{ns} }) ne _set(@want_ns);
             for my $h (sort keys %want_a) {
                 my $got = $one{a}{$h} or next;
                 next if !@{ $want_a{$h} };
-                push @{ $one{problems} }, "$r sees $h at " . (@$got ? join(', ', @$got) : 'no address') . ' (the suite answers at ' . join(', ', @{ $want_a{$h} }) . ')'
+                push @{ $one{problems} }, "$r sees $h at " . (@$got ? join(', ', @$got) : 'no address') . ' (the realm answers at ' . join(', ', @{ $want_a{$h} }) . ')'
                     if _set(@$got) ne _set(@{ $want_a{$h} });
             }
         }
@@ -144,7 +144,7 @@ sub _ago ($t, $now) {
 }
 sub ago ($t, $now = time) { return _ago($t, $now) }
 
-# The doctor's lines for one row: problems for what is wrong now on a domain the suite serves, notes for what will be
+# The doctor's lines for one row: problems for what is wrong now on a domain the realm serves, notes for what will be
 # (an expiry within a month) or waits (a delegation pending for over a day, a check that has not run for a day).
 sub problems ($r, %o) {
     my $now = $o{now} // time;
@@ -154,14 +154,14 @@ sub problems ($r, %o) {
     push @p, "$d: the registrar write was refused -- $pend->{error}" if $pend && $pend->{stopped} && defined $pend->{error};
     if (($r->{state} // '') eq 'removing') {
         my $since = $r->{state_epoch};
-        push @n, "$d: being removed since " . _ago($since, $now) . '; the registrar still sends the world to the suite\'s nameservers' if defined $since && $now - $since > PENDING_NOTE_HOURS * 3600;
+        push @n, "$d: being removed since " . _ago($since, $now) . '; the registrar still sends the world to the realm\'s nameservers' if defined $since && $now - $since > PENDING_NOTE_HOURS * 3600;
         return (\@p, \@n);
     }
-    push @n, "$d: its DNS is handed back to the registrar (the suite still serves its zone and its mail)" if ($r->{delegate} // 'suite') eq 'registrar' && !$pend;
+    push @n, "$d: its DNS is handed back to the registrar (the realm still serves its zone and its mail)" if ($r->{delegate} // 'suite') eq 'registrar' && !$pend;
     push @n, "$d: waiting for the registrar write since " . _ago(_epoch($pend->{at}), $now) . ($pend->{waiting} ? " -- $pend->{waiting}" : '') if $pend && !$pend->{stopped} && defined _epoch($pend->{at}) && $now - _epoch($pend->{at}) > 3600;
     if (($r->{state} // '') eq 'active' && ($r->{delegate} // 'suite') eq 'suite' && defined $r->{glue_ok} && !$r->{glue_ok}) {
         my @why = map { @{ $_->{problems} // [] } } values %{ ref $r->{glue} eq 'HASH' && ref $r->{glue}{resolvers} eq 'HASH' ? $r->{glue}{resolvers} : {} };
-        push @p, "$d: the delegation is not the suite's" . (@why ? ' -- ' . $why[0] : '');
+        push @p, "$d: the delegation is not the realm's" . (@why ? ' -- ' . $why[0] : '');
     }
     if (defined $r->{reg_ok} && !$r->{reg_ok}) { push @p, "$d: not in good standing at the registrar" . (defined $r->{reg_error} && length $r->{reg_error} ? " -- $r->{reg_error}" : '') }
     if (defined $r->{reg_days_left}) {
@@ -180,19 +180,19 @@ sub words ($r, %o) {
     my @l;
     my $d = $r->{domain};
     my $state = $r->{state} // 'added';
-    push @l, ($r->{base} ? "$d is the suite's own domain" : "$d belongs to " . (defined $r->{owner} ? $r->{owner} : 'no user')) . '.';
+    push @l, ($r->{base} ? "$d is the realm's own domain" : "$d belongs to " . (defined $r->{owner} ? $r->{owner} : 'no user')) . '.';
     push @l, length($r->{registrar} // '') ? "It is registered through the registrar account \"$r->{registrar}\"." : 'No registrar account is recorded for it: its registration is not checked.';
     my $pend = ref $r->{pending} eq 'HASH' ? $r->{pending} : undef;
     my $rm = ref $r->{removal} eq 'HASH' ? $r->{removal} : {};
-    my %sw = ('added' => ($pend ? 'It was added; the registrar is asked to point it at the suite once the suite\'s nameservers answer for it.' : 'It was just added; nothing has been checked yet.'),
-              'glue-pending' => 'It is waiting for the public resolvers to see the suite\'s nameservers (checked every 5 minutes).',
+    my %sw = ('added' => ($pend ? 'It was added; the registrar is asked to point it at the realm once the realm\'s nameservers answer for it.' : 'It was just added; nothing has been checked yet.'),
+              'glue-pending' => 'It is waiting for the public resolvers to see the realm\'s nameservers (checked every 5 minutes).',
               'active' => 'It is live' . (defined $r->{active_epoch} ? ' since ' . POSIX::strftime('%Y-%m-%d', gmtime $r->{active_epoch}) : '') . '.',
               'removing' => 'It is being removed' . (defined $rm->{by} ? " (by $rm->{by})" : '') . ': mail to it is refused, and '
-                          . ($rm->{force} ? 'its zone is dropped at the next check (forced).' : 'its zone is dropped once the public resolvers no longer send it to the suite\'s nameservers.'));
+                          . ($rm->{force} ? 'its zone is dropped at the next check (forced).' : 'its zone is dropped once the public resolvers no longer send it to the realm\'s nameservers.'));
     push @l, $sw{$state} // "Its state is $state.";
-    push @l, 'Its DNS is handed back to the registrar\'s own nameservers: the suite still serves its zone and its mail, but the world asks the registrar.' if ($r->{delegate} // 'suite') eq 'registrar';
+    push @l, 'Its DNS is handed back to the registrar\'s own nameservers: the realm still serves its zone and its mail, but the world asks the registrar.' if ($r->{delegate} // 'suite') eq 'registrar';
     if ($pend) {
-        my $what = ($pend->{to} // 'suite') eq 'suite' ? 'to name the suite\'s nameservers' : 'to use its own DNS again';
+        my $what = ($pend->{to} // 'suite') eq 'suite' ? 'to name the realm\'s nameservers' : 'to use its own DNS again';
         push @l, $pend->{stopped} ? "The registrar write ($what) was refused: " . ($pend->{error} // 'no reason given') . '. Set glue again to retry.'
                                   : "The registrar is to be asked $what" . (defined $pend->{request_id} ? " (request $pend->{request_id})" : '') . ($pend->{waiting} ? "; $pend->{waiting}." : ', by the node that holds the registrar account, within a minute.');
     }
@@ -201,8 +201,8 @@ sub words ($r, %o) {
     if (!defined $r->{glue_checked_epoch}) { push @l, 'The nameservers have not been checked yet.' }
     else {
         my $ns = join(', ', @{ ref $r->{expected} eq 'HASH' ? $r->{expected}{nameservers} // [] : [] });
-        push @l, $r->{glue_ok} ? 'Both public resolvers (' . join(' and ', sort keys %{ $g ? $g->{resolvers} // {} : {} }) . ") send it to the suite's nameservers" . (length $ns ? " ($ns)" : '') . ', checked ' . _ago($r->{glue_checked_epoch}, $now) . '.'
-                               : 'The public resolvers do not agree with the suite yet, checked ' . _ago($r->{glue_checked_epoch}, $now) . ':';
+        push @l, $r->{glue_ok} ? 'Both public resolvers (' . join(' and ', sort keys %{ $g ? $g->{resolvers} // {} : {} }) . ") send it to the realm's nameservers" . (length $ns ? " ($ns)" : '') . ', checked ' . _ago($r->{glue_checked_epoch}, $now) . '.'
+                               : 'The public resolvers do not agree with the realm yet, checked ' . _ago($r->{glue_checked_epoch}, $now) . ':';
         if (!$r->{glue_ok} && $g) { push @l, map { "  $_" } map { @{ $g->{resolvers}{$_}{problems} // [] } } sort keys %{ $g->{resolvers} // {} } }
     }
     # the registrar
@@ -247,7 +247,7 @@ sub item ($r, %o) {
         registration => { ok => $tf->($r->{reg_ok}), checked_at => $iso->($r->{reg_checked_epoch}), status => $r->{reg_status}, expires => $r->{reg_expires}, days_left => $r->{reg_days_left},
                           locked => $tf->($r->{reg_locked}), auto_renew => $tf->($r->{reg_auto_renew}), whois_privacy => $tf->($r->{reg_whois_privacy}), nameservers => $r->{reg_nameservers} // [], error => $r->{reg_error} },
         level => $w->{level}, headline => $w->{headline}, words => $w->{lines}, problems => $w->{problems}, warnings => $w->{notes},
-        # identity 022: what the suite does for it, where its DNS should be, the registrar write that waits, a removal under way
+        # identity 022: what the realm does for it, where its DNS should be, the registrar write that waits, a removal under way
         serves => $r->{serves} // [], delegate => $r->{delegate} // 'suite',
         pending => (ref $r->{pending} eq 'HASH' ? { action => $r->{pending}{action}, to => $r->{pending}{to}, asked_by => $r->{pending}{by}, asked_at => $r->{pending}{at}, request_id => (defined $r->{pending}{request_id} ? $r->{pending}{request_id} + 0 : undef),
                                                     waiting => $r->{pending}{waiting}, error => $r->{pending}{error}, stopped => $tf->($r->{pending}{stopped} ? 1 : 0) } : undef),

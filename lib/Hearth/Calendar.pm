@@ -21,7 +21,7 @@ use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 # Feature module `calendar`: calendars and contacts that phones and desktops
 # sync -- CalDAV and CardDAV served by Radicale (a stock package, certified
 # like nginx and Postfix) behind the web feature at calendar.<base_domain>.
-# Who you are is the suite account: nginx asks the login service (auth basic:
+# Who you are is the realm account: nginx asks the login service (auth basic:
 # the session cookie, or email + password the HTTP way, which is what a phone
 # sends), and hands Radicale the answer in X-Remote-User. Radicale itself
 # listens on the loopback and never sees a password.

@@ -1,5 +1,5 @@
 name: badips
-summary: bad-ips, the distributed ban list -- attacks found in the logs dropped with nftables and shared through the suite database
+summary: bad-ips, the distributed ban list -- attacks found in the logs dropped with nftables and shared through the realm database
 module: Hearth::BadIPs
 packages: [bad-ips, postgresql-client]   # psql: the badips role and schema on a database elsewhere, as the superuser (docs/db.md)
 units: [bad_ips.service]

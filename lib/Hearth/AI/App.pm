@@ -10,7 +10,7 @@ use Hearth::DB::Client;
 use Hearth::AI::Store;
 use Hearth::Util qw(read_secret bool errmsg node_label slurp);
 
-# hearth-ai: the ONE place in a suite that talks to Anthropic. Internal only: it listens on the node's
+# hearth-ai: the ONE place in a realm that talks to Anthropic. Internal only: it listens on the node's
 # fleet address over HTTPS with the node certificate (port 8475, features.ai), no public name. An app that
 # wants a model's answer sends the Messages API request it would have sent to Anthropic to
 #
@@ -22,7 +22,7 @@ use Hearth::Util qw(read_secret bool errmsg node_label slurp);
 #   GET  /v1/ping         { ok, client }
 #   GET  /healthz         unsigned: { ok, hearthd, node, db }
 #
-# and gets Anthropic's answer back, status and bytes untouched. This service adds the API key (the suite
+# and gets Anthropic's answer back, status and bytes untouched. This service adds the API key (the realm
 # secret ai.anthropic.key), pins the API version headers, holds each client to a daily budget, and records
 # every call (client, model, tokens, cache reads, latency, status, the consent) in ai.requests -- so the key
 # lives in one file, the spend is visible in one table, and a caller needs no credential of its own.
@@ -104,7 +104,7 @@ sub startup ($self) {
     $self->hook(after_dispatch => sub ($c) { $c->res->headers->header('X-Hearth-Node' => $self->node_name); $c->res->headers->cache_control('no-store') });
     $self->hook(before_server_start => sub ($server, $app) { require Hearth::Util; Hearth::Util::close_listeners_on_exec($server) });   # the listening sockets close on exec
 
-    # who is calling: the suite's token, or a 401 already rendered
+    # who is calling: the realm's token, or a 401 already rendered
     $self->helper(authed => sub ($c) {
         my $token = $self->secret('ai.token');
         unless (defined $token) { $c->render(json => { error => 'the AI service has no token yet (hearth apply makes one)' }, status => 503); return undef }

@@ -7,7 +7,7 @@
 # (3) the search app: hits carry the handles of their own abilities, and Ask over the API (ai=1) -- off, no agreement (409 with
 #     the notice), answered;
 # (4) on a throwaway PostgreSQL (skipped where none can be made): Roundcube's identities through Hearth::Webmail::Identities as
-#     the suite's own role after the webmail's grants (list with the sync first, create, update, the default, remove that stays
+#     the realm's own role after the webmail's grants (list with the sync first, create, update, the default, remove that stays
 #     removed, the rules in words), the API's mail-identity-* and their audit, the AI approvals (Hearth::AI::Consents and
 #     ai-consents | ai-consent-agree | ai-consent-withdraw: the four uses, stale words refused, each record where its feature
 #     keeps it), blocked-list's `why` and `q`, and the account page's "Your identities" and "AI approvals".
@@ -243,7 +243,7 @@ $s->get_ok('/api/search?q=dinner&ai=1')->status_is(409)->json_is('/consent_requi
   ->json_is('/sha' => Hearth::Search::AI::notice_sha256())->json_like('/notice' => qr/sends your data to an AI service/);
 ok !$sai->{asked}, 'nothing asked before the agreement';
 $sai->{st}{enabled} = 0;
-$s->get_ok('/api/search?q=dinner&ai=1')->status_is(503)->json_like('/error' => qr/Ask \(the search's AI\) is off in this suite/);
+$s->get_ok('/api/search?q=dinner&ai=1')->status_is(503)->json_like('/error' => qr/Ask \(the search's AI\) is off in this realm/);
 $sai->{st} = { enabled => 1, configured => 0 };
 $s->get_ok('/api/search?q=dinner&ai=1')->status_is(503)->json_like('/error' => qr/no AI service/);
 $sai->{st} = { enabled => 1, configured => 1, consented => 1 };
@@ -314,11 +314,11 @@ CREATE TABLE identities (
 )
 SQL
     $su->do(Hearth::Webmail::roundcube_identities_sql());
-    # the suite's own role, with nothing in roundcube until the grants (CONNECT is PUBLIC's by default: taken away to prove the grant)
+    # the realm's own role, with nothing in roundcube until the grants (CONNECT is PUBLIC's by default: taken away to prove the grant)
     $dbh->do("CREATE ROLE suite LOGIN PASSWORD 'x'");
     $dbh->do('REVOKE CONNECT ON DATABASE roundcube FROM PUBLIC');
     my $as_suite = sub { DBI->connect($rdsn, 'suite', 'x', { RaiseError => 1, PrintError => 0, AutoCommit => 1 }) };
-    ok !eval { $as_suite->(); 1 }, 'before the grants: the suite\'s role cannot even connect';
+    ok !eval { $as_suite->(); 1 }, 'before the grants: the realm\'s role cannot even connect';
     my $grant_probe = sub { ($su->selectrow_array(Hearth::Webmail::identities_grant_probe('suite')))[0] ? 1 : 0 };
     is $grant_probe->(), 0, 'the probe says not granted';
     $su->do($_) for grep { /\S/ } split /;\n/, Hearth::Webmail::identities_grant_sql('suite');
@@ -336,7 +336,7 @@ SQL
     # ann never opened the webmail: her user is made with the one mail server every other user has, then the sync fills her list
     my $l = $w->list('ann@example.com');
     my ($au) = $su->selectrow_array("SELECT user_id FROM users WHERE username = 'ann\@example.com'");
-    ok $au, 'ann\'s Roundcube user made'; is +($su->selectrow_array('SELECT mail_host FROM users WHERE user_id = ?', undef, $au))[0], 'ssl://mail.example.com', '... with the suite\'s mail server, as her first sign-in would find it';
+    ok $au, 'ann\'s Roundcube user made'; is +($su->selectrow_array('SELECT mail_host FROM users WHERE user_id = ?', undef, $au))[0], 'ssl://mail.example.com', '... with the realm\'s mail server, as her first sign-in would find it';
     is $l->{total}, 3, 'her three addresses: her own, the alias, the catch-all\'s'; is $l->{default}, 'ann@example.com', 'her own the default';
     is_deeply [ map { $_->{email} } @{ $l->{items} } ], [ 'ann@example.com', 'ann@example.org', 'sales@example.net' ], 'the default first, then by address';
     is $l->{items}[0]{default}, JSON::PP::true; is $l->{items}[1]{made_by}, 'hearth', 'made for her'; is $l->{items}[0]{name}, 'Ann', 'named with her display name';
@@ -413,9 +413,9 @@ SQL
     my $raw_read = $store->create_personal_token($ann, name => 'phone', scope => 'read');
     $ta->post_ok('/api/v1/mail/identities' => { Authorization => "Bearer $raw_read" } => json => { email => 'x@ann.example.com' })->status_is(403);
     $ta->get_ok('/api/v1/mail/identities/list' => { Authorization => "Bearer $raw_read" })->status_is(200);
-    # a suite without the webmail, a role not granted, a database down: said so
+    # a realm without the webmail, a role not granted, a database down: said so
     is $err->(sub { Hearth::Webmail::Identities::connect_failure("cannot connect to the database roundcube on db:5432 as hearth: FATAL:  database \"roundcube\" does not exist\n") }),
-       '404 This suite has no webmail: the identities are the webmail\'s (its From lines, names and signatures).';
+       '404 This realm has no webmail: the identities are the webmail\'s (its From lines, names and signatures).';
     like $err->(sub { Hearth::Webmail::Identities::connect_failure("FATAL: permission denied for database \"roundcube\"\n") }), qr/^503 .*sudo hearth apply on a webmail node/;
     my $tn = Test::Mojo->new('Hearth::API::App');
     $tn->app->hearth({ base_domain => 'example.com', database => { host => '127.0.0.1', port => free_port(), user => 'postgres' }, features => { api => {}, identity => {}, web => {} } });
@@ -430,7 +430,7 @@ SQL
     is $items->[0]{sha}, Hearth::Search::AI::notice_sha256(), 'search: the notice\'s sha'; like $items->[2]{notice}, qr/as it arrives/, 'calendar-auto: its own words';
     is $err->(sub { $k->agree($ann, 'search', 'a' x 64) }), '400 The notice has changed since you read it: read it again (ai-consents) and send its sha.', 'stale words refused';
     is $err->(sub { $k->agree($ann, 'weather', 'x') }), '404 no such use of the AI: weather (they are search, calendar, calendar-auto, contacts)';
-    is $err->(sub { Hearth::AI::Consents->new(dbh => $dbh, available => 0)->agree($ann, 'search', $items->[0]{sha}) }), '503 This suite has no AI service: there is nothing to agree to.';
+    is $err->(sub { Hearth::AI::Consents->new(dbh => $dbh, available => 0)->agree($ann, 'search', $items->[0]{sha}) }), '503 This realm has no AI service: there is nothing to agree to.';
     for my $i (@$items) { my $after = $k->agree($ann, $i->{use}, uc $i->{sha}); ok $after->{agreed}, "$i->{use}: agreed (the sha in any case)"; like $after->{agreed_at}, qr/^\d{4}-\d\d-\d\dT/, '... with when' }
     # each record where its own feature keeps it, read by its own class
     require Hearth::Search::AI; require Hearth::Calendar::AI::Consent; require Hearth::Contacts::AI::Consent; require Hearth::Calendar::MailLinks;
@@ -449,8 +449,8 @@ SQL
     ok !$k->list($bob)->[0]{agreed}, 'bob agreed to nothing';
     # through the API
     $ta->get_ok('/api/v1/ai/consents' => \%A)->status_is(200)->json_is('/total' => 4)->json_is('/items/0/use' => 'search')->json_is('/items/0/agreed' => Mojo::JSON->true)->json_is('/items/2/agreed' => Mojo::JSON->false)
-      ->json_is('/items/3/stale' => Mojo::JSON->true)->json_is('/ai' => Mojo::JSON->false, 'no AI in this suite\'s config')->json_is('/items/0/available' => Mojo::JSON->false);
-    $ta->post_ok('/api/v1/ai/consents/contacts' => \%A => json => { sha => Hearth::Contacts::AI::Consent::notice_sha256() })->status_is(503)->json_is('/error' => 'This suite has no AI service: there is nothing to agree to.');
+      ->json_is('/items/3/stale' => Mojo::JSON->true)->json_is('/ai' => Mojo::JSON->false, 'no AI in this realm\'s config')->json_is('/items/0/available' => Mojo::JSON->false);
+    $ta->post_ok('/api/v1/ai/consents/contacts' => \%A => json => { sha => Hearth::Contacts::AI::Consent::notice_sha256() })->status_is(503)->json_is('/error' => 'This realm has no AI service: there is nothing to agree to.');
     $ta->app->hearth({ %{ $ta->app->hearth }, fleet => { ai => ['192.0.2.9'] } });
     $ta->post_ok('/api/v1/ai/consents/contacts' => \%A => json => { sha => 'nope' })->status_is(400)->json_like('/error' => qr/^The notice has changed/);
     $ta->post_ok('/api/v1/ai/consents/contacts' => \%A => json => { sha => Hearth::Contacts::AI::Consent::notice_sha256() })->status_is(200)->json_is('/use' => 'contacts')->json_is('/agreed' => Mojo::JSON->true)->json_is('/stale' => Mojo::JSON->false);
@@ -500,7 +500,7 @@ SQL
     $tl->post_ok("/account/identities/$own_id/remove" => \%H)->status_is(302)->header_is(Location => '/account/identities');
     is $err->(sub { $w->get('ann@example.com', $own_id) }), '404 No such identity.', 'removed from the page';
     $tl->get_ok('/account/identities/99999')->status_is(302)->header_is(Location => '/account/identities', 'not hers: back to the list');
-    $tl->get_ok('/account/ai')->status_is(200)->element_count_is('section.panel[id^=ai-]', 4)->content_like(qr/This suite has no AI service/)
+    $tl->get_ok('/account/ai')->status_is(200)->element_count_is('section.panel[id^=ai-]', 4)->content_like(qr/This realm has no AI service/)
       ->element_exists('#ai-contacts form[action="/account/ai/withdraw"]', 'contacts: agreed, so Withdraw')->element_exists_not('#ai-search form[action="/account/ai/agree"]', 'no AI: no Agree');
     $tl->app->hearth({ %{ $tl->app->hearth }, fleet => { ai => ['192.0.2.9'] } });
     $tl->get_ok('/account/ai')->status_is(200)->element_exists('#ai-search form[action="/account/ai/agree"] input[name=sha][value="' . Hearth::Search::AI::notice_sha256() . '"]');
@@ -533,7 +533,7 @@ SQL
     for my $e (qw(eve fay gus)) { $store->create(email => "$e\@example.com", display_name => ucfirst $e, secret_hash => Hearth::Identity::Password::hash($pw), roles => ['user']) }
     my $host_of = sub ($e) { ($su->selectrow_array('SELECT mail_host FROM users WHERE username = ?', undef, $e))[0] };
     my $wc = Hearth::Webmail::Identities->new(rc => $rc, store => $store, mail_host => '10.0.0.41');
-    is $wc->list('eve@example.com')->{total}, 1, 'eve, who never opened the webmail, on a suite with users on two mail servers: her list, not 409';
+    is $wc->list('eve@example.com')->{total}, 1, 'eve, who never opened the webmail, on a realm with users on two mail servers: her list, not 409';
     is $host_of->('eve@example.com'), '10.0.0.41', '... her user filed under the configured mail server, where her first sign-in finds it';
     my $wn = Hearth::Webmail::Identities->new(rc => $rc, store => $store);
     $wn->list('fay@example.com');

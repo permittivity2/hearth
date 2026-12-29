@@ -14,6 +14,8 @@ use constant DEFAULT_CONF_D => '/etc/hearth/config.d';
 # order, or a single file), later sources overriding earlier ones key by key.
 # `features.<name>` may be written as a bare true/false; it is normalised to
 # { enabled => 1|0 } before merging so a drop-in can override just `enabled`.
+# `realm:` is the newer name of `base_domain:` (docs/glossary.md): a source may set either; one that sets both to
+# two different names is a config error. The effective config carries both keys, always equal.
 
 sub new ($class, %opt) {
     return bless {
@@ -61,6 +63,7 @@ sub load ($self) {
     }
     delete $cfg->{include};
     _validate($cfg);
+    $cfg->{realm} = $cfg->{base_domain};       # the realm's name, for code and answers that say realm
     $self->{sources} = \@sources;
     return $cfg;
 }
@@ -206,6 +209,12 @@ sub _expand_include ($inc) {
 
 sub _normalise ($doc, $file) {
     my %d = %$doc;
+    if (exists $d{realm}) {     # realm: is base_domain: by its newer name; read as base_domain from here on
+        my ($r, $bd) = ($d{realm}, $d{base_domain});
+        croak "config error in $file: realm and base_domain name two different realms ('" . ($r // '') . "' and '" . ($bd // '') . "'): set one of them (realm is the newer name of base_domain)\n"
+            if defined $bd && (ref $r || ref $bd || lc($r // '') ne lc $bd);
+        $d{base_domain} = delete $d{realm};
+    }
     if (exists $d{features}) {
         my $f = $d{features} // {};
         croak "config error in $file: features must be a mapping of feature -> settings\n"
@@ -233,7 +242,7 @@ sub _merge ($base, $over) {
 
 sub _validate ($cfg) {
     my $bd = $cfg->{base_domain};
-    croak "config error: base_domain must be a DNS name (got '" . ($bd // '') . "')\n"
+    croak "config error: base_domain (or realm) must be a DNS name (got '" . ($bd // '') . "')\n"
         unless defined $bd && !ref $bd
             && $bd =~ /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/i;
     for my $name (sort keys %{ $cfg->{features} }) {

@@ -46,7 +46,7 @@ sub certs (%o) {
         fcfg => { enabled => 1, manager => 'letsencrypt', scope => 'suite', %{ delete $o{fcfg} // {} } }, migrate => sub { () }, %o);
 }
 
-# two bundles installed here: suite (current) and domains-1 (older than the suite's newest); domains-2 is not installed
+# two bundles installed here: suite (current) and domains-1 (older than the realm's newest); domains-2 is not installed
 my $c0 = certs(store => undef);
 my %fp;
 for my $b ([ 'suite', [ 'home.test', '*.home.test' ], 80 ], [ 'domains-1', [ 'alpha.example', '*.alpha.example' ], 20 ]) {
@@ -75,7 +75,7 @@ my ($na) = $t =~ /^hearth_cert_bundle_not_after_seconds\{bundle="suite",kind="su
 ok abs($na - ($NOW + 80 * 86400)) < 3 * 86400, 'the expiry is the certificate\'s: 80 days out';
 has qr/^hearth_cert_names\{bundle="suite"\} 2$/m, 'names counted';
 has qr/^hearth_cert_bundle_current\{bundle="suite"\} 1$/m, 'suite: installed is the newest';
-has qr/^hearth_cert_bundle_current\{bundle="domains-1"\} 0$/m, 'domains-1: behind the suite\'s newest';
+has qr/^hearth_cert_bundle_current\{bundle="domains-1"\} 0$/m, 'domains-1: behind the realm\'s newest';
 unlike $t, qr/bundle_current\{bundle="domains-2"\}|not_after_seconds\{bundle="domains-2"/, 'not installed here: no series';
 has qr/^hearth_cert_domain_info\{bundle="suite",domain="home\.test",state="in"\} 1$/m, "the base domain is the suite bundle's domain";
 has qr/^hearth_cert_domain_info\{bundle="domains-1",domain="alpha\.example",state="in"\} 1$/m, 'a covered domain is in';
@@ -103,7 +103,7 @@ unlike $t, qr/PRIVATE KEY|BEGIN CERT|\/etc\/hearth|\.key|$fp{suite}/i, 'nothing 
     my $p = Hearth::Certificates::Metrics::text($c);
     like $p, qr/^hearth_cert_bundle_current\{bundle="suite"\} 1$/m, 'the newest known to be the installed one';
     like $p, qr/^hearth_cert_bundle_current\{bundle="domains-1"\} 0$/m, 'and a different one is behind';
-    unlike $p, qr/hearth_cert_set_aside_domains|bundle_info/, 'the suite database metrics only where the database answers';
+    unlike $p, qr/hearth_cert_set_aside_domains|bundle_info/, 'the realm database metrics only where the database answers';
     ok -f "$d/tls/bundles/.newest.json", 'kept beside the bundles';
 }
 
@@ -119,7 +119,7 @@ unlike $t, qr/PRIVATE KEY|BEGIN CERT|\/etc\/hearth|\.key|$fp{suite}/i, 'nothing 
     like $p, qr/^hearth_cert_scope\{scope="node"\} 1$/m, 'scope node';
     like $p, qr/^hearth_cert_bundle_not_after_seconds\{bundle="node",kind="node"\} \d+$/m, 'the node certificate as bundle node';
     like $p, qr/^hearth_cert_names\{bundle="node"\} 2$/m, 'its names'; like $p, qr/^hearth_cert_bundle_current\{bundle="node"\} 1$/m, 'always current';
-    unlike $p, qr/domain_info|bundle_info/, 'no suite series under scope node';
+    unlike $p, qr/domain_info|bundle_info/, 'no realm series under scope node';
     ok $c->write_metrics, 'written'; ok -f "$d/prom/certificates.prom", 'into the textfile directory'; is slurp("$d/prom/certificates.prom"), $p, 'the same text';
     my @f = $c->forget; like "@f", qr/removed \Q$d\E\/prom\/certificates\.prom/, 'forget names the file'; ok !-e "$d/prom/certificates.prom", 'forget removes it';
     is_deeply [ $c->forget ], [], 'nothing twice';

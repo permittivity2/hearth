@@ -13,8 +13,8 @@ use Hearth::Util qw(slurp spew_atomic);
 # (`hearth fleet overview`), the admin page of the login (login.<bd>/admin/fleet), the metrics textfile
 # (fleet.prom, the Grafana dashboard) and `--json`.
 #
-# Where it is kept (store/load, below): the overview is suite state, so a master's refresh writes it into
-# the suite's database -- the one row fleet.overview (Hearth::Fleet::Store) that every login node shares --
+# Where it is kept (store/load, below): the overview is realm state, so a master's refresh writes it into
+# the realm's database -- the one row fleet.overview (Hearth::Fleet::Store) that every login node shares --
 # AND into the file /var/lib/hearth/fleet-overview.json on the master. A reader takes the database row
 # while it is fresh (not older than STALE_AFTER, three refreshes), else the fresher of the row and the
 # file; a node without a database block (an edge, the backup server) has the file alone. So a login node
@@ -59,7 +59,7 @@ sub consumed_here ($cfg) {
         return Hearth::Util::bool($fleet->{overview}) ? (1, 'features.fleet.overview: true') : (0, 'features.fleet.overview: false');
     }
     return (1, 'this node is the metrics server: fleet.prom') if ref $f->{metrics} eq 'HASH' && Hearth::Util::bool($f->{metrics}{enabled}) && Hearth::Util::bool($f->{metrics}{server});
-    return (1, 'the login feature is enabled here: the admin page shows the grid, and the suite\'s database carries it to every login node') if ref $f->{login} eq 'HASH' && Hearth::Util::bool($f->{login}{enabled});
+    return (1, 'the login feature is enabled here: the admin page shows the grid, and the realm\'s database carries it to every login node') if ref $f->{login} eq 'HASH' && Hearth::Util::bool($f->{login}{enabled});
     return (0, 'nothing here reads it: no login feature, not the metrics server');
 }
 
@@ -149,7 +149,7 @@ sub _node_row ($a, $now) {
     my @warn = grep { !(/^([a-z][a-z0-9-]*): / && $feat{$1}) } @{ $s->{warnings} // [] };
     my $healthy = $d->{error} ? undef : $d->{healthy} ? 1 : 0;
     push @warn, "doctor: $d->{error}" if $d->{error};
-    return { %row, hostname => $s->{hostname}, hearthd => $s->{hearth} // $pin->{hearthd}, base_domain => $s->{base_domain},
+    return { %row, hostname => $s->{hostname}, hearthd => $s->{hearth} // $pin->{hearthd}, base_domain => $s->{base_domain}, realm => $s->{realm} // $s->{base_domain},
              reachable => _bool(1), error => undef, ok => _bool($s->{ok}), healthy => (defined $healthy ? _bool($healthy) : undef),
              (map { $_ => $s->{$_} } grep { defined $s->{$_} } qw(ram_mb ram_avail_mb disk_avail_mb uptime_seconds)),
              vips => (ref $s->{vips} eq 'ARRAY' ? $s->{vips} : []),      # the floating addresses the node reports: { feature, address, held } (docs/redundancy.md)
@@ -208,16 +208,16 @@ sub text ($ov, %o) {
     return @out;
 }
 # one line on a kept overview: whose it is, how old, where it was read from ("fleet overview from node-a, 40 s ago
-# (the suite's database)") -- the first line of the terminal grid, the login page's words
+# (the realm's database)") -- the first line of the terminal grid, the login page's words
 sub source_line ($ov, $now = time) {
     my $age = age($ov, $now);
     return 'fleet overview from ' . (length($ov->{written_by} // '') ? $ov->{written_by} : $ov->{from}{hostname} // 'an unknown node') . (defined $age ? ', ' . ago($age) : '')
-         . ' (' . (($ov->{source} // 'file') eq 'database' ? "the suite's database" : 'the file ' . file()) . ')';
+         . ' (' . (($ov->{source} // 'file') eq 'database' ? "the realm's database" : 'the file ' . file()) . ')';
 }
 # what a reader says when nothing is kept anywhere -- $info is load()'s second value
 sub nothing_line ($info = {}) {
-    return "no fleet overview yet: no master of this suite has refreshed it (hearth-fleet-refresh.timer on a master writes it every minute; sudo hearth fleet overview --write there asks now)"
-         . ($info->{db_error} ? " -- the suite's database: $info->{db_error}" : $info->{database} ? '' : ' -- no database block here: the file ' . file() . ' alone');
+    return "no fleet overview yet: no master of this realm has refreshed it (hearth-fleet-refresh.timer on a master writes it every minute; sudo hearth fleet overview --write there asks now)"
+         . ($info->{db_error} ? " -- the realm's database: $info->{db_error}" : $info->{database} ? '' : ' -- no database block here: the file ' . file() . ' alone');
 }
 # the floating addresses the nodes report (docs/redundancy.md): one line per vip -- who holds it, who is in the
 # pool; nobody or two holders is said in capitals, since that is the one thing a human must see
@@ -297,7 +297,7 @@ sub _valid ($ov) { return (ref $ov eq 'HASH' && ref $ov->{nodes} eq 'ARRAY' && r
 sub age ($ov, $now = time) { return defined $ov->{generated_at} ? $now - $ov->{generated_at} : undef }
 sub stale ($ov, $now = time) { my $a = age($ov, $now); return defined $a && $a > STALE_AFTER ? 1 : 0 }
 
-# ---- the suite's database and the file: store and load ----------------------------------------------
+# ---- the realm's database and the file: store and load ----------------------------------------------
 #
 # The store: `store => $obj` is a Hearth::Fleet::Store to use (a fake in tests), `store => undef` none; without the
 # key, one is made from `cfg => $config` when it has a database block (Hearth::Fleet::Store->for_config), and a
@@ -308,8 +308,8 @@ sub _store_of (%o) {
     return ($st, $@ ? Hearth::Util::errmsg($@) : undef);
 }
 
-# A master's refresh keeps the overview where every reader of the suite finds it: the row fleet.overview in the
-# suite's database (when this node has a database block) AND the file here. The structure gets written_by (the
+# A master's refresh keeps the overview where every reader of the realm finds it: the row fleet.overview in the
+# realm's database (when this node has a database block) AND the file here. The structure gets written_by (the
 # master's hostname, from => hostname unless `by`) and written_at first, so a reader can say whose it is.
 # Returns { file => $path, database => 0|1, error => why the database did not take it (undef when it did, or
 # when there is none to take it) }. The file's write dies as before; the database never makes the timer's run fail.
@@ -328,7 +328,7 @@ sub store ($ov, %o) {
 # a database error in one line, with what to do when the table is not there yet
 sub _db_error ($e) {
     my $m = Hearth::Util::errmsg(Hearth::DB::Client::clean_error($e)) =~ s/^DBD::Pg::\w+ \w+ failed: //r;     # the driver's prefix says nothing a person needs
-    $m .= ' -- the fleet schema is not in the suite\'s database yet: sudo hearth apply (or hearth db migrate fleet) on a node with a database block' if $m =~ /relation "fleet\.overview" does not exist|schema "fleet" does not exist/;
+    $m .= ' -- the fleet schema is not in the realm\'s database yet: sudo hearth apply (or hearth db migrate fleet) on a node with a database block' if $m =~ /relation "fleet\.overview" does not exist|schema "fleet" does not exist/;
     return $m;
 }
 

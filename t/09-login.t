@@ -156,7 +156,7 @@ require Hearth::Identity::TOTP;
     sub factor_kinds ($self, $id) { return map { $_->{kind} } grep { $_->{confirmed} } $self->factors_of($id) }
     sub enrol_mail_factor ($self, $id, %o) { my $r = $self->recovery_address($id) or die "set a recovery address first (Recovery address on the account page)\n";
                                              die "confirm the recovery address first: a confirmation mail with a link goes to it\n" unless $r->{confirmed};
-                                             die "the recovery address $r->{address} is inside this suite's own domains: a mailbox the password opens cannot be the second factor\n" if Hearth::Identity::Store::in_suite($r->{address}, $o{domains});
+                                             die "the recovery address $r->{address} is inside this realm's own domains: a mailbox the password opens cannot be the second factor\n" if Hearth::Identity::Store::in_suite($r->{address}, $o{domains});
                                              $self->{mail}{$id} = { address => $r->{address}, enrolled_at => '2026-12-25 10:05:00+00' }; $self->_event($id, 'second_factor.enrolled', { kind => 'mail', address => $r->{address}, via => $o{via} }); push @{ $self->{audit} }, "second_factor.enrolled:mail:$id"; return { address => $r->{address} } }
     sub remove_mail_factor ($self, $id, %o) { delete $self->{mail}{$id} or return 0; $self->_event($id, 'second_factor.removed', { kind => 'mail', via => $o{via} }); push @{ $self->{audit} }, "second_factor.removed:mail:$id"; 1 }
     sub remove_totp ($self, $id, %o) { delete $self->{factors}{$id} or return 0; $self->_event($id, 'second_factor.removed', { kind => 'totp', via => $o{via} }); push @{ $self->{audit} }, "second_factor.removed:totp:$id"; 1 }
@@ -425,7 +425,7 @@ $t->app->hearth({ base_domain => 'home.test', features => { login => { session_d
 delete $t->app->{mail_domains};
 is_deeply $t->app->mail_domains, ['home.test', 'other.example'], 'mail domains: base_domain plus the mail feature\'s';
 $t->app->hearth({ base_domain => 'other.test', features => { login => { session_days => 7 } } }); delete $t->app->{$_} for qw(mail_domains base_domain);
-$t->get_ok('/account')->status_is(200)->content_like(qr/Your address is not under one of this suite's mail domains, so no domain of your own is served here/)->content_like(qr/None seen yet\./);
+$t->get_ok('/account')->status_is(200)->content_like(qr/Your address is not under one of this realm's mail domains, so no domain of your own is served here/)->content_like(qr/None seen yet\./);
 $t->post_ok('/account/block' => { Origin => 'http://login.other.test' } => form => { address => 'shop@ann.home.test' })->status_is(400)->text_like('.error' => qr/shop\@ann\.home\.test is not one of your addresses\./, 'no own domain: nothing at it is hers');
 $t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7, admin_second_factor => JSON::PP::false } } }); delete $t->app->{$_} for qw(mail_domains base_domain);
 # not from a page of ours: refused
@@ -487,10 +487,10 @@ $tb->get_ok('/account')->element_exists_not('.topbar a[href="/admin"]', 'no admi
     my $file = "$dir/fleet-overview.json";
     $_->app->fleet_overview_file($file) for $t, $tb, $t5;
     # no file yet: the page says what to do (the admin's words), the JSON is a 404 with the same
-    $t->get_ok('/admin/fleet')->status_is(200)->text_like('h1' => qr/The fleet/)->element_exists('#fleet')->content_like(qr/<p class="banner banner--info">No fleet overview yet: no master of this suite has refreshed it\. A master &mdash; a node with a key from <code>sudo hearth fleet key<\/code> and <code>fleet\.nodes<\/code> in its config &mdash; keeps it every minute with <code>hearth-fleet-refresh\.timer<\/code> in the suite's database, and every login node shows it from there\./, 'no overview: the words that say what to do')
+    $t->get_ok('/admin/fleet')->status_is(200)->text_like('h1' => qr/The fleet/)->element_exists('#fleet')->content_like(qr/<p class="banner banner--info">No fleet overview yet: no master of this realm has refreshed it\. A master &mdash; a node with a key from <code>sudo hearth fleet key<\/code> and <code>fleet\.nodes<\/code> in its config &mdash; keeps it every minute with <code>hearth-fleet-refresh\.timer<\/code> in the realm's database, and every login node shows it from there\./, 'no overview: the words that say what to do')
       ->element_exists_not('#fleet table', 'and no grid');
-    $t->get_ok('/admin/fleet.json')->status_is(404)->json_like('/error' => qr/^no fleet overview yet: no master of this suite has refreshed it \(on a master/);
-    $t->get_ok('/admin')->status_is(200)->text_like('#fleet-summary .card__line' => qr/^No fleet overview yet: no master of this suite has refreshed it\./, 'the home page\'s fleet card says the same');
+    $t->get_ok('/admin/fleet.json')->status_is(404)->json_like('/error' => qr/^no fleet overview yet: no master of this realm has refreshed it \(on a master/);
+    $t->get_ok('/admin')->status_is(200)->text_like('#fleet-summary .card__line' => qr/^No fleet overview yet: no master of this realm has refreshed it\./, 'the home page\'s fleet card says the same');
     # the overview: two nodes answering (one with a feature down and one with a problem), one unreachable
     require Hearth::Fleet::Overview;
     my $T = JSON::PP::true; my $F = JSON::PP::false;
@@ -551,22 +551,22 @@ $tb->get_ok('/account')->element_exists_not('.topbar a[href="/admin"]', 'no admi
     # a plain user: 403; a stranger: to the form and back
     $tb->get_ok('/admin/fleet')->status_is(403)->content_like(qr/for accounts with the admin role/); $tb->get_ok('/admin/fleet.json')->status_is(403);
     $t5->get_ok('/admin/fleet')->status_is(302)->header_is(Location => '/login?next=%2Fadmin%2Ffleet'); $t5->get_ok('/admin/fleet.json')->status_is(302);
-    # the suite's database carries the overview (Hearth::Fleet::Store through the login's own handle; a fake here): a
+    # the realm's database carries the overview (Hearth::Fleet::Store through the login's own handle; a fake here): a
     # fresh row wins over the file, an old one loses to a fresher file, and the page says whose it is and whence
     {
         package FakeFleetStore; sub new { bless { row => $_[1] }, $_[0] } sub dbh ($self) { $self } sub row ($self) { return $self->{row} }
     }
     my $dbov = { %$ov, generated_at => time - 5, from => { %{ $ov->{from} }, hostname => 'node-b' }, written_by => 'node-b', written_at => time - 5 };
     $t->app->fleet_store(FakeFleetStore->new({ json => JSON::PP->new->encode($dbov), by_host => 'node-b', written_at => time - 5 }));
-    $t->get_ok('/admin/fleet')->status_is(200)->text_like('#fleet .fleet__age' => qr/^from node-b, \d s ago$/, 'a fresh row in the suite\'s database: shown, and whose it is')
-      ->element_exists('#fleet .fleet__age[title="read from the suite\'s database"]', 'and whence')->element_exists_not('#fleet .banner--warn', 'fresh');
+    $t->get_ok('/admin/fleet')->status_is(200)->text_like('#fleet .fleet__age' => qr/^from node-b, \d s ago$/, 'a fresh row in the realm\'s database: shown, and whose it is')
+      ->element_exists('#fleet .fleet__age[title="read from the realm\'s database"]', 'and whence')->element_exists_not('#fleet .banner--warn', 'fresh');
     $t->get_ok('/admin/fleet.json')->status_is(200)->json_is('/source' => 'database')->json_is('/written_by' => 'node-b')->json_is('/stale' => JSON::PP::false);
     $t->get_ok('/admin')->status_is(200)->text_like('#fleet-summary .card__line' => qr/^3 nodes, 2 reachable, 2 features with problems/, 'the home card reads the same overview');
     $t->app->fleet_store(FakeFleetStore->new({ json => JSON::PP->new->encode({ %$dbov, generated_at => time - 900, written_at => time - 900 }), by_host => 'node-b', written_at => time - 900 }));
     $t->get_ok('/admin/fleet.json')->status_is(200)->json_is('/source' => 'file', 'a row older than three refreshes: the fresher file wins')->json_is('/stale' => JSON::PP::true, '... stale itself here');
     $t->app->fleet_store(FakeFleetStore->new(undef));
     unlink $file;
-    $t->get_ok('/admin/fleet')->status_is(200)->content_like(qr/No fleet overview yet: no master of this suite has refreshed it/, 'no row, no file: the words');
+    $t->get_ok('/admin/fleet')->status_is(200)->content_like(qr/No fleet overview yet: no master of this realm has refreshed it/, 'no row, no file: the words');
     $t->app->fleet_store(undef);
     $_->app->fleet_overview_file("$dir/none.json") for $t, $tb, $t5;
 }
@@ -582,7 +582,7 @@ $t->post_ok('/admin/accounts/password' => \%origin => form => { email => 'bob@ho
 ok Hearth::Identity::Password::verify('reset by admin 1', $bob->{hash}), 'password reset'; ok !$store->{sessions}{'b' x 48}, 'his sessions signed out';
 $t->post_ok('/admin/accounts/password' => \%origin => form => { email => 'bob@home.test', password => 'short' })->status_is(400);
 $t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'bob@home.test', role => 'admin', action => 'grant' })->status_is(302); is $bob->{roles}, 'admin,user', 'admin granted';
-is_deeply $store->{grants}[-1][2], { admin_second_factor => 0 }, 'the page tells the store whether the suite asks its administrators for the factor (switched off in this config)'; ok !$bob->{second_factor_required}, 'switched off: the role brings no mark';
+is_deeply $store->{grants}[-1][2], { admin_second_factor => 0 }, 'the page tells the store whether the realm asks its administrators for the factor (switched off in this config)'; ok !$bob->{second_factor_required}, 'switched off: the role brings no mark';
 $t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'bob@home.test', role => 'admin', action => 'revoke' })->status_is(302); is $bob->{roles}, 'user', 'admin revoked';
 $t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'bob@home.test', role => 'root', action => 'grant' })->status_is(400)->text_like('.error' => qr/Unknown role/);
 $t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'ann@home.test', role => 'admin', action => 'revoke' })->status_is(400)->text_like('.error' => qr/cannot take the admin role from your own account/);
@@ -613,7 +613,7 @@ $t->get_ok('/whoami')->status_is(401);
 }
 
 # ---- the shared cookie-signing secret: from /etc/hearth/secrets/login.secret when it is there (every login node of
-# the suite has the same one, so a form one node renders is accepted by another), random for this process otherwise
+# the realm has the same one, so a form one node renders is accepted by another), random for this process otherwise
 my $d = tempdir(CLEANUP => 1);
 mkdir "$d/secrets"; chmod 0700, "$d/secrets"; spew_atomic("$d/secrets/db.password", "pw\n", 0600);
 $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
@@ -664,7 +664,7 @@ is $mod->status_text, 'not answering', 'status text when down';
 like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note without a database';
 {
     # hearth login apps | app remove <client_id>: the terminal's door to the registered OAuth apps (what the admin page and the
-    # API's admin/oauth-clients show), over the identity store; the suite's own clients are never removed here
+    # API's admin/oauth-clients show), over the identity store; the realm's own clients are never removed here
     package FakeAppStore {
         sub new { bless { apps => [ { client_id => 'app_one', name => 'Claude', kind => 'app', public => 1, redirect_uris => ['http://127.0.0.1:1/cb'], created_at => '2026-12-25 10:00:00+00', last_used_at => '2026-12-25 11:00:00+00', accounts => 2, tokens => 3 } ], removed => [] }, shift }
         sub oauth_apps ($s) { return [ @{ $s->{apps} } ] }
@@ -675,7 +675,7 @@ like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note withou
     # the real path first: the login opens the database as the other modules do (0.102.1 shipped the verbs without a dbh of
     # its own and `hearth login apps` died "Can't locate object method dbh" on a live node), and builds the store on it
     { local $mod->{connect} = sub ($cfg) { return 'dbh-of-the-test' }; local $mod->{dbh}; local $mod->{identity};
-      is $mod->dbh, 'dbh-of-the-test', 'dbh: the module opens the suite database (a test hands its connect)';
+      is $mod->dbh, 'dbh-of-the-test', 'dbh: the module opens the realm database (a test hands its connect)';
       isa_ok $mod->identity, 'Hearth::Identity::Store', 'identity: the store on it'; }
     my $fake = FakeAppStore->new; $mod->{identity} = $fake;
     my $run = sub (@argv) { my ($m, @a) = @argv; my $o = ''; open my $fh, '>', \$o; my $saved = $mod->{cli}{out}; $mod->{cli}{out} = $fh; my $rc = eval { $mod->$m(@a) }; my $x = $@; close $fh; $mod->{cli}{out} = $saved; return ($rc, $o, $x) };
@@ -683,7 +683,7 @@ like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note withou
     is($rc, 0, 'hearth login apps') or diag "died: $x"; like $out, qr/^CLIENT ID\s+NAME\s+KIND\s+ACCOUNTS\s+TOKENS\s+REGISTERED\s+LAST USED\s+REDIRECT$/m, 'the table head';
     like $out, qr/^app_one\s+Claude\s+public\s+2\s+3\s+2026-12-25 10:00\s+2026-12-25 11:00\s+http:\/\/127\.0\.0\.1:1\/cb$/m, 'one row per app, its counts and redirect';
     (undef, undef, my $err) = $run->('cmd_app', 'remove', 'app_none'); like $err, qr/^hearth login app remove: no OAuth client app_none \(hearth login apps lists them\)$/, 'an unknown id';
-    (undef, undef, $err) = $run->('cmd_app', 'remove', 'suite_webmail'); like $err, qr/one of the suite's own clients .* not removed here/, 'a feature\'s own client is refused';
+    (undef, undef, $err) = $run->('cmd_app', 'remove', 'suite_webmail'); like $err, qr/one of the realm's own clients .* not removed here/, 'a feature\'s own client is refused';
     (undef, undef, $err) = $run->('cmd_app', 'drop', 'app_one'); like $err, qr/^usage: hearth login app remove <client_id>$/, 'the one word is remove';
     ($rc, $out) = $run->('cmd_app', 'remove', 'app_one');
     is $rc, 0, 'remove'; like $out, qr/^removed Claude \(app_one\): 2 account\(s\) disconnected, their tokens revoked$/m, 'says what went';
@@ -694,7 +694,7 @@ like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note withou
 {
     # the fleet screen's overview: none, or none for five minutes, is a note here -- the masters' timer is the thing to look at
     local $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";
-    like join("\n", @{ $mod->check->{notes} }), qr/^no fleet overview yet: no master of this suite has refreshed it \(the admin page shows the grid once one has; hearth fleet key and fleet\.nodes on a node make it a master\)$/m, 'no overview anywhere: a note';
+    like join("\n", @{ $mod->check->{notes} }), qr/^no fleet overview yet: no master of this realm has refreshed it \(the admin page shows the grid once one has; hearth fleet key and fleet\.nodes on a node make it a master\)$/m, 'no overview anywhere: a note';
     require Hearth::Fleet::Overview;
     Hearth::Fleet::Overview::write({ features => [], nodes => [], summary => {}, generated_at => time - 20, written_by => 'node-a' }, "$d/fleet-overview.json");
     unlike join("\n", @{ $mod->check->{notes} }), qr/fleet overview/, 'a fresh one: nothing to say';
@@ -929,7 +929,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
 }
 
 # ---- limits (docs/login.md "Limits"): every account's mailbox and drive folder, use of limit, from the quota tables through the
-# login's own handle (Hearth::Quotas with its SQL replaced; summary and over are the real code), an edit per row, the suite's
+# login's own handle (Hearth::Quotas with its SQL replaced; summary and over are the real code), an edit per row, the realm's
 # defaults read-only above the list; a feature whose schema is not in the database shows nothing and says so
 {
     package FakeQuotas;
@@ -964,7 +964,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     my $q = FakeQuotas->new(mail => { default_mb => 1048576, quotas => {}, usages => { 1 => { bytes => 3145728, items => 12, age => 60 } } }); $q->{store} = $store;
     $tq->app->quotas($q);
     $tq->get_ok($ann)->status_is(200)->element_exists('#limits form[action="/admin/accounts/limit"] input[name=feature][value=mail]', 'an edit form for the mailbox')->element_exists_not('#limits input[name=feature][value=drive]', 'none for the drive')
-       ->text_like('#limits p' => qr/\(mailboxes: 1 TB\)/, 'the suite default, read-only')->element_exists_not('form.limit--over', 'not over');
+       ->text_like('#limits p' => qr/\(mailboxes: 1 TB\)/, 'the realm default, read-only')->element_exists_not('form.limit--over', 'not over');
     like $words->(), qr/^mailbox 3 MB of 1 TB$/, 'ann: use of the default';
     $tq->get_ok($qp)->status_is(200); like $words->(), qr/^mailbox nothing recorded$/, 'the new account: nothing recorded yet';
     # ann over her own limit: the words say so, and the Accounts page counts and lists her
@@ -996,17 +996,17 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'unlimited' })->status_is(302); is $q->{f}{mail}{quotas}{$bid}, 0, 'so is the word';
     # back to the default: the row goes
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'default' })->status_is(302);
-    ok !exists $q->{f}{mail}{quotas}{$bid}, 'the row is gone'; $tq->get_ok($qp)->text_like('.notice' => qr/^quota\@home\.test: mailbox limit back to the suite's default \(1 TB\)\.$/);
+    ok !exists $q->{f}{mail}{quotas}{$bid}, 'the row is gone'; $tq->get_ok($qp)->text_like('.notice' => qr/^quota\@home\.test: mailbox limit back to the realm's default \(1 TB\)\.$/);
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'Default' })->status_is(302, 'default again (any case): fine');
     # what is refused: the account page comes back with the error
-    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'lots' })->status_is(400)->text_like('.error' => qr/A limit looks like 500M, 2G or 1T \(0 for unlimited, default for the suite's\); 'lots' is not one\./)->element_exists('#who', 'on the account page');
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'lots' })->status_is(400)->text_like('.error' => qr/A limit looks like 500M, 2G or 1T \(0 for unlimited, default for the realm's\); 'lots' is not one\./)->element_exists('#who', 'on the account page');
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '' })->status_is(400)->text_like('.error' => qr/'' is not one/);
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'notes', size => '1G' })->status_is(400)->text_like('.error' => qr/feature must be mail or drive\./);
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', size => '1G' })->status_is(400)->text_like('.error' => qr/feature must be mail or drive\./, 'no feature at all');
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'nobody@home.test', feature => 'mail', size => '1G' })->status_is(400)->text_like('.error' => qr/No such account\./)->element_exists('#search', 'no account: the Accounts page says so');
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'ann@home.test', feature => 'mail', size => '9G' })->status_is(302, 'your own account is fine (a limit is not a lock-out)'); is $q->{f}{mail}{quotas}{1}, 9216;
     delete $q->{f}{drive};
-    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'drive', size => '1G' })->status_is(400)->text_like('.error' => qr/The drive feature's tables are not in this suite's database: nothing to set\./);
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'drive', size => '1G' })->status_is(400)->text_like('.error' => qr/The drive feature's tables are not in this realm's database: nothing to set\./);
     $q->{f}{mail}{broken} = 1;
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '1G' })->status_is(400)->text_like('.error' => qr/^Could not set the limit: boom$/);
     delete $q->{f}{mail}{broken};
@@ -1031,7 +1031,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     my $ta = Test::Mojo->new('Hearth::Login::App'); $ta->app->hearth($t->app->hearth); $ta->app->store($store); $ta->ua->max_redirects(0);
     $ta->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
     my %origin = (Origin => 'https://login.home.test', Host => 'login.home.test', 'X-Forwarded-Proto' => 'https');
-    my $no_queue = qr/^The request queue is not set up on this suite yet \(it needs hearthd 0\.89\.0 on the nodes and the fleet feature with a database\)\.$/;
+    my $no_queue = qr/^The request queue is not set up on this realm yet \(it needs hearthd 0\.89\.0 on the nodes and the fleet feature with a database\)\.$/;
     $ta->app->requests(undef);
     my @pages = ('/admin' => 'Home', '/admin/fleet' => 'Fleet', '/admin/accounts' => 'Accounts', '/admin/invite' => 'Invite', '/admin/features' => 'Features', '/admin/limits' => 'Limits', '/admin/settings' => 'Settings', '/admin/activity' => 'Activity', '/admin/requests' => 'Requests');
     while (my ($path, $label) = splice @pages, 0, 2) {
@@ -1042,7 +1042,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     is_deeply [ map { $_->text =~ s/\s+$//r } $ta->get_ok('/admin')->tx->res->dom->find('nav.sidenav--page a.sidenav__item')->each ], [qw(Home Fleet Accounts Invite Domains Features Limits Settings Activity Requests), 'Your account'], 'the items in order; no Features sub-items without an overview or facts';
     $ta->get_ok('/admin')->element_exists_not('nav.sidenav--page a[href="/admin/requests"] .badge', 'no count without a queue')->text_like('#requests-summary .card__line' => $no_queue, 'the home page\'s Requests card says what is missing');
     $ta->get_ok('/admin/requests')->status_is(200)->text_like('.banner--info' => $no_queue, 'so does the Requests page')->element_exists_not('#requests');
-    $ta->get_ok('/admin/features/certificates')->status_is(200)->content_like(qr/No node has reported its certificates yet\. The request queue is not set up on this suite yet/, 'a feature page without facts or a queue: both said')->element_exists_not('form[action="/admin/requests"]', 'no Renew now button');
+    $ta->get_ok('/admin/features/certificates')->status_is(200)->content_like(qr/No node has reported its certificates yet\. The request queue is not set up on this realm yet/, 'a feature page without facts or a queue: both said')->element_exists_not('form[action="/admin/requests"]', 'no Renew now button');
     $ta->get_ok('/admin/features/nope')->status_is(404);
     $ta->post_ok('/admin/requests' => \%origin => form => { kind => 'fleet.upgrade' })->status_is(400)->text_like('.error' => $no_queue, 'a POST without the queue says the same');
     # ---- suggest: from two characters, by address and name, ten at most, the JSON shape
@@ -1101,7 +1101,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $ta->post_ok('/admin/accounts/delete' => \%origin => form => { email => 'Dave@Home.test', confirm => ' DAVE@home.test ' })->status_is(302)->header_is(Location => '/admin/accounts', 'typed in any case, spaces trimmed');
     ok !$store->{accounts}{$dave}, 'the account row is gone (purge)'; ok !$store->{sessions}{'d' x 48}, 'his session is gone';
     is $store->{audit}[-1], "account.purged:$dave"; is $store->{audit}[-2], "account.deleted:$dave", 'deleted, then purged';
-    $ta->get_ok('/admin/accounts')->status_is(200)->text_like('.notice' => qr/^dave\@home\.test is deleted: the account, its addresses, roles and sessions are gone now\. The mailbox, drive folder, calendars and contacts and webmail identities stay on the nodes \(the request queue is not set up on this suite yet\): run sudo hearth account deprovision dave\@home\.test --purge there\.$/);
+    $ta->get_ok('/admin/accounts')->status_is(200)->text_like('.notice' => qr/^dave\@home\.test is deleted: the account, its addresses, roles and sessions are gone now\. The mailbox, drive folder, calendars and contacts and webmail identities stay on the nodes \(the request queue is not set up on this realm yet\): run sudo hearth account deprovision dave\@home\.test --purge there\.$/);
     $ta->get_ok($page)->status_is(302)->header_is(Location => '/admin/accounts?q=dave%40home.test', 'its page is a search now');
     # ---- with a requests store: Delete queues one purge-account request per store feature, with email and account id
     my $rq = FakeRequests->new; $ta->app->requests($rq);
@@ -1132,7 +1132,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $rq->set_facts(feature => 'node', node => 'node-b', facts => { hearthd => '0.89.0', candidate => '0.89.0', hostname => 'node-b', uptime => 4000 });
     $rq->set_facts(feature => 'fleet', node => 'node-a', facts => { hearthd => '0.88.5', candidate => '0.89.0', master => $T, nodes => 2 });
     $ta->get_ok('/admin/features')->status_is(200);
-    is_deeply [ map { $_->text =~ s/\s+$//r } $ta->tx->res->dom->find('nav.sidenav--page a.sidenav__item--sub')->each ], ['Certificates', 'Backups', 'Mail', 'Fleet upgrades'], 'the Features sub-items for the features the suite has';
+    is_deeply [ map { $_->text =~ s/\s+$//r } $ta->tx->res->dom->find('nav.sidenav--page a.sidenav__item--sub')->each ], ['Certificates', 'Backups', 'Mail', 'Fleet upgrades'], 'the Features sub-items for the features the realm has';
     $ta->element_exists('#cards #feature-certificates a[href="/admin/features/certificates"]')->element_exists('#feature-drive')->element_exists_not('#feature-drive a', 'no page of its own');
     like $all->('#feature-certificates'), qr/2 nodes/; like $all->('#feature-certificates .card__counts'), qr/2 ok/; like $all->('#feature-certificates'), qr/soonest expiry: mail\.home\.test in 5 days/, 'the certificates headline';
     like $all->('#feature-backup'), qr/oldest last archive: node-b, never/, 'the backups headline'; like $all->('#feature-mail'), qr/queue: 2 messages, 40 mailboxes/, 'the mail headline';
@@ -1168,10 +1168,10 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $ta->get_ok('/admin/features/fleet')->text_like('.notice' => qr/^queued: upgrade the fleet; a node takes it within a minute\.$/);
     $rq->set_facts(feature => 'node', node => 'node-a', facts => { hearthd => '0.89.0', candidate => '0.89.0', hostname => 'node-a', uptime => 400000 });
     $ta->get_ok('/admin/features/fleet')->element_exists_not('#upgrade', 'everyone on the candidate: no button')->content_like(qr/Every node runs hearthd 0\.89\.0, the newest the repository offers\./);
-    # the overview's store features: Delete queues the ones the suite has (mail and drive here, no calendar)
+    # the overview's store features: Delete queues the ones the realm has (mail and drive here, no calendar)
     my $fay = $store->create(email => 'fay@home.test', display_name => 'Fay', roles => ['user'], secret_hash => undef);
     $ta->post_ok('/admin/accounts/delete' => \%origin => form => { email => 'fay@home.test', confirm => 'fay@home.test' })->status_is(302);
-    is_deeply [ sort map { $_->{kind} } grep { ($_->{args}{email} // '') eq 'fay@home.test' } $rq->list ], [qw(drive.purge-account mail.purge-account)], 'the overview says which store features the suite has';
+    is_deeply [ sort map { $_->{kind} } grep { ($_->{args}{email} // '') eq 'fay@home.test' } $rq->list ], [qw(drive.purge-account mail.purge-account)], 'the overview says which store features the realm has';
     $ta->get_ok('/admin/accounts')->text_like('.notice' => qr/The mailbox and drive folder are removed by the nodes within a minute: see Requests\./);
     # ---- Requests: the queue newest first, the fragment, Cancel for a queued one
     $ta->get_ok('/admin/requests')->status_is(200)->element_exists('#requests[data-src="/admin/requests?fragment=1"][data-every="15"]', 'repaints every 15 s')->content_like(qr/renew the certificate bundle suite \(forced\)/)->content_like(qr/back up node-a now/)->content_like(qr/upgrade the fleet/)
@@ -1280,7 +1280,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     # enrol: the page shows the key, the otpauth link, the ten recovery codes -- once -- and the confirm box
     $t2->post_ok('/account/second-factor/totp' => \%origin)->status_is(200)->text_like('.notice' => qr/Scan the code with your authenticator app/)
       ->element_exists('#security code.key')->element_exists('#security pre.codes')->element_exists('#security form[action="/account/second-factor/confirm"] input[name=code][autocomplete=one-time-code]')
-      ->element_exists('#security a[href^="otpauth://totp/home.test:ann@home.test?secret="]', 'the otpauth link names the suite and the account');
+      ->element_exists('#security a[href^="otpauth://totp/home.test:ann@home.test?secret="]', 'the otpauth link names the realm and the account');
     my $f = $store->{factors}{1}; ok $f && !defined $f->{confirmed_at}, 'a pending enrolment in the store';
     is scalar(keys %{ $f->{codes} }), 10, 'ten recovery codes'; my ($key_shown) = $t2->tx->res->dom->at('#security code.key')->text =~ /^([A-Z2-7 ]+)$/; is(($key_shown // '') =~ s/ //gr, $f->{secret}, 'the key shown in groups is the one enrolled');
     my @codes_shown = split /\n/, $t2->tx->res->dom->at('#security pre.codes')->text; is scalar @codes_shown, 10; ok((grep { exists $f->{codes}{ Hearth::Identity::TOTP::normalize_recovery($_) } } @codes_shown) == 10, 'the codes shown are the ones kept');
@@ -1348,16 +1348,16 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
 {
     my $login_cfg = sub ($fcfg) { return Hearth::Login->new(cli => $cli, name => 'login', config => $cfg, fcfg => { enabled => 1, %$fcfg }, runner => $runner, http => $http) };
     like join("\n", @{ $login_cfg->({ admin_second_factor => 'maybe' })->check->{problems} }), qr/admin_second_factor must be true or false \(got 'maybe'\)/, 'check: the switch takes true or false';
-    like join("\n", @{ $login_cfg->({ admin_second_factor => 'false' })->check->{notes} }), qr/the second factor is switched off for administrators/, 'check notes a suite that switched it off';
+    like join("\n", @{ $login_cfg->({ admin_second_factor => 'false' })->check->{notes} }), qr/the second factor is switched off for administrators/, 'check notes a realm that switched it off';
     like join("\n", @{ $login_cfg->({ second_factor_grace_days => 'soon' })->check->{problems} }), qr/second_factor_grace_days must be a whole number/, 'check: the grace is a number of days';
-    like join("\n", @{ $login_cfg->({ second_factor_grace_days => 0 })->check->{notes} }), qr/no grace for a second factor \(features\.login\.second_factor_grace_days: 0\)/, 'check notes a suite with no grace';
+    like join("\n", @{ $login_cfg->({ second_factor_grace_days => 0 })->check->{notes} }), qr/no grace for a second factor \(features\.login\.second_factor_grace_days: 0\)/, 'check notes a realm with no grace';
     is scalar(grep { /grace/ } @{ $login_cfg->({ second_factor_grace_days => 7 })->check->{notes} }), 0, 'seven days: nothing to note';
     unlike join("\n", @{ $login_cfg->({ admin_second_factor => 'true' })->check->{notes} }, @{ $login_cfg->({})->check->{notes} }), qr/switched off/, 'on, or unsaid: nothing';
 }
 
-# ---- the API section of the account page (docs/login.md "The API"): the bar's API item when the suite runs the api
+# ---- the API section of the account page (docs/login.md "The API"): the bar's API item when the realm runs the api
 # feature; /account/api lists the abilities the account may use from Hearth::API::Abilities -- the admin group only for
-# an administrator, marked as needing the one-hour admin token -- with the install block for hearth-cli from the suite's
+# an administrator, marked as needing the one-hour admin token -- with the install block for hearth-cli from the realm's
 # apt source, a token from a shell, and the Claude Code skill
 {
     $ENV{HEARTH_APT_DIR} = "$d/apt"; $ENV{HEARTH_APT_LISTS} = "$d/lists"; mkdir "$d/apt"; mkdir "$d/lists";    # never this machine's apt sources
@@ -1365,8 +1365,8 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $tk->get_ok('/account/api')->status_is(302)->header_is(Location => '/login?next=%2Faccount%2Fapi', 'signed out: to the form, and back here after');
     $tk->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
     # no api feature anywhere (no overview either): no item in the bar; the page still answers and says so
-    $tk->get_ok('/account')->status_is(200)->element_exists_not('a.sidenav__item[href="/account/api"]', 'no API item: the suite does not run the api feature');
-    $tk->get_ok('/account/api')->status_is(200)->text_like('h1' => qr/The API/)->content_like(qr/This suite does not run the API yet: nothing answers at api\.home\.test/, 'the page says the API is not there yet');
+    $tk->get_ok('/account')->status_is(200)->element_exists_not('a.sidenav__item[href="/account/api"]', 'no API item: the realm does not run the api feature');
+    $tk->get_ok('/account/api')->status_is(200)->text_like('h1' => qr/The API/)->content_like(qr/This realm does not run the API yet: nothing answers at api\.home\.test/, 'the page says the API is not there yet');
     {
         local $t->app->hearth->{features}{api} = { enabled => JSON::PP::true, apt_source => 'deb [signed-by=/etc/apt/keyrings/suite.asc] https://apt.home.test/apt unstable main', apt_key_url => 'https://apt.home.test/apt/suite.asc' };
         $tk->get_ok('/account')->status_is(200)->text_is('a.sidenav__item[href="/account/api"]' => 'API', 'the bar gains API once the feature runs here')
@@ -1380,7 +1380,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
           ->content_like(qr{<code>POST /api/v1/blocks</code>}, 'method and path')->content_like(qr{<code>DELETE /api/v1/blocks/\{address\}</code>}, 'a placeholder in braces')
           ->content_like(qr{<td><code>address</code></td>}, 'the parameters table, rendered')->content_like(qr{curl -s -X POST &#39;https://api\.home\.test/api/v1/blocks&#39;}, 'a cURL example')
           ->content_like(qr/Bearer \$ADMIN_TOKEN/, 'the admin examples hold the admin token')
-          ->content_like(qr{<pre><code>sudo install -d /etc/apt/keyrings\ncurl -fsSL &#39;https://apt\.home\.test/apt/suite\.asc&#39; \| sudo tee /etc/apt/keyrings/suite\.asc &gt;/dev/null\necho &#39;deb \[signed-by=/etc/apt/keyrings/suite\.asc\] https://apt\.home\.test/apt unstable main&#39; \| sudo tee /etc/apt/sources\.list\.d/hearth\.list &gt;/dev/null\nsudo apt update &amp;&amp; sudo apt install hearth-cli\nhearth-cli login ann\@home\.test --ca &lt;the suite CA certificate&gt;</code></pre>}, 'the install block: the key, the apt line, the install, the sign-in with the suite CA (no letsencrypt here)')
+          ->content_like(qr{<pre><code>sudo install -d /etc/apt/keyrings\ncurl -fsSL &#39;https://apt\.home\.test/apt/suite\.asc&#39; \| sudo tee /etc/apt/keyrings/suite\.asc &gt;/dev/null\necho &#39;deb \[signed-by=/etc/apt/keyrings/suite\.asc\] https://apt\.home\.test/apt unstable main&#39; \| sudo tee /etc/apt/sources\.list\.d/hearth\.list &gt;/dev/null\nsudo apt update &amp;&amp; sudo apt install hearth-cli\nhearth-cli login ann\@home\.test --ca &lt;the realm CA certificate&gt;</code></pre>}, 'the install block: the key, the apt line, the install, the sign-in with the realm CA (no letsencrypt here)')
           ->content_like(qr{sudo hearth cert ca}, 'where the CA certificate comes from')
           ->content_like(qr{curl -sS -u ann\@home\.test -X POST 'https://api\.home\.test/api/v1/auth/login' > session\.json}, 'a token from a shell, as the person')
           ->content_like(qr{curl -sS -K ~/\.config/hearth-api/curlrc &#39;https://api\.home\.test/skill/SKILL\.md&#39; &gt; ~/\.claude/skills/hearth-api/SKILL\.md}, 'the skill, fetched with the token')
@@ -1392,7 +1392,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
         $tp->get_ok('/account/api')->status_is(200)->element_exists('#api-auth')->element_exists('#api-blocks')->element_exists_not('#api-admin', 'no admin group for a plain account')
           ->content_unlike(qr/needs the one-hour admin token/, 'no group marked as needing the admin token (the step-up ability itself is there for everyone to read)')->content_unlike(qr/ADMIN_TOKEN/)->element_exists_not('details#api-fleet')->element_exists('details#api-account')
           ->content_like(qr{hearth-cli login plain\@home\.test</code>}, 'the sign-in line as the person, no --ca on a Let\'s Encrypt suite')->content_unlike(qr/ --ca /)->content_unlike(qr/sudo hearth cert ca/);
-        # the api feature elsewhere in the suite: the overview names it, the item shows
+        # the api feature elsewhere in the realm: the overview names it, the item shows
         delete $t->app->hearth->{features}{api};
         $tk->get_ok('/account')->status_is(200)->element_exists_not('a.sidenav__item[href="/account/api"]');
         $tk->app->fleet_store(FakeFleetStore->new({ json => JSON::PP->new->encode({ features => [qw(api login web)], nodes => [], summary => {}, generated_at => time, written_at => time }), by_host => 'node-a', written_at => time }));
@@ -1400,7 +1400,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
         $tk->app->fleet_store(undef);
         # no apt source anywhere: the block says who names it
         local $t->app->hearth->{features}{api} = { enabled => JSON::PP::true };
-        $tk->get_ok('/account/api')->status_is(200)->content_like(qr{# the suite&#39;s apt source is not named yet \(features\.api\.apt_source\): ask your administrator for its line, then\nsudo apt install hearth-cli}, 'no apt source known: the install block says so');
+        $tk->get_ok('/account/api')->status_is(200)->content_like(qr{# the realm&#39;s apt source is not named yet \(features\.api\.apt_source\): ask your administrator for its line, then\nsudo apt install hearth-cli}, 'no apt source known: the install block says so');
     }
 }
 
@@ -1416,15 +1416,15 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     my %o = (Origin => 'http://login.home.test');
     # no factor: the sign-in is as it was
     $t3->post_ok('/login' => form => { email => 'eve@home.test', password => 'open sesame', next => '/account' })->status_is(302)->header_is(Location => '/account');
-    # the Security block: the mail factor needs a confirmed recovery address outside the suite
+    # the Security block: the mail factor needs a confirmed recovery address outside the realm
     $t3->get_ok('/account')->status_is(200)->content_like(qr/Code by mail<\/h3>\s*<p>Off\. Set a recovery address below and confirm it/)->content_like(qr/Trusted browsers <small>\(0\)/);
     $t3->post_ok('/account/second-factor/mail/on' => \%o)->status_is(400)->text_like('.error' => qr/^Set a recovery address first/);
-    # a recovery address saved: the mailbox here hears of it, the new address gets its confirmation link; one inside the suite cannot be the factor
+    # a recovery address saved: the mailbox here hears of it, the new address gets its confirmation link; one inside the realm cannot be the factor
     $t3->post_ok('/account/recovery' => \%o => form => { recovery_email => 'eve.backup@home.test' })->status_is(302)->header_is(Location => '/account#recovery');
     is $mails[-1]{to}, 'eve.backup@home.test', 'the confirmation mail went to the new address'; like $mails[-1]{msg}, qr/^Subject: Confirm your recovery address for home\.test\r$/m;
     is $mails[-2]{to}, 'eve@home.test', 'and the mailbox here heard of the change'; like $mails[-2]{msg}, qr/The recovery address of eve\@home\.test at home\.test is now eve\.backup\@home\.test/;
     $t3->get_ok('/account')->content_like(qr/eve\.backup\@home\.test: not confirmed yet/)->element_exists('#recovery form[action="/account/recovery/confirm"] button', 'send the confirmation again')
-      ->content_like(qr/is inside this suite: a mailbox your password opens cannot be the second factor/);
+      ->content_like(qr/is inside this realm: a mailbox your password opens cannot be the second factor/);
     # the confirmation page: GET shows, POST confirms, once
     my ($ctok) = $mails[-1]{msg} =~ m{/confirm/(\S+)}; ok $ctok, 'a confirm link in the mail';
     $t3->get_ok("/confirm/$ctok")->status_is(200)->text_like('h1' => qr/^Confirm your recovery address$/)->content_like(qr/eve\.backup\@home\.test/)->element_exists("form[action=\"/confirm/$ctok\"] button");
@@ -1432,7 +1432,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $t3->post_ok("/confirm/$ctok" => \%o)->status_is(200)->text_like('h1' => qr/^Confirmed$/);
     ok $store->{accounts}{78}{recovery_confirmed_at}, 'the button confirmed it'; is $store->{audit}[-1], 'recovery.confirmed:78', 'audited';
     $t3->post_ok("/confirm/$ctok" => \%o)->status_is(410, 'the link works once');
-    $t3->post_ok('/account/second-factor/mail/on' => \%o)->status_is(400)->text_like('.error' => qr/is inside this suite's own domains: a mailbox the password opens cannot be the second factor/);
+    $t3->post_ok('/account/second-factor/mail/on' => \%o)->status_is(400)->text_like('.error' => qr/is inside this realm's own domains: a mailbox the password opens cannot be the second factor/);
     # an address elsewhere: another address is unconfirmed until its own link; then the factor goes on
     $t3->post_ok('/account/recovery' => \%o => form => { recovery_email => 'eve.backup@elsewhere.test' })->status_is(302);
     ok !$store->{accounts}{78}{recovery_confirmed_at}, 'another address: not confirmed';
@@ -1607,7 +1607,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $t3->get_ok('/whoami')->status_is(200)->json_is('/email', 'eve@home.test', 'and every site opens again');
     $ta->get_ok('/admin/accounts?q=eve')->content_unlike(qr/second factor missing/, 'the list no longer marks eve');
     delete $t3->app->{second_factor_grace_days};
-    # a plain account is untouched throughout, and the admin role grants the mark on the admin page when the suite asks for it
+    # a plain account is untouched throughout, and the admin role grants the mark on the admin page when the realm asks for it
     $store->{accounts}{79} = { account_id => 79, email => 'pat@home.test', display_name => 'Pat', status => 'active', roles => 'user', hash => Hearth::Identity::Password::hash('open sesame'), created_at => '2026-12-01 09:00:00+00' };
     my $tp = Test::Mojo->new('Hearth::Login::App'); $tp->app->hearth($t->app->hearth); $tp->app->store($store); $tp->ua->max_redirects(0); $tp->app->{second_factor_grace_days} = 0;
     $tp->post_ok('/login' => form => { email => 'pat@home.test', password => 'open sesame', next => '/account#tokens' })->status_is(302)->header_is(Location => '/account#tokens', 'a plain account: straight to next, no grace at all');
@@ -1649,9 +1649,9 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
            ->element_exists(qq{img.qr[src="/app/qr?u=$e"][width=320]}, 'the QR of this link')->element_exists('a[href="https://github.com/permittivity2/hearth-android"]', 'the stock source link')->element_exists_not('a[href*="play"]', 'no store link until one is set')
            ->content_like(qr/nothing of yours is in this link but the address/)->element_exists_not('nav.sidenav--page', 'no bar: nobody is signed in')->element_exists_not('.topbar .account-menu');
     }
-    $tc->get_ok('/app/connect')->status_is(200)->content_like(qr/This is the sign-in link for the Hearth suite at <strong>home\.test<\/strong>/, 'no address: the suite alone')->element_exists('a.btn-primary[href="hearth://connect?bd=home.test"]')->element_exists_not('img.qr', 'and no QR to show');
+    $tc->get_ok('/app/connect')->status_is(200)->content_like(qr/This is the sign-in link for the Hearth realm at <strong>home\.test<\/strong>/, 'no address: the realm alone')->element_exists('a.btn-primary[href="hearth://connect?bd=home.test"]')->element_exists_not('img.qr', 'and no QR to show');
     $tc->get_ok('/app/connect?u=a%26b%40home.test')->status_is(200)->content_like(qr/<strong>a&amp;b\@home\.test<\/strong>/, 'the address is escaped')->element_exists('a.btn-primary[href="hearth://connect?bd=home.test&u=a%26b%40home.test"]', 'and encoded in the links');
-    $tc->get_ok('/app/connect?u=%3Cscript%3Ealert(1)%3C/script%3E')->status_is(400)->text_like('.error' => qr/That is not an email address/, 'not an address: 400 and the page for the suite alone')->content_unlike(qr/<script>alert/)->element_exists('a.btn-primary[href="hearth://connect?bd=home.test"]');
+    $tc->get_ok('/app/connect?u=%3Cscript%3Ealert(1)%3C/script%3E')->status_is(400)->text_like('.error' => qr/That is not an email address/, 'not an address: 400 and the page for the realm alone')->content_unlike(qr/<script>alert/)->element_exists('a.btn-primary[href="hearth://connect?bd=home.test"]');
     $tc->get_ok('/app/connect?u=' . ('a' x 300) . '%40home.test')->status_is(400, 'too long for an address');
     # the QR: a PNG about 320 px wide, cached a day; the same link encoded as the page shows
     $tc->get_ok('/app/qr?u=ann%40home.test');

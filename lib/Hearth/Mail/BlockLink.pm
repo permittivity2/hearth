@@ -10,7 +10,7 @@ use Hearth::Util qw(bool spew_atomic);
 
 # The click-to-block link: a milter (hearth-mail-blocklink.service, user hearth-mail,
 # inet:127.0.0.1:8893) that puts one link into every inbound message addressed to an
-# alias, a catch-all or the own domain of a suite account. The link opens the login service's
+# alias, a catch-all or the own domain of a realm account. The link opens the login service's
 # /block/<token> page, where the signed-in recipient pauses the alias the message came
 # to -- from any mail client, not only webmail. features.mail.block_link says how the
 # link travels: `header` (List-Unsubscribe), `body` (a short footer in every text part),
@@ -39,7 +39,7 @@ use Hearth::Util qw(bool spew_atomic);
 # callback fails open -- an error is logged and the message goes through untouched.
 #
 # The same daemon carries the calendar's mail links (features.mail.calendar_links, docs/calendar.md "Mail links"):
-# for a recipient whose account switched "Add this to your calendar" on (calendar.account_settings, in the suite's
+# for a recipient whose account switched "Add this to your calendar" on (calendar.account_settings, in the realm's
 # database -- read behind a to_regclass guard, mail nodes need not run the calendar), the message gets ONE row in
 # calendar.mail_links (a 64-hex token, the consenting account ids, Message-ID, Subject, From, Date and a text
 # excerpt: the only part of the mail ever kept, for ttl_days), an X-Hearth-Calendar header with the link, and a line

@@ -15,7 +15,7 @@ use Hearth::Markdown ();
 # files from the records without the admin abilities, served to everyone else -- the writer takes the list it is given
 # and knows nothing of the two. The login daemon renders the same pages into the account page's API section
 # (Hearth::Login::App, docs/login.md). The daemon also renders an HTML view of the same records for a browser (html_*
-# below: the index at https://api.<bd>/, one page per ability at /reference/<id>), in the suite's look; Markdown stays
+# below: the index at https://api.<bd>/, one page per ability at /reference/<id>), in the realm's look; Markdown stays
 # the source, and the HTML comes from the records, not from the files, so the two cannot drift.
 #
 #   llms.txt            one line per ability -- title, method, path, who, its hearth-cli words, its MCP tool, a link to its
@@ -38,8 +38,8 @@ use Hearth::Markdown ();
 #                               apt_source => 'deb ...', apt_key_url => 'https://...', own_ca => 0)->files   # { 'llms.txt' => "...", ... }
 #
 # abilities is the list this reference describes (an account's view), all the whole registry (hearth-cli names a command
-# by the whole index; the view alone when it is not given). apt_source is the suite's apt line hearth-cli installs from
-# (Hearth::API::Abilities::apt_source), apt_key_url where the key it names is published, own_ca whether the suite signs
+# by the whole index; the view alone when it is not given). apt_source is the realm's apt line hearth-cli installs from
+# (Hearth::API::Abilities::apt_source), apt_key_url where the key it names is published, own_ca whether the realm signs
 # its certificates with its own authority (hearth-cli then needs the certificate: --ca). install_lines() is the shell
 # block getting-started and the account page share.
 
@@ -307,10 +307,10 @@ sub llms_txt ($self) {
 > to the same token, and list what the token's account may use. Read getting-started.md first, then the page of
 > each ability before calling it.
 
-Three clients, one API: `curl` (every page shows the call), `hearth-cli` (the suite's command-line client: one command
+Three clients, one API: `curl` (every page shows the call), `hearth-cli` (the realm's command-line client: one command
 per ability, named below as `hearth-cli <words>`; `hearth-cli login you\@example.com` signs in), and an app or a Claude
 connected over OAuth 2.1 and MCP at $b/mcp (apps-and-ai-clients.md), where every ability named below as a tool is one it
-can call as the account, no token to copy. The same token is good at every app of the suite (drive, notes, calendar,
+can call as the account, no token to copy. The same token is good at every app of the realm (drive, notes, calendar,
 contacts, search, the login's /auth), not only here.
 
 - Getting started: $b/getting-started.md
@@ -374,22 +374,22 @@ sub reference_json ($self) {
     return json({ version => 'v1', hearthd => $self->{version}, base => $self->base . '/api/v1', mcp => $self->base . '/mcp', abilities => \@a }) . "\n";
 }
 
-# the shell block that installs hearth-cli, the suite's command-line client (`sudo apt install hearth-cli` from the
-# suite's own apt repository, the one hearthd comes from): lines, for getting-started and the account page alike. The key
+# the shell block that installs hearth-cli, the realm's command-line client (`sudo apt install hearth-cli` from the
+# realm's own apt repository, the one hearthd comes from): lines, for getting-started and the account page alike. The key
 # the apt line names is downloaded when its URL is known (features.api.apt_key_url), else named for the administrator to
 # hand over. Without an apt source (features.api.apt_source unset and none readable on the node) one line says so.
 sub install_lines ($self) {
     my $src = $self->{apt_source};
-    return ("# the suite's apt source is not named yet (features.api.apt_source): ask your administrator for its line, then", 'sudo apt install hearth-cli') unless defined $src && length $src;
+    return ("# the realm's apt source is not named yet (features.api.apt_source): ask your administrator for its line, then", 'sudo apt install hearth-cli') unless defined $src && length $src;
     my $keyring = Hearth::API::Abilities::apt_keyring_of($src);
     my @l = ('sudo install -d /etc/apt/keyrings');
     if (defined $keyring && defined $self->{apt_key_url}) { push @l, "curl -fsSL '$self->{apt_key_url}' | sudo tee $keyring >/dev/null" }
-    elsif (defined $keyring) { push @l, "# $keyring: the key the packages are signed with -- copy it from a machine of the suite, or ask your administrator for it" }
+    elsif (defined $keyring) { push @l, "# $keyring: the key the packages are signed with -- copy it from a machine of the realm, or ask your administrator for it" }
     push @l, "echo '$src' | sudo tee /etc/apt/sources.list.d/hearth.list >/dev/null", 'sudo apt update && sudo apt install hearth-cli';
     return @l;
 }
-# signing in with hearth-cli: the address; a suite on its own authority adds its certificate
-sub login_line ($self, $email = 'you@example.com') { return "hearth-cli login $email" . ($self->{own_ca} ? ' --ca <the suite CA certificate>' : '') }
+# signing in with hearth-cli: the address; a realm on its own authority adds its certificate
+sub login_line ($self, $email = 'you@example.com') { return "hearth-cli login $email" . ($self->{own_ca} ? ' --ca <the realm CA certificate>' : '') }
 # the Claude Code skill, installed with the token: the file is behind the token like every page
 sub skill_lines ($self) {
     my $b = $self->base;
@@ -401,19 +401,19 @@ sub getting_started ($self) {
     my $install = join "\n", $self->install_lines;
     my $login = $self->login_line;
     my $skill = join "\n", $self->skill_lines;
-    my $ca = $self->{own_ca} ? "\nThis suite signs its certificates with its own authority: `--ca` names its certificate, which your administrator\nprints with `sudo hearth cert ca` on a node (curl takes the same file with `--cacert`).\n" : '';
+    my $ca = $self->{own_ca} ? "\nThis realm signs its certificates with its own authority: `--ca` names its certificate, which your administrator\nprints with `sudo hearth cert ca` on a node (curl takes the same file with `--cacert`).\n" : '';
     my $bd = $self->{base_domain};
     return <<"EOT";
 # Getting started with the Hearth API at $h
 
-The API lives at `$b/api/v1`. It serves the accounts of this suite -- an address under `$self->{base_domain}` or
-one of its mail domains; an account of another suite signs in at that suite's own `api.<its domain>`. Every answer is
+The API lives at `$b/api/v1`. It serves the accounts of this realm -- an address under `$self->{base_domain}` or
+one of its mail domains; an account of another realm signs in at that realm's own `api.<its domain>`. Every answer is
 JSON. Every error is JSON too, `{"error": "plain words"}`, with the status that says what went wrong (section 7). Lists
 come as `{"items": [...], "total": N}`, with `"next"` when there is more to fetch. Times are ISO 8601, UTC.
 `$b/llms.txt` lists every ability; each has a page, `$b/<id>.md`, with its parameters, an example answer, the errors,
 and a cURL, a hearth-cli, a Perl and an MCP example written for it. The reference answers to the same token as the API
 (section 2), and lists what your account may use: an administrator sees the admin abilities, everyone else does not. In
-a browser, signed in to the suite, `$b/` is the same reference as a page, with a search box.
+a browser, signed in to the realm, `$b/` is the same reference as a page, with a search box.
 
 ## 1. Get a token -- three ways in
 
@@ -451,11 +451,11 @@ file or another only you can read, never in a URL, a log or a shell history. An 
 answer the same 401. Ten failed sign-ins in fifteen minutes from one address, or for one account, answer 429 with
 `Retry-After: 900`: wait that long.
 
-**With hearth-cli.** The suite's command-line client signs in once (`$login`), keeps the token in a file of mode
+**With hearth-cli.** The realm's command-line client signs in once (`$login`), keeps the token in a file of mode
 0600, refreshes it, and has one command per ability -- every page here prints it. Section 5 installs it.
 
 **As an app or a Claude.** An app, a script that should never hold your password, or Claude itself (Claude Code, Claude
-Desktop, claude.ai) connects over OAuth 2.1: it registers itself with the suite's login, sends you to sign in and allow
+Desktop, claude.ai) connects over OAuth 2.1: it registers itself with the realm's login, sends you to sign in and allow
 it, and gets a token of its own, which you can disconnect any time from the account page. For a Claude that is one line,
 `claude mcp add --transport http hearth $b/mcp`, and every ability you may use is a tool it calls as you.
 `$b/apps-and-ai-clients.md` has the steps and the flow by hand.
@@ -486,7 +486,7 @@ curl -s '$b/api/v1/account' -H "Authorization: Bearer \$TOKEN"
 The pages of this reference want the header too -- `curl -s -K hearth.curlrc '$b/llms.txt'`; without a token they
 answer 401 like any ability.
 
-**One token, everywhere.** The token is good at every app of the suite, not only here: `https://drive.$bd/`,
+**One token, everywhere.** The token is good at every app of the realm, not only here: `https://drive.$bd/`,
 `https://notes.$bd/`, `https://calendar.$bd/`, `https://contacts.$bd/`, `https://search.$bd/` and the login's
 `/auth` take the same `Authorization: Bearer` header in place of the browser's cookie (a script downloads a file from
 the drive's own address with it; the API's own drive abilities relay to the same place), and so does the MCP server at
@@ -520,9 +520,9 @@ answers 429 for a while. hearth-cli asks for the code by itself.
 
 ## 5. hearth-cli, and a Claude Code skill
 
-`hearth-cli` is the suite's command-line client: one subcommand per ability, built from the index, so `hearth-cli account
+`hearth-cli` is the realm's command-line client: one subcommand per ability, built from the index, so `hearth-cli account
 show` and `hearth-cli blocks add deals\@you.example.com` need no reading here (each ability's page prints its line all the
-same). It comes from the suite's own apt repository, the one `hearthd` comes from:
+same). It comes from the realm's own apt repository, the one `hearthd` comes from:
 
 ```sh
 $install
@@ -567,7 +567,7 @@ minutes; any other call, a minute.
 | 409 | it exists already |
 | 410 | a link or an invitation that was spent or has expired |
 | 429 | too many requests, or too many failed sign-ins: wait `Retry-After` seconds |
-| 502, 503 | the app behind an ability cannot be reached, or the suite does not run it: `error` names it |
+| 502, 503 | the app behind an ability cannot be reached, or the realm does not run it: `error` names it |
 | 5xx | the server's fault; its log has the details |
 
 ## 8. Everything else
@@ -588,16 +588,16 @@ sub apps_and_ai_clients ($self) {
     return <<"EOT";
 # Apps and AI clients: OAuth 2.1 and the MCP server at $h
 
-An app, an AI client or a script that should work **as you, without your password**, connects to this suite the way
-the big providers' apps do: OAuth 2.1 with the suite's own sign-in as the consent screen. You allow it once, it gets
+An app, an AI client or a script that should work **as you, without your password**, connects to this realm the way
+the big providers' apps do: OAuth 2.1 with the realm's own sign-in as the consent screen. You allow it once, it gets
 a token of its own, and you can disconnect it any time from the account page ("Connected apps") or with `DELETE
 $b/api/v1/auth/apps/{client_id}`. The token it gets is an API token like any other -- good at `$b/api/v1`, at the MCP
-server `$b/mcp`, and at every app of the suite -- with the scopes you allowed and never more than your account has:
+server `$b/mcp`, and at every app of the realm -- with the scopes you allowed and never more than your account has:
 no app ever gets the administrator's abilities, those run on the one-hour admin token alone.
 
 ## Connect a Claude
 
-Claude Code (and Claude Desktop, and claude.ai's connectors) speak MCP. Add this suite as an MCP server over HTTP:
+Claude Code (and Claude Desktop, and claude.ai's connectors) speak MCP. Add this realm as an MCP server over HTTP:
 
 ```sh
 claude mcp add --transport http hearth $b/mcp
@@ -605,7 +605,7 @@ claude mcp add --transport http hearth $b/mcp
 
 The first call answers 401 with `WWW-Authenticate: Bearer resource_metadata="$b/.well-known/oauth-protected-resource"`.
 Claude reads that document, finds the authorization server ($login), registers itself there, opens a browser at
-`$login/oauth/authorize`: you sign in as on any site of the suite (your authenticator code is not asked for -- an
+`$login/oauth/authorize`: you sign in as on any site of the realm (your authenticator code is not asked for -- an
 app's token never carries administrator powers) and see **"Allow Claude?"** with what it asks -- to see your mail,
 files, notes, calendar and contacts; to change them; to stay connected -- and Allow or Deny. From then on every
 ability your account may use is a tool Claude can call as you: `calendar-events`, `notes-create`, `mail-list`,
@@ -665,7 +665,7 @@ disconnecting the app on the account page ends them all.
 ## What an app's token may do
 
 Everything your account may, within its scope -- `read` reads, `write` reads and writes -- at `$b/api/v1`, at `$b/mcp`
-and at the suite's apps, except the account's own doors: sessions, the password, personal tokens, the second factor,
+and at the realm's apps, except the account's own doors: sessions, the password, personal tokens, the second factor,
 the connected apps themselves and the recovery address answer `403` to an app's token (the person does those on the
 account page or with hearth-cli). `GET /api/v1/auth/introspect` says `"kind": "app"` for such a token. There is no
 sign-out for it: disconnect the app, or have it revoke its token at `$login/oauth/revoke`.
@@ -746,7 +746,7 @@ Rules:
 - The live index, `$b/api/v1` (with the token), says which abilities this server has for this account; a page that is
   not in `llms.txt` does not exist for it.
 
-When to use MCP instead: if this Claude is connected to the suite over MCP (`claude mcp add --transport http hearth
+When to use MCP instead: if this Claude is connected to the realm over MCP (`claude mcp add --transport http hearth
 $b/mcp`; the person signs in and allows it once, no token to handle), every ability that is a tool -- `llms.txt`
 names them -- is better called as a tool than written as a curl line: the same guards, the same words, and nothing
 secret in the conversation. Reach for curl or hearth-cli when there is no tool: a download or an upload of bytes
@@ -757,10 +757,10 @@ EOT
 
 # ---- the HTML view ------------------------------------------------------------------------------------------------
 #
-# The same records as a page for a browser, in the suite's look: the daemon (Hearth::API::App) wraps what these make in
+# The same records as a page for a browser, in the realm's look: the daemon (Hearth::API::App) wraps what these make in
 # the theme's head, header and footer. html_index is the reference as one page -- the lead, a table of contents by
 # family in the side nav with a search box, every ability a <details> section with its examples in tabs; html_page one
-# ability on its own, with the same side nav. Nothing here is fetched from outside the suite: the script is inline and
+# ability on its own, with the same side nav. Nothing here is fetched from outside the realm: the script is inline and
 # the stylesheet the skin's. The search is over ids, titles and paths, in the browser, with the index embedded as JSON.
 
 sub esc ($s) { return Hearth::Markdown::escape_html($s) }

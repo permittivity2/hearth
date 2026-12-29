@@ -34,11 +34,11 @@ hearth-ai - Hearth's AI service
 
 =head1 DESCRIPTION
 
-A small Mojolicious application: the one place in a suite that talks to Anthropic.
+A small Mojolicious application: the one place in a realm that talks to Anthropic.
 It is normally run by B<hearth-ai.service> as the user B<hearth-ai> (group hearth),
 listening on this node's fleet address, port 8475, with the node certificate. A
 feature that wants a model's answer sends the Messages API request it would have sent
-to Anthropic to C<POST /v1/messages> with the suite's token; the service adds the API
+to Anthropic to C<POST /v1/messages> with the realm's token; the service adds the API
 key, holds each client to a daily budget, records the call in the database table
 C<ai.requests> and returns Anthropic's answer, status and bytes untouched. Enable it
 with C<hearth enable ai>; set the key with C<hearth ai key>.

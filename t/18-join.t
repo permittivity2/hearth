@@ -1,4 +1,4 @@
-# Joining a node: `hearth export` on node a (a YAML bundle with the suite's identity),
+# Joining a node: `hearth export` on node a (a YAML bundle with the realm's identity),
 # `hearth import` on node b (config drop-ins, secrets, the CA). Idempotent; refuses junk;
 # refuses to export a database that only listens on localhost.
 use v5.36;
@@ -18,7 +18,7 @@ my $root = "$FindBin::Bin/..";
 require Hearth::CLI;
 { package FakeNode; sub hostname { 'node-a' } }
 
-# ---- node a: the suite's database node, with the CA
+# ---- node a: the realm's database node, with the CA
 my $a = tempdir(CLEANUP => 1);
 mkdir "$a/$_" for qw(config.d features secrets ca tls dkim dkim/home.test);
 spew_atomic("$a/dkim/home.test/hearth1.private", "-----BEGIN PRIVATE KEY-----\nk1\n-----END PRIVATE KEY-----\n", 0640); spew_atomic("$a/dkim/home.test/hearth1.public", "-----BEGIN PUBLIC KEY-----\np1\n-----END PUBLIC KEY-----\n");
@@ -46,13 +46,13 @@ my $err = with_env($a, sub { my $j = Hearth::Join->new(cli => cli_for("$a/hearth
 like $err, qr/export: the database listens on localhost only\. Set features\.db\.listen/, 'no export without a reachable database address';
 spew_atomic("$a/config.d/db.yml", "features:\n  db:\n    enabled: true\n    listen: [203.0.113.9]\n    allow: [203.0.113.0/24]\n");
 my $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
-like $bundle, qr/^# hearth export -- the suite\x27s identity for another node; `sudo hearth import` reads it on stdin\.\n# CONTAINS SECRETS: pipe it, do not keep it\. hearthd \d+\.\d+\.\d+, \d{4}-\d\d-\d\d \d\d:\d\d on node-a\.\n---\n/, 'header' or diag $bundle;
+like $bundle, qr/^# hearth export -- the realm\x27s identity for another node; `sudo hearth import` reads it on stdin\.\n# CONTAINS SECRETS: pipe it, do not keep it\. hearthd \d+\.\d+\.\d+, \d{4}-\d\d-\d\d \d\d:\d\d on node-a\.\n---\n/, 'header' or diag $bundle;
 my $b = YAML::XS::Load($bundle);
 is $b->{hearth_export}, 1, 'marker'; is $b->{base_domain}, 'home.test', 'base_domain';
 is_deeply $b->{database}, { host => '203.0.113.9', port => 5432, name => 'hearth', user => 'hearth' }, 'the database with the listen address, never 127.0.0.1';
-is_deeply $b->{secrets}, { 'db.password' => 'db-secret-1', 'mail.password' => 'mail-secret-1' }, 'the suite role passwords; never the backup passphrase';
+is_deeply $b->{secrets}, { 'db.password' => 'db-secret-1', 'mail.password' => 'mail-secret-1' }, 'the realm role passwords; never the backup passphrase';
 ok((grep { $_ eq 'login.secret' } @{ +Hearth::Join::SECRETS }), 'the login secret is one of the secrets that travel (a pool of login nodes signs alike)');
-ok((grep { $_ eq 'webmail.oauth_secret' } @{ +Hearth::Join::SECRETS }), 'the Roundcube OAuth client secret is a suite secret (one client for every webmail node)');
+ok((grep { $_ eq 'webmail.oauth_secret' } @{ +Hearth::Join::SECRETS }), 'the Roundcube OAuth client secret is a realm secret (one client for every webmail node)');
 is_deeply [ sort grep { /^(?:dns|badips|mail|webmail)\.password$/ } @{ +Hearth::Join::SECRETS } ], [qw(badips.password dns.password mail.password webmail.password)],
     'the features\' role passwords travel: every node that uses a role carries the same one (docs/db.md, "Roles of the features on a shared database")';
 ok((grep { $_ eq 'db.superuser.password' } @{ +Hearth::Join::SECRETS }), 'the cluster\'s superuser password travels: a node elsewhere provisions its roles with it');
@@ -87,7 +87,7 @@ is $ncfg->{base_domain}, 'home.test', 'the drop-in overrides base_domain';
 is_deeply $ncfg->{database}, { host => '203.0.113.10', port => 6432, name => 'hearth', user => 'hearth', password_file => "$n/secrets/db.password" }, 'database block';
 is $ncfg->{features}{mail}{dkim_selector}, 'hearth1', 'mail selector set on b'; ok !$ncfg->{features}{mail}{enabled}, 'without enabling mail there';
 
-# ---- node c serves another suite (a feature enabled under its own base_domain): the bundle is refused unless --move
+# ---- node c serves another realm (a feature enabled under its own base_domain): the bundle is refused unless --move
 {
     my $c = tempdir(CLEANUP => 1);
     mkdir "$c/$_" for qw(config.d features secrets ca tls etc);
@@ -95,10 +95,10 @@ is $ncfg->{features}{mail}{dkim_selector}, 'hearth1', 'mail selector set on b'; 
     spew_atomic("$c/features/$_.yml", slurp("$root/features/$_.yml")) for qw(certificates db web);
     spew_atomic("$c/config.d/web.yml", "features:\n  web:\n    enabled: true\n");
     my $err = with_env($c, sub { eval { Hearth::Join->new(cli => cli_for("$c/hearth.conf", "$c/features"))->import_bundle($bundle) }; $@ });
-    like $err, qr/^import: this node serves other\.test \(1 feature enabled\) and the bundle is home\.test's -- `hearth import --move` takes the node into that suite$/, 'a node in service in another suite refuses the bundle (the edge of one suite once took the other suite\'s)';
+    like $err, qr/^import: this node serves other\.test \(1 feature enabled\) and the bundle is home\.test's -- `hearth import --move` takes the node into that realm$/, 'a node in service in another realm refuses the bundle (the edge of one realm once took the other realm\'s)';
     ok !-e "$c/config.d/suite.yml", 'and nothing was written';
     my @mv = with_env($c, sub { Hearth::Join->new(cli => cli_for("$c/hearth.conf", "$c/features"), move => 1)->import_bundle($bundle) });
-    like "@mv", qr/base_domain home\.test/, '--move takes the node into the suite';
+    like "@mv", qr/base_domain home\.test/, '--move takes the node into the realm';
 }
 is read_secret("$n/secrets/db.password"), 'db-secret-1', 'secret content'; is((stat "$n/secrets/db.password")[2] & 0777, 0600, 'secret mode');
 is slurp("$n/ca/ca.crt"), slurp("$a/ca/ca.crt"), 'same CA certificate'; is((stat "$n/ca/ca.key")[2] & 0777, 0600, 'CA key mode');
@@ -143,7 +143,7 @@ like join("\n", with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.c
     unlink "$a/secrets/login.secret";
     $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
 }
-# the drive key (features.drive.encrypt): a suite secret -- every drive and webdav node must open the same files
+# the drive key (features.drive.encrypt): a realm secret -- every drive and webdav node must open the same files
 {
     ok((grep { $_ eq 'drive.key' } @{ +Hearth::Join::SECRETS }), 'the drive key is one of the secrets that travel');
     my $hex = 'ab' x 32;
@@ -217,7 +217,7 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
     open my $fh, '<', \$bundle_out;
     { no warnings 'redefine'; local *Hearth::CLI::run = \&Hearth::CLI::run; }
     my $imp = with_env($n, sub { my $cli = cli_for("$n/hearth.conf", "$n/features"); $cli->{in} = $fh; my ($o2, $e2) = ('', ''); open my $oh, '>', \$o2; $cli->{out} = $oh; my $r = $cli->cmd_import; close $oh; [ $r, $o2 ] });
-    is $imp->[0], 0, 'cmd_import ok'; like $imp->[1], qr/nothing to change: this node already has the suite\x27s identity/, 'idempotent through the CLI';
+    is $imp->[0], 0, 'cmd_import ok'; like $imp->[1], qr/nothing to change: this node already has the realm\x27s identity/, 'idempotent through the CLI';
 }
 
 # ---- the look travels: every file under /etc/hearth/theme (text as text, a png as base64) and the theme: block;

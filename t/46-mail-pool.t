@@ -35,7 +35,7 @@ $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{H
 $ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.conf"; $ENV{HEARTH_MAIL_GRANTS_STATE} = "$d/state/mail-grants.sql";
 $ENV{HEARTH_VIP_DIR} = "$d/vip"; $ENV{HEARTH_DOVECOT_INDEXES} = "$d/indexes"; $ENV{HEARTH_MAIL_STORAGE_STATE} = "$d/state/mail-storage";
 
-# ---- the fakes: the suite database, the db module, the commands mail runs, the filesystem under the mailbox root
+# ---- the fakes: the realm database, the db module, the commands mail runs, the filesystem under the mailbox root
 my (@cmds, %pc, %active, %banner, @ifaces);
 our ($FSTYPE, $MOUNTPOINT) = ('ext4', '/');            # what findmnt would say about the mailbox root
 {

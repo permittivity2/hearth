@@ -9,13 +9,13 @@ use Hearth::Domains::Store;
 use Hearth::Domains::Check;
 use Hearth::Exporters ();
 
-# Feature module `domains` (docs/domains.md): the suite's domains in one table (identity.domains) -- who owns each, at
+# Feature module `domains` (docs/domains.md): the realm's domains in one table (identity.domains) -- who owns each, at
 # which registrar account, where it is in its life -- and the checks that keep it honest: the delegation as two public
 # resolvers see it (8.8.8.8 and 1.1.1.1 by default) every 5 minutes while a domain waits for it and hourly once it is
 # live, the registration's standing at the registrar at most hourly. `hearth-domains-check.timer` runs `hearth domains
 # check` every 5 minutes on every node with the feature; a database advisory lock makes one of them do the run, so a
 # pool of them checks once. The registrar half runs only where features.registrar.providers names the domain's account
-# (its key file is root's): elsewhere it is left to such a node. The one registrar write per domain (its nameservers to the suite or back, docs/domains.md "Adding a domain") is made only here,
+# (its key file is root's): elsewhere it is left to such a node. The one registrar write per domain (its nameservers to the realm or back, docs/domains.md "Adding a domain") is made only here,
 # on the node that holds the account, never by the API or the page; the changes themselves are Hearth::Domains::Manage's.
 #
 #   features:
@@ -41,14 +41,14 @@ sub init ($self, %o) {
 
 sub verbs ($self) {
     return (
-        { name => 'list', summary => 'every domain of the suite: owner, registrar, state, glue per resolver, expiry (the table; nothing asked)', code => 'cmd_list', root => 1, read => 1 },
+        { name => 'list', summary => 'every domain of the realm: owner, registrar, state, glue per resolver, expiry (the table; nothing asked)', code => 'cmd_list', root => 1, read => 1 },
         { name => 'status', args => '<domain> [--fresh]', summary => 'one domain in words; --fresh asks the resolvers (and the registrar, where its account is configured here) now and records the answers', code => 'cmd_status', root => 1, read => 1 },
-        { name => 'check', args => '[--all] [--domain <domain>]', summary => 'the periodic run (hearth-domains-check.timer, every 5 minutes): the glue of the domains due, the registrar at most hourly; once per suite whichever node takes the lock', code => 'cmd_check', root => 1 },
-        { name => 'import', args => '[<domain>...] [--registrar <name>]', summary => 'make the rows for the domains the suite serves (base_domain, the mail domains, the dns zones, the mail and dns nodes\' facts, and any named): owner from the catch-all, what the suite does for each, then a first check -- idempotent', code => 'cmd_import', root => 1 },
-        { name => 'add', args => '<domain> [--registrar <name>|none] [--owner <email>] [--dry-run]', summary => 'bring a domain the registrar account holds into the suite: the zone, its mail and DKIM key, its certificate, then the one registrar write (the nameservers to the suite) once the suite answers for it; --dry-run shows every step and writes nothing', code => 'cmd_add', root => 1 },
+        { name => 'check', args => '[--all] [--domain <domain>]', summary => 'the periodic run (hearth-domains-check.timer, every 5 minutes): the glue of the domains due, the registrar at most hourly; once per realm whichever node takes the lock', code => 'cmd_check', root => 1 },
+        { name => 'import', args => '[<domain>...] [--registrar <name>]', summary => 'make the rows for the domains the realm serves (base_domain, the mail domains, the dns zones, the mail and dns nodes\' facts, and any named): owner from the catch-all, what the realm does for each, then a first check -- idempotent', code => 'cmd_import', root => 1 },
+        { name => 'add', args => '<domain> [--registrar <name>|none] [--owner <email>] [--dry-run]', summary => 'bring a domain the registrar account holds into the realm: the zone, its mail and DKIM key, its certificate, then the one registrar write (the nameservers to the realm) once the realm answers for it; --dry-run shows every step and writes nothing', code => 'cmd_add', root => 1 },
         { name => 'assign', args => '<domain> <email>|--none', summary => 'give the domain to an account (its catch-all goes there) or to nobody (mail to it is refused at RCPT, in a sentence of its own)', code => 'cmd_assign', root => 1 },
-        { name => 'set-glue', args => '<domain> suite|registrar --confirm <domain>', summary => 'point the domain\'s nameservers at the suite (setCustom) or back at the registrar\'s own DNS (setDefault): the write is made by the node that holds the registrar account', code => 'cmd_set_glue', root => 1 },
-        { name => 'remove', args => '<domain> --confirm <domain> [--force] [--restore-registrar-dns]', summary => 'take a domain out of the suite: mail refused at once, DKIM keys archived, out of its certificate bundle at the next renewal, the zone dropped once the registrar no longer sends the world here (--force: now); mailboxes stay', code => 'cmd_remove', root => 1 },
+        { name => 'set-glue', args => '<domain> suite|registrar --confirm <domain>', summary => 'point the domain\'s nameservers at the realm (setCustom) or back at the registrar\'s own DNS (setDefault): the write is made by the node that holds the registrar account', code => 'cmd_set_glue', root => 1 },
+        { name => 'remove', args => '<domain> --confirm <domain> [--force] [--restore-registrar-dns]', summary => 'take a domain out of the realm: mail refused at once, DKIM keys archived, out of its certificate bundle at the next renewal, the zone dropped once the registrar no longer sends the world here (--force: now); mailboxes stay', code => 'cmd_remove', root => 1 },
     );
 }
 
@@ -132,12 +132,12 @@ sub check_registrar ($self, @rows) {
 # holds the row's registrar account makes it -- from the fleet request domains.set-glue, from the minute's follow
 # (follow_domains, hearth-fleet-requests.timer) and from the 5-minute check -- one node at a time (a database lock), and
 # only when it is safe:
-#   to suite:     the suite's nameservers answer for the zone first (SOA at each one's public address: the resolvers must
+#   to suite:     the realm's nameservers answer for the zone first (SOA at each one's public address: the resolvers must
 #                 never be sent to a lame delegation); then a read: the account holds the domain, it has not expired, it
-#                 may be changed; then setCustom with the suite's nameservers -- not at all when the registrar names them
+#                 may be changed; then setCustom with the realm's nameservers -- not at all when the registrar names them
 #                 already. State added -> glue-pending.
 #   to registrar: a read, then setDefault -- not at all when the registrar uses its own DNS already.
-# A domain with no registrar account recorded ('' -- by hand) gets no call: once the suite answers, it is glue-pending and
+# A domain with no registrar account recorded ('' -- by hand) gets no call: once the realm answers, it is glue-pending and
 # the words say to move the nameservers at the registrar. A refusal (not the account's, expired, the registrar's error)
 # stops the pending write with its reason (no retry every minute against a registrar); set glue again to retry.
 use constant WRITE_LOCK => 'hearth.domains.write';
@@ -149,7 +149,7 @@ sub can_advance ($self, $row) {
     return $self->provider($row->{registrar}) ? 1 : 0;
 }
 
-# SOA for the domain at each of the suite's nameservers (their public addresses): () when every one answers, else the words
+# SOA for the domain at each of the realm's nameservers (their public addresses): () when every one answers, else the words
 sub zone_answers ($self, $domain) {
     my $exp = $self->expected;
     my $probe = $self->{probe} // Hearth::Domains::Check::default_probe();
@@ -197,7 +197,7 @@ sub advance ($self, $row, %o) {
     if ($to eq 'suite') {
         my @miss = $self->zone_answers($d);
         if (@miss) {
-            my $w = "waiting for the suite's nameservers to answer for $d: $miss[0]";
+            my $w = "waiting for the realm's nameservers to answer for $d: $miss[0]";
             $store->set_pending($d, { %$p, waiting => $w, tried_at => _iso() }) if ($p->{waiting} // '') ne $w;
             return { waiting => $w };
         }
@@ -218,7 +218,7 @@ sub advance ($self, $row, %o) {
         $store->set_delegate($d, 'suite');
         $store->set_state($d, 'glue-pending') if $row->{state} eq 'added' || ($row->{state} eq 'active' && !$row->{glue_ok});
         $self->_audit('domain.glue-set', domain => $d, to => 'suite', registrar => $reg, nameservers => \@ns, wrote => ($wrote ? 1 : 0));
-        my $said = !$prov ? "the suite answers for $d; set its nameservers to " . join(', ', @ns) . ' at the registrar by hand'
+        my $said = !$prov ? "the realm answers for $d; set its nameservers to " . join(', ', @ns) . ' at the registrar by hand'
                  : $wrote ? "the registrar account $reg now names " . join(', ', @ns) . " for $d"
                  : "the registrar account $reg names " . join(', ', @ns) . " for $d already: nothing written";
         return { said => "$said; waiting for the public resolvers (checked every 5 minutes)" };
@@ -259,8 +259,8 @@ sub follow_domains ($self) {
 }
 
 # ---- removals (stage 3; docs/domains.md "Removing") -------------------------------------------------------------------------
-# A domain being removed stays a zone of the suite until the public resolvers no longer send the world here -- every resolver
-# answers with nameservers none of which is the suite's, or does not know the domain at all (NXDOMAIN) -- or the
+# A domain being removed stays a zone of the realm until the public resolvers no longer send the world here -- every resolver
+# answers with nameservers none of which is the realm's, or does not know the domain at all (NXDOMAIN) -- or the
 # administrator forced it; a write to the registrar that still waits (restore_registrar_dns) is waited for. Then the row
 # goes (the audit keeps domain.removed): the dns nodes drop the zone at their next refresh, nothing else serves it.
 sub delegation_gone ($self, $row) {
@@ -299,7 +299,7 @@ sub mail_admins_active ($self, $d) {
     my $row = $self->store->get($d) // {};
     my $n = 0;
     for my $a (@$to) {
-        $n++ if eval { $m->send(to => $a, subject => "$d is live in the suite", body => "$d is live: both public resolvers (" . join(' and ', $self->resolvers) . ") send it to the suite's nameservers.\n\n"
+        $n++ if eval { $m->send(to => $a, subject => "$d is live in the realm", body => "$d is live: both public resolvers (" . join(' and ', $self->resolvers) . ") send it to the realm's nameservers.\n\n"
                                    . 'It belongs to ' . ($row->{owner} // 'no user') . ".\nIts status: https://login." . $self->base_domain . "/admin/domains/show?domain=$d\n\n-- the domains feature on " . (eval { $self->cli->node->hostname } // 'a node') . "\n"); 1 };
     }
     return $n;
@@ -315,7 +315,7 @@ sub run_check ($self, %o) {
     my $ok = eval {
         my ($glue, $reg);
         if (defined $o{domain}) {
-            my $row = $store->get($o{domain}) or die "domains: $o{domain} is not one of the suite's domains (hearth domains list)\n";
+            my $row = $store->get($o{domain}) or die "domains: $o{domain} is not one of the realm's domains (hearth domains list)\n";
             ($glue, $reg) = ([ $row->{domain} ], [ length $row->{registrar} ? $row->{domain} : () ]);
         }
         else {
@@ -345,10 +345,10 @@ sub run_check ($self, %o) {
 
 # ---- the import -----------------------------------------------------------------------------------------------------
 
-# the domains the suite serves, from what this node can see: base_domain, its config's mail domains and dns zones, the
+# the domains the realm serves, from what this node can see: base_domain, its config's mail domains and dns zones, the
 # facts of the mail nodes (the domains they sign for) and the dns nodes (their zones), and the names given
 sub served_domains ($self, @more) { my $m = $self->served_map(@more); return @{ $m->{order} } }
-# ... and what the suite does for each today: { order => [domains], serves => { domain => [ 'mail', 'dns' ] } } -- mail when
+# ... and what the realm does for each today: { order => [domains], serves => { domain => [ 'mail', 'dns' ] } } -- mail when
 # it is a mail domain (the config's, or a domain a mail node signs for), dns when it is a zone (the config's, or one a dns
 # node serves). The import records exactly that in `serves` (identity 022), so the readers of the table (Hearth::Domains::
 # Source) find the lists they had from the config: turning the table on changes nothing.
@@ -428,7 +428,7 @@ sub import_domains ($self, %o) {
 
 sub admin_requests ($self) {
     return ('domains.check' => { summary => 'check one domain now: its glue at the public resolvers and its standing at the registrar (where the account is configured on the node)', code => 'request_check' },
-            'domains.set-glue' => { summary => 'the registrar write a domain waits for: its nameservers to the suite (setCustom, once the suite answers for it) or back to the registrar (setDefault) -- on a node that holds the registrar account', code => 'request_set_glue', serves => 'holds_registrar' });
+            'domains.set-glue' => { summary => 'the registrar write a domain waits for: its nameservers to the realm (setCustom, once the realm answers for it) or back to the registrar (setDefault) -- on a node that holds the registrar account', code => 'request_set_glue', serves => 'holds_registrar' });
 }
 sub holds_registrar ($self) { return scalar($self->provider_names) ? 1 : 0 }
 # what the admin page and the API know of this node: the registrar accounts it holds (names and types; never a key)
@@ -441,7 +441,7 @@ sub request_set_glue ($self, $args = {}) {
     my $d = lc($args->{domain} // '');
     die "domains.set-glue: which domain?\n" unless valid_domain($d);
     my $store = $self->ready;
-    my $row = $store->get($d) or die "domains.set-glue: $d is not one of the suite's domains\n";
+    my $row = $store->get($d) or die "domains.set-glue: $d is not one of the realm's domains\n";
     return ("$d: nothing waits for the registrar (done already, or set again since)") unless $row->{pending};
     my $r = $self->advance($row);
     die "$d: $r->{error}\n" if $r->{error};
@@ -451,7 +451,7 @@ sub request_check ($self, $args = {}) {
     my $d = lc($args->{domain} // '');
     die "domains.check: which domain?\n" unless valid_domain($d);
     my $store = $self->ready;
-    my $row = $store->get($d) or die "domains.check: $d is not one of the suite's domains\n";
+    my $row = $store->get($d) or die "domains.check: $d is not one of the realm's domains\n";
     my $g = $self->check_glue($row);
     $self->mail_admins_active($d) if $g->{state} eq 'active' && $row->{state} ne 'active';
     my @r = $self->check_registrar($store->get($d));
@@ -466,7 +466,7 @@ sub request_check ($self, $args = {}) {
 sub check ($self) {
     my (@problems, @notes);
     my $cfg = eval { $self->config->load } // {};
-    unless ($self->{connect} || (ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} })) { return { problems => [], notes => [ 'domains needs the suite\'s database (a database: block, or the db feature)' ] } }
+    unless ($self->{connect} || (ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} })) { return { problems => [], notes => [ 'domains needs the realm\'s database (a database: block, or the db feature)' ] } }
     return { problems => [], notes => [] } unless $self->{connect} || Hearth::DB::Client::secret_readable($cfg);
     my $store = eval { $self->store } or return { problems => [ 'domains: cannot reach the database: ' . errmsg($@) ], notes => [] };
     return { problems => [], notes => [ 'domains: the domains table is not in the database yet (identity 021): sudo hearth apply on an identity node' ] } unless $store->table_ok;
@@ -486,12 +486,12 @@ sub status_text ($self) {
 }
 
 # domains.prom for the node exporter's textfile collector (docs/metrics-exposed.md): per domain, whether the glue is the
-# suite's, whether the registrar says it is in good standing, the days the registration has left, its state; the alerts
+# realm's, whether the registrar says it is in good standing, the days the registration has left, its state; the alerts
 # (share/metrics/rules/hearth.yml) take the max over the nodes that write it
 sub metrics_file ($self) { return Hearth::Exporters::textfile_dir() . '/domains.prom' }
 sub metrics_text ($self, @rows) {
     my $q = sub ($v) { return ($v // '') =~ s/(["\\])/\\$1/gr };
-    my @l = ('# HELP hearth_domain_glue_ok 1 when both public resolvers send the domain to the suite\'s nameservers at its addresses (absent: never checked).', '# TYPE hearth_domain_glue_ok gauge');
+    my @l = ('# HELP hearth_domain_glue_ok 1 when both public resolvers send the domain to the realm\'s nameservers at its addresses (absent: never checked).', '# TYPE hearth_domain_glue_ok gauge');
     push @l, map { sprintf 'hearth_domain_glue_ok{domain="%s",state="%s"} %d', $q->($_->{domain}), $q->($_->{state}), $_->{glue_ok} } grep { defined $_->{glue_ok} } @rows;
     push @l, '# HELP hearth_domain_registrar_ok 1 when the registrar says the registration is in good standing (absent: not asked).', '# TYPE hearth_domain_registrar_ok gauge';
     push @l, map { sprintf 'hearth_domain_registrar_ok{domain="%s"} %d', $q->($_->{domain}), $_->{reg_ok} } grep { defined $_->{reg_ok} } @rows;
@@ -525,7 +525,7 @@ sub cmd_list ($self, @args) {
     my @res = $self->resolvers;
     $self->say(table([ 'DOMAIN', 'OWNER', 'REGISTRAR', 'STATE', 'EXPIRES', (map { "GLUE $_" } @res), 'CHECKED', 'SAYS' ],
         map { my $r = $_; my $w = Hearth::Domains::Check::words($r, now => $self->now);
-              [ $r->{domain}, ($r->{base} ? '(the suite)' : $r->{owner} // 'no user'), (length $r->{registrar} ? $r->{registrar} : '-'), $r->{state},
+              [ $r->{domain}, ($r->{base} ? '(the realm)' : $r->{owner} // 'no user'), (length $r->{registrar} ? $r->{registrar} : '-'), $r->{state},
                 (defined $r->{reg_expires} ? $r->{reg_expires} . (defined $r->{reg_days_left} ? " ($r->{reg_days_left}d)" : '') : '-'),
                 (map { my $x = ref $r->{glue} eq 'HASH' ? $r->{glue}{resolvers}{$_} : undef; $x ? ($x->{ok} ? 'ok' : 'NO') : '-' } @res),
                 Hearth::Domains::Check::ago($r->{glue_checked_epoch}, $self->now), $w->{headline} ] } @rows));
@@ -538,7 +538,7 @@ sub cmd_status ($self, @args) {
     die "usage: hearth domains status <domain> [--fresh] [--json]\n" unless defined $d && @args == 1;
     $d = lc $d;
     my $store = $self->ready;
-    my $row = $store->get($d) or die "domains: $d is not one of the suite's domains (hearth domains list; sudo hearth domains import)\n";
+    my $row = $store->get($d) or die "domains: $d is not one of the realm's domains (hearth domains list; sudo hearth domains import)\n";
     my @reg;
     if ($o->{fresh}) {
         $self->check_glue($row);
@@ -619,7 +619,7 @@ sub cmd_assign ($self, @args) {
     my $o = $self->getopts(\@args, 'none');
     die "usage: hearth domains assign <domain> <email>|--none\n" unless (@args == 2 && !$o->{none}) || (@args == 1 && $o->{none});
     my $x = $self->manage_ctx;
-    if ($self->dry_run) { my $row = $x->{store}->get(lc $args[0]) or die "domains: $args[0] is not one of the suite's domains\n"; $self->say("would give $row->{domain} to " . ($o->{none} ? 'no user (its catch-all removed; mail to it refused)' : $args[1]) . ' (it belongs to ' . ($row->{owner} // 'no user') . ' now)'); return 0 }
+    if ($self->dry_run) { my $row = $x->{store}->get(lc $args[0]) or die "domains: $args[0] is not one of the realm's domains\n"; $self->say("would give $row->{domain} to " . ($o->{none} ? 'no user (its catch-all removed; mail to it refused)' : $args[1]) . ' (it belongs to ' . ($row->{owner} // 'no user') . ' now)'); return 0 }
     my $r = Hearth::Domains::Manage::assign($x, $args[0], $o->{none} ? undef : $args[1]);
     if ($self->opt('json')) { $self->json($r); return 0 }
     $self->say("domains: $r->{said}");
@@ -630,7 +630,7 @@ sub cmd_set_glue ($self, @args) {
     my $o = $self->getopts(\@args, 'confirm=s');
     die "usage: hearth domains set-glue <domain> suite|registrar --confirm <domain>\n" unless @args == 2 && $args[1] =~ /^(?:suite|registrar)$/;
     my $x = $self->manage_ctx;
-    if ($self->dry_run) { $self->say("would ask the registrar to " . ($args[1] eq 'suite' ? "name the suite's nameservers (" . join(', ', Hearth::Domains::Manage::nameservers($x)) . ')' : 'use its own DNS') . " for $args[0]"); return 0 }
+    if ($self->dry_run) { $self->say("would ask the registrar to " . ($args[1] eq 'suite' ? "name the realm's nameservers (" . join(', ', Hearth::Domains::Manage::nameservers($x)) . ')' : 'use its own DNS') . " for $args[0]"); return 0 }
     my $before = $x->{store}->get(lc $args[0]);
     $x->{no_request} = 1 if $before && length($before->{registrar} // '') && $self->provider($before->{registrar});
     my $r = Hearth::Domains::Manage::set_glue($x, $args[0], $args[1], confirm => $o->{confirm});
@@ -647,7 +647,7 @@ sub cmd_remove ($self, @args) {
     die "usage: hearth domains remove <domain> --confirm <domain> [--force] [--restore-registrar-dns]\n" unless @args == 1;
     my $x = $self->manage_ctx;
     if ($self->dry_run) {
-        my $row = $x->{store}->get(lc $args[0]) or die "domains: $args[0] is not one of the suite's domains\n";
+        my $row = $x->{store}->get(lc $args[0]) or die "domains: $args[0] is not one of the realm's domains\n";
         my @acc = $x->{store}->accounts_at($row->{domain});
         $self->say("would remove $row->{domain}: " . (@acc ? 'refused while accounts have their own address at it: ' . join(', ', @acc) : 'the addresses at it go (' . (join(', ', map { $_->{address} } $x->{store}->aliases_at($row->{domain})) || 'none') . '), mail to it is refused, its DKIM keys archived, its zone dropped ' . ($o->{force} ? 'at the next check' : 'once the registrar no longer sends the world here')));
         return 0;
@@ -674,7 +674,7 @@ sub cmd_import ($self, @args) {
     $self->say("domains: $w " . scalar(@{ $r->{added} }) . ': ' . (join(', ', @{ $r->{added} }) || 'none'));
     $self->say('domains: filled in ' . join(', ', @{ $r->{filled} })) if @{ $r->{filled} };
     $self->say('domains: already there ' . scalar(@{ $r->{unchanged} })) if @{ $r->{unchanged} };
-    $self->say(map { "  $_->{domain}: glue " . ($_->{ok} ? 'ok -> active' : "not the suite's yet -> $_->{state}") } @{ $r->{checked} });
+    $self->say(map { "  $_->{domain}: glue " . ($_->{ok} ? 'ok -> active' : "not the realm's yet -> $_->{state}") } @{ $r->{checked} });
     return 0;
 }
 

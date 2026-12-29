@@ -26,7 +26,7 @@ use Hearth::Identity::Admin ();
 #                                       #  here, else mail.<base_domain>:25); mail_from: noreply@<base_domain>
 #       reset_hours: 2                  # a reset link's life; invite_days: 7
 #       admin_second_factor: true       # the admin page asks administrators for an authenticator app's code once an hour
-#                                       #  (docs/login.md "The second factor"); false switches the step-up off for the suite --
+#                                       #  (docs/login.md "The second factor"); false switches the step-up off for the realm --
 #                                       #  and every administrator must have a factor: apply marks the ones not marked yet
 #       second_factor_grace_days: 7     # the days an account that must have a factor has to enrol one; then a sign-in without
 #                                       #  one may do nothing but that (0: no grace)
@@ -42,7 +42,7 @@ use Hearth::Identity::Admin ();
 #
 # The cookie-signing secret (Mojolicious' own session cookie: the form's CSRF token, flash notices) lives
 # in /etc/hearth/secrets/login.secret, made here on the first apply and carried by `hearth export |
-# hearth import`, so every login node of the suite signs alike and a form rendered by one node is
+# hearth import`, so every login node of the realm signs alike and a form rendered by one node is
 # accepted by another behind the edge. Readable by the hearth group, like db.password.
 
 sub default_port ($self) { return 8081 }
@@ -89,7 +89,7 @@ sub verbs ($self) {
         { name => 'status', summary => 'is the daemon answering, which version, how many live sessions', code => 'cmd_status', root => 1, read => 1 },
         { name => 'url', summary => 'where to sign in', code => 'cmd_url', read => 1 },
         { name => 'apps', summary => 'the apps and AI clients registered with the login (OAuth 2.1): how many accounts connected each, live tokens, when last used', code => 'cmd_apps', root => 1, read => 1 },
-        { name => 'app', args => 'remove <client_id>', summary => 'remove a registered app: every consent and token of its goes with it (the suite\'s own clients, which features registered, stay)', code => 'cmd_app', root => 1 },
+        { name => 'app', args => 'remove <client_id>', summary => 'remove a registered app: every consent and token of its goes with it (the realm\'s own clients, which features registered, stay)', code => 'cmd_app', root => 1 },
     );
 }
 
@@ -99,7 +99,7 @@ sub verbs ($self) {
 sub dbh ($self) { require Hearth::DB::Client; return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
 sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
 
-# hearth login apps [--json]: the registered apps (kind app), newest first -- never the suite's own clients
+# hearth login apps [--json]: the registered apps (kind app), newest first -- never the realm's own clients
 sub cmd_apps ($self, @args) {
     die "usage: hearth login apps [--json]\n" if @args;
     my $rows = $self->identity->oauth_apps // [];
@@ -117,7 +117,7 @@ sub cmd_app ($self, @args) {
     my ($what, $id) = @args;
     die "usage: hearth login app remove <client_id>\n" unless defined $what && $what eq 'remove' && defined $id && @args == 2 && $id =~ /^[A-Za-z0-9_.-]{1,128}$/;
     my $k = $self->identity->oauth_client($id) or die "hearth login app remove: no OAuth client $id (hearth login apps lists them)\n";
-    die "hearth login app remove: $id is one of the suite's own clients (a feature registered it), not an app: it is not removed here\n" unless ($k->{kind} // 'suite') eq 'app';
+    die "hearth login app remove: $id is one of the realm's own clients (a feature registered it), not an app: it is not removed here\n" unless ($k->{kind} // 'suite') eq 'app';
     my ($n) = grep { $_->{client_id} eq $id } @{ $self->identity->oauth_apps // [] };
     $self->identity->remove_oauth_app($id, via => 'cli');
     $self->say('removed ' . ($k->{name} // $id) . " ($id): " . (($n ? $n->{accounts} : 0) + 0) . ' account(s) disconnected, their tokens revoked');
@@ -126,7 +126,7 @@ sub cmd_app ($self, @args) {
 
 # After the daemon is up: every administrator must have a second factor (docs/login.md "The second factor") -- with
 # features.login.admin_second_factor on, the accounts holding the admin role that are not marked yet are marked here, so
-# the grace runs from this apply for the suite's administrators of today, on every suite, by the upgrade itself. Once
+# the grace runs from this apply for the realm's administrators of today, on every realm, by the upgrade itself. Once
 # marked, never touched again; a database without identity 014 yet (the identity feature migrates first in the same
 # apply, but a login node may run ahead of the leader) is left for the next apply.
 sub reconcile ($self) {
@@ -164,13 +164,13 @@ sub check ($self) {
     return $r;
 }
 
-# The fleet screen reads the overview the masters keep (the suite's database, else the file here: docs/fleet.md, "The
+# The fleet screen reads the overview the masters keep (the realm's database, else the file here: docs/fleet.md, "The
 # fleet screen"). None, or none for five minutes, is a note here, not a problem: the thing to look at is the masters'
 # hearth-fleet-refresh.timer, and the fleet feature's own doctor says so where this node is one.
 sub overview_note ($self) {
     my $cfg = eval { $self->config->load } // {};
     my $ov = eval { scalar Hearth::Fleet::Overview::load(cfg => $cfg, path => Hearth::Fleet::Overview::file()) };
-    return ('no fleet overview yet: no master of this suite has refreshed it (the admin page shows the grid once one has; hearth fleet key and fleet.nodes on a node make it a master)') unless $ov;
+    return ('no fleet overview yet: no master of this realm has refreshed it (the admin page shows the grid once one has; hearth fleet key and fleet.nodes on a node make it a master)') unless $ov;
     my $age = Hearth::Fleet::Overview::age($ov) // 0;
     return () unless $age > Hearth::Fleet::Overview::OLD_AFTER;
     return ('no master has refreshed the fleet overview since ' . POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime($ov->{generated_at})) . ' (' . Hearth::Fleet::Overview::ago($age) . ', last by ' . ($ov->{written_by} || $ov->{from}{hostname} || 'unknown') . '): check hearth-fleet-refresh.timer on the masters');

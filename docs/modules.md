@@ -70,11 +70,11 @@ The apply step calls these on a module when they exist. Every one is optional, i
 | `forget_data()` | `hearth forget --data` | remove what `data()` names |
 
 `data()` returns entries of two kinds: `{ what => 'the mailboxes', path => '/var/mail/vhosts' }` for
-something on disk, and `{ what => 'the mail schema', db => 1 }` for something in the suite's database.
+something on disk, and `{ what => 'the mail schema', db => 1 }` for something in the realm's database.
 The default `forget_data()` removes every *path* entry (a file, or a whole directory) and leaves the rest;
 a module overrides it only when removing needs more than that (the db feature drops its cluster with
 `pg_dropcluster`). **Database entries are never dropped by the feature that uses them:** the database is
-shared by every node of the suite and belongs to the `db` feature -- `hearth forget db --data` on the node
+shared by every node of the realm and belongs to the `db` feature -- `hearth forget db --data` on the node
 that hosts it is what removes them. A remote repository or anything else not on this machine is listed
 without a `path`, so it is mentioned and never touched.
 

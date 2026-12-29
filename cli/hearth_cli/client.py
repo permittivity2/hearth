@@ -266,7 +266,7 @@ class Client:
             resp = requests.request(method, self.api + path, headers=headers, json=json, data=data, params=params,
                                     timeout=(CONNECT_TIMEOUT, timeout), verify=self.ca if self.ca else True, stream=True)
         except requests.exceptions.SSLError as e:
-            raise ApiError(0, f"the certificate of {self.api} could not be verified ({_reason(e)}); a suite with its own CA needs --ca <file> at login") from e
+            raise ApiError(0, f"the certificate of {self.api} could not be verified ({_reason(e)}); a realm with its own CA needs --ca <file> at login") from e
         except requests.exceptions.RequestException as e:
             raise ApiError(0, f"could not reach {self.api}: {_reason(e)}") from e
         if resp.ok and is_file_answer(resp.headers, resp.status_code):

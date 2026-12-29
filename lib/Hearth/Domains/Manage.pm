@@ -5,8 +5,8 @@ use POSIX ();
 use Hearth::Util ();
 use Hearth::Domains::Store;
 
-# What an administrator does to the suite's domains (docs/domains.md, stage 2 and 3): add one, assign it to an account
-# or to nobody, point its nameservers at the suite or back at the registrar, remove it -- the one implementation the API
+# What an administrator does to the realm's domains (docs/domains.md, stage 2 and 3): add one, assign it to an account
+# or to nobody, point its nameservers at the realm or back at the registrar, remove it -- the one implementation the API
 # (Hearth::API::Admin), the admin page (Hearth::Login::Domains) and `hearth domains` (Hearth::Domains) share. Nothing here
 # talks to a registrar: every registrar write is left `pending` on the row and made by a node that holds the registrar
 # account (Hearth::Domains::advance, from the fleet request domains.set-glue or the minute's follow), so the API and the
@@ -33,7 +33,7 @@ sub _now_iso () { return POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime) }
 sub _bd ($x) { return lc($x->{cfg}{base_domain} // '') }
 sub _list ($v) { return ref $v eq 'ARRAY' ? @$v : defined $v && length $v ? ($v) : () }
 
-# the registrar accounts a node of the suite holds, from the domains feature's facts (and what the caller adds)
+# the registrar accounts a node of the realm holds, from the domains feature's facts (and what the caller adds)
 sub registrar_names ($x) {
     my %n = map { $_ => 1 } @{ $x->{registrars} // [] };
     for my $row (grep { ($_->{feature} // '') eq 'domains' } @{ $x->{facts} // [] }) {
@@ -42,7 +42,7 @@ sub registrar_names ($x) {
     return sort keys %n;
 }
 
-# the suite's nameservers as the delegation should name them (the dns block here, else the dns nodes' facts)
+# the realm's nameservers as the delegation should name them (the dns block here, else the dns nodes' facts)
 sub nameservers ($x) { require Hearth::Domains::Check; return @{ Hearth::Domains::Check::expected_for(cfg => $x->{cfg}, facts => $x->{facts})->{nameservers} } }
 
 # the domains the config serves (features.mail.domains, features.dns.zones) -- a domain there is the config's, not the API's
@@ -79,40 +79,40 @@ sub _queue ($x, %args) {
 sub refusals ($x, $d) {
     my $bd = _bd($x);
     return ("'$d' is not a domain name") unless Hearth::Util::valid_domain($d) && $d =~ /\./;
-    return ("$d is the suite's own domain") if $d eq $bd;
-    return ("$d is under the suite's own domain $bd: a name there belongs to an account (its own domain) or to the suite") if $d =~ /\.\Q$bd\E$/;
+    return ("$d is the realm's own domain") if $d eq $bd;
+    return ("$d is under the realm's own domain $bd: a name there belongs to an account (its own domain) or to the realm") if $d =~ /\.\Q$bd\E$/;
     my @p;
     my $row = $x->{store}->get($d);
-    push @p, "$d is one of the suite's domains already (its state: $row->{state})" if $row;
+    push @p, "$d is one of the realm's domains already (its state: $row->{state})" if $row;
     push @p, "$d is in the config already (features.mail.domains or features.dns.zones): sudo hearth domains import records it" if !$row && grep { $_ eq $d } config_domains($x);
     for my $o ($x->{store}->list) {
         next if $o->{domain} eq $d;
-        push @p, "$d is under $o->{domain}, a domain of the suite: a name there belongs to an account's own domain" if $d =~ /\.\Q$o->{domain}\E$/;
-        push @p, "$o->{domain}, a domain of the suite, is under $d: remove it first" if $o->{domain} =~ /\.\Q$d\E$/ && !$o->{base};
+        push @p, "$d is under $o->{domain}, a domain of the realm: a name there belongs to an account's own domain" if $d =~ /\.\Q$o->{domain}\E$/;
+        push @p, "$o->{domain}, a domain of the realm, is under $d: remove it first" if $o->{domain} =~ /\.\Q$d\E$/ && !$o->{base};
     }
     return @p;
 }
 
 # the registrar account of a new domain: the one named ('none' or '' = by hand: Hearth makes no registrar call for it), else
-# the only one the suite holds, else a refusal naming them
+# the only one the realm holds, else a refusal naming them
 sub registrar_for ($x, $name) {
     my @have = registrar_names($x);
     if (defined $name && length $name) {
         return '' if lc $name eq 'none';
-        die "domains: no registrar account named '$name' in the suite (" . (@have ? 'there is ' . join(', ', @have) : 'none is configured: hearth registrar provider add on the node with the domains feature') . "; 'none' moves the nameservers by hand)\n"
+        die "domains: no registrar account named '$name' in the realm (" . (@have ? 'there is ' . join(', ', @have) : 'none is configured: hearth registrar provider add on the node with the domains feature') . "; 'none' moves the nameservers by hand)\n"
             unless grep { $_ eq $name } @have;
         return $name;
     }
     return $have[0] if @have == 1;
-    die "domains: which registrar account? " . (@have ? 'the suite holds ' . join(', ', @have) . ': name one' : 'none is configured on a node with the domains feature') . " (or 'none': the nameservers are moved at the registrar by hand)\n";
+    die "domains: which registrar account? " . (@have ? 'the realm holds ' . join(', ', @have) . ': name one' : 'none is configured on a node with the domains feature') . " (or 'none': the nameservers are moved at the registrar by hand)\n";
 }
 
-# the certificate bundle the domain would join (the packing of Hearth::Certificates::Suite), or undef without suite bundles
+# the certificate bundle the domain would join (the packing of Hearth::Certificates::Suite), or undef without realm bundles
 sub bundle_for ($x, $d) {
     my $dbh = $x->{store}->dbh;
     my ($ok) = eval { $dbh->selectrow_array("SELECT to_regclass('certificates.bundle_domains') IS NOT NULL") };
     return undef unless $ok;
-    # the suite's certificates are in bundles (scope suite) once an issuer made the suite bundle: none, no bundle to name
+    # the realm's certificates are in bundles (scope suite) once an issuer made the realm bundle (suite): none, no bundle to name
     my ($n) = eval { $dbh->selectrow_array('SELECT count(*) FROM certificates.bundles') };
     return undef unless $n;
     my $rows = eval { $dbh->selectall_arrayref('SELECT domain, bundle FROM certificates.bundle_domains', { Slice => {} }) } // [];
@@ -135,13 +135,13 @@ sub plan_add ($x, %o) {
     my @steps = (
         "check the registrar: " . (!defined $reg ? '-' : length $reg ? "the account \"$reg\" holds $d, it has not expired and may be changed (a read, by the node that holds the account)" : 'none: no registrar call is made, the nameservers are moved at the registrar by hand'),
         "make the row $d (state added), " . ($owner ? "owner $owner->{email} with the catch-all \@$d to that account" : 'no owner: mail to it is refused at RCPT until it is assigned'),
-        "serve the zone $d on the suite's nameservers within a minute: SOA, NS " . join(' ', @ns) . ', MX, SPF, DMARC, CAA where Let\'s Encrypt signs, mail.' . $d,
+        "serve the zone $d on the realm's nameservers within a minute: SOA, NS " . join(' ', @ns) . ', MX, SPF, DMARC, CAA where Let\'s Encrypt signs, mail.' . $d,
         "take mail for $d on every mail node within a minute (Postfix's domains), with a DKIM key made once and shared by the mail nodes, its record published in the zone",
-        defined $bundle ? "put $d and *.$d in the certificate bundle $bundle (at its next order, within features.certificates.batch_minutes)" : "certificates: no suite bundles in this suite's database (the certificates feature's suite scope covers new domains by itself)",
-        "wait until the suite's nameservers answer for $d (SOA at each of " . join(', ', @ns) . ')',
+        defined $bundle ? "put $d and *.$d in the certificate bundle $bundle (at its next order, within features.certificates.batch_minutes)" : "certificates: no realm bundles in this realm's database (the certificates feature's scope suite covers new domains by itself)",
+        "wait until the realm's nameservers answer for $d (SOA at each of " . join(', ', @ns) . ')',
         length($reg // '') ? "then the one registrar write: set the nameservers of $d to " . join(', ', @ns) . " at \"$reg\" (Namecheap: domains.dns.setCustom) -- skipped when they are already those; state glue-pending"
                            : "then state glue-pending: set the nameservers of $d to " . join(', ', @ns) . ' at the registrar by hand',
-        "the checker (every 5 minutes) asks the public resolvers until both name the suite's nameservers: state active, a mail to the administrators",
+        "the checker (every 5 minutes) asks the public resolvers until both name the realm's nameservers: state active, a mail to the administrators",
     );
     return { domain => $d, registrar => $reg, owner => ($owner ? $owner->{email} : undef), account_id => ($owner ? $owner->{account_id} + 0 : undef), nameservers => \@ns, bundle => $bundle, steps => \@steps, problems => \@p };
 }
@@ -164,8 +164,8 @@ sub add ($x, %o) {
     _audit($x, 'domain.added', domain => $d, registrar => $plan->{registrar}, owner => $plan->{owner});
     my $rid = length $plan->{registrar} ? _queue($x, domain => $d, to => 'suite') : undef;
     if (defined $rid) { $pending->{request_id} = $rid + 0; $x->{store}->set_pending($d, $pending) }
-    my $said = "$d is added: the suite serves its zone and takes its mail within a minute. "
-             . (length $plan->{registrar} ? "Once the suite's nameservers answer for it, the node that holds the registrar account \"$plan->{registrar}\" points its nameservers here" . (defined $rid ? " (request $rid)" : $x->{requests} ? '' : ' (no request queue in this suite: the node does it at its next minute)') . '; the public resolvers are then asked every 5 minutes until both agree.'
+    my $said = "$d is added: the realm serves its zone and takes its mail within a minute. "
+             . (length $plan->{registrar} ? "Once the realm's nameservers answer for it, the node that holds the registrar account \"$plan->{registrar}\" points its nameservers here" . (defined $rid ? " (request $rid)" : $x->{requests} ? '' : ' (no request queue in this realm: the node does it at its next minute)') . '; the public resolvers are then asked every 5 minutes until both agree.'
                                           : 'Set its nameservers to ' . join(', ', @{ $plan->{nameservers} }) . ' at the registrar by hand; the public resolvers are then asked every 5 minutes until both agree.');
     return { domain => $d, request_id => $rid, said => $said, steps => $plan->{steps}, registrar => $plan->{registrar}, owner => $plan->{owner} };
 }
@@ -183,14 +183,14 @@ sub _catchall ($x, $d, $account_id) {
 sub _get ($x, $domain) {
     my $d = lc($domain // '');
     my $row = Hearth::Util::valid_domain($d) ? $x->{store}->get($d) : undef;
-    die "domains: $d is not one of the suite's domains\n" unless $row;
+    die "domains: $d is not one of the realm's domains\n" unless $row;
     return $row;
 }
 
 sub assign ($x, $domain, $owner) {
     my $row = _get($x, $domain);
     my $d = $row->{domain};
-    die "domains: $d is the suite's own domain: it belongs to no account\n" if $row->{base};
+    die "domains: $d is the realm's own domain: it belongs to no account\n" if $row->{base};
     die "domains: $d is being removed\n" if $row->{state} eq 'removing';
     my $a = owner_of($x, $owner);
     my $dbh = $x->{store}->dbh;
@@ -215,11 +215,11 @@ sub set_glue ($x, $domain, $to, %o) {
     $x->{store}->need_022;
     my $row = _get($x, $domain);
     my $d = $row->{domain};
-    die "domains: to is 'suite' (the suite's nameservers) or 'registrar' (the registrar's own DNS)\n" unless ($to // '') =~ /^(?:suite|registrar)$/;
-    die "domains: $d is the suite's own domain: its glue records (ns1/ns2 at their addresses) are changed with hearth registrar glue, by hand\n" if $row->{base};
+    die "domains: to is 'suite' (the realm's nameservers) or 'registrar' (the registrar's own DNS)\n" unless ($to // '') =~ /^(?:suite|registrar)$/;
+    die "domains: $d is the realm's own domain: its glue records (ns1/ns2 at their addresses) are changed with hearth registrar glue, by hand\n" if $row->{base};
     die "domains: $d is being removed\n" if $row->{state} eq 'removing' && $to eq 'suite';
     die "domains: no registrar account is recorded for $d: Hearth makes no registrar call for it -- change its nameservers at the registrar by hand\n" unless length($row->{registrar} // '');
-    _confirm($d, $o{confirm}, $to eq 'suite' ? "pointing its nameservers at the suite" : "handing its DNS back to the registrar");
+    _confirm($d, $o{confirm}, $to eq 'suite' ? "pointing its nameservers at the realm" : "handing its DNS back to the registrar");
     my $pending = { action => 'set-glue', to => $to, by => $x->{by}, at => _now_iso() };
     $x->{store}->set_delegate($d, $to);
     $x->{store}->set_pending($d, $pending);
@@ -227,8 +227,8 @@ sub set_glue ($x, $domain, $to, %o) {
     my $rid = _queue($x, domain => $d, to => $to);
     if (defined $rid) { $pending->{request_id} = $rid + 0; $x->{store}->set_pending($d, $pending) }
     my $said = $to eq 'suite'
-        ? "$d: the registrar account \"$row->{registrar}\" is asked to name the suite's nameservers (" . join(', ', nameservers($x)) . ') once they answer for it' . (defined $rid ? " (request $rid)" : '') . '; then the public resolvers are watched until both agree.'
-        : "$d: the registrar account \"$row->{registrar}\" is asked to use its own DNS again" . (defined $rid ? " (request $rid)" : '') . '. The suite still serves the zone and the mail; the world stops asking the suite once the resolvers follow.';
+        ? "$d: the registrar account \"$row->{registrar}\" is asked to name the realm's nameservers (" . join(', ', nameservers($x)) . ') once they answer for it' . (defined $rid ? " (request $rid)" : '') . '; then the public resolvers are watched until both agree.'
+        : "$d: the registrar account \"$row->{registrar}\" is asked to use its own DNS again" . (defined $rid ? " (request $rid)" : '') . '. The realm still serves the zone and the mail; the world stops asking the realm once the resolvers follow.';
     return { domain => $d, to => $to, request_id => $rid, said => $said };
 }
 
@@ -238,7 +238,7 @@ sub remove ($x, $domain, %o) {
     $x->{store}->need_022;
     my $row = _get($x, $domain);
     my $d = $row->{domain};
-    die "domains: $d is the suite's own domain: it cannot be removed\n" if $row->{base};
+    die "domains: $d is the realm's own domain: it cannot be removed\n" if $row->{base};
     die "domains: $d is being removed already\n" if $row->{state} eq 'removing';
     _confirm($d, $o{confirm}, 'the removal');
     my @acc = $x->{store}->accounts_at($d);
@@ -265,9 +265,9 @@ sub remove ($x, $domain, %o) {
     if (defined $rid) { $x->{store}->set_pending($d, { action => 'set-glue', to => 'registrar', by => $x->{by}, at => _now_iso(), request_id => $rid + 0 }) }
     my @s = ("$d is being removed: mail to it is refused from the next minute on" . (@aliases ? ' (' . scalar(@aliases) . ' address' . (@aliases == 1 ? '' : 'es') . ' at it removed: ' . join(', ', map { $_->{address} } @aliases) . ')' : '') . '; mailboxes stay, they belong to accounts.');
     push @s, $restore ? "The registrar account \"$row->{registrar}\" is asked to use its own DNS again" . (defined $rid ? " (request $rid)" : '') . '.'
-                      : 'The registrar is left alone: it still names the suite\'s nameservers until someone changes that there (remove with restore_registrar_dns to hand the DNS back to the registrar).';
-    push @s, $force ? 'The zone is dropped from the suite\'s nameservers at the next check (forced), the DKIM keys are archived on the mail nodes, and the domain leaves its certificate bundle at the next renewal.'
-                    : 'The zone stays on the suite\'s nameservers until the public resolvers no longer send the world here, then it is dropped and the row deleted; the DKIM keys are archived on the mail nodes, and the domain leaves its certificate bundle at the next renewal.';
+                      : 'The registrar is left alone: it still names the realm\'s nameservers until someone changes that there (remove with restore_registrar_dns to hand the DNS back to the registrar).';
+    push @s, $force ? 'The zone is dropped from the realm\'s nameservers at the next check (forced), the DKIM keys are archived on the mail nodes, and the domain leaves its certificate bundle at the next renewal.'
+                    : 'The zone stays on the realm\'s nameservers until the public resolvers no longer send the world here, then it is dropped and the row deleted; the DKIM keys are archived on the mail nodes, and the domain leaves its certificate bundle at the next renewal.';
     return { domain => $d, aliases => $removal->{aliases}, request_id => $rid, force => $force, restore_registrar_dns => $restore, said => join(' ', @s) };
 }
 

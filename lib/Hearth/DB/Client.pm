@@ -3,7 +3,7 @@ use v5.36;
 use DBI;
 use Hearth::Util qw(read_secret);
 
-# The suite's database connection, from the top-level `database:` block of the
+# The realm's database connection, from the top-level `database:` block of the
 # config (written by `hearth db init`, or by hand for a remote cluster):
 #
 #   database:
@@ -58,7 +58,7 @@ sub validate ($db) {
 }
 
 # %o: attr (DBI attributes), dbname (another database of the same cluster as the same role: the webmail's
-# `roundcube`, where `hearth apply` on a webmail node grants the suite's role Roundcube's identities -- Hearth::Webmail::Identities)
+# `roundcube`, where `hearth apply` on a webmail node grants the realm's role Roundcube's identities -- Hearth::Webmail::Identities)
 sub connect ($class, $cfg, %o) {
     my $s = settings($cfg);
     $s->{name} = $o{dbname} if defined $o{dbname} && $o{dbname} =~ /^[a-z_][a-z0-9_]*$/;

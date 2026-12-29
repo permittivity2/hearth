@@ -1,10 +1,10 @@
 # invites -- invites, the account's standing, and the score
 
-An account invites people from outside the suite; what the people it invited do -- and the people they invited, and
+An account invites people from outside the realm; what the people it invited do -- and the people they invited, and
 so on down -- moves its **score**; an administrator can **limit** or **ban** an account, and the score below 0 limits
 one by itself. It is all part of the identity and login features: there is nothing to enable. The tables are schema
 identity 015 (`schema/identity/015_invites_and_standing.sql`), 016 (`016_invite_quota.sql`, an account's own
-number) and 018 (`018_invite_window.sql`, the rolling window: an account's own window and the suite's numbers), the code `Hearth::Identity::Invites` (the rules),
+number) and 018 (`018_invite_window.sql`, the rolling window: an account's own window and the realm's numbers), the code `Hearth::Identity::Invites` (the rules),
 `Hearth::Identity::Credit` (the arithmetic) and `Hearth::Identity::Standing` (the store, the mails, the daily job).
 
 ## The invite box
@@ -16,14 +16,14 @@ and says why in a few words: **"Invites open in 12 days"** (an account invites f
 3 days"** (it sent all its window allows: the oldest of them leaves the window then), "No invites left", "Invites are
 paused" (the account is limited or banned); hovering shows the whole sentence. The box is in the skin's
 `header.html.ep` (`docs/theme.md`); an app gets it from `Hearth::Theme::install`'s `invite` callback, which asks the
-suite's database once per page (`Hearth::Identity::Standing::invite_bar`). Webmail (Roundcube's own skin) has none.
+realm's database once per page (`Hearth::Identity::Standing::invite_bar`). Webmail (Roundcube's own skin) has none.
 
 The box posts to `login.<base_domain>/invites/send` from whatever site it is on: the skin's script sends it in the
-background (the login answers that site's origin with CORS, the suite's cookie goes along) and shows the answer as a
+background (the login answers that site's origin with CORS, the realm's cookie goes along) and shows the answer as a
 toast, the count going down; without a script the form posts the plain way and the login answers a small page with the
 words and a link back. On a phone the box takes a row of its own under the bar.
 
-The person invited gets a mail from the suite (`features.login.mail_from`): who invited them, a link
+The person invited gets a mail from the realm (`features.login.mail_from`): who invited them, a link
 `login.<base_domain>/invite/<token>` that works once, for `features.login.invites.days` (14) days, and that if they do
 not know the sender nothing happens. The link's page asks for a name -- the address is `<name>@<base_domain>`, 2 to 32
 letters, digits or hyphens -- an optional display name and a password; the account is made (the user role), its
@@ -37,19 +37,19 @@ invite tree, `identity.accounts.invited_by`), it is signed in and lands on its a
   its place back.
 - **Not in the first 14 days** of an account (`features.login.invites.wait_days`), **not while it is limited or banned,
   and not for 14 days after** a limit or a ban is lifted (`invite_block_days`, below).
-- **One invite per person, suite-wide**: an address similar to one with an invite out or accepted is refused. Similar
+- **One invite per person, realm-wide**: an address similar to one with an invite out or accepted is refused. Similar
   means the same **key**: lowercase, the `+tag` dropped, and for gmail.com and googlemail.com the dots dropped too and
   googlemail read as gmail -- `jeff20170316@gmail.com`, `Jeff.2017.0316+news@googlemail.com` and
   `jeff20170316+anything@gmail.com` are one person (`Hearth::Identity::Invites::canonical`; another provider is a line
   in its table).
-- **Never to the suite itself**: not to an address at the base domain or under it (an account's own domain), nor at a
-  domain the suite manages -- its mail domains (`features.mail.domains`), the DNS zones of the config
-  (`features.dns.zones`), and every zone the suite's DNS serves (read from the database: a suite that serves
+- **Never to the realm itself**: not to an address at the base domain or under it (an account's own domain), nor at a
+  domain the realm manages -- its mail domains (`features.mail.domains`), the DNS zones of the config
+  (`features.dns.zones`), and every zone the realm's DNS serves (read from the database: a realm that serves
   `other.example` for someone refuses invites to it, whichever node the page runs on).
 - **Not to the inviter**: neither its own address nor its recovery address, in any similar spelling.
-- **Reserved names**, on every suite: no account may be `whathappened`, `postmaster`, `abuse`, `admin`,
+- **Reserved names**, on every realm: no account may be `whathappened`, `postmaster`, `abuse`, `admin`,
   `administrator`, `root`, `hostmaster`, `webmaster`, `security`, `noreply`, `no-reply` or `mailer-daemon` at a domain
-  of the suite -- not through an invite, nor `hearth account add|invite`, the admin page or the API (accounts that
+  of the realm -- not through an invite, nor `hearth account add|invite`, the admin page or the API (accounts that
   exist are left alone). **`whathappened@<base_domain>`** is every administrator's: the mail feature delivers it to
   each account with the admin role -- and so are the role addresses at the base domain that mail and DNS expect
   (`postmaster`, `abuse`, `hostmaster`, `webmaster`, `security`, `admin`, `administrator`, `root`): the monitor's and
@@ -63,9 +63,9 @@ An account may send at most **N invites within any trailing D days** -- by defau
 invites it sent in the last D days that are out or accepted (an invite counts from the day it was sent; one that ran
 out unused or was withdrawn gives its place back, as it always did), `left` is N minus that. When none is left the
 reason says when the next frees up -- "You have no invites left. Next invite in 3 days." (the day the oldest of them
-leaves the window) -- and the header box "Next invite in 3 days". N is the suite's number plus what the score earns.
+leaves the window) -- and the header box "Next invite in 3 days". N is the realm's number plus what the score earns.
 
-**The suite's numbers** come from the database first (`identity.invite_settings`, identity 018) and then the config
+**The realm's numbers** come from the database first (`identity.invite_settings`, identity 018) and then the config
 (`features.login.invites.quota` and `window_days`, 5 and 30 by default). An administrator sets them on the admin
 page's **Limits** (`login.<base_domain>/admin/limits`, "How many invites people may send": an empty box = the
 config's; the Invite page links there), with `sudo hearth account invite-settings --limit N --days D` (`--default`: the config's again; without
@@ -76,8 +76,8 @@ options it prints them), or the API's `set-invite-settings` (read with `invite-s
 ## An account's own numbers
 
 An administrator may set, for one account, its own **count per window** and its own **window**, each in place of the
-suite's: on the admin page's account view (`login.<base_domain>/admin/accounts/show?email=...`, the **Invites** block
-under Standing: two boxes, each empty = the suite's), with `sudo hearth account invites <email> --set N [--days D]`
+realm's: on the admin page's account view (`login.<base_domain>/admin/accounts/show?email=...`, the **Invites** block
+under Standing: two boxes, each empty = the realm's), with `sudo hearth account invites <email> --set N [--days D]`
 (`--days D` alone changes the window only; `--default` both back), or the API's `set-invite-allowance`
 (`{"left": N}`, `{"days": D}`, either or both, or `{"default": true}`).
 
@@ -88,8 +88,8 @@ under Standing: two boxes, each empty = the suite's), with `sudo hearth account 
 - **0 is unlimited** (stored as -1): the account never runs out. The header box says "Invites: unlimited"; the
   API's `left` still answers a number (999) with `unlimited: true` beside it, for clients that read only `left`.
 - **D** is the account's own window in days, 1 to 3650 (`identity.accounts.invite_window_days`); 0 or empty = the
-  suite's.
-- **Back to the default** (`--default`, `{"default": true}`, the block's button) clears both (NULL): the suite's
+  realm's.
+- **Back to the default** (`--default`, `{"default": true}`, the block's button) clears both (NULL): the realm's
   numbers plus what the score earns, as for every account.
 - The other rules still hold: a new account waits its 14 days (an administrator never waits), a limited or banned
   account may not invite, and every address is checked as ever.
@@ -97,7 +97,7 @@ under Standing: two boxes, each empty = the suite's), with `sudo hearth account 
   account is not mailed.
 
 The block says, in words: the invites used in the window (out or accepted); what is left (or "unlimited") per how
-many days, when the next frees up, and whether by the suite's numbers or numbers an administrator set; what the suite
+many days, when the next frees up, and whether by the realm's numbers or numbers an administrator set; what the realm
 gives by default (its number, plus the extra invites for the account's score, with a link to change it for everyone);
 the 14-day wait (days to go, over, or "none: an administrator never waits"); and whether it may invite now, or why
 not. Then the two boxes (invites, 0 = unlimited; days) with **Set**, and **Back to the default** once a number is set.
@@ -113,7 +113,7 @@ says how far the account is trusted:
 | | good | limited | banned |
 |---|---|---|---|
 | mail in | yes | yes | refused at RCPT (its address, every address at its own domain, its aliases) |
-| mail out | yes, **no limit** | at most N **recipients** a day, counted at RCPT (N: the account's own number, else the suite's, 20 by default; see "Mail out while limited") | nothing (its sign-in to IMAP and SMTP is refused); its words go to whathappened from its page |
+| mail out | yes, **no limit** | at most N **recipients** a day, counted at RCPT (N: the account's own number, else the realm's, 20 by default; see "Mail out while limited") | nothing (its sign-in to IMAP and SMTP is refused); its words go to whathappened from its page |
 | share links (drive, notes) | open | paused: the link answers "This link is paused" (403) | paused |
 | invites | yes | no, and not for 14 days after | no, and not for 14 days after |
 | sign-in | as ever | as ever; the account page says it is limited and why | to one page, `login.<base_domain>/standing`: why, since when, what it means, a box to write to the administrators (three a day; the answer goes to its recovery address). Every app, `/whoami`, `/auth`, OAuth and the API turn it away; the API says so in a sentence (403, `how` naming the page) |
@@ -137,11 +137,11 @@ A limited account may send to at most **N recipients a day** (identity 020), cou
 handed in. N is, in this order:
 
 1. **the account's own number** (`identity.accounts.send_limit`): set on the admin page's account view (the block
-   **Mail out per day while limited**: a number box, empty = the suite's; a tick box **No limit even while limited**;
-   **Back to the suite's number**), with `sudo hearth account send-limit <email> --set N | --unlimited | --default`, or
+   **Mail out per day while limited**: a number box, empty = the realm's; a tick box **No limit even while limited**;
+   **Back to the realm's number**), with `sudo hearth account send-limit <email> --set N | --unlimited | --default`, or
    the API's `set-send-limit` (`{"per_day": N}`, `{"unlimited": true}`, `{"default": true}`). With **no limit even
    while limited** (stored as -1) the clamp never applies to that account: it is not counted at all;
-2. **the suite's number** (`identity.settings`, name `limited_daily_sends`): the admin page's **Limits**
+2. **the realm's number** (`identity.settings`, name `limited_daily_sends`): the admin page's **Limits**
    (`login.<base_domain>/admin/limits`, "Recipients a day for a limited account": the field, Save, Back to the
    default), `sudo hearth account send-settings --limit N | --default`, or the API's `set-send-limit-settings`
    (`{"per_day": N}` or `{"default": true}`; read with `send-limit-settings`);
@@ -150,7 +150,7 @@ handed in. N is, in this order:
 N is 0 to 100000. **0 means a limited account sends nothing out**: the first recipient is refused ("This account is
 limited: no mail goes out from it while the limit lasts"); mail to whathappened@<base_domain> still goes, the
 submission lets it through before it asks. A change applies to the next recipient. Every change is audited: the
-suite's number as `settings.changed` (from, to, by whom), an account's own as `send.limit` on the account; the account
+realm's number as `settings.changed` (from, to, by whom), an account's own as `send.limit` on the account; the account
 is not mailed. The account's own pages and mails (the limit notice, `/standing`, the score's bands, the API's
 `standing`: `rules.limited_daily_sends` and `sends`) say the number that holds for it.
 
@@ -199,12 +199,12 @@ sudo hearth account invites [<email>]                      the invites (one acco
 sudo hearth account invites send <email> <address> [--link]   invite as the account, under the same rules; --link prints the link
 sudo hearth account invites revoke <email> <invite_id>     withdraw one
 sudo hearth account invites <email> --set N [--days D] | --days D | --default
-                                                           its own numbers: N in any D days (N 0 = unlimited, D 0 = the suite's), or both the suite's again
+                                                           its own numbers: N in any D days (N 0 = unlimited, D 0 = the realm's), or both the realm's again
 sudo hearth account invite-settings [--limit N] [--days D] | --default
-                                                           the suite's numbers (5 in 30 by default), or set them for every account (audited)
+                                                           the realm's numbers (5 in 30 by default), or set them for every account (audited)
 sudo hearth account send-settings [--limit N | --default]   recipients a day for a LIMITED account (20 by default; 0 = nothing goes out); good standing has no limit
 sudo hearth account send-limit <email> [--set N | --unlimited | --default]
-                                                           the account's own number while limited, no limit even while limited, or the suite's again (audited)
+                                                           the account's own number while limited, no limit even while limited, or the realm's again (audited)
 sudo hearth account standing <email>                       standing, score, history, the tree, the changes (--json)
 sudo hearth account limit <email> --reason <words> [--not-abuse]
 sudo hearth account ban <email> --reason <words> [--not-abuse]
@@ -219,12 +219,12 @@ sudo hearth account credit rules [<name> <value>]          the constants, or set
 /invites/accept, for anyone: the link's token, a name, a password), `standing` (GET /account/standing), and the
 administrator's `set-standing` (POST /admin/accounts/{id}/standing), `standing-history` (GET
 /admin/accounts/{id}/standing), `set-invite-allowance` (POST /admin/accounts/{id}/invites: `{"left": N}` invites per
-window, 0 = unlimited; `{"days": D}` its own window, 0 = the suite's; or `{"default": true}`; audited),
-`invite-settings` (GET /admin/invite-settings: the suite's `limit`, `window_days`, `wait_days`, `link_days`, whether an
+window, 0 = unlimited; `{"days": D}` its own window, 0 = the realm's; or `{"default": true}`; audited),
+`invite-settings` (GET /admin/invite-settings: the realm's `limit`, `window_days`, `wait_days`, `link_days`, whether an
 administrator set them, the config's) and `set-invite-settings` (PUT /admin/invite-settings: `{"limit": N, "days":
 D}`, null = the config's). `invites`, `invite-send` and `standing` always answer `left` as a number (999 for an
 unlimited account) with `unlimited` beside it; `invites` and `standing` add `custom` (an administrator set the number)
-and `default_quota` (what the suite gives), and since identity 018, added beside them so the phone apps built on them
+and `default_quota` (what the realm gives), and since identity 018, added beside them so the phone apps built on them
 keep working: `limit` (N, null when unlimited), `window_days`, `custom_window`, `default_window_days`,
 `next_free_in_days` and `next_free_at` (null unless none is left). hearth-cli: `invites list|send|revoke`,
 `invitation join`, `account standing`, `admin accounts standing|history|invites` (`hearth-cli admin accounts invites

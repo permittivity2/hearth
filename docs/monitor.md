@@ -35,7 +35,7 @@ features:
   node per fleet (two would mail twice).
 
 ## How the mail goes out
-Through the suite's mailer: SMTP to the local Postfix when the mail feature is enabled here, else to the
+Through the realm's mailer: SMTP to the local Postfix when the mail feature is enabled here, else to the
 mail host (`mail.<base_domain>:25`, or what `features.login.smtp` names -- an edge or any node without mail
 sets that to the mail node's fleet address). Never `sendmail(1)`: on a node without the mail feature it would
 queue into a stopped Postfix. When the mail server cannot be reached the alert still goes to the journal and

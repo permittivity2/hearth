@@ -13,7 +13,7 @@ the page is the one a phone syncs with `https://calendar.<base_domain>/`, the ac
 A contact made on the page is on the phone at its next sync; one the phone made is on the page at once.
 **Webmail has the same address book**: Roundcube lists it as *Contacts* next to its own, completes addresses
 from it when composing, and its contact form makes, changes and deletes contacts in it by this page's rules
-(`docs/webmail.md`, "The suite's address book").
+(`docs/webmail.md`, "The realm's address book").
 
 ```
 features:
@@ -25,7 +25,7 @@ features:
 
 ## The page
 
-Laid out like Google Contacts, on the suite's shared look (`docs/theme.md`):
+Laid out like Google Contacts, on the realm's shared look (`docs/theme.md`):
 
 - **Down the left:** a big **Create contact** button; **Contacts** with the count; **Birthdays** (with how many
   fall in the next 30 days); under *Fix & manage*:
@@ -127,7 +127,7 @@ birthday 0.7, an initial or a local number 0.6, an email name or a first name at
 is the pair's. Merge all merges the likely tier only when asked for by name (the API and hearth-cli; the page has
 the button for the sure tier alone).
 
-**The AI thinks** -- the third tier, behind two gates: this node reaches the suite's AI service (`fleet.ai`, or
+**The AI thinks** -- the third tier, behind two gates: this node reaches the realm's AI service (`fleet.ai`, or
 the `ai` feature here; `docs/ai.md`) and the account **agreed to the contacts' AI notice**. The notice is shown
 in the section with **Agree**; it says what is sent (for every contact: the name, the nickname, the email addresses,
 the phone numbers, the company and the birthday -- never the notes, the postal addresses, the photo, the labels or
@@ -166,7 +166,7 @@ sure|likely] [--yes]` (shows the pairs and asks first), `contacts not-dups <a> <
 ## The JSON routes
 
 Beside its pages the app answers a JSON family under `/api/` -- the same CardDAV reads and writes as the account,
-the same checks, the same cards written. It is what the suite's API relays `/api/v1/contacts/...` to (`docs/api.md`,
+the same checks, the same cards written. It is what the realm's API relays `/api/v1/contacts/...` to (`docs/api.md`,
 "Contacts"; `Hearth::API::Contacts`) with the caller's token, and a script of one's own may call it with a token too
 (`Authorization: Bearer <token>`). `GET /api/books`; `GET /api/contacts?q=&label=&starred=1&limit=&offset=` (the list
 the page shows, searched and filtered the same way, a hundred at a time); `POST /api/contacts {...}` (the fields the
@@ -280,7 +280,7 @@ on): until then it is not on this page, and *a label with no contacts in it is f
 without webmail's address book being used). Mailing a label from webmail -- the group in the compose window's
 autocomplete, or *Compose* on a selected group -- addresses every contact in it that has an email address.
 A label set here is a group in webmail at its next look (within a minute). Details and the knob for a split
-fleet: `docs/webmail.md`, "The suite's address book".
+fleet: `docs/webmail.md`, "The realm's address book".
 
 ## Not yet
 

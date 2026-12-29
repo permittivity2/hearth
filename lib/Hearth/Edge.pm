@@ -408,9 +408,9 @@ sub routes ($self) {
             my @plain_mail = sort grep { !$mail_edge{$_} } @mail;
             push @notes, 'client addresses are not passed on for mail: ' . join(', ', @plain_mail) . (@plain_mail == 1 ? ' does' : ' do') . ' not listen for the edge (fleet.edges on the nodes)' if @plain_mail && grep { $mail_edge{$_} } @mail;
             push @notes, 'client addresses are not passed on for mail (fleet.edges on the nodes gives them edge listeners)' if @plain_mail && !grep { $mail_edge{$_} } @mail;
-            # a mail pool is one suite's: 25 goes to every member, so members of two suites would get each other's mail
+            # a mail pool is one realm's: 25 goes to every member, so members of two realms would get each other's mail
             my %suites; push @{ $suites{ $suite{$_} } }, $_ for grep { $suite{$_} } @mail;
-            push @notes, 'the mail nodes belong to different suites (' . join('; ', map { "$_: " . join(', ', @{ $suites{$_} }) } sort keys %suites) . ') -- pin routes.mail to one suite\'s nodes' if keys %suites > 1;
+            push @notes, 'the mail nodes belong to different realms (' . join('; ', map { "$_: " . join(', ', @{ $suites{$_} }) } sort keys %suites) . ') -- pin routes.mail to one realm\'s nodes' if keys %suites > 1;
             # the mailbox side (143, 993): the mail pool's floating address when its members report one
             my %vips; for my $node (@mail) { my $v = $vip_of{$node}{mail} or next; $vips{ $v->{address} }{$node} = 1 }
             my @v = sort keys %vips;

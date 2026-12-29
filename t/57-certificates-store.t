@@ -1,4 +1,4 @@
-# The SQL of the suite scope, against the real schema (schema/certificates, schema/dns) on a throwaway PostgreSQL cluster made
+# The SQL of the scope suite, against the real schema (schema/certificates, schema/dns) on a throwaway PostgreSQL cluster made
 # for the test (initdb, a unix socket in a temp dir, gone afterwards): the migrations apply, the bundles and the domains in
 # them, the claim between two connections (FOR UPDATE SKIP LOCKED), publish and fail, the dropped domains falling off, and the
 # DNS-01 proofs -- several values per name, cleared, purged after an hour. Skipped where no PostgreSQL server is installed.
@@ -88,7 +88,7 @@ is length $row->{last_error}, 2000, 'the reason, cut to 2000'; is $row->{last_at
 $st->claim('suite', 'dns1', 1_700_050_000, 5400); $st->fail('suite', 'again', 1_700_050_001); ok !defined $st->bundle('suite')->{renewing_by}, 'a failure releases the claim';
 $dbh->do("DELETE FROM certificates.bundles WHERE name = 'domains-1'"); is_deeply [ map { $_->{domain} } grep { $_->{bundle} eq 'domains-1' } $st->domains ], [], 'a bundle that goes takes its domains with it (cascade)';
 
-# ---- the suite on the real store: sync, plan, order, publish ---------------------------------------------------------------------
+# ---- the realm on the real store: sync, plan, order, publish ---------------------------------------------------------------------
 {
     {
         package FakeCerts; our @ISA = ('Hearth::Certificates');

@@ -293,7 +293,7 @@ rest_leader();
     my @c = mod()->reconcile;
     like "@c", qr/wrote \Q$d\E\/secrets\/db\.password/, 'a replica makes the role password file too (export|import carries the real one)';
     like "@c", qr/database: block written \(config\.d\/database\.yml\): 203\.0\.113\.30/, 'a replica writes the database: block for the vip';
-    is_deeply $cfg->load->{database}, { host => '203.0.113.30', port => 5432, name => 'hearth', user => 'hearth', password_file => "$d/secrets/db.password" }, 'the block: the vip, the suite\'s role';
+    is_deeply $cfg->load->{database}, { host => '203.0.113.30', port => 5432, name => 'hearth', user => 'hearth', password_file => "$d/secrets/db.password" }, 'the block: the vip, the realm\'s role';
     ok !(grep { $_->{argv}[0] eq 'runuser' } @cmds), 'no SQL on a replica';
     is scalar @connects, 0, 'no connection from a replica';
     is_deeply [ mod()->reconcile ], [], 'a second run on the replica changes nothing' or diag explain [ mod()->reconcile ];
@@ -359,7 +359,7 @@ rest_leader();
 {
     rest_replica(2048);
     like exception(sub { mod()->cmd_migrate }), qr/this node is not the cluster's leader: run the migrations on the leader/, 'migrate refuses on a replica';
-    # superuser SQL from a replica reaches the leader as every other node of the suite does: through the vip, as postgres,
+    # superuser SQL from a replica reaches the leader as every other node of the realm does: through the vip, as postgres,
     # the cluster's superuser password in psql's environment (a feature on a replica member provisions its role that way)
     @cmds = (); delete $ENV{PGPASSWORD};
     mod()->superuser_sql('SELECT 1');
@@ -478,13 +478,13 @@ rest_leader();
     is JSON::PP->new->decode($out)->{role_password}, $fix, 'status --json carries it';
     # not when the superuser cannot get in either (the cluster is not answering), nor for another error
     $su_answers = 0; $m = mod(); $m->{connect} = $auth;
-    like problems($m), qr/^cannot connect to the database as the suite role: cannot connect to the database hearth on 203\.0\.113\.30:5432 as hearth: FATAL: password authentication failed for user "hearth"$/, 'superuser out too: the plain problem';
+    like problems($m), qr/^cannot connect to the database as the realm role: cannot connect to the database hearth on 203\.0\.113\.30:5432 as hearth: FATAL: password authentication failed for user "hearth"$/, 'superuser out too: the plain problem';
     $su_answers = 1; $m = mod(); $m->{connect} = sub ($cfg) { die "cannot connect to the database hearth on 203.0.113.30:5432 as hearth: connection refused\n" };
-    like problems($m), qr/^cannot connect to the database as the suite role: .*connection refused$/, 'another error: the plain problem';
+    like problems($m), qr/^cannot connect to the database as the realm role: .*connection refused$/, 'another error: the plain problem';
     is notes($m), '', 'no note for it';
     # a replica cannot reset it: the plain problem, and a note pointing at the leader
     rest_replica(); $m = mod(); $m->{connect} = $auth;
-    like problems($m), qr/^cannot connect to the database as the suite role: .*password authentication failed for user "hearth"$/, 'replica: the plain problem stays';
+    like problems($m), qr/^cannot connect to the database as the realm role: .*password authentication failed for user "hearth"$/, 'replica: the plain problem stays';
     is notes($m), "the hearth role's password in the database is not the one in $pwf: hearth apply on the leader (db2) resets it (the members were enabled with secrets of their own? join them with hearth export | hearth import)", 'replica: the note points at the leader';
     $out = ''; $m = mod(); $m->{connect} = $auth; $m->cmd_status;
     like $out, qr/NOT CONNECTED: .*\n  the hearth role's password in the database is not the one in \Q$pwf\E: hearth apply on the leader \(db2\) resets it/, 'db status on the replica says so too';
@@ -637,7 +637,7 @@ rest_leader();
     is_deeply [ @{ $supw->{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'systemd: via runuser like everything else here';
     my @t = localtime; my $today = sprintf '%04d-%02d-%02d', $t[5] + 1900, $t[4] + 1, $t[3];
     is slurp("$d/config.d/database.yml"), "# $d/config.d/database.yml -- written by hearth on $today.\n"
-      . "# The suite's database connection. `hearth db init` wrote it for the local cluster;\n# point it at a remote cluster or pgbouncer by hand if that is where the data lives.\n"
+      . "# The realm's database connection. `hearth db init` wrote it for the local cluster;\n# point it at a remote cluster or pgbouncer by hand if that is where the data lives.\n"
       . "# Comments in this file are not preserved.\n---\ndatabase:\n  host: 127.0.0.1\n  name: hearth\n  password_file: $pwf\n  port: 5432\n  user: hearth\n", 'systemd: database.yml byte for byte as before';
     is $connects[-1]{host}, '127.0.0.1', 'systemd: connects to the local cluster as before';
     my ($psql) = grep { $_->{argv}[0] eq 'runuser' && ($_->{stdin} // '') =~ /CREATE ROLE hearth/ } @cmds;

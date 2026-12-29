@@ -40,7 +40,7 @@ sub zone_for ($name, @zones) { my ($z) = sort { length $b <=> length $a } grep {
 # the zone a module gives a host that may lie outside base_domain (a site with a dotted host, a mail host of its own
 # name): base_domain when the host is under it; else the host's parent domain (one label off, as long as two labels
 # are left), else the host itself. A guess that only has to be a zone the name is under -- the dns node files every
-# record by its name (zone_for), so a host in any zone the suite serves lands in it, and a host in none is left out
+# record by its name (zone_for), so a host in any zone the realm serves lands in it, and a host in none is left out
 # with a doctor note
 sub home ($host, $bd) {
     $host = lc $host; $bd = lc $bd;

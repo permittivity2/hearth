@@ -195,7 +195,7 @@ $fake->{verbs} = [];
 ($rc, $out, $err) = run('fleet', 'exec', 'node6', 'mail', 'list');
 is $rc, 0, 'by name' or diag $err; is $fake->{verbs}[-1][0], '10.0.0.6', 'fleet exec node6: the node the map calls node6';
 run('fleet', 'exec', 'NODE7.home.test', 'mail', 'list'); is $fake->{verbs}[-1][0], '10.0.0.7', 'with a domain, any case';
-run('fleet', 'exec', '10.0.0.9', 'mail', 'list'); is $fake->{verbs}[-1][0], '10.0.0.9', 'an address goes as given (another suite\'s node, say)';
+run('fleet', 'exec', '10.0.0.9', 'mail', 'list'); is $fake->{verbs}[-1][0], '10.0.0.9', 'an address goes as given (another realm\'s node, say)';
 run('fleet', 'exec', 'elsewhere.example', 'mail', 'list'); is $fake->{verbs}[-1][0], 'elsewhere.example', 'a name the map does not know goes as given (the connect says whether it resolves)';
 run('fleet', 'ask', 'node5', 'status'); is $fake->{calls}[-1], '10.0.0.5 status', 'fleet ask by name too';
 ($rc, $out, $err) = run('--dry-run', 'fleet', 'exec', 'node6', 'mail', 'list'); like $out, qr/^would run on 10\.0\.0\.6: hearth mail list$/m, 'the dry run names the address';

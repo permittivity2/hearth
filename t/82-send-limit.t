@@ -1,9 +1,9 @@
 # Mail out while limited (docs/invites.md "Mail out while limited"; schema identity 020). THE HARD RULE FIRST: an
 # account in good standing has no limit on mail out -- identity.send_check never counts it and never refuses it, whatever
-# the suite's number or its own number says; Hearth's Postfix carries no rate limit on sending either. Then: the
-# migration (idempotent, its check), a limited account counted and refused past the suite's number (the rules' 20 by
-# default, an administrator's number over it, 0 = nothing goes out), an account's own number over the suite's, "no limit
-# even while limited", a banned account refused, a change of the suite's number applying at once; the store's words and
+# the realm's number or its own number says; Hearth's Postfix carries no rate limit on sending either. Then: the
+# migration (idempotent, its check), a limited account counted and refused past the realm's number (the rules' 20 by
+# default, an administrator's number over it, 0 = nothing goes out), an account's own number over the realm's, "no limit
+# even while limited", a banned account refused, a change of the realm's number applying at once; the store's words and
 # audit rows; the admin page's Limits (the mail-out number and the invite numbers moved there; Invite points to it;
 # Settings keeps the second factor only) and the account page's block; the account's own pages and mails reading its
 # number; the API (send-limit-settings, set-send-limit-settings, send-limit, set-send-limit; the person's standing),
@@ -63,13 +63,13 @@ my $chk = sub ($login) { my ($x) = $mdbh->selectrow_array('SELECT identity.send_
 my $counted = sub ($id) { my ($n) = $dbh->selectrow_array('SELECT sum(sent) FROM identity.send_counts WHERE account_id = ?', undef, $id); $n };
 my $run = sub ($login, $n) { my %a; $a{ $chk->($login) =~ s/ .*//r }++ for 1 .. $n; return \%a };
 
-# THE HARD RULE: good standing is never counted or refused -- by default, with the suite's number at 0, with its own
+# THE HARD RULE: good standing is never counted or refused -- by default, with the realm's number at 0, with its own
 # number at 0, at any count
 is_deeply $run->('good@example.com', 500), { DUNNO => 500 }, 'good standing: 500 recipients, every one DUNNO';
 ok !defined $counted->($good), 'good standing: never counted';
 $st->set_send_settings(0, by => $by, via => 'test');
 $dbh->do('UPDATE identity.accounts SET send_limit = 0 WHERE account_id = ?', undef, $good);
-is_deeply $run->('GOOD@example.com', 300), { DUNNO => 300 }, 'good standing with the suite\'s number at 0 AND its own at 0: still DUNNO every time';
+is_deeply $run->('GOOD@example.com', 300), { DUNNO => 300 }, 'good standing with the realm\'s number at 0 AND its own at 0: still DUNNO every time';
 ok !defined $counted->($good), 'and still never counted';
 $dbh->do('UPDATE identity.accounts SET send_limit = NULL WHERE account_id = ?', undef, $good);
 $st->set_send_settings(undef, by => $by, via => 'test');
@@ -80,24 +80,24 @@ $st->set_standing($lim, 'limited', reason => 'Test.', abuse => 0, by => $by);
 is_deeply $run->('lim@example.com', 20), { DUNNO => 20 }, 'limited: twenty recipients go';
 like $chk->('lim@example.com'), qr/^REJECT 5\.7\.1 This account is limited to 20 recipients a day; try again tomorrow$/, 'the 21st is refused';
 is $counted->($lim), 20, 'counted up to the number, a refused one not counted';
-# the suite's number, set by an administrator, applies at once
+# the realm's number, set by an administrator, applies at once
 $st->set_send_settings(25, by => $by, via => 'test');
-is_deeply $run->('lim@example.com', 5), { DUNNO => 5 }, 'the suite\'s number raised to 25: five more go';
+is_deeply $run->('lim@example.com', 5), { DUNNO => 5 }, 'the realm\'s number raised to 25: five more go';
 like $chk->('lim@example.com'), qr/limited to 25 recipients a day/, 'the 26th is refused, naming 25';
 $st->set_send_settings(3, by => $by, via => 'test');
 like $chk->('lim@example.com'), qr/limited to 3 recipients a day/, 'lowered to 3: refused at once';
-# the suite's number over the rules' table; the table alone once the setting goes
+# the realm's number over the rules' table; the table alone once the setting goes
 $dbh->do("UPDATE identity.scs_rules SET value = 40 WHERE name = 'limited_daily_sends'");
-like $chk->('lim@example.com'), qr/limited to 3 /, 'the suite\'s number goes before the rules\' table';
+like $chk->('lim@example.com'), qr/limited to 3 /, 'the realm\'s number goes before the rules\' table';
 $st->set_send_settings(undef, by => $by, via => 'test');
 is_deeply $run->('lim@example.com', 15), { DUNNO => 15 }, 'back to the default: the table\'s 40 holds (25 counted, 15 more go)';
 like $chk->('lim@example.com'), qr/limited to 40 /, 'and the 41st is refused';
 $dbh->do("UPDATE identity.scs_rules SET value = 20 WHERE name = 'limited_daily_sends'");
-# an account's own number goes before the suite's
+# an account's own number goes before the realm's
 $st->set_send_settings(3, by => $by, via => 'test');
 $st->set_standing($own, 'limited', reason => 'Test.', abuse => 0, by => $by);
 $st->set_send_limit($own, per_day => 5, by => $by, via => 'test');
-is_deeply $run->('own@example.com', 5), { DUNNO => 5 }, 'its own 5 over the suite\'s 3: five go';
+is_deeply $run->('own@example.com', 5), { DUNNO => 5 }, 'its own 5 over the realm\'s 3: five go';
 like $chk->('own@example.com'), qr/limited to 5 recipients a day/, 'the 6th is refused, naming 5';
 # no limit even while limited
 $st->set_standing($free, 'limited', reason => 'Test.', abuse => 0, by => $by);
@@ -110,7 +110,7 @@ $st->set_send_limit($zero, per_day => 0, by => $by, via => 'test');
 like $chk->('zero@example.com'), qr/^REJECT 5\.7\.1 This account is limited: no mail goes out from it while the limit lasts$/, 'its own 0: the first is refused';
 $st->set_send_limit($zero, by => $by, via => 'test');
 $st->set_send_settings(0, by => $by, via => 'test');
-like $chk->('zero@example.com'), qr/no mail goes out/, 'the suite\'s 0, no number of its own: refused too';
+like $chk->('zero@example.com'), qr/no mail goes out/, 'the realm\'s 0, no number of its own: refused too';
 is_deeply $run->('free@example.com', 3), { DUNNO => 3 }, '...while the account with no limit even while limited still sends';
 $st->set_send_settings(undef, by => $by, via => 'test');
 # banned: refused, its own "no limit" or not
@@ -145,11 +145,11 @@ like $e, qr/whole number/, '-1 as a number is refused (no limit is its own switc
 my $v = $st->send_state($own);
 is_deeply { map { $_ => $v->{$_} } qw(standing own unlimited per_day suite custom applies) }, { standing => 'limited', own => 5, unlimited => 0, per_day => 5, suite => 20, custom => 1, applies => 1 }, 'send_state of an account with its own number';
 is Hearth::Identity::Standing::send_words($v), 'limited now; at most 5 recipients a day while limited (its own number)', 'in words';
-is Hearth::Identity::Standing::send_words($st->send_state($good)), 'no limit now (good standing); at most 20 recipients a day while limited (the suite\'s number)', 'good standing in words';
+is Hearth::Identity::Standing::send_words($st->send_state($good)), 'no limit now (good standing); at most 20 recipients a day while limited (the realm\'s number)', 'good standing in words';
 is Hearth::Identity::Standing::send_words($st->send_state($free)), 'limited now; no limit even while limited (set by an administrator)', 'no limit even while limited in words';
 my $aud = $dbh->selectall_arrayref("SELECT details FROM identity.audit WHERE event = 'settings.changed' ORDER BY audit_id", { Slice => {} });
 my @d = grep { $_->{name} eq 'limited_daily_sends' } map { JSON::PP->new->decode($_->{details}) } @$aud;
-is_deeply [ map { "$_->{from}>$_->{to}" } @d[0 .. 2] ], [ '20>0', '0>20', '20>25' ], 'every change of the suite\'s number audited, from and to';
+is_deeply [ map { "$_->{from}>$_->{to}" } @d[0 .. 2] ], [ '20>0', '0>20', '20>25' ], 'every change of the realm\'s number audited, from and to';
 is Hearth::Identity::Admin::event_words('settings.changed', $d[2]), 'a limited account\'s mail out set to 25 recipients a day (was 20) (by boss@example.com)', 'the activity words';
 my @a = map { JSON::PP->new->decode($_->[0]) } @{ $dbh->selectall_arrayref("SELECT details FROM identity.audit WHERE account_id = ? AND event = 'send.limit' ORDER BY audit_id", undef, $zero) };
 is_deeply [ map { "$_->{from}>$_->{to}" } @a ], [ 'default>0', '0>default' ], 'an account\'s own number audited on it';
@@ -158,9 +158,9 @@ is Hearth::Identity::Admin::event_words('send.limit', { to => 'unlimited', from 
 my $r = $st->rules_for($own);
 is $r->{limited_daily_sends}, 5, 'rules_for: its own number'; is Hearth::Identity::Standing::out_words($r), 'at most 5 recipients a day go out', 'out_words';
 is Hearth::Identity::Standing::out_words($st->rules_for($free)), 'mail goes out as usual', 'no limit even while limited';
-is Hearth::Identity::Standing::out_words($st->rules_for($zero)), 'at most 20 recipients a day go out', 'back on the suite\'s 20';
+is Hearth::Identity::Standing::out_words($st->rules_for($zero)), 'at most 20 recipients a day go out', 'back on the realm\'s 20';
 $st->set_send_settings(7, by => $by, via => 'test');
-like Hearth::Identity::Standing::below_zero_words($st->rules), qr/mail still comes in, but at most 7 recipients a day go out/, 'the mails to inviters say the suite\'s number';
+like Hearth::Identity::Standing::below_zero_words($st->rules), qr/mail still comes in, but at most 7 recipients a day go out/, 'the mails to inviters say the realm\'s number';
 @mails = ();
 $st->set_standing($zero, 'good', reason => 'x', by => $by); $st->set_send_limit($zero, per_day => 2, by => $by, via => 'test');
 $st->set_standing($zero, 'limited', reason => 'Again.', abuse => 0, by => $by);
@@ -197,13 +197,13 @@ is $st->send_settings->{per_day}, 20, 'back to the default';
 $ta->get_ok('/admin/invite' => $H)->status_is(200)->element_exists('a[href="/admin/limits#invites"]', 'Invite points to Limits')->element_exists_not('form[action="/admin/invites/settings"]', 'and holds no invite numbers any more');
 $ta->get_ok('/admin/settings' => $H)->status_is(200)->element_exists('section#second-factor')->element_exists_not('form[action="/admin/limits/sends"]', 'Settings keeps the second factor only');
 # the account's block
-$ta->get_ok('/admin/accounts/show?email=good@example.com' => $H)->status_is(200)->element_exists('section#sends form[action="/admin/accounts/send-limit"] input[name=per_day][value=""][placeholder=20]', 'the block: a number box, empty = the suite\'s')
+$ta->get_ok('/admin/accounts/show?email=good@example.com' => $H)->status_is(200)->element_exists('section#sends form[action="/admin/accounts/send-limit"] input[name=per_day][value=""][placeholder=20]', 'the block: a number box, empty = the realm\'s')
   ->element_exists('section#sends input[type=checkbox][name=unlimited]:not([checked])', 'and the no-limit box');
 all_like($ta, 'section#sends', qr/In good standing this account sends as much mail as it likes: there is no limit\./, 'says good standing has no limit');
-all_like($ta, 'section#sends dl', qr/Now\s*good standing: no limit\s*While limited\s*at most 20 recipients a day -- the suite's number/, 'now and while limited');
+all_like($ta, 'section#sends dl', qr/Now\s*good standing: no limit\s*While limited\s*at most 20 recipients a day -- the realm's number/, 'now and while limited');
 $ta->post_ok('/admin/accounts/send-limit' => \%post => form => { email => 'own@example.com', per_day => 8 })->status_is(302)->header_like(Location => qr/#sends$/);
 $ta->get_ok('/admin/accounts/show?email=own@example.com' => $H)->text_like('.banner--ok' => qr/^own\@example\.com: mail out limited now; at most 8 recipients a day while limited \(its own number\)\.$/, 'the notice')
-  ->element_exists('section#sends input[name=per_day][value=8]')->element_exists('section#sends button[name=default][value=1]', 'Back to the suite\'s number is offered');
+  ->element_exists('section#sends input[name=per_day][value=8]')->element_exists('section#sends button[name=default][value=1]', 'Back to the realm\'s number is offered');
 all_like($ta, 'section#sends dl', qr/Now\s*limited: \d+ of 8 recipients today/, 'today\'s count while limited');
 all_like($ta, '#standing', qr/Ban: no mail in/, 'the standing block is still there');
 $ta->post_ok('/admin/accounts/send-limit' => \%post => form => { email => 'own@example.com', unlimited => 1, per_day => '' })->status_is(302);
@@ -212,10 +212,10 @@ $ta->get_ok('/admin/accounts/show?email=own@example.com' => $H)->element_exists(
 all_like($ta, 'section#sends dl', qr/Now\s*limited, but no limit on mail out/, 'in words');
 $ta->post_ok('/admin/accounts/send-limit' => \%post => form => { email => 'own@example.com', per_day => 'lots' })->status_is(400)->text_like('.banner--error' => qr/whole number/);
 $ta->post_ok('/admin/accounts/send-limit' => \%post => form => { email => 'own@example.com', default => 1 })->status_is(302);
-ok !defined $st->send_override($own), 'back to the suite\'s number: NULL';
+ok !defined $st->send_override($own), 'back to the realm\'s number: NULL';
 my $tu = $app->(); $sign_in->($tu, 'good@example.com');
 $tu->get_ok('/admin/limits' => $H)->status_is(403, 'a plain account cannot see Limits');
-$tu->post_ok('/admin/limits/sends' => \%post => form => { per_day => 1 })->status_is(403, 'nor change the suite\'s number'); is $st->send_settings->{per_day}, 20, 'nothing changed';
+$tu->post_ok('/admin/limits/sends' => \%post => form => { per_day => 1 })->status_is(403, 'nor change the realm\'s number'); is $st->send_settings->{per_day}, 20, 'nothing changed';
 $tu->post_ok('/admin/accounts/send-limit' => \%post => form => { email => 'good@example.com', unlimited => 1 })->status_is(403, 'nor its own'); ok !defined $st->send_override($good), 'nothing changed';
 # the limited account's own pages say its number
 $st->set_send_limit($own, per_day => 4, by => $by, via => 'test');
@@ -288,7 +288,7 @@ is $napi, 5, 'the API\'s changes are audited';
     ($rc, $out, $err) = $cli->('account', 'send-settings', '--default');
     is $rc, 0, '--default'; like $out, qr/at most 20 recipients a day \(the default\)/, 'back';
     ($rc, $out, $err) = $cli->('account', 'send-limit', 'good@example.com');
-    is $rc, 0, 'send-limit <email>' or diag $err; is $out, "good\@example.com: no limit now (good standing); at most 20 recipients a day while limited (the suite's number)\n", 'good standing: no limit now';
+    is $rc, 0, 'send-limit <email>' or diag $err; is $out, "good\@example.com: no limit now (good standing); at most 20 recipients a day while limited (the realm's number)\n", 'good standing: no limit now';
     ($rc, $out, $err) = $cli->('account', 'send-limit', 'own@example.com', '--set', '6');
     is $rc, 0, '--set 6' or diag $err; like $out, qr/^own\@example\.com: limited now; at most 6 recipients a day while limited \(its own number\); \d+ counted today$/m, 'says it';
     ($rc, $out, $err) = $cli->('account', 'send-limit', 'own@example.com', '--unlimited');

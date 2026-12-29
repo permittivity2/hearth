@@ -113,7 +113,7 @@ sub from_words (@rows) {
 }
 
 # the footer in the account's incoming mail (the block link and the reply line, docs/mail.md "The click-to-block link"):
-# 1 on (the default), 0 off (a row in mail.block_link_optout), undef when the suite has no such table (no mail feature,
+# 1 on (the default), 0 off (a row in mail.block_link_optout), undef when the realm has no such table (no mail feature,
 # or one before its schema 003)
 sub footer_link ($bl, $id) {
     return undef unless $bl && eval { $bl->optout_table_ok };
@@ -121,9 +121,9 @@ sub footer_link ($bl, $id) {
 }
 # ...and the switch: on or off, with the audit event the Activity pages read (blocklink.on | blocklink.off; via => 'api' and
 # token => a personal token's name ride along when given). Dies in
-# plain words when the suite has no table.
+# plain words when the realm has no table.
 sub set_footer_link ($store, $bl, $id, $on, %o) {
-    die "The block link is not set up in this suite.\n" unless $bl && eval { $bl->optout_table_ok };
+    die "The block link is not set up in this realm.\n" unless $bl && eval { $bl->optout_table_ok };
     my $want = $on ? 1 : 0;
     $bl->set_optout($id, $want ? 0 : 1);
     eval { $store->_audit($id, $want ? 'blocklink.on' : 'blocklink.off', { (defined $o{via} ? (via => $o{via}) : ()), (defined $o{token} ? (token => $o{token}) : ()) }) };

@@ -14,7 +14,7 @@ use Hearth::Util ();
 # A link is good for ttl days (30 by default, set per row); purge() drops the expired ones, and their proposals.
 #
 #   my $s = Hearth::Calendar::MailLinks->new(dbh => $dbh);
-#   $s->tables_ok                                   the schema is migrated (0 on a node/suite without the calendar)
+#   $s->tables_ok                                   the schema is migrated (0 on a node or realm without the calendar)
 #   $s->enabled_among(@account_ids)                 the ids that switched mail links on
 #   $s->create(accounts => [..], message_id =>, subject =>, sender =>, sent_at =>, excerpt =>, ttl_days =>)   the token
 #   $s->link_for($token, $account_id)               the row, or undef: unknown, expired, or not this account's

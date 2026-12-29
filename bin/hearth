@@ -37,7 +37,7 @@ B<hearth> [I<options>] I<command> [I<feature>]
 
 =head1 DESCRIPTION
 
-Hearth ships a whole self-hosted suite as one package, B<hearthd>, with every
+Hearth ships a whole self-hosted home server as one package, B<hearthd>, with every
 feature off by default. A feature is turned on per machine with
 C<hearth enable>, which installs the stock packages the feature needs, ties
 their systemd units to B<hearth.target>, and starts them. C<hearth disable>
@@ -49,6 +49,10 @@ F</etc/hearth/config.d/>, which are read last and override it. C<hearth
 enable> and C<hearth disable> write one drop-in per feature,
 F</etc/hearth/config.d/E<lt>featureE<gt>.yml>, and own only its
 C<features.E<lt>featureE<gt>.enabled> key.
+
+The realm -- this installation, named by its base domain -- is C<realm:> in the
+configuration; C<base_domain:> is the older spelling of the same key and is read
+the same. A file that sets both to two different names is a configuration error.
 
 =head1 COMMANDS
 
@@ -88,7 +92,7 @@ the configuration hearth wrote for it goes; hearth's masks come off its units;
 the state forgets it and C<features.E<lt>featureE<gt>> leaves the drop-in. Its
 data stays -- mailboxes, a backup repository, keys and certificates, the
 database -- and is listed, unless B<--data> is given, which removes it. Data
-in the suite's database (accounts, zones, the ban list) belongs to the C<db>
+in the realm's database (accounts, zones, the ban list) belongs to the C<db>
 feature: only C<hearth forget db --data> on the node that hosts the cluster
 drops it. B<--dry-run> shows what would go. A feature that is still enabled is
 refused: disable it first.
@@ -169,7 +173,7 @@ last contact.
 
 Every node's C<hearth security facts> (below) through its listener (C<GET /security>),
 ten nodes at a time: one line of counts per node -- unexpected listeners, outbound
-connections outside the suite, foreign units and cron files, unowned setuid binaries,
+connections outside the realm, foreign units and cron files, unowned setuid binaries,
 world-writable files, uid 0 accounts, authorized keys, files dpkg -V finds changed,
 packages from no apt source, refused sign-ins, tokens and asks, what could not be read.
 B<--json> prints every node's whole document as C<{ node, ok, facts }> (or
@@ -189,10 +193,10 @@ exit code is the job's. B<fleet job> I<node> I<id> shows a job again.
 
 =item B<fleet trust> I<node> I<name>  |  B<fleet forget> I<node>
 
-B<trust> pins a node's certificate name by hand, for a node of another suite
-this one asks (an edge in front of two suites): its name is not under this
+B<trust> pins a node's certificate name by hand, for a node of another realm
+this one asks (an edge in front of two realms): its name is not under this
 base_domain, so the first-contact rule would refuse it. Its certificate must
-still verify here (Let's Encrypt, or that suite's CA imported). B<forget>
+still verify here (Let's Encrypt, or that realm's CA imported). B<forget>
 clears the certificate name pinned for a node -- one that was rebuilt, or one
 trusted by hand.
 
@@ -210,7 +214,7 @@ B<persistence> (unit files and drop-ins no package owns and Hearth did not write
 cron, user crontabs, at, rc.local, ld.so.preload, profile.d, the kernel module set),
 B<network> (listening sockets with process and package and whether each is expected
 from the firewall's ports and the enabled features' manifests, established connections
-outside the suite's planes, the nft ruleset hashed with its foreign tables, hosts and
+outside the realm's planes, the nft ruleset hashed with its foreign tables, hosts and
 resolv hashes, routes, interfaces), B<files> (setuid/setgid binaries with the unowned
 ones hashed, world-writable files under the system trees, the modes under
 F</etc/hearth> by name, executables in temp directories, files under F</etc> newer
@@ -227,8 +231,8 @@ with the rest under C<missing>.
 
 =item B<export>
 
-The suite's identity as a YAML bundle on stdout: base_domain, how to reach
-the database (this node's listen address, never 127.0.0.1), the suite's role
+The realm's identity as a YAML bundle on stdout: base_domain, how to reach
+the database (this node's listen address, never 127.0.0.1), the realm's role
 passwords, the Hearth CA, the DKIM keys and which selector signs (every mail
 node of a domain signs with the same keys), the fleet block and this node's
 master key line (C<fleet.master>). It contains secrets: pipe it to the other
@@ -236,15 +240,15 @@ node's B<import>, never keep it.
 
 =item B<import>
 
-Reads such a bundle on stdin and makes this node part of that suite: config
+Reads such a bundle on stdin and makes this node part of that realm: config
 drop-ins (base_domain, database, the mail feature's DKIM selector), secrets,
 the DKIM keys, the CA (the node certificate is reissued when the certificates
 feature is on), the fleet list, and the trust: the exporting node and the
 masters it answers to are allowed here as C<hearth fleet allow> would, so this
 node answers its master from the moment it joins. Idempotent; a DKIM rotation
 done on one node reaches the others through another export | import.
-A node that already serves another suite (features enabled under another
-base_domain) refuses the bundle; C<--move> takes it into the new suite on purpose.
+A node that already serves another realm (features enabled under another
+base_domain) refuses the bundle; C<--move> takes it into the new realm on purpose.
 
   ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'
   sudo hearth enable identity login web     # on node-b: the same accounts, the same CA
@@ -314,7 +318,7 @@ glue only. Full reference: F</usr/share/doc/hearthd/registrar.md>.
 
 =head2 db
 
-PostgreSQL for the suite. C<hearth enable db> installs it, gates
+PostgreSQL for the realm. C<hearth enable db> installs it, gates
 B<postgresql.service> (or B<patroni.service> with C<manager: patroni>, the
 stock unit masked) and, once the cluster is online, provisions the C<hearth>
 role and database, stores the password in F</etc/hearth/secrets/db.password>,
@@ -391,7 +395,7 @@ reports the version. Needs identity and web.
 
 "Forgot your password?" mails a one-time link (2 hours) to set a new one;
 invitations (7 days) make an account without a password. Mails go over SMTP
-to the suite's Postfix (C<features.login.smtp>). Full reference:
+to the realm's Postfix (C<features.login.smtp>). Full reference:
 F</usr/share/doc/hearthd/login.md>.
 
 =head2 notes
@@ -405,7 +409,7 @@ save with an older revision is refused, not merged. A note can be shared by a
 public read-only link (C</s/E<lt>tokenE<gt>>, past nginx without a session)
 that expires after 1, 7 or 30 days or never, until the owner stops sharing.
 Plain text and JSON export, and the same as a JSON API under C</api/notes>.
-Schema C<notes> on the suite's database, owned by the account. Needs identity,
+Schema C<notes> on the realm's database, owned by the account. Needs identity,
 login and web.
 
   hearth notes status | url
@@ -484,7 +488,7 @@ Full reference: F</usr/share/doc/hearthd/search.md>.
 =head2 chat
 
 Chat at C<chat.E<lt>base_domainE<gt>> (B<hearth-chat.service>, user hearth-chat),
-behind the login, in the suite's look with a Chat tile in every app's launcher. For
+behind the login, in the realm's look with a Chat tile in every app's launcher. For
 now one page that says when chat comes. Needs identity, login and web.
 
   hearth chat status | url
@@ -493,10 +497,10 @@ Full reference: F</usr/share/doc/hearthd/chat.md>.
 
 =head2 ai
 
-The suite's one Anthropic client (B<hearth-ai.service>, user hearth-ai): other
+The realm's one Anthropic client (B<hearth-ai.service>, user hearth-ai): other
 features send the Messages API request they would have sent to Anthropic to it
 over the fleet's HTTPS (this node's fleet address, port 8475, the node
-certificate) with the suite's token, and get Anthropic's answer back untouched.
+certificate) with the realm's token, and get Anthropic's answer back untouched.
 It holds the API key, a daily budget per client and the accounting table
 C<ai.requests> (no prompt or answer is stored). Callers find it in
 C<fleet.ai: [E<lt>fleet addressE<gt>, ...]>.
@@ -504,7 +508,7 @@ C<fleet.ai: [E<lt>fleet addressE<gt>, ...]>.
   hearth ai status                        listening, upstream reachable, key set, today's counts
   hearth ai usage [--days N] [--json]     per client per day: requests, tokens, cache reads, searches
   hearth ai key                           set the API key (read from stdin, never an argument)
-  hearth ai token [--show]                the suite's token, printed only with --show
+  hearth ai token [--show]                the realm's token, printed only with --show
   hearth ai ping                          ask the service from here, as a client would
 
 Full reference: F</usr/share/doc/hearthd/ai.md>.
@@ -512,7 +516,7 @@ Full reference: F</usr/share/doc/hearthd/ai.md>.
 =head2 dns
 
 PowerDNS, authoritative for base_domain (and C<features.dns.zones>), with the
-PostgreSQL backend on the suite's database. Records are derived -- SOA, NS for
+PostgreSQL backend on the realm's database. Records are derived -- SOA, NS for
 C<nameservers>, A records for the apex, the nameservers, every host the web
 feature serves, all at C<public_ip> -- plus C<records> from the config, and
 rewritten on every apply (the serial bumps). pdns binds C<listen> (default:
@@ -548,7 +552,7 @@ Full reference: F</usr/share/doc/hearthd/mail.md>.
 
 =head2 backup
 
-Nightly borg backups (B<hearth-backup.timer>): a C<pg_dump> of the suite's
+Nightly borg backups (B<hearth-backup.timer>): a C<pg_dump> of the realm's
 database, F</etc/hearth> and the stores (mailboxes, drive, collections) go to C<features.backup.repository>
 (a local path or C<ssh://>), pruned to C<keep>. The passphrase is made on
 enable in F</etc/hearth/secrets/backup.passphrase>: keep a copy elsewhere.
@@ -631,7 +635,7 @@ report one, else active/passive; the dns nodes are spread over. Where things are
 comes from the nodes: every node in C<fleet.nodes> (or C<features.edge.nodes>) is
 asked C<hearth status --json> through its fleet listener at each apply, and its
 last answer is kept, so a node that is down keeps its routes. A node of another
-suite is trusted once with C<hearth fleet trust>. C<features.edge.routes>
+realm is trusted once with C<hearth fleet trust>. C<features.edge.routes>
 (C<sites>, C<mail>, C<dns>; an address or a list each) adds or overrides by hand. An
 edge does not run the web feature (both want :443); mail or dns on the edge
 itself are served there and not passed on. Files:
@@ -673,10 +677,10 @@ F</var/lib/prometheus/node-exporter/> (hearth's own numbers from the monitor), a
 exporters of the features enabled there (C<metrics-exposed.md>). The node with
 C<features.metrics.server: true> runs Prometheus (file_sd targets written from the
 fleet's nodes and the manifests, re-asked every ten minutes), Alertmanager (one mail
-receiver through the suite's own mail path, worded like the monitor), the blackbox
+receiver through the realm's own mail path, worded like the monitor), the blackbox
 prober (every site the fleet serves, over https, with the certificate's expiry) and
 Grafana with the shipped dashboards, all on the loopback behind
-C<https://metrics.E<lt>base_domainE<gt>/> for the suite's admins (C<auth: basic>, the
+C<https://metrics.E<lt>base_domainE<gt>/> for the realm's admins (C<auth: basic>, the
 admin role). C<fleet.metrics> names that node; the server sets it when enabled.
 
   hearth metrics status [--json]      the role here; the server: targets, alerts, versions, retention, disk
@@ -708,8 +712,8 @@ Full reference: F</usr/share/doc/hearthd/firewall.md>.
 
 bad-ips, the distributed ban list (its own project, in the Hearth apt repo),
 driven by hearth: installed, configured in role mode (block, watch, report,
-off) from the suite's config and the enabled features, a login and schema on
-the suite database so every node shares one list, its daemon gated like any
+off) from the realm's config and the enabled features, a login and schema on
+the realm database so every node shares one list, its daemon gated like any
 other feature. The firewall feature's networks, the fleet and the database
 host are never banned. On the block role the country / network-owner data
 timer (B<bad_ips-geo.timer>) is gated with the daemon; exemptions ("never ban

@@ -3,7 +3,7 @@
 #
 # Patroni runs it once, on the member that initialises a new cluster, as the postgres user, with the
 # superuser's connection string as its one argument (the password reaches psql through PGPASSFILE,
-# which Patroni sets). It makes what the suite needs of a fresh cluster and holds no secret of its own:
+# which Patroni sets). It makes what the realm needs of a fresh cluster and holds no secret of its own:
 #   - the hearth role (its password is set by `hearth db init` on the leader, from the root-only
 #     /etc/hearth/secrets/db.password, which this script -- postgres, not root -- cannot read)
 #   - the hearth database, UTF-8 from template0 whatever the cluster's default

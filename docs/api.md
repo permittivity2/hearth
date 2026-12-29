@@ -13,7 +13,7 @@ token, and for the asker alone: the reference is a per-login thing, nothing of i
 
 Browser apps never carry a token (they ride the login's cookie as before); everything else holds a
 token in a file of its own, mode 0600. **One token everywhere:** an API token -- a sign-in token, a personal
-token, the admin token -- is good at every app of the suite too, not only here: `Authorization: Bearer <token>`
+token, the admin token -- is good at every app of the realm too, not only here: `Authorization: Bearer <token>`
 opens `drive.<bd>/api/list`, `notes.<bd>/api/notes` or `search.<bd>/api/search` as the account, through nginx's
 `auth_request` to the login and the app's own check (`Hearth::App::current` tries a bearer as a session id first,
 then as an API token). So a script downloads a file from the drive with its personal token and no session, and
@@ -31,7 +31,7 @@ features:
     listen: http://127.0.0.1:8087   # where the daemon listens (loopback; nginx proxies to it)
     token_seconds: 86400            # how long a sign-in token lives (a day); the refresh token lives as long as the session
     apt_source: "deb [signed-by=/etc/apt/keyrings/<name>.asc] https://<where>/apt unstable main"
-                                    # the suite's apt line hearth-cli installs from (the account page, getting-started);
+                                    # the realm's apt line hearth-cli installs from (the account page, getting-started);
                                     # unset: the line this node installed hearthd from, read from its apt sources
     apt_key_url: https://<where>/apt/<name>.asc   # where the key that line names is published: the install block downloads it
     mail_host: 198.51.100.141       # the mail server the mail abilities open as the person (IMAP 993, submission 587) -- the mail
@@ -46,7 +46,7 @@ features:
 
 The site `api.<base_domain>` comes from the module's `http_sites`, with no `auth_request`: the daemon
 checks the token itself (nginx's login check is for pages). The dns feature derives its record from the
-site, the edge pools the name over every node that has it, the suite's certificate bundle learns the name
+site, the edge pools the name over every node that has it, the realm's certificate bundle learns the name
 at the next apply, as for every site. On a pool the API runs where identity and web already run: the
 login nodes are the natural place (the estate's web trio, production's login trio), three members
 behind the edge.
@@ -97,14 +97,14 @@ in `identity.oauth_tokens` (migrations `identity/010` and `011`):
 4. **The admin token: the step-up.** `POST /api/v1/auth/admin-token` with a **sign-in token** of an account
    holding the admin role and `{"code": "123456"}` -- the six digits the account's authenticator app shows
    (`docs/login.md`, "The second factor") -- or `{"recovery_code": "..."}` answers `{"token", "expires_in": 3600,
-   "expires_at", "scope": "admin"}`: a token of kind `admin`, bound to the same session, good for the suite's
+   "expires_at", "scope": "admin"}`: a token of kind `admin`, bound to the same session, good for the realm's
    second-factor lifetime (an hour unless an administrator changed it: `second-factor-lifetime`, the admin page's
    Settings; `expires_in` says), no refresh (step up again). It is the one token every admin ability takes; `GET /auth/introspect` says `"kind":
    "admin"` and when the hour is up. Without an enrolled app the answer is `403 {"error": "an administrator
    needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)", "how":
    "/auth/second-factor"}`; a wrong code `401 {"error": "that code is not right"}`, and after five wrong codes in
    ten minutes the account answers 429 with `Retry-After: 600` until they age out. Every step-up is audited
-   (`admin.step_up`). A suite that wants no second factor of its administrators sets `features.login.
+   (`admin.step_up`). A realm that wants no second factor of its administrators sets `features.login.
    admin_second_factor: false`: the admin token is then minted on the sign-in token alone.
 
    The factor itself through the API: `GET /auth/second-factor` (`required`, `enrolled`: `totp` and/or `mail`,
@@ -116,7 +116,7 @@ in `identity.oauth_tokens` (migrations `identity/010` and `011`):
 
    **The code by mail** (`docs/login.md`, "The code by mail"): `POST /auth/second-factor/mail` turns it on -- the
    recovery address must be set (`set-account`), confirmed (`POST /auth/recovery-address/confirm` mails the link;
-   `set-account` with a new address mails it at once) and outside the suite's domains -- `DELETE
+   `set-account` with a new address mails it at once) and outside the realm's domains -- `DELETE
    /auth/second-factor/mail` turns it off (the admin token, or a code). `POST /auth/second-factor/mail/send` (202
    `{sent, to, expires_in}`) mails a ten-digit code and an approve link to the recovery address for the token's
    session: the code is then `code` on `admin-token`, `remove-totp`, `remove-mail-factor`, `new-recovery-codes` and
@@ -137,7 +137,7 @@ in `identity.oauth_tokens` (migrations `identity/010` and `011`):
    `?browser=` names this one), `DELETE /auth/browsers/:id` and `DELETE /auth/browsers` forget them. The admin
    step-up never skips the factor. A spent, refused or stale attempt answers 410.
 
-   **The sign-in refuses.** An account that must have a second factor (an administrator on a suite that asks its
+   **The sign-in refuses.** An account that must have a second factor (an administrator on a realm that asks its
    administrators for one -- the default -- or one an operator marked with `hearth account 2fa require`) and has none
    yet gets its token while the grace runs (`features.login.second_factor_grace_days`, 7; `docs/login.md`, "The second
    factor"), with a word beside it: `"second_factor": {"required": true, "enrolled": [], "grace_ends_at": "...",
@@ -181,25 +181,25 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | Area | What |
 |---|---|
 | auth | sign-in, refresh, sign-out, check-token (introspection), change-password, sessions list/end/end-others, personal tokens list/create/revoke, the connected apps list/revoke (the apps allowed in through OAuth 2.1, "Apps and AI clients" below), accept-invitation, the admin step-up (admin-token) and the second factor (second-factor, enrol-totp, confirm-totp, remove-totp) |
-| account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive, `space` ("Your space" below), `drive.webdav_url`, and `app` -- the phone app's connect link for this address with the store and source links, `docs/login.md` "The phone app"; absent when the suite turned the app off), set display name and recovery address, activity |
+| account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive, `space` ("Your space" below), `drive.webdav_url`, and `app` -- the phone app's connect link for this address with the store and source links, `docs/login.md` "The phone app"; absent when the realm turned the app off), set display name and recovery address, activity |
 | invites and standing | the invites (left, whether open, every one sent; `left` is always a number -- 999 for an account an administrator made unlimited, with `unlimited: true` beside it, so a client that reads only `left` keeps working -- and `custom`/`default_quota` say whether an administrator set the account's own number; since identity 018 the count is per rolling window -- at most `limit` invites in any `window_days` days, 5 in 30 by default -- with `custom_window`, `default_window_days` and, when none is left, `next_free_in_days`/`next_free_at`, all added beside the older fields), send one, withdraw one, take one (for anyone: the link's token), the account's standing and score with its changes (`docs/invites.md`) |
-| addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the suite's setting, `features.mail.reply_identity`, with no switch per account) |
+| addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the realm's setting, `features.mail.reply_identity`, with no switch per account) |
 | drive | the account's files, relayed to the drive app (below): list, tree, item, find, download, upload, mkdir, rename, move, trash (list, restore, destroy, empty), shares and grants, shared with me, zip |
 | notes | the account's notes, relayed to the notes app: list, create, get, update, delete, restore, versions, notebooks, export |
-| calendar | the account's calendars and events, relayed to the calendar app's JSON family ("Calendar", below): calendars list/create/rename/recolour/delete, the events of a range (one row per occurrence), one event or one occurrence of a series, add, change, move, delete, guests and reminders, invitations sent (by mail, iTIP) and received (from accounts of the suite), a guest's answer, the settings, the AI's suggestions |
+| calendar | the account's calendars and events, relayed to the calendar app's JSON family ("Calendar", below): calendars list/create/rename/recolour/delete, the events of a range (one row per occurrence), one event or one occurrence of a series, add, change, move, delete, guests and reminders, invitations sent (by mail, iTIP) and received (from accounts of the realm), a guest's answer, the settings, the AI's suggestions |
 | contacts | the account's address book, relayed to the contacts app's JSON family ("Contacts", below): the books, the paged list with its filters, one card (as JSON or as a .vcf), add, change, trash and restore, the trash emptied and one card deleted for good (`confirm=true`), the photo's bytes and setting or taking it off, labels, favorites, an import; Merge & fix -- the pairs that may be one person in tiers, a merge, a tier merged whole, not duplicates, the AI's merged card and the consent it needs |
-| search | one search over everything the suite runs, relayed to the search app; every hit carries the handle its own ability takes; `ai=1` is Ask |
+| search | one search over everything the realm runs, relayed to the search app; every hit carries the handle its own ability takes; `ai=1` is Ask |
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use; the person's identities as the webmail keeps them (list, show, add, change -- name, reply-to, Bcc, signature, the default -- remove) |
-| AI approvals | every use of the suite's AI that needs the person's agreement -- search's Ask, the calendar's AI, events proposed from incoming mail, Merge & fix's AI -- with its notice and whether the person agreed; agree (by the notice's sha) and withdraw each ("AI approvals", below) |
-| admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed, standing -- Limit, Ban, Reinstate -- and its history, its invite numbers (`set-invite-allowance`: `{left: N}` invites per window, 0 = unlimited, `{days: D}` its own window, or `{default: true}`) and the suite's (`invite-settings`, `set-invite-settings`: `{limit: N, days: D}`), mail out while limited (`send-limit-settings`, `set-send-limit-settings`: `{per_day: N}`; an account's own `send-limit`, `set-send-limit`: `{per_day: N}`, `{unlimited: true}`, `{default: true}`)), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below), the OAuth clients -- the registered apps, and removing one ("Apps and AI clients", below) |
+| AI approvals | every use of the realm's AI that needs the person's agreement -- search's Ask, the calendar's AI, events proposed from incoming mail, Merge & fix's AI -- with its notice and whether the person agreed; agree (by the notice's sha) and withdraw each ("AI approvals", below) |
+| admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed, standing -- Limit, Ban, Reinstate -- and its history, its invite numbers (`set-invite-allowance`: `{left: N}` invites per window, 0 = unlimited, `{days: D}` its own window, or `{default: true}`) and the realm's (`invite-settings`, `set-invite-settings`: `{limit: N, days: D}`), mail out while limited (`send-limit-settings`, `set-send-limit-settings`: `{per_day: N}`; an account's own `send-limit`, `set-send-limit`: `{per_day: N}`, `{unlimited: true}`, `{default: true}`)), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below), the OAuth clients -- the registered apps, and removing one ("Apps and AI clients", below) |
 
 **Your space.** The `account` ability's answer carries `space`, what the account page's *Your space* block shows
 (`docs/login.md`), ready for a phone to draw: for `mail` and `drive` each `used_bytes`, `used_mb`, `limit_mb` (the
-limit that holds: the account's own, else the suite's default -- 100 GB unless `features.<f>.quota` says otherwise; `0`
+limit that holds: the account's own, else the realm's default -- 100 GB unless `features.<f>.quota` says otherwise; `0`
 with `unlimited: true` when there is none), `own_limit`, `percent` (one decimal under 10, whole above), `over`, the
 count of `messages` or `files`, and `counted_at` (the mailbox is counted every ten minutes on the mail vip's holder,
 the drive's use is summed live); the top-level `counted_at` is the older of the two. A used value, `percent` and
-`counted_at` are `null` until the first count; a feature the suite does not run is absent. `API: in (account)` --
+`counted_at` are `null` until the first count; a feature the realm does not run is absent. `API: in (account)` --
 no ability of its own: the account answer is what an app reads at start anyway, and hearth-cli shows it with
 `hearth-cli account show`.
 
@@ -227,7 +227,7 @@ clients", below).
 ## Apps and AI clients: OAuth 2.1, the connected apps, MCP at `api.<base_domain>/mcp`
 
 An app, an AI client or a script that should act as a person **without their password** gets its token the way
-the big providers' apps do: **OAuth 2.1 with the suite's login as the authorization server** and its sign-in page as
+the big providers' apps do: **OAuth 2.1 with the realm's login as the authorization server** and its sign-in page as
 the consent screen. The login's side -- the metadata documents, the self-registration (RFC 7591) and its switch,
 the authorization request with PKCE, the consent page, the token endpoint, the refresh rotation, the revocation,
 the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or a Claude reads is the reference's
@@ -244,7 +244,7 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   under the app's client id, bound to no session, scope `read` or `write` as the person consented -- never
   `admin`: no app gets the administrator's abilities, those run on the one-hour admin token alone, which the
   step-up mints from a sign-in token only. `api_token_resolve` takes it like the other kinds (`GET /auth/introspect`
-  says `"kind": "app"`, `"name"` the app's name), so **every ability and every app of the suite accept it**, the
+  says `"kind": "app"`, `"name"` the app's name), so **every ability and every app of the realm accept it**, the
   relay carries it, the MCP server runs on it, and the same scope rule holds (a `read` token answers `403 this
   token may only read` on a write). **What it may not do:** the account's own doors -- every `/auth/` ability but
   `introspect` (sessions, the password, personal tokens, the second factor, the connected apps themselves) and
@@ -260,7 +260,7 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   `hearth-cli apps ls|revoke`. For the administrator: `GET /admin/oauth-clients` (`oauth-clients`: every registered
   app with its redirect URIs, who registered it, how many accounts allowed it, how many tokens live) and `DELETE
   /admin/oauth-clients/{client_id}` (`delete-oauth-client`: the app is gone with every consent and token, audited
-  `app.removed`; a suite client -- Roundcube's, the API's own, the search daemon's -- answers 409);
+  `app.removed`; a realm client -- Roundcube's, the API's own, the search daemon's -- answers 409);
   `hearth-cli admin oauth-clients|revoke-oauth-client`.
 - **The second factor's lifetime.** `GET /admin/settings/second-factor-lifetime` (`second-factor-lifetime`) answers how
   long a step-up holds, in minutes (`minutes`, `default` 60, `min` 5, `max` 1440, `custom`, `updated_at`, `updated_by`);
@@ -268,7 +268,7 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   step-ups after it -- the admin page's and the admin token's; the ones made before keep their expiry. The admin page's
   Settings is the same setting (`docs/login.md`, "The second factor").
 - **Mail out while limited.** An account in good standing has no limit on mail out. `GET /admin/send-limit`
-  (`send-limit-settings`) answers the suite's number of recipients a day for a LIMITED account (`per_day`, `default` 20,
+  (`send-limit-settings`) answers the realm's number of recipients a day for a LIMITED account (`per_day`, `default` 20,
   `min` 0, `max` 100000, `custom`, `updated_at`, `updated_by`, `editable`); `PUT` the same path
   (`set-send-limit-settings`) with `{"per_day": 50}` or `{"default": true}` changes it (0 = a limited account sends
   nothing out). `GET|POST /admin/accounts/{id}/send-limit` (`send-limit`, `set-send-limit`: `{"per_day": N}`,
@@ -283,7 +283,7 @@ POSTed with `Authorization: Bearer <token>`; every answer is plain JSON (`applic
 for a 2025-03-26 batch, `202` and no body for notifications alone); `GET` answers 405 (no server-initiated
 stream), `DELETE` 405 (nothing to end). Protocol versions `2025-06-18` and `2025-03-26` are spoken (another asked
 for in `initialize` is answered with `2025-06-18`; an `MCP-Protocol-Version` header naming one we do not speak is
-400). An `Origin` header from outside the suite is refused (403). **Without a token, or with a dead one, the
+400). An `Origin` header from outside the realm is refused (403). **Without a token, or with a dead one, the
 answer is `401` with `WWW-Authenticate: Bearer resource_metadata="https://api.<bd>/.well-known/oauth-protected-resource"`**
 -- the one thing that makes an MCP client (Claude Code, Claude Desktop, claude.ai's connectors) read the
 metadata, register itself with the login, open the browser for the sign-in and the consent, and come back with an
@@ -340,15 +340,15 @@ the client's address in `X-Forwarded-For`. The app's answer is the API's answer:
 download's `Content-Type`, `Content-Disposition` and length), its body streamed through as it comes -- nothing of
 a download or an upload is kept on the API node, and ten minutes are allowed for one (60 s otherwise). The
 app's own words come back as they are: `404 {"error": "no such folder"}`, `409 {"error": "stale revision", ...}`;
-the relay's own are `503 {"error": "no node runs drive in this suite"}` and `502 {"error": "drive is not
+the relay's own are `503 {"error": "no node runs drive in this realm"}` and `502 {"error": "drive is not
 reachable: <why>"}`.
 
-**Which node.** The fleet overview a master keeps in the suite's database (`docs/fleet.md`, "The fleet screen";
+**Which node.** The fleet overview a master keeps in the realm's database (`docs/fleet.md`, "The fleet screen";
 the file on a master when there is no row) says which nodes run the feature and answer; the API node itself comes
 first when it runs the feature (its own nginx, on the loopback), the others take turns per feature; a node whose
 connection fails before anything was answered is passed over for the next. The connection goes to the node's
 own address while TLS carries the site's name (what `curl --resolve` does), never through DNS or the edges; the
-suite's CA (`/etc/hearth/tls/ca.crt`, else `/etc/hearth/ca/ca.crt`) and the public CAs (`/etc/ssl/certs`) are
+realm's CA (`/etc/hearth/tls/ca.crt`, else `/etc/hearth/ca/ca.crt`) and the public CAs (`/etc/ssl/certs`) are
 both trusted, as the fleet client trusts them. Every relayed request is one line in `hearth-api.service`'s
 journal: `relay drive -> 198.51.100.7 GET /api/list 200 in 12 ms`.
 
@@ -361,7 +361,7 @@ or more `file` parts, `tree=1` for filenames that carry paths -- the API takes 6
 /drive/item?path=` (to the trash), `GET /drive/trash`, `POST /drive/trash/restore {name}`, `DELETE
 /drive/trash/{name}`, `POST /drive/trash/empty`, `GET /drive/shares` (links and people), `POST /drive/shares
 {path, expires_days}` (a public link), `DELETE /drive/shares/{token}`, `POST /drive/grants {path, email}` (share
-with a person of the suite), `DELETE /drive/grants/{grant_id}`, `GET /drive/shared` (shared with me), `POST
+with a person of the realm), `DELETE /drive/grants/{grant_id}`, `GET /drive/shared` (shared with me), `POST
 /drive/zip {paths, dir}` (one zip, streamed). **A file over the request cap** goes up in parts (`docs/drive.md`, "Large
 files"): `POST /drive/uploads {parent_id | path, name, size, sha256?}` (drive-upload-start: 201 with `upload_id`, `part_size`
 -- 32 MB unless `features.drive.upload_part_mb` says otherwise -- `parts` and `expires`, a day on), `PUT
@@ -433,10 +433,10 @@ none|daily|weekly|monthly|yearly|custom and the raw `rrule`, the etag), `PATCH .
 stays; a start alone moves the end with it; with `recurrence_id` the one occurrence changes -- a RECURRENCE-ID override
 in the same file -- else the series; `etag` in the body refuses the change over someone else's with 409 and the stored
 event in `current`), `DELETE ...[?recurrence_id=&etag=]` (the file, or an EXDATE on the master; `deleted` event,
-series or occurrence), `GET/PUT /calendar/settings` (the suite's zone and week start -- the calendar keeps none per
+series or occurrence), `GET/PUT /calendar/settings` (the realm's zone and week start -- the calendar keeps none per
 account -- and the account's mail-links switches; the PUT sets `mail_links`; automatic proposals are agreed to on the
 page), `GET /calendar/suggestions`, `POST /calendar/suggestions/{token}/save|dismiss` (the AI's proposals from
-incoming mail, for an account that turned them on; 404 on a suite whose calendar AI is off; each item carries the mail it
+incoming mail, for an account that turned them on; 404 on a realm whose calendar AI is off; each item carries the mail it
 came from: `message_id` from the app (the Message-ID the mail-links milter recorded, null when none), and `mailbox` and
 `uid` added by the API, which searches the person's INBOX, else the Archive folder, for that Message-ID over the same
 IMAP session the mail abilities use -- null when the mail is in neither any more or the mailbox would not open: the list
@@ -454,10 +454,10 @@ cannot move, 400). **Reminders and guests** (`docs/calendar.md`, "Guests and inv
 `occurrence_key` (every occurrence of a series has it, the first one too: what `recurrence_id` takes to change or delete that one
 occurrence, so an app need not make a key of its own). POST and PATCH take `alarms` (a list of minutes before the start, strings
 like `"15 email"` or `"1d"`, or objects; `[]` removes them) and `attendees` (the whole list: addresses, `"Ann <ann@example.org>"`,
-or objects; any valid address, inside the suite or out, 100 at most; an answer a guest gave is kept by address), and `notify`
+or objects; any valid address, inside the realm or out, 100 at most; an answer a guest gave is kept by address), and `notify`
 (false: mail nobody). Saving an event with guests **mails the invitation** -- an iTIP REQUEST (RFC 5546) as iMIP (RFC 6047): plain
 words, the calendar object inline (text/calendar; method=REQUEST) and as invite.ics -- from the account's own address through the
-suite's submission port as the account, counted against its mail-out limit like any mail; a guest added later gets it then; a
+realm's submission port as the account, counted against its mail-out limit like any mail; a guest added later gets it then; a
 change a guest would see (not a reminder, not an answer recorded) mails the others an update with the SEQUENCE raised; a guest taken
 off the list and every guest of a deleted event (`DELETE ...?notify=false` sends nothing) get a CANCEL. The answer carries
 `invitations: {sent, updated, cancelled, error}`; the event is saved whether or not the mail server took the mail. `POST
@@ -465,12 +465,12 @@ off the list and every guest of a deleted event (`DELETE ...?notify=false` sends
 /calendar/events/{calendar}/{file}/attendee-status {email, status}` (calendar-set-attendee-status: the organizer records any guest's
 answer, nobody mailed; a guest -- the event's organizer someone else, `email` an address of their own -- answers for themselves, and
 the organizer is told: at once on their event when they are an account here, else by mail, an iTIP REPLY from that address;
-`organizer_told` says which). **Invitations received** from accounts of the suite: `GET /calendar/invitations[?all=true]`
+`organizer_told` says which). **Invitations received** from accounts of the realm: `GET /calendar/invitations[?all=true]`
 (calendar-invitations: `state` new | accepted | tentative | declined | cancelled, the event as sent, where it went in the account's
 calendars) and `POST /calendar/invitations/{invitation_id}/answer {answer, calendar?}` (calendar-invitation-answer: yes or maybe
 puts the event in a calendar of the account's with the answer on it and the organizer's reminders -- an account with no calendar
 yet, a phone that never opened the calendar, gets its first one, "Calendar", made for the answer and named in `calendar_made` --
-no takes it out; the organizer's event shows the answer at once). An answer that comes back **by mail** (Accept in Gmail, Outlook, Apple Mail) to an organizer of this suite is set on the
+no takes it out; the organizer's event shows the answer at once). An answer that comes back **by mail** (Accept in Gmail, Outlook, Apple Mail) to an organizer of this realm is set on the
 event within a minute or two by the reply runner (`hearth calendar invite-replies`). <!-- BEGIN calendar import -->
 **Importing a calendar file** (`docs/calendar.md`, "Importing a calendar"): `POST /calendar/imports` (calendar-import: a
 multipart part `file` -- an .ics, .ical or a .zip of them, Google's export -- with the fields `calendar` (a slug; left out, new
@@ -481,7 +481,7 @@ it carries bytes), `GET /calendar/imports[?limit=]` (calendar-imports: the accou
 /calendar/imports/{import_id}` (calendar-import-status: `state` queued | running with `progress {done, total}` | done with
 `added`, `replaced`, `skipped`, `failed`, `events`, `calendars`, `errors` | failed with `error`). The same file twice adds nothing.
 <!-- END calendar import --> **Times** are ISO 8601
-with the offset of the suite's calendar zone (`2026-01-20T16:00:00+01:00`) and are taken the same way (an offset or
+with the offset of the realm's calendar zone (`2026-01-20T16:00:00+01:00`) and are taken the same way (an offset or
 `Z` honoured, none meaning that zone); a whole-day event has dates with the end exclusive, as iCalendar has it (one
 day on the 15th: start `2026-01-15`, end `2026-01-16`). An event is named by its calendar's slug and its file (how
 CalDAV stores it), never by the uid alone.
@@ -502,9 +502,9 @@ Favorites: the category Starred, a group on a phone), `GET /contacts/{uid}/vcard
 multipart `file`; a card there already is left alone). **Merge & fix** (`docs/contacts.md`, "Merge & fix"): `GET
 /contacts/duplicates?tier=sure|likely|ai|all` (the pairs of cards that may be one person, each with the card to keep,
 the other, the tier, a confidence and why in sentences; sure and likely when `tier` is left out; `ai` sends the
-name, nickname, emails, phones, company and birthday of every card to the suite's AI and answers its pairs plus a
+name, nickname, emails, phones, company and birthday of every card to the realm's AI and answers its pairs plus a
 verdict on the rules' pairs -- 409 `{"error": "consent needed ...", "consent_required": true, "notice", "sha"}` before
-the account agreed, 503 on a suite without an AI, 502 when the AI did not answer), `POST /contacts/merge {keep, drop}`
+the account agreed, 503 on a realm without an AI, 502 when the AI did not answer), `POST /contacts/merge {keep, drop}`
 (the kept card absorbs the other, which goes to the trash), `POST /contacts/merge/all {tier}` (every pair of the sure
 tier -- or the likely tier, by name -- merged in order with the counts and the reasons for what was skipped; never
 the AI's), `POST /contacts/not-duplicates {a, b}` (both cards remember), `POST /contacts/merge/suggest {a, b}` (the
@@ -530,18 +530,18 @@ the sources the node has, the range, and per source the total, the hits and an e
 asked. Every hit carries the handle its own ability takes, so an app opens it without reading the link: a note's
 `id` (notes-get), a file's or folder's `id` (drive-item), a message's `uid` and `mailbox` (mail-read), a contact's
 `id` = `uid` (contacts-get) and `book_id`, an event's `calendar_id` and `file` (calendar-event) with its `uid` (`id`
-is the uid too). **`ai=1` is Ask** (`docs/search.md`, "Ask over the API"): the question goes to the suite's AI with
+is the uid too). **`ai=1` is Ask** (`docs/search.md`, "Ask over the API"): the question goes to the realm's AI with
 what the search finds, and `answer` -- `{state, answer, cited, queries, sources}` -- comes beside the results; before
 the account agreed to the search's AI notice it answers 409 `{"error": "Ask needs your agreement to the search's AI
 notice first: ...", "consent_required": true, "use": "search", "notice", "sha"}` (ai-consent-agree takes the sha),
-503 when Ask is off in the suite (`features.search.ai.enabled`) or there is no AI service. hearth-cli: `search
+503 when Ask is off in the realm (`features.search.ai.enabled`) or there is no AI service. hearth-cli: `search
 --ai <words>`.
 
 **AI approvals** (`Hearth::API::Account`, `Hearth::AI::Consents`; `docs/ai.md`, "Your AI approvals"), served
-in-process from the suite's database, for an app's Settings screen: `GET /ai/consents` (ai-consents: one item per use --
+in-process from the realm's database, for an app's Settings screen: `GET /ai/consents` (ai-consents: one item per use --
 `search`, `calendar`, `calendar-auto`, `contacts` -- with `name` and `what` in plain words, the full `notice`, its
 `sha`, `agreed`, `agreed_at`, `stale` (agreed to words that changed since: asked again) and `available`; `ai` says
-whether the suite has an AI service at all), `POST /ai/consents/{use} {sha}` (ai-consent-agree: the sha of the notice
+whether the realm has an AI service at all), `POST /ai/consents/{use} {sha}` (ai-consent-agree: the sha of the notice
 read; any other answers 400 -- a stale copy never agrees to words it did not show; agreeing to `calendar-auto` turns
 the calendar's mail links on too, as its settings page does), `DELETE /ai/consents/{use}` (ai-consent-withdraw:
 nothing more is sent for that use; what was sent is not recalled). Each agreement is kept where its feature always
@@ -620,7 +620,7 @@ What a client sees:
 - `GET /mail/messages/{uid}/attachments/{n}?mailbox=` -- **the bytes**, not JSON: the attachment's own
   `Content-Type` and a `Content-Disposition` naming it (`curl -OJ`, or `hearth-cli mail attachment -o`).
 - `GET /mail/identities` (mail-identities, a read token) -- **the addresses the account may write from**, for a
-  client's From menu, read from the suite's accounts (no mail server asked): `{default, own_domain, items, total, rule}`,
+  client's From menu, read from the realm's accounts (no mail server asked): `{default, own_domain, items, total, rule}`,
   each item `{address, kind, name, default, note, identity}`. The kinds: `own` (the account's address, `default: true`),
   `own-domain-pattern` (`*@<local>.<domain>`: every address at its own domain -- the masked addresses -- may be typed
   as `from`; `identity` null), `alias` (an exact alias row that delivers to it: not paused, not a forward, not at its own
@@ -639,16 +639,16 @@ What a client sees:
   `GET /mail/identities/list?q=&limit=&offset=` (mail-identity-list: the default first, 100 at a time, `q` by address
   or name -- an account with a thousand aliases has a thousand; the list is filled in first as a sign-in to the webmail
   fills it, so an app sees every address before the webmail was ever opened: an account with no Roundcube user yet gets one made
-  under the suite's mail server -- `features.webmail.mail_host`, else the webmail's mail vip, else the server the webmail's users
-  signed in to last, else the one the API opens -- and only a suite that knows none of these answers 409 naming it), `GET /mail/identities/{id}`
+  under the realm's mail server -- `features.webmail.mail_host`, else the webmail's mail vip, else the server the webmail's users
+  signed in to last, else the one the API opens -- and only a realm that knows none of these answers 409 naming it), `GET /mail/identities/{id}`
   (mail-identity), `POST /mail/identities {email, name, organization, reply_to, bcc, signature, html_signature,
   default}` (mail-identity-create, 201: the address must be one mail-identities allows -- 400 naming what is -- and not
   one with an identity already, 409), `PATCH /mail/identities/{id}` (mail-identity-update: a key given is set, `""`
   clears; `default: true` makes it the default), `DELETE /mail/identities/{id}` (mail-identity-delete: removed the way
-  the webmail removes, and never made again by the suite; the default answers 409). A row: `{id, email, name,
+  the webmail removes, and never made again by the realm; the default answers 409). A row: `{id, email, name,
   organization, reply_to, bcc, signature, html_signature, default, made_by: hearth|you, changed}` -- `made_by` is `hearth` for
   the rows nobody typed (the sync's, and the account's own address, which the webmail makes at the first sign-in), `you` for the
-  rest. A suite without the
+  rest. A realm without the
   webmail answers 404; a node whose role was not granted Roundcube's tables 503 naming the fix (`sudo hearth apply`
   on a webmail node). Every write is audited (`identity.created`, `identity.changed`, `identity.removed`). hearth-cli:
   `identities ls|show|new|edit|rm`. `API: in (mail-identity-list, mail-identity, mail-identity-create,
@@ -662,7 +662,7 @@ What a client sees:
    "rule": "you may send from ann@example.com, any address at ann.example.com, sales@example.net or any address at example.org"}
   ```
 - `POST /mail/send` `{to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments?: [{drive_id}]}` -- plain
-  text out through the suite's submission port as the person, the Date and Message-ID set here, a copy appended
+  text out through the realm's submission port as the person, the Date and Message-ID set here, a copy appended
   to the Sent folder; `202` with the Message-ID, the server's "queued as" line, what was attached and the
   message's size. **The addresses it may send as** are the account's own, by the rule Postfix enforces at the door
   (`smtpd_sender_login_maps`, `docs/mail.md`, "Sending"): the account's address, anything at its own domain
@@ -674,7 +674,7 @@ What a client sees:
   it with its mail domain's key (an own domain's mail with its parent's); Reply-To and Sender are not set -- the reply
   goes to the From. `from` left out is the account's address; the display name
   on the From line is the account's. A reply (`in_reply_to`) to mail that came to a masked address leaves from
-  that address by the reply identity when the suite has it on -- **unless the From was chosen**: `from_chosen`
+  that address by the reply identity when the realm has it on -- **unless the From was chosen**: `from_chosen`
   (true/false) says so, and a request that names `from` is chosen unless it says `from_chosen: false`. A chosen
   reply From the account's own address goes to submission with `X-Hearth-From-Chosen: yes`, which the milter honours
   and strips (`docs/mail.md`, "A From the person chose"); the answer carries `from_chosen`. An app that only defaulted
@@ -717,7 +717,7 @@ What a client sees:
   message is gone for good, audited as `mail.deleted`). Moving and flagging are mailbox housekeeping, as a mail
   client does them, and are not audited.
 - `GET /mail/usage` -- the quota live from the mail server (bytes, the limit, the percentage), the message
-  counts summed over the folders, and the suite's own `limits` and `usage` as `/account` says them.
+  counts summed over the folders, and the realm's own `limits` and `usage` as `/account` says them.
   INBOX is in the default set always: a fresh account's server has subscribed only the folders it made (Sent, Junk),
   and the one mailbox a poll is for must not depend on that. `search` answers its flags (`more`, `truncated`,
   `indexed`, `needs_index`, a hit's `snippet_html`) as JSON booleans, and a mail hit carries `uid` and `folder`
@@ -726,16 +726,16 @@ What a client sees:
 Folder names are given and taken as a mail client shows them (the API translates the wire's modified UTF-7).
 A read token is enough for the GETs; the rest take a write token.
 
-**Where the server comes from.** Nothing has to be set: on a real suite the API runs on the login nodes, which
+**Where the server comes from.** Nothing has to be set: on a real realm the API runs on the login nodes, which
 run neither mail nor search, and finds the mail pool from the fleet overview the masters keep. The order is
 `features.api.mail_host` (set by hand: an address or a host name), else `features.search.mail_host`, else
 `features.webmail.mail_host` (a webmail node knows the mail server), else the mail feature on the node itself
 (its vip, else the loopback), else the fleet overview (`Hearth::API::Relay->overview`, the same read that
-picks the nodes for drive, notes and search: the row in the suite's database, else a master's file) -- the
+picks the nodes for drive, notes and search: the row in the realm's database, else a master's file) -- the
 mail vip a reachable mail node reports holding (on a pool only the holder serves IMAP and submission, and the
 vip stays the pool's address through a failover), else a mail vip any mail node reports, else the first mail
 node's own address; the overview's answer is kept for a minute. For an address the certificate names stay
-`imap.<base_domain>` and `smtp.<base_domain>` (the suite bundle carries them); a host name is its own name.
+`imap.<base_domain>` and `smtp.<base_domain>` (the `suite` bundle carries them); a host name is its own name.
 `hearth api status` says `mail via <host>`. Without a mail server known to the node (the overview names no
 mail node and nothing is set) every mail ability answers `503`, and `hearth doctor`
 notes it; a mailbox that cannot be opened answers `502` with the reason ("could not open your mailbox: the mail
@@ -750,24 +750,24 @@ The administrator's `GET /admin/domains` and `GET /admin/domains/{domain}` (`Hea
 like every admin ability) say what the admin page's Mail card knows and a little more, per mail domain -- the base
 domain and every domain of `features.mail.domains`: how many accounts have their address there, how many alias rows
 sit at the domain and at the own domains under it (`<local>.<domain>`: an account's masked addresses, aliases,
-forwards, catch-alls) and how many of those are blocked (counted in the suite's database by `Hearth::Identity::Store`'s
+forwards, catch-alls) and how many of those are blocked (counted in the realm's database by `Hearth::Identity::Store`'s
 `domain_counts`), the DKIM selectors the mail nodes report in their facts (`fleet.facts`, written every minute:
 which selector signs, which is next or retiring, which nodes hold the key, `key_everywhere`), the mail host and the
 DMARC policy the mail feature is set to. The facts now carry each selector's public key as well, so the API node can
 ask DNS whether the record out there is the one the nodes sign with: `show-domain` always does (the first nameserver
-of `/etc/resolv.conf`, two seconds a question, `Hearth::DNS::Probe`), `list-domains` only with `check=1` (a suite with
+of `/etc/resolv.conf`, two seconds a question, `Hearth::DNS::Probe`), `list-domains` only with `check=1` (a realm with
 many domains would otherwise wait on a lookup per record); `dns` then holds the MX records (`points_here` when one
 names the mail host), the SPF TXT, the DMARC TXT with its policy, and on each selector row `published` (true, false, or
 null when the nodes' facts carry no key -- hearthd before this version on the mail nodes) and `record_present`. Nothing
 is changed through these two: the catch-all and the DKIM rotation stay with `hearth account alias` and `hearth mail
 dkim rotate` for now.
 
-## The suite's domains
+## The realm's domains
 
-`GET /admin/managed-domains` (domains-list) and `GET /admin/managed-domains/{domain}` (domain-status) read the suite's
-domains table (`identity.domains`, docs/domains.md): every domain the suite serves or is bringing in, its owner (an
+`GET /admin/managed-domains` (domains-list) and `GET /admin/managed-domains/{domain}` (domain-status) read the realm's
+domains table (`identity.domains`, docs/domains.md): every domain the realm serves or is bringing in, its owner (an
 account, or no user), its registrar account, its state (added, glue-pending, active, removing), the delegation as the
-public resolvers 8.8.8.8 and 1.1.1.1 saw it at the last check (`glue`, per resolver, against `expected`: the suite's
+public resolvers 8.8.8.8 and 1.1.1.1 saw it at the last check (`glue`, per resolver, against `expected`: the realm's
 nameservers at their public addresses) and the registration as the registrar last said (`registration`: good
 standing, status, expiry and days left, transfer lock, auto-renew, WHOIS privacy, its nameservers), with `level`,
 `headline` and `words` saying it for a person. `fresh=1` on domain-status asks the two resolvers from the API node at
@@ -779,16 +779,16 @@ registrar account takes it within a minute (`request_id`; list-requests shows th
 The changes (docs/domains.md "Adding a domain" and after), each on the admin token and audited:
 
 - `POST /admin/managed-domains` (domain-add) `{domain, registrar?, owner?, dry_run?}` -- 201 with the row (`item`), the
-  steps and `request_id`: the suite serves the zone and takes the mail within a minute, and the one registrar write (the
-  nameservers to the suite) is the fleet request `domains.set-glue` for the node that holds the registrar account, made
-  once the suite's nameservers answer for the zone. `registrar: "none"` makes no registrar call. `dry_run: true`
+  steps and `request_id`: the realm serves the zone and takes the mail within a minute, and the one registrar write (the
+  nameservers to the realm) is the fleet request `domains.set-glue` for the node that holds the registrar account, made
+  once the realm's nameservers answer for the zone. `registrar: "none"` makes no registrar call. `dry_run: true`
   answers the steps (200) and writes nothing. Never a purchase.
 - `PUT /admin/managed-domains/{domain}/owner` (domain-assign) `{owner: address | id | "none"}` -- the owner and the
   catch-all `@<domain>` in one step; with no user, mail to the domain is refused at RCPT ("Nobody receives mail at
-  <domain> here: the domain has no owner in this suite").
+  <domain> here: the domain has no owner in this realm").
 - `PUT /admin/managed-domains/{domain}/nameservers` (domain-set-glue) `{to: "suite" | "registrar", confirm: <domain>}`
   -- 202: setCustom or setDefault, queued as `domains.set-glue`; the row's `pending` shows it until it is made (or
-  refused, with `pending.error`). The suite's own domain's glue stays with `hearth registrar glue`.
+  refused, with `pending.error`). The realm's own domain's glue stays with `hearth registrar glue`.
 - `DELETE /admin/managed-domains/{domain}` (domain-remove) `{confirm: <domain>, force?, restore_registrar_dns?}` -- 202,
   state `removing`: refused while an account has its own address at the domain (named) and for a config domain; the
   addresses at it go, mail is refused, the zone is dropped once the public resolvers no longer send the domain here
@@ -802,7 +802,7 @@ hearth-cli: `admin domains add <domain> [--registrar] [--owner] [--dry-run]`, `a
 
 The records are the documentation, and the reference is **per login, behind the token**: every page
 answers only to a call that carries `Authorization: Bearer <token>` (any scope -- a read token is
-enough; without one, `401 {"error": "not signed in"}` like any ability) or, for a browser, the suite's
+enough; without one, `401 {"error": "not signed in"}` like any ability) or, for a browser, the realm's
 session cookie (the login sets it for every site of the base domain), and what it lists is what the
 account may use. An account holding the admin role gets everything; everyone else gets the user
 abilities, and an admin ability's page does not exist for them (404). Nothing of it is public; what
@@ -845,11 +845,11 @@ is gone is removed at the next apply, in either set. `GET /api/v1`, the live ind
 (the catalogue too: 401 without one, the account's abilities with one, like `llms.txt`), and is what hearth-cli
 builds its tree from.
 
-**The pages, in a browser.** The daemon renders the same records as HTML, in the suite's look (`docs/theme.md`:
+**The pages, in a browser.** The daemon renders the same records as HTML, in the realm's look (`docs/theme.md`:
 the shared skin, the header with the launcher and the account menu), for a browser that carries the session
 cookie or a bearer -- `Accept: text/html` tells a browser from curl; a browser without a session is sent to the
 login and back. `https://api.<bd>/` (and `/reference`) is the reference as one page: a side nav with a search box
-over ids, titles and paths (plain script, inline; nothing is fetched from outside the suite; on a phone the nav
+over ids, titles and paths (plain script, inline; nothing is fetched from outside the realm; on a phone the nav
 is a drawer behind an Abilities button, with the search box in the bar beside it) and a table of
 contents by family, every ability a section that opens on its parameters, answer, errors and notes with the
 four examples in tabs (cURL, hearth-cli, Perl, MCP) and a Copy button; `/reference/<id>` (and `/<id>`) one
@@ -870,10 +870,10 @@ default keeps the path, as `mail.<bd>` -> webmail does).
 like the rest of the account page, renders the same records for the signed-in person -- the abilities
 they may use, grouped as `llms.txt` groups them, each opening on its page (parameters, the four examples), the
 admin group marked *needs the one-hour admin token* for an administrator -- with the way in: `sudo apt
-install hearth-cli` from the suite's apt source (`features.api.apt_source`, above; when unset, the line
+install hearth-cli` from the realm's apt source (`features.api.apt_source`, above; when unset, the line
 the node itself installed hearthd from, read from `/etc/apt`: the entry whose package list carries
 hearthd, else the first that is not the distribution's), the key the line names (`apt_key_url` when
-set, else named for the administrator to hand over), `hearth-cli login <email>` (`--ca` on a suite that
+set, else named for the administrator to hand over), `hearth-cli login <email>` (`--ca` on a realm that
 signs with its own authority), a token from a shell, the Claude Code skill fetched with the token, and
 links to the reference in a browser (*the API reference, as you*) and the apps page. Getting started
 carries the same install block. The login daemon loads `Hearth::API::Abilities` and `Hearth::API::Reference`
@@ -884,7 +884,7 @@ for it and asks the API daemon nothing.
 The command-line client, its own package `hearth-cli` built from `cli/` in the repo with hearthd (one
 `dpkg-buildpackage` makes both; the release publishes both `.deb`s). Python 3, on purpose the one part of
 Hearth that is: a Linux user can read it, change it or take it apart for a tool of their own, and it calls
-the same API anyone may. Install it from the suite's apt source (the one hearthd comes from):
+the same API anyone may. Install it from the realm's apt source (the one hearthd comes from):
 
 ```sh
 sudo apt install hearth-cli
@@ -911,7 +911,7 @@ unshare|grant|revoke-grant|shared|zip`, `notes ls|new|show|edit|rm|restore|versi
 (`cal new "Dentist" --start 2026-01-20T16:00 --calendar family`; `cal events --from 2026-01-01 --to 2026-01-31`; `cal rm family 7f3a9c.ics
 --recurrence-id 20260121T090000` takes one occurrence out; `cal new Lunch --start 2027-02-10T12:00 --attendees ann@example.org --attendees bob@example.net --alarms 15`
 mails the two the invitation; `cal edit family 7f3a9c.ics --to-calendar work` moves it; `cal rsvp family 7f3a9c.ics accepted` answers an
-invitation in your calendar; `cal invitations` and `cal answer 7 accepted` for the ones from this suite; `cal setcal family --color '#2E8B57'`,
+invitation in your calendar; `cal invitations` and `cal answer 7 accepted` for the ones from this realm; `cal setcal family --color '#2E8B57'`,
 `cal rmcal old --confirm true`; <!-- BEGIN calendar import -->`cal import export.zip --wait` streams a
 calendar file up and, when the server queued it for the background, polls `cal import-status` every two seconds until the counts
 are in; `cal import family.ics --calendar family --replace`; `cal imports` is the table of the account's imports<!-- END calendar import -->), `contacts books|ls|show|new|edit|rm|trash|restore|labels|label|unlabel|star|unstar|vcard|import`
@@ -920,7 +920,7 @@ are in; `cal import family.ics --calendar family --replace`; `cal imports` is th
 `contacts merge-all [--tier sure|likely] [--yes]` (a built-in: shows the pairs and asks first), `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
 `contacts ai-consent [--agree|--withdraw]` (a built-in: prints the notice and asks before agreeing); and for an administrator `admin accounts
 list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
-show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains ls [--state <s>] [--owner <address|none>]`, `admin domains status <domain> [--fresh]`, `admin domains mail [--check 1]` (the mail domains' counts and DKIM; it was `admin domains` before the suite's domains came), `admin domain <domain>`, `admin 2fa-lifetime show|set [<minutes>] [--default]`; `account domains` lists the domains an account owns.
+show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains ls [--state <s>] [--owner <address|none>]`, `admin domains status <domain> [--fresh]`, `admin domains mail [--check 1]` (the mail domains' counts and DKIM; it was `admin domains` before the realm's domains came), `admin domain <domain>`, `admin 2fa-lifetime show|set [<minutes>] [--default]`; `account domains` lists the domains an account owns.
 A placeholder in the path (`{address}`) is an argument, a required body field is one too (`blocks add <address>`),
 the other fields and the query parameters are `--name value` options (`admin accounts list --q ann`), a password
 is asked for at the prompt, `--body '{...}'` sends a raw body and `--body-file <path>` reads one from a file. Two
@@ -934,8 +934,8 @@ before) lists without `params` takes them -- never the tree itself, so nobody se
 not; `t/64-cli-abilities.t` keeps it equal to the server's (`UPDATE_CLI_ABILITIES=1 prove -l t/64-cli-abilities.t`
 rewrites it after a change to the abilities -- the test fails until it is).
 
-**Profiles.** One per suite, named after its base domain, in `~/.config/hearth-cli/config.yml` (mode 0600: the
-API's address, the email, a CA file for a suite with its own CA -- `hearth-cli login --api https://api.example.com
+**Profiles.** One per realm, named after its base domain, in `~/.config/hearth-cli/config.yml` (mode 0600: the
+API's address, the email, a CA file for a realm with its own CA -- `hearth-cli login --api https://api.example.com
 --ca /etc/hearth/ca/ca.crt you@example.com`); `hearth-cli profile list|use|remove`, `-p <bd>` for one command,
 `HEARTH_CLI_PROFILE` in the environment. Nothing is guessed: with no profile in use a command says so.
 
@@ -980,7 +980,7 @@ standard error (`big.bin: part 2/4 sent (64.0 MB of 100.0 MB)`), the summary say
 finished rows under `chunked`. The first progress line names the upload id and the line that resumes it; a part the
 server refuses (or a Ctrl-C) names the part and prints `hearth-cli drive put --resume <upload_id> <file>`, and the
 server keeps the parts a day: the resume asks `drive-upload-status`, refuses a local file of another size or SHA-256, sends
-only the missing parts and finishes (`resumed: 2 parts sent now`). Against a suite whose API has no upload in parts the file goes whole in one request (`--chunked` is
+only the missing parts and finishes (`resumed: 2 parts sent now`). Against a realm whose API has no upload in parts the file goes whole in one request (`--chunked` is
 refused in words). A field of prose (`mail send --text`, `notes new|edit --body`) takes
 `@file` for a file's contents or `-` for standard input in place of the words; a field that takes several values
 is repeated (`--to a@example.com --to b@example.com`) or listed as arguments (`drive mv [<paths>...] <to>`; the paths may be

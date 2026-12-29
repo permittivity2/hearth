@@ -1,4 +1,4 @@
-# Stage 2/3 of the suite's domains through the doors people use (docs/domains.md): the API's domain-add (dry run, refusals,
+# Stage 2/3 of the realm's domains through the doors people use (docs/domains.md): the API's domain-add (dry run, refusals,
 # the row and the queued registrar write), domain-assign, domain-set-glue and domain-remove; hearth-cli's commands for them;
 # the admin page's Add a domain, Owner, Nameservers at the registrar, Remove, and the status panel that repaints itself while
 # a domain waits; the mail role's RCPT refusal for a domain with no user once it may read the table. On a throwaway
@@ -47,10 +47,10 @@ my $probe = sub ($server, $name, $type) { return { rcode => 'NXDOMAIN', answers 
     };
     my $H = sub ($w) { { Authorization => "Bearer $tok{$w}" } };
     $t->post_ok('/api/v1/admin/managed-domains' => $H->('admin') => json => { domain => 'new.example', owner => 'ann@example.com', dry_run => JSON::PP::true })->status_is(200)
-      ->json_is('/dry_run', Mojo::JSON->true)->json_is('/registrar', 'main', 'the only registrar account the suite holds (the facts)')->json_is('/state', undef)
+      ->json_is('/dry_run', Mojo::JSON->true)->json_is('/registrar', 'main', 'the only registrar account the realm holds (the facts)')->json_is('/state', undef)
       ->json_like('/steps/6', qr/then the one registrar write: set the nameservers of new\.example to ns1\.example\.com, ns2\.example\.com at "main"/);
     ok !$st->get('new.example'), 'a dry run writes nothing';
-    $t->post_ok('/api/v1/admin/managed-domains' => $H->('admin') => json => { domain => 'example.com' })->status_is(400)->json_like('/error', qr/the suite's own domain/);
+    $t->post_ok('/api/v1/admin/managed-domains' => $H->('admin') => json => { domain => 'example.com' })->status_is(400)->json_like('/error', qr/the realm's own domain/);
     $t->post_ok('/api/v1/admin/managed-domains' => $H->('admin') => json => { domain => 'new.example', registrar => 'other' })->status_is(400)->json_like('/error', qr/no registrar account named 'other'/);
     $t->post_ok('/api/v1/admin/managed-domains' => $H->('bob') => json => { domain => 'new.example' })->status_is(403, 'a plain account: refused');
     $t->post_ok('/api/v1/admin/managed-domains' => $H->('admin') => json => { domain => 'new.example', owner => 'ann@example.com' })->status_is(201)
@@ -59,7 +59,7 @@ my $probe = sub ($server, $name, $type) { return { rcode => 'NXDOMAIN', answers 
       ->json_is('/item/headline', 'added, waiting for the registrar');
     my ($q) = $RQ->list(kind => 'domains.set-glue');
     is_deeply $q->{args}, { domain => 'new.example', to => 'suite' }, 'the registrar write queued for the node that holds the account';
-    $t->post_ok('/api/v1/admin/managed-domains' => $H->('admin') => json => { domain => 'new.example' })->status_is(400)->json_like('/error', qr/one of the suite's domains already/);
+    $t->post_ok('/api/v1/admin/managed-domains' => $H->('admin') => json => { domain => 'new.example' })->status_is(400)->json_like('/error', qr/one of the realm's domains already/);
     $t->put_ok('/api/v1/admin/managed-domains/new.example/owner' => $H->('admin') => json => { owner => 'bob@example.com' })->status_is(200)->json_is('/from', 'ann@example.com')->json_is('/to', 'bob@example.com')
       ->json_is('/item/owner', 'bob@example.com');
     $t->put_ok('/api/v1/admin/managed-domains/new.example/owner' => $H->('admin') => json => { owner => undef })->status_is(200)->json_is('/to', undef)->json_like('/said', qr/belongs to no user now/);
@@ -99,16 +99,16 @@ my $probe = sub ($server, $name, $type) { return { rcode => 'NXDOMAIN', answers 
     my $ck = { Cookie => 'hearth_session=' . ('S' x 40) };
     my $P = { %$ck, Origin => 'https://login.example.com' };
     $t->get_ok('/admin/domains' => $ck)->status_is(200)->element_exists('form[action="/admin/domains/add"] input[name=domain]', 'Add a domain')
-      ->element_exists('select[name=registrar] option[value=main]', 'the registrar accounts the suite holds')->element_exists('select[name=registrar] option[value=none]', 'and none, by hand');
+      ->element_exists('select[name=registrar] option[value=main]', 'the registrar accounts the realm holds')->element_exists('select[name=registrar] option[value=none]', 'and none, by hand');
     $t->post_ok('/admin/domains/add' => $P => form => { domain => 'page.example', registrar => 'main', owner => '', dry_run => 1 })->status_is(200)
       ->content_like(qr{<h3>Adding page\.example would</h3>}, 'the steps')->content_like(qr/Nothing was written/);
     ok !$st->get('page.example'), 'nothing written';
-    $t->post_ok('/admin/domains/add' => $P => form => { domain => 'example.com', registrar => 'main' })->status_is(400)->content_like(qr/the suite&#39;s own domain/);
+    $t->post_ok('/admin/domains/add' => $P => form => { domain => 'example.com', registrar => 'main' })->status_is(400)->content_like(qr/the realm&#39;s own domain/);
     $t->post_ok('/admin/domains/add' => $P => form => { domain => 'page.example', registrar => 'main', owner => 'bob@example.com' })->status_is(302)->header_is(Location => '/admin/domains/show?domain=page.example');
     is $st->get('page.example')->{owner}, 'bob@example.com', 'added, with its owner';
-    $t->get_ok('/admin/domains/show?domain=page.example' => $ck)->status_is(200)->content_like(qr/page\.example is added: the suite serves its zone/, 'the notice')
+    $t->get_ok('/admin/domains/show?domain=page.example' => $ck)->status_is(200)->content_like(qr/page\.example is added: the realm serves its zone/, 'the notice')
       ->element_exists('section#words[data-src="/admin/domains/show?domain=page.example&fragment=1"][data-every="15"]', 'the status repaints itself while it waits')
-      ->content_like(qr/The registrar is to be asked to name the suite&#39;s nameservers \(request \d+\)/, 'the pending write in words')
+      ->content_like(qr/The registrar is to be asked to name the realm&#39;s nameservers \(request \d+\)/, 'the pending write in words')
       ->element_exists('form[action="/admin/domains/assign"]', 'Owner')->element_exists('form[action="/admin/domains/glue"] input[name=confirm]', 'Nameservers, confirmed by the name')
       ->element_exists('form[action="/admin/domains/remove"] input[name=restore_registrar_dns]', 'Remove, with the registrar\'s DNS as an option');
     $t->get_ok('/admin/domains/show?domain=page.example&fragment=1' => $ck)->status_is(200)->element_exists('section#words')->element_exists_not('nav', 'the fragment alone');

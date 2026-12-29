@@ -68,7 +68,7 @@ sub standing_col ($self) {
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'standing'") };
     return $self->{standing_col} = $ok ? 1 : 0;
 }
-# ...and identity.settings with sessions.second_factor_until (the suite's settings, the step-up's own expiry) since
+# ...and identity.settings with sessions.second_factor_until (the realm's settings, the step-up's own expiry) since
 # identity 019. Checked once per handle.
 sub settings_cols ($self) {
     return $self->{settings_cols} if defined $self->{settings_cols};
@@ -155,7 +155,7 @@ sub create ($self, %a) {
         $dbh->do('INSERT INTO identity.credentials (account_id, kind, secret_hash) VALUES (?, ?, ?)', undef, $id, 'password', $a{secret_hash}) if defined $a{secret_hash};
         $dbh->do('INSERT INTO identity.account_roles (account_id, role) VALUES (?, ?)', undef, $id, $_) for @{ $a{roles} // [] };
         $self->_audit($id, 'account.created', { email => $a{email}, roles => $a{roles} // [] });
-        # an administrator is required to have a second factor from the start (admin_second_factor => 0: the suite switched that off)
+        # an administrator is required to have a second factor from the start (admin_second_factor => 0: the realm switched that off)
         $self->require_second_factor($id, reason => 'the admin role', _via(%a)) if (grep { $_ eq 'admin' } @{ $a{roles} // [] }) && ($a{admin_second_factor} // 1) && $self->grace_cols;
         $dbh->commit;
         $id;
@@ -210,7 +210,7 @@ sub set_display_name ($self, $id, $name) {
 }
 
 # grant: the admin role brings the second factor's requirement with it (docs/login.md "The second factor": the grace runs from
-# now) unless admin_second_factor => 0 says the suite asks its administrators for none; revoke leaves the mark as it is (an
+# now) unless admin_second_factor => 0 says the realm asks its administrators for none; revoke leaves the mark as it is (an
 # operator lifts it with hearth account 2fa require --off)
 sub grant  ($self, $id, $role, %o) {
     $self->{dbh}->do('INSERT INTO identity.account_roles (account_id, role) VALUES (?, ?) ON CONFLICT DO NOTHING', undef, $id, $role);
@@ -507,7 +507,7 @@ sub oauth_client_ok ($self, $id, $secret) {
     my $c = $self->oauth_client($id) or return undef;
     return (defined $secret && Hearth::Util::same_string(sha256_hex($secret), $c->{secret_hash})) ? $c : undef;
 }
-# the PKCE challenge, the scope and the resource (identity 012) are an app's: named only when given, so the suite's own
+# the PKCE challenge, the scope and the resource (identity 012) are an app's: named only when given, so the realm's own
 # clients write nothing ahead of the migration
 sub create_oauth_code ($self, %c) {
     my $app = (defined $c{code_challenge} || defined $c{scope} || defined $c{resource}) ? 1 : 0;
@@ -553,7 +553,7 @@ sub delete_oauth_token ($self, $raw) { return $self->{dbh}->do('DELETE FROM iden
 # config (the lives) and pass them in.
 use constant API_CLIENT => 'hearth-api';
 use constant ADMIN_TOKEN_SECONDS => 3600;     # the step-up's life by default: the admin token's, and how long a session's proof holds on the admin page
-# the step-up's life is the suite's setting second_factor_minutes (identity 019: the admin page's Settings, the API's
+# the step-up's life is the realm's setting second_factor_minutes (identity 019: the admin page's Settings, the API's
 # second-factor-lifetime, `hearth account 2fa lifetime`), within these bounds; written into each step-up as it is made
 use constant STEP_UP_MINUTES_DEFAULT => 60;
 use constant STEP_UP_MINUTES_MIN     => 5;
@@ -748,7 +748,7 @@ sub set_recovery_email ($self, $id, $email) {
 
 # ---- the second factor and the admin step-up (schema 011; docs/login.md "The second factor") ----
 # An authenticator app (TOTP, RFC 6238: Hearth::Identity::TOTP) per account, with ten one-time recovery codes. The
-# app's key is kept sealed under the suite's login secret -- /etc/hearth/secrets/login.secret, which every login and
+# app's key is kept sealed under the realm's login secret -- /etc/hearth/secrets/login.secret, which every login and
 # api node holds (hearth export | import carries it) -- so a copy of the database alone gives up no keys; the recovery
 # codes are hashed like the other one-time secrets. An unconfirmed enrolment counts for nothing until the first code
 # proves the app has the key. An administrator proves the factor to step up: sessions.second_factor_at says when the
@@ -859,8 +859,8 @@ sub remove_second_factor ($self, $id, %o) {
 }
 # the step-up, once the code was right: the session's second_factor_at is now (the admin page's gate reads it), and --
 # unless token => 0 (the page needs none) -- an admin token of the API's client is minted on the same session:
-# kind admin, scope admin, step_up_seconds (the suite's setting), dying with the session like an access token. Audited admin.step_up
-# with method (totp | recovery | none, when the suite asks for no factor) and via. Returns { token, expires_in,
+# kind admin, scope admin, step_up_seconds (the realm's setting), dying with the session like an access token. Audited admin.step_up
+# with method (totp | recovery | none, when the realm asks for no factor) and via. Returns { token, expires_in,
 # expires_at (epoch) } -- token undef when none was asked for.
 sub admin_step_up ($self, $id, $session_id, %o) {
     my $secs = $self->step_up_seconds;
@@ -884,7 +884,7 @@ sub step_up_live ($s, $now = time) {
     return $s->{second_factor_until_epoch} > $now ? 1 : 0 if defined $s->{second_factor_until_epoch};
     return $s->{second_factor_epoch} > $now - ADMIN_TOKEN_SECONDS ? 1 : 0;
 }
-# the suite's settings (identity 019): one value by name, undef when unset or before 019
+# the realm's settings (identity 019): one value by name, undef when unset or before 019
 sub setting ($self, $name) {
     return undef unless $self->settings_cols;
     my ($v) = eval { $self->{dbh}->selectrow_array('SELECT value FROM identity.settings WHERE name = ?', undef, $name) };
@@ -914,7 +914,7 @@ sub parse_step_up_minutes ($v) {
 # set the step-up's life (undef: back to the default), audited settings.changed on the administrator (by => {account_id,
 # email}) with from and to; the step-ups made before keep their expiry. Returns step_up_setting after it.
 sub set_step_up_minutes ($self, $minutes, %o) {
-    die "the suite's settings are not in the database yet (identity 019): sudo hearth apply on an identity node\n" unless $self->settings_cols;
+    die "the realm's settings are not in the database yet (identity 019): sudo hearth apply on an identity node\n" unless $self->settings_cols;
     my $to = defined $minutes ? parse_step_up_minutes($minutes) : undef;
     my $from = $self->step_up_minutes;
     my $by = ref $o{by} eq 'HASH' ? $o{by} : {};
@@ -935,7 +935,7 @@ sub step_ups ($self, $email, $limit = 5) { return $self->audit_rows(email => $em
 
 # ---- the mail factor, the challenge a sign-in or a step-up waits in, trusted browsers (schema 013; docs/login.md "The second factor") ----
 # A second kind of factor: a ten-digit code mailed to the account's recovery address -- confirmed by its own link first,
-# and outside the suite's domains (a mailbox the password opens cannot be the second factor) -- with an approve link in
+# and outside the realm's domains (a mailbox the password opens cannot be the second factor) -- with an approve link in
 # the same mail that lands on a page with a button (never a sign-in on a GET: scanners fetch links). The attempt that
 # waits for it is a challenge row: a sign-in's (kind login: the browser's or the client's attempt token, hashed; no
 # session exists yet) or a step-up's (kind step-up: the session's). Three mails an hour per account, five tries per
@@ -982,19 +982,19 @@ sub confirm_recovery_email ($self, $id, %o) {
     $self->_audit($id, 'recovery.confirmed', { _via(%o) });
     return 1;
 }
-# is the address inside the suite's own domains: its domain is one of them, or under one (every account's own domain,
+# is the address inside the realm's own domains: its domain is one of them, or under one (every account's own domain,
 # <local>.<domain>); such a mailbox opens with the password and cannot be the second factor
 sub in_suite ($email, $domains) {
     my ($d) = lc($email // '') =~ /@(.+)$/ or return 0;
     for my $m (map { lc } @{ $domains // [] }) { return 1 if $d eq $m || $d =~ /\.\Q$m\E$/ }
     return 0;
 }
-# the mail factor on: the recovery address, confirmed, outside the suite (domains => [base_domain, the mail domains]);
-# { address }. Dies plainly when it cannot be: no address, not confirmed, or inside the suite.
+# the mail factor on: the recovery address, confirmed, outside the realm (domains => [base_domain, the mail domains]);
+# { address }. Dies plainly when it cannot be: no address, not confirmed, or inside the realm.
 sub enrol_mail_factor ($self, $id, %o) {
     my $r = $self->recovery_address($id) or die "set a recovery address first (Recovery address on the account page)\n";
     die "confirm the recovery address first: a confirmation mail with a link goes to it\n" unless $r->{confirmed};
-    die "the recovery address $r->{address} is inside this suite's own domains: a mailbox the password opens cannot be the second factor\n" if in_suite($r->{address}, $o{domains});
+    die "the recovery address $r->{address} is inside this realm's own domains: a mailbox the password opens cannot be the second factor\n" if in_suite($r->{address}, $o{domains});
     $self->{dbh}->do(<<'SQL', undef, $id, $r->{address});
 INSERT INTO identity.second_factors (account_id, kind, secret, enrolled_at, confirmed_at, last_used_at, last_code_at) VALUES (?, 'mail', ?, now(), now(), NULL, NULL)
 ON CONFLICT (account_id, kind) DO UPDATE SET secret = EXCLUDED.secret, enrolled_at = now(), confirmed_at = now(), last_used_at = NULL, last_code_at = NULL
@@ -1077,7 +1077,7 @@ SQL
     return @done;
 }
 # the grace of an account that must have a second factor, from its row (second_factor_required, second_factor_required_epoch)
-# and the suite's features.login.second_factor_grace_days: undef when nothing is required; else { since_epoch, ends_epoch,
+# and the realm's features.login.second_factor_grace_days: undef when nothing is required; else { since_epoch, ends_epoch,
 # days_left, over }. over: the grace has run -- a sign-in without a factor gets an enrolment-only session. A required row with
 # no clock (marked before identity 014, the migration not applied here yet) has an open grace: nothing is refused on it.
 sub second_factor_grace ($a, $days, $now = time) {
@@ -1267,7 +1267,7 @@ use constant APP_SCOPES => [qw(read write offline_access)];     # what an app ma
 # a registered app: client_id, name, redirect_uris (a list), client_uri, logo_uri, scope (the scopes it may ask for, space
 # separated), registered_by (the client address), metadata (the registration document, a hash). Audited app.registered.
 sub register_oauth_app ($self, %m) {
-    die "the suite's database has no OAuth 2.1 tables yet (identity 012): sudo hearth apply\n" unless $self->oauth_app_cols;
+    die "the realm's database has no OAuth 2.1 tables yet (identity 012): sudo hearth apply\n" unless $self->oauth_app_cols;
     my $uris = $m{redirect_uris}; die "an app needs at least one redirect URI\n" unless ref $uris eq 'ARRAY' && @$uris;
     my $json = JSON::PP->new->canonical;
     $self->{dbh}->do(<<'SQL', undef, $m{client_id}, $m{name}, $uris->[0], $json->encode($uris), $m{client_uri}, $m{logo_uri}, $m{scope} // join(' ', @{ +APP_SCOPES }), $m{registered_by}, $json->encode($m{metadata} // {}));
@@ -1293,7 +1293,7 @@ SELECT c.client_id, c.name, c.kind, c.public, c.redirect_uri, c.redirect_uris::t
 SQL
 }
 # an administrator removes a registered app: its consents, codes and tokens go with it (the CASCADEs). 1, or 0 when there is
-# no app of that id (the suite's own clients are the features' and are not removed here). Audited app.removed.
+# no app of that id (the realm's own clients are the features' and are not removed here). Audited app.removed.
 sub remove_oauth_app ($self, $id, %o) {
     my $c = $self->oauth_client($id);
     return 0 unless $c && ($c->{kind} // 'suite') eq 'app';

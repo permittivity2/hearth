@@ -1556,7 +1556,7 @@ sub api_remove ($c) {
         return $c->render(json => { ok => \1, deleted => ($it->{master}{props}{RRULE} ? 'series' : 'event'), invitations => _notified_json($n) });
     });
 }
-# the settings: the suite's zone and week start (features.calendar), the account's mail-links switches (null when the table is not there)
+# the settings: the realm's zone and week start (features.calendar), the account's mail-links switches (null when the table is not there)
 sub _settings_json ($c) {
     my $id = $c->my_id;
     my $s = defined $id ? eval { $c->mail_links->settings($id) } : undef;
@@ -1612,10 +1612,10 @@ sub api_suggestion_dismiss ($c) {
 
 # ---- guests and invitations (docs/calendar.md "Guests and invitations") ---------------------------------------------------------
 # An event's guests are ATTENDEEs in its own .ics, the account the ORGANIZER; saving one with guests mails them the invitation
-# (iTIP REQUEST, RFC 5546, as iMIP, RFC 6047) from the account's own address over the suite's submission port as the account
+# (iTIP REQUEST, RFC 5546, as iMIP, RFC 6047) from the account's own address over the realm's submission port as the account
 # (Hearth::Calendar::Post: a two-minute token of the calendar's OAuth client; Postfix counts it against the account's mail-out
 # limit like any mail). A change the guests would notice sends an update (the SEQUENCE the edit raised), a guest taken off the
-# list and a deleted event a CANCEL. A guest who is an account of this suite gets the invitation in the calendar's Invitations
+# list and a deleted event a CANCEL. A guest who is an account of this realm gets the invitation in the calendar's Invitations
 # too (calendar.inbox): Yes or Maybe there puts the event in their calendar and sets their answer on the organizer's event at
 # once. An answer by mail from anyone (Accept in Gmail, Outlook, Apple Mail, Thunderbird) reaches the organizer's INBOX, where
 # the reply runner (`hearth calendar invite-replies`, Hearth::Calendar::Replies) reads it and sets that guest's answer.
@@ -1623,7 +1623,7 @@ sub _invites ($c) { my $s = eval { $c->app->invites }; return ($s && eval { $s->
 sub _account ($c) { return { account_id => $c->my_id, email => lc $c->me } }
 # a VEVENT's RRULE, read without bringing an empty one to life (a later `if ($props->{RRULE})` would take it for a series)
 sub _rrule ($ev) { my $r = $ev->{props}{RRULE}; return (ref $r eq 'ARRAY' && @$r && defined $r->[0]{value}) ? $r->[0]{value} : undef }
-# the event's words for the mail: title, when (in the suite's zone), where, notes, how it repeats, the guests
+# the event's words for the mail: title, when (in the realm's zone), where, notes, how it repeats, the guests
 sub _words ($c, $it) {
     my %f = $c->_fill($it);
     my $tz = $c->tz;
@@ -1654,7 +1654,7 @@ sub _mail_itip ($c, $method, $text, $to, $words, %o) {
     my $ok = eval { $c->app->post->send(account => $c->_account, from => $from, to => [ map { ref $_ ? $_->{address} : $_ } @$to ], message => $raw); 1 };
     return $ok ? (1, undef) : (0, 'the invitation was not sent: ' . _clean($@));
 }
-# the guests of this suite among @emails: each gets the invitation (or the cancel) in the calendar's Invitations, and the copy in their
+# the guests of this realm among @emails: each gets the invitation (or the cancel) in the calendar's Invitations, and the copy in their
 # calendar (when they said yes or maybe) follows the change
 sub _deliver_local ($c, $method, $text, $it, @emails) {
     my $store = $c->_invites or return;
@@ -1886,7 +1886,7 @@ sub _attendee_status ($c, $it, $email, $status, %o) {
     my ($fresh) = $c->_item($it->{cal}{slug}, $it->{file});
     my %told;
     if (!$mine && $status ne 'needs-action') {
-        # the organizer of this suite: their event at once; anyone else: a REPLY by mail from the guest's own address
+        # the organizer of this realm: their event at once; anyone else: a REPLY by mail from the guest's own address
         my $store = $c->_invites;
         my $uid = $it->{master}{props}{UID}[0]{value};
         my $oacct = $store ? eval { $store->resolve($org->{email}) } : undef;
@@ -1900,7 +1900,7 @@ sub _attendee_status ($c, $it, $email, $status, %o) {
     }
     return ({ event => $fresh, %told }, undef);
 }
-# the organizer's own stored event of an invitation (a suite organizer: calendar.invites says where it is), for its reminders; undef
+# the organizer's own stored event of an invitation (a realm organizer: calendar.invites says where it is), for its reminders; undef
 # when it cannot be read
 sub _organizer_ics ($c, $row) {
     my $store = $c->_invites or return undef;
@@ -1910,7 +1910,7 @@ sub _organizer_ics ($c, $row) {
     my $have = eval { $c->app->dav->get($row->{organizer}, $href) } or return undef;
     return $have->{ics};
 }
-# a suite organizer's event: that guest's answer set over CalDAV as the organizer (calendar.invites says where the event is)
+# a realm organizer's event: that guest's answer set over CalDAV as the organizer (calendar.invites says where the event is)
 sub _tell_organizer ($c, $oacct, $ev, $address, $status) {
     my $href = Hearth::Calendar::DAV::user_path($oacct->{email}) . Hearth::Calendar::DAV::esc($ev->{cal_slug}) . '/' . Hearth::Calendar::DAV::esc($ev->{file});
     my $dav = $c->app->dav;
@@ -1932,7 +1932,7 @@ sub api_attendee_status ($c) {
         return $c->render(json => { ($r->{event} ? %{ $c->_event_json($r->{event}) } : ()), (defined $r->{organizer} ? (organizer_told => $r->{organizer}) : ()), (defined $r->{error} ? (error => $r->{error}) : ()) });
     });
 }
-# the account's invitations from organizers of this suite
+# the account's invitations from organizers of this realm
 sub _invitation_json ($c, $row) {
     my $v = Hearth::Calendar::ICal::parse_vobject($row->{ics} // '');
     my ($ev) = grep { $_->{tag} eq 'VEVENT' } @{ $v->{items} };
@@ -1960,7 +1960,7 @@ sub api_invitations ($c) {
     my @items = map { $c->_invitation_json($_) } @$rows;
     return $c->render(json => { items => \@items, total => scalar @items, waiting => scalar(grep { $_->{state} eq 'new' } @items) });
 }
-# an answer to an invitation of this suite: Yes/Maybe puts the event into a calendar of the account's (the one named, the one it is in
+# an answer to an invitation of this realm: Yes/Maybe puts the event into a calendar of the account's (the one named, the one it is in
 # already, else the first) with the answer on it; No takes it out; the organizer's event gets the answer at once either way
 sub _answer_invitation ($c, $iid, $answer, $slug = undef) {
     my $store = $c->_invites or return (undef, 'Invitations are not available right now.', 503);
@@ -1989,7 +1989,7 @@ sub _answer_invitation ($c, $iid, $answer, $slug = undef) {
         $file //= Digest::SHA::sha1_hex($row->{uid}) . '.ics';
         my $href = $cal->{href} . Hearth::Calendar::DAV::esc($file);
         my $have = eval { $dav->get($c->me, $href) };
-        # the reminders: the guest's own when the event is in their calendar already, else the organizer's (a suite organizer's event)
+        # the reminders: the guest's own when the event is in their calendar already, else the organizer's (a realm organizer's event)
         my $alarms_from = ($have // $old) ? ($have // $old)->{ics} : $c->_organizer_ics($row);
         my $text = Hearth::Calendar::Invite::guest_copy($row->{ics}, $row->{address}, $answer, alarms_from => $alarms_from, email => lc $c->me);
         my $r = eval { $dav->put($c->me, $href, $text, ($have ? (etag => $have->{etag}) : (create => 1))) };

@@ -319,7 +319,7 @@ SKIP: {
     my ($sql) = map { $_->{stdin} } grep { "@{ $_->{argv} }" =~ /psql .* -f -$/ } @cmds;
     is $sql, "BEGIN;\nSET LOCAL lock_timeout = '60s';\nSELECT pg_advisory_xact_lock(hashtext('hearth.catalog')) AS locked \\gset\nCREATE ROLE prometheus LOGIN;\nGRANT pg_monitor TO prometheus;\nCOMMIT;\n", 'LOGIN without a password, read-only statistics, under the catalog lock';
     like "@c", qr/wrote \Q$d\E\/hearth-etc\/metrics\/postgres-exporter\.env \(the postgres exporter's connection\)/, 'the environment file';
-    like slurp("$d/hearth-etc/metrics/postgres-exporter.env"), qr/^DATA_SOURCE_NAME=postgresql:\/\/prometheus\@\/hearth\?host=\/var\/run\/postgresql&sslmode=disable$/m, 'the DSN: the OS user over the socket, the suite database, no password';
+    like slurp("$d/hearth-etc/metrics/postgres-exporter.env"), qr/^DATA_SOURCE_NAME=postgresql:\/\/prometheus\@\/hearth\?host=\/var\/run\/postgresql&sslmode=disable$/m, 'the DSN: the OS user over the socket, the realm database, no password';
     like "@c", qr/wrote \Q$d\E\/etc\/prometheus-postgres-exporter\.service\.d\/hearth-metrics\.conf/, 'the drop-in';
     like slurp("$d/etc/prometheus-postgres-exporter.service.d/hearth-metrics.conf"), qr/^\[Service\]\nEnvironmentFile=-\Q$d\E\/hearth-etc\/metrics\/postgres-exporter\.env\n$/m, 'read after the distribution\'s default file (a later file wins)';
     $roles{prometheus} = 1;

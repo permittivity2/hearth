@@ -93,7 +93,7 @@ like exception(sub { Hearth::Identity::TOTP::seal($secret, '') }), qr/no login s
     sub selectrow_array ($self, $sql, $attr = undef, @b) {
         push @{ $self->{sql} }, $sql;
         return (1) if $sql =~ /information_schema\.columns/;
-        return () if $sql =~ /^SELECT value FROM identity\.settings WHERE name = \?/;   # the suite's settings (identity 019): none set, the defaults
+        return () if $sql =~ /^SELECT value FROM identity\.settings WHERE name = \?/;   # the realm's settings (identity 019): none set, the defaults
         if ($sql =~ /SELECT secret FROM identity\.second_factors WHERE account_id = \? AND kind = 'totp' AND confirmed_at IS NULL/) { my $f = $self->{factors}{ $b[0] }; return ($f && !defined $f->{confirmed_at}) ? ($f->{secret}) : () }
         if ($sql =~ /SELECT count\(\*\) FROM identity\.recovery_codes WHERE account_id = \? AND used_at IS NULL/) { return (scalar grep { $_->{account_id} == $b[0] && !defined $_->{used_at} } values %{ $self->{codes} }) }
         if ($sql =~ /SELECT count\(\*\) FROM identity\.audit WHERE event = 'second_factor\.failed' AND account_id = \? AND at > now\(\) - make_interval\(mins => \?\)/) {
@@ -353,7 +353,7 @@ is $st->remove_second_factor(1, via => 'page'), 1; is_deeply last_event(), { acc
     is $st->confirm_recovery_email(1, via => 'page'), 1, 'confirmed'; is_deeply last_event(), { account_id => 1, event => 'recovery.confirmed', details => { via => 'page' } }; ok $st->recovery_address(1)->{confirmed};
     ok Hearth::Identity::Store::in_suite('x@example.com', $suite); ok Hearth::Identity::Store::in_suite('x@ann.example.com', $suite), 'an own domain'; ok Hearth::Identity::Store::in_suite('x@MAIL.example.net', $suite); ok !Hearth::Identity::Store::in_suite('x@elsewhere.example', $suite);
     is Hearth::Identity::Store::mask_address('ann.backup@elsewhere.example'), 'a***@elsewhere.example';
-    { local $dbh->{accounts}{1}{recovery_email} = 'ann.two@example.com'; like exception(sub { $st->enrol_mail_factor(1, domains => $suite) }), qr/is inside this suite's own domains: a mailbox the password opens cannot be the second factor/, 'an address in the suite: refused as a factor' }
+    { local $dbh->{accounts}{1}{recovery_email} = 'ann.two@example.com'; like exception(sub { $st->enrol_mail_factor(1, domains => $suite) }), qr/is inside this realm's own domains: a mailbox the password opens cannot be the second factor/, 'an address in the realm: refused as a factor' }
     is_deeply $st->enrol_mail_factor(1, domains => $suite, via => 'page'), { address => 'ann.backup@elsewhere.example' }, 'the mail factor on';
     is_deeply last_event(), { account_id => 1, event => 'second_factor.enrolled', details => { kind => 'mail', address => 'ann.backup@elsewhere.example', via => 'page' } };
     is_deeply [ map { $_->{kind} } $st->factors_of(1) ], ['mail']; ok $st->has_factor(1); is $st->mail_factor_of(1)->{address}, 'ann.backup@elsewhere.example'; is $st->mail_factor_of(1)->{confirmed}, 1;
@@ -437,7 +437,7 @@ is $st->remove_second_factor(1, via => 'page'), 1; is_deeply last_event(), { acc
     is_deeply [ map { $_->{event} } @{ $dbh->{audit} }[-2, -1] ], [qw(role.granted second_factor.required)], 'audited: the role, then the mark'; is last_event()->{details}{reason}, 'the admin role';
     ok $st->revoke(2, 'admin', via => 'api'); is $dbh->{accounts}{2}{required}, 1, 'revoking the role leaves the mark (2fa require --off lifts it)';
     $dbh->{accounts}{3} = { email => 'cat@example.com', display_name => 'Cat', status => 'active', roles => 'user' };
-    ok $st->grant(3, 'admin', admin_second_factor => 0); is $dbh->{accounts}{3}{required} // 0, 0, 'a suite that asks its administrators for no factor: no mark';
+    ok $st->grant(3, 'admin', admin_second_factor => 0); is $dbh->{accounts}{3}{required} // 0, 0, 'a realm that asks its administrators for no factor: no mark';
     $dbh->{accounts}{4} = { email => 'dan@example.com', display_name => 'Dan', status => 'deleted', roles => 'admin' };
     is_deeply [ $st->require_admins(dry_run => 1) ], ['cat@example.com'], 'the apply\'s sweep, dry: the administrators without the mark (cat; dan is deleted, ann and bob are marked)';
     is $dbh->{accounts}{3}{required} // 0, 0, 'and marked nothing';
@@ -525,7 +525,7 @@ SKIP: {
         sub has_factor ($self, $id) { return (grep { $_->{confirmed} } $self->factors_of($id)) ? 1 : 0 }
         sub factor_kinds ($self, $id) { return map { $_->{kind} } grep { $_->{confirmed} } $self->factors_of($id) }
         sub enrol_mail_factor ($self, $id, %o) { my $r = $self->recovery_address($id) or die "set a recovery address first (Recovery address on the account page)\n"; die "confirm the recovery address first: a confirmation mail with a link goes to it\n" unless $r->{confirmed};
-                                                 die "the recovery address $r->{address} is inside this suite's own domains: a mailbox the password opens cannot be the second factor\n" if Hearth::Identity::Store::in_suite($r->{address}, $o{domains});
+                                                 die "the recovery address $r->{address} is inside this realm's own domains: a mailbox the password opens cannot be the second factor\n" if Hearth::Identity::Store::in_suite($r->{address}, $o{domains});
                                                  $self->{mail}{$id} = { address => $r->{address} }; my %d = %o; delete $d{domains}; $self->_audit($id, 'second_factor.enrolled', { kind => 'mail', %d }); return { address => $r->{address} } }
         sub remove_mail_factor ($self, $id, %o) { delete $self->{mail}{$id} or return 0; $self->_audit($id, 'second_factor.removed', { kind => 'mail', %o }); 1 }
         sub remove_totp ($self, $id, %o) { delete $self->{factors}{$id} or return 0; $self->_audit($id, 'second_factor.removed', { kind => 'totp', %o }); 1 }
@@ -585,7 +585,7 @@ SKIP: {
     $t->post_ok('/api/v1/auth/second-factor/totp/confirm' => $auth->($ANN) => json => { code => '123456' })->status_is(400)->json_is('/error', 'nothing to confirm: enrol first (POST /auth/second-factor/totp)');
     my $en = $t->post_ok('/api/v1/auth/second-factor/totp' => $auth->($ANN))->status_is(200)->tx->res->json;
     is_deeply [ sort keys %$en ], [qw(confirm otpauth recovery_codes secret)], 'enrol: the key, the link, the codes, where to confirm';
-    like $en->{secret}, qr/^[A-Z2-7]{32}$/; is $en->{otpauth}, "otpauth://totp/example.com:ann\@example.com?secret=$en->{secret}&issuer=example.com&algorithm=SHA1&digits=6&period=30", 'the otpauth link names the suite and the account';
+    like $en->{secret}, qr/^[A-Z2-7]{32}$/; is $en->{otpauth}, "otpauth://totp/example.com:ann\@example.com?secret=$en->{secret}&issuer=example.com&algorithm=SHA1&digits=6&period=30", 'the otpauth link names the realm and the account';
     is scalar @{ $en->{recovery_codes} }, 10; is $en->{confirm}, '/auth/second-factor/totp/confirm';
     $t->get_ok('/api/v1/auth/second-factor' => $auth->($ANN))->json_is('/enrolled', [])->json_is('/pending', $T)->json_is('/recovery_codes_left', 0, 'pending: not enrolled yet, no codes count');
     $t->post_ok('/api/v1/auth/admin-token' => $auth->($ANN) => json => { code => Hearth::Identity::TOTP::code($en->{secret}, $fs->{now}) })->status_is(403)->json_is('/how', '/auth/second-factor', 'a pending app does not step up');
@@ -662,7 +662,7 @@ SKIP: {
         $fs->{accounts}{2}{recovery_confirmed} = 1;     # the page's Confirm button (t/09 has the page)
         $t->post_ok('/api/v1/auth/recovery-address/confirm' => $auth->($BOB))->status_is(200)->json_is('/confirmed', $T, 'confirmed already: nothing mailed'); is scalar @mails, 3;
         $t->get_ok('/api/v1/account' => $auth->($BOB))->status_is(200)->json_is('/recovery_email_confirmed', $T, 'the account says so');
-        { local $fs->{accounts}{2}{recovery_email} = 'bob.two@mail.example.net'; $t->post_ok('/api/v1/auth/second-factor/mail' => $auth->($BOB))->status_is(400)->json_like('/error', qr/is inside this suite's own domains: a mailbox the password opens cannot be the second factor/, 'a mail domain of the suite: refused as a factor') }
+        { local $fs->{accounts}{2}{recovery_email} = 'bob.two@mail.example.net'; $t->post_ok('/api/v1/auth/second-factor/mail' => $auth->($BOB))->status_is(400)->json_like('/error', qr/is inside this realm's own domains: a mailbox the password opens cannot be the second factor/, 'a mail domain of the realm: refused as a factor') }
         $t->post_ok('/api/v1/auth/second-factor/mail' => $auth->($BOB))->status_is(200)->json_is('/enrolled', $T)->json_is('/to', 'b***@elsewhere.example', 'the code by mail on');
         is $mails[-1]{to}, 'bob@example.com'; like $mails[-1]{msg}, qr/now takes a one-time code mailed to bob\.backup\@elsewhere\.example as its second factor\./, 'the mailbox here is told';
         is_deeply $fs->{audit}[-1], { account_id => 2, event => 'second_factor.enrolled', details => { kind => 'mail', via => 'api' } }, 'audited';
@@ -790,7 +790,7 @@ SKIP: {
         my $plain = $t->post_ok('/api/v1/auth/login' => $basic)->status_is(200)->tx->res->json; ok !exists $plain->{second_factor}, 'an account that needs none: the answer as before';
         $t->app->hearth({ base_domain => 'example.com', features => { api => {}, login => {}, identity => {}, web => {} } });
     }
-    # a suite that switched the factor off: the admin token on the sign-in token alone
+    # a realm that switched the factor off: the admin token on the sign-in token alone
     {
         local $t->app->hearth->{features}{login}{admin_second_factor} = 'false';
         my $up3 = $t->post_ok('/api/v1/auth/admin-token' => $auth->($ANN) => json => {})->status_is(200)->json_is('/scope', 'admin', 'switched off: minted with no code')->tx->res->json;

@@ -2,7 +2,7 @@ package Hearth::Domains::Store;
 use v5.36;
 use JSON::PP ();
 
-# identity.domains (schema identity 021; docs/domains.md): the suite's domains, their owners, registrars, states and the
+# identity.domains (schema identity 021; docs/domains.md): the realm's domains, their owners, registrars, states and the
 # last checks. Plain DBI on a handle the caller owns -- the domains feature's verbs, the login's admin page and the API
 # each hand theirs in. Rows come back as hashes with the owner's address (`owner`, NULL for no user), the glue and the
 # expected set decoded, the registrar's nameservers as a list, stamps as epoch seconds (`*_epoch`) beside the text.
@@ -131,7 +131,7 @@ sub fill_import ($self, $domain, %o) {
     if (length($o{registrar} // '') && !length($r->{registrar} // '')) { $self->{dbh}->do('UPDATE identity.domains SET registrar = ? WHERE domain = ?', undef, $o{registrar}, $r->{domain}); push @set, 'registrar' }
     if (defined $o{account_id} && !defined $r->{account_id}) { $self->{dbh}->do('UPDATE identity.domains SET account_id = ? WHERE domain = ?', undef, $o{account_id}, $r->{domain}); push @set, 'owner' }
     if (($o{base} ? 1 : 0) != $r->{base}) { $self->{dbh}->do('UPDATE identity.domains SET base = ? WHERE domain = ?', undef, ($o{base} ? 1 : 0), $r->{domain}); push @set, 'base' }
-    # what the suite does for it (identity 022): what the import found, filled once -- a row an administrator shaped stays as it is
+    # what the realm does for it (identity 022): what the import found, filled once -- a row an administrator shaped stays as it is
     if (ref $o{serves} eq 'ARRAY' && @{ $o{serves} } && $self->has_022 && !@{ $r->{serves} }) { $self->set_serves($r->{domain}, $o{serves}); push @set, 'serves' }
     return @set;
 }

@@ -208,7 +208,7 @@ is $rc, 2, 'an unknown word: usage';
 like $out, qr/^ID\s+KIND\s+STATE\s+ASKED\s+BY\s+TARGET\s+NODE\s+RESULT$/m, 'the table header' or diag $out;
 like $out, qr/^3\s+mail\.purge-account\s+queued\*\s+\d{4}-\d\d-\d\d \d\d:\d\d\s+cli\s+node-c\s+-$/m, 'a kind nobody here serves is starred, its target shown' or diag $out;
 like $out, qr/^2\s+certs\.renew\s+queued\*\s/m, 'declared but not served: starred too'; like $out, qr/^1\s+bak\.run\s+queued\s+\d/m, 'served here: no star';
-like $out, qr/^  \* no feature enabled here serves this kind: another node of the suite takes it, or it expires after an hour$/m, 'the star explained' or diag $out;
+like $out, qr/^  \* no feature enabled here serves this kind: another node of the realm takes it, or it expires after an hour$/m, 'the star explained' or diag $out;
 ($rc, $out, $err) = run('--json', 'fleet', 'requests', 'list', '--state', 'queued');
 my $j = JSON::PP->new->decode($out);
 is scalar @{ $j->{requests} }, 3, 'json: the rows'; is $j->{in_flight}, 3, 'in_flight'; is_deeply $j->{served_here}, ['bak.run'], 'served_here'; is_deeply $j->{left_to_others}, ['certs.renew'], 'left_to_others'; is_deeply $j->{facts}, [], 'no facts yet';
@@ -276,21 +276,21 @@ is $rc, 2, 'cancel wants a number';
 # no table yet; no database block; the database away
 $fake->{table} = 0;
 ($rc, $out, $err) = run('fleet', 'requests', 'list');
-is $rc, 0, 'list without the table: exit 0'; like $out, qr/^the fleet schema is not in the suite's database yet: sudo hearth apply, or hearth db migrate fleet$/, '... with the note' or diag $out;
+is $rc, 0, 'list without the table: exit 0'; like $out, qr/^the fleet schema is not in the realm's database yet: sudo hearth apply, or hearth db migrate fleet$/, '... with the note' or diag $out;
 ($rc, $out, $err) = run('fleet', 'requests', 'run');
-is $rc, 1, 'run without the table: exit 1'; like $err, qr/the fleet schema is not in the suite's database yet/, 'says so';
+is $rc, 1, 'run without the table: exit 1'; like $err, qr/the fleet schema is not in the realm's database yet/, 'says so';
 $fake->{table} = 1;
 {
     local $STORE = undef;      # Hearth::Fleet::Requests->for_config: no database block
     ($rc, $out, $err) = run('fleet', 'requests');
     is $rc, 0, 'no database block: list exits 0' or diag $err;
-    like $out, qr/^admin requests live in the suite's database, and this node has no database block \(an edge, the backup server\): hearth fleet requests runs on a node that has one$/, '... and says so plainly' or diag $out;
+    like $out, qr/^admin requests live in the realm's database, and this node has no database block \(an edge, the backup server\): hearth fleet requests runs on a node that has one$/, '... and says so plainly' or diag $out;
     ($rc, $out, $err) = run('fleet', 'requests', 'add', 'bak.run');
     is $rc, 1, 'add: exit 1'; like $err, qr/this node has no database block/, 'the same words';
     ($rc, $out, $err) = run('fleet', 'requests', 'run');
     is $rc, 1, 'run: exit 1'; like $err, qr/this node has no database block/, 'the same words';
     ($rc, $out, $err) = run('--json', 'fleet', 'requests', 'list');
-    like $out, qr/"note" : "admin requests live in the suite's database/, 'json: the note';
+    like $out, qr/"note" : "admin requests live in the realm's database/, 'json: the note';
 }
 {
     # without the override: the real store class on a config without a database block says the same
@@ -298,7 +298,7 @@ $fake->{table} = 1;
     my $fl = Hearth::Fleet->new(cli => Hearth::CLI->new, requests => undef);
     delete $fl->{requests};
     is $fl->requests_store, undef, 'for_config: undef without a database block';
-    like $fl->requests_why_not, qr/^admin requests live in the suite's database, and this node has no database block/, 'the reason';
+    like $fl->requests_why_not, qr/^admin requests live in the realm's database, and this node has no database block/, 'the reason';
     spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\ndatabase:\n  host: 10.0.0.9\n  name: hearth\n  user: hearth\n");
 }
 # apt-cache policy: the candidate, none, no apt-cache
@@ -359,14 +359,14 @@ unlike slurp("$root/systemd/hearth-fleet-requests.timer"), qr/^\[Install\]/m, 'n
     is_deeply [ $mod->_requests_timer_off ], [], 'nothing tied, nothing active: nothing to do';
     my $sd = $cli->systemd;
     $sd->add_want('hearth-fleet-requests.timer'); $sd->add_dropin('hearth-fleet-requests.timer'); $sd->{reload_needed} = 0; $active = 1; @runs = ();
-    is_deeply [ $mod->_requests_timer_off ], ['stopped hearth-fleet-requests.timer (admin requests live in the suite\'s database, and this node has no database block)'], 'a timer left from when the node had a database block: stopped';
+    is_deeply [ $mod->_requests_timer_off ], ['stopped hearth-fleet-requests.timer (admin requests live in the realm\'s database, and this node has no database block)'], 'a timer left from when the node had a database block: stopped';
     ok((grep { "@$_" eq 'systemctl --no-ask-password stop -- hearth-fleet-requests.timer' } @runs), '... with systemctl stop');
     ok !$sd->has_want('hearth-fleet-requests.timer') && !-e $sd->dropin_path('hearth-fleet-requests.timer'), '... and untied';
     $active = 0;
     { local $cli->{opt}{'dry-run'} = 1; $active = 1; like join('|', $mod->_requests_timer_off), qr/^would stop hearth-fleet-requests\.timer/, 'dry run says so'; $active = 0 }
     # reconcile runs both the refresh and the requests checks before the daemon's own
     { no warnings qw(redefine once); local *Hearth::Daemon::reconcile = sub { ('daemon ok') }; $active = 1; $sd->add_want('hearth-fleet-requests.timer');
-      is_deeply [ $mod->reconcile ], [ 'stopped hearth-fleet-requests.timer (admin requests live in the suite\'s database, and this node has no database block)', 'daemon ok' ], 'reconcile stops it and goes on' or diag explain [ $mod->reconcile ]; $active = 0 }
+      is_deeply [ $mod->reconcile ], [ 'stopped hearth-fleet-requests.timer (admin requests live in the realm\'s database, and this node has no database block)', 'daemon ok' ], 'reconcile stops it and goes on' or diag explain [ $mod->reconcile ]; $active = 0 }
     spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\ndatabase:\n  host: 10.0.0.9\n  name: hearth\n  user: hearth\n");
 }
 

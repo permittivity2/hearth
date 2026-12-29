@@ -2,7 +2,7 @@
 
 Every page a Hearth app serves (login, notes, drive, calendar's web view, search, and Roundcube's logo
 and tab icon) takes its look from **one place**: a *skin*, a directory of a few files. The package ships
-the skin `default` (dark, no web fonts, nothing fetched from outside the suite) in
+the skin `default` (dark, no web fonts, nothing fetched from outside the realm) in
 `/usr/share/hearth/theme/default/`:
 
 | file | what it is |
@@ -12,7 +12,7 @@ the skin `default` (dark, no web fonts, nothing fetched from outside the suite) 
 | `logo.svg` | the logo in the top bar; the stock one says NEED LOGO |
 | `favicon.svg` | the tab icon |
 | `head.html.ep` | the `<head>` parts of a page (title, icon, stylesheet) |
-| `header.html.ep` | the top bar: logo, the app's name, the invite box (`docs/invites.md`; on a phone a row of its own under the bar), the launcher (one tile per app of the suite; the admin tiles for an admin), the account menu (settings, account page, the admin entries, sign out) |
+| `header.html.ep` | the top bar: logo, the app's name, the invite box (`docs/invites.md`; on a phone a row of its own under the bar), the launcher (one tile per app of the realm; the admin tiles for an admin), the account menu (settings, account page, the admin entries, sign out) |
 | `footer.html.ep` | the footer line and the script tag |
 
 ## Changing the look
@@ -34,17 +34,17 @@ be one stylesheet:
 ```yaml
 theme:
   skin: blue                 # /etc/hearth/theme/blue/ over /usr/share/hearth/theme/blue/ (default: default)
-  product: Blue Suite        # the name in page titles and the logo's alt text (default: base_domain)
-  footer: "Blue Suite is run by Us - https://us.example/"   # the footer line; links written out are clickable
+  product: Blue Home        # the name in page titles and the logo's alt text (default: base_domain)
+  footer: "Blue Home is run by Us - https://us.example/"   # the footer line; links written out are clickable
   sites:                     # the launcher's tiles instead of the derived ones (every enabled app, alphabetical)
     - { href: "//drive.example.com/", label: Drive, icon: drive }      # icons: account calendar chat contacts drive mail notes search
 ```
 
-The derived tiles are the apps of the **suite**, alphabetical, scheme-relative: Calendar, Chat, Contacts, Drive,
+The derived tiles are the apps of the **realm**, alphabetical, scheme-relative: Calendar, Chat, Contacts, Drive,
 Email (webmail), Notes, Search, and **Account** (`account.<base_domain>`, the login's account page). In a
 fleet (`fleet.nodes` set) an app counts when it is enabled on **any** node that answered the last fleet
-overview (docs/fleet.md, "The fleet screen": the suite's database, else the file on this node; read at most
-once a minute), so a drive node whose trio runs drive alone still offers the suite's seven apps -- plus
+overview (docs/fleet.md, "The fleet screen": the realm's database, else the file on this node; read at most
+once a minute), so a drive node whose trio runs drive alone still offers the realm's seven apps -- plus
 whatever this node's own config enables; a node in no fleet, or one where no overview is kept yet, shows
 its own apps. Roundcube's account menu (`docs/webmail.md`) is built from the same list at `hearth apply`. An account with the **admin** role gets two more, under an "Admin" caption after the apps,
 and the same two entries under an "Admin" heading in the account menu: **Admin** (`login.<base_domain>/admin`,

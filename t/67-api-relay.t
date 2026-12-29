@@ -217,8 +217,8 @@ $relay->nodes_for(sub ($f) { [ { address => '127.0.0.1', name => 'node-a' } ] })
 # ---- no node, a dead node, a dead node passed over, the local node first, the round robin
 $relay->nodes_for(sub ($f) { [] });
 $n = seen_count();
-$t->get_ok('/api/v1/drive/list' => \%read)->status_is(503)->json_is('/error' => 'no node runs drive in this suite'); is seen_count(), $n, 'nothing relayed';
-$t->get_ok('/api/v1/search?q=x' => \%read)->status_is(503)->json_is('/error' => 'no node runs search in this suite');
+$t->get_ok('/api/v1/drive/list' => \%read)->status_is(503)->json_is('/error' => 'no node runs drive in this realm'); is seen_count(), $n, 'nothing relayed';
+$t->get_ok('/api/v1/search?q=x' => \%read)->status_is(503)->json_is('/error' => 'no node runs search in this realm');
 my $relay_dead = Hearth::API::Relay->new(app => $app, scheme => 'http', port => $dead, nodes_for => sub ($f) { [ { address => '127.0.0.1', name => 'node-x' } ] });
 $app->relay($relay_dead);
 $t->get_ok('/api/v1/drive/list' => \%read)->status_is(502)->json_like('/error' => qr/^drive is not reachable: /, 'a node that does not answer: 502 in plain words');
@@ -280,7 +280,7 @@ $t->post_ok('/api/v1/drive/trash/empty' => \%write)->status_is(200, 'a POST too:
     my $ua = $r->ua_for({ address => '203.0.113.9' }, 0);
     is $ua->socket_options->{PeerAddrInfo}[0]{family}, Socket::AF_INET(), 'the connection goes to the node\'s address (PeerAddrInfo)';
     is $ua->inactivity_timeout, 60; is $r->ua_for({ address => '203.0.113.9' }, 1)->inactivity_timeout, 600, 'ten minutes for a body';
-    ok exists $ua->tls_options->{SSL_ca_path} || !-d '/etc/ssl/certs', 'the public CAs are trusted beside the suite\'s own';
+    ok exists $ua->tls_options->{SSL_ca_path} || !-d '/etc/ssl/certs', 'the public CAs are trusted beside the realm\'s own';
     eval { $r->ua_for({ address => 'no.such.host.invalid' }, 0) }; like $@, qr/cannot resolve no\.such\.host\.invalid/, 'a name that does not resolve says so';
 }
 

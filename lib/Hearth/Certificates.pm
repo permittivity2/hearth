@@ -27,14 +27,14 @@ use MIME::Base64 ();
 #                       so no port has to be open for the proof -- but the zone must
 #                       be base_domain's public one, delegated to this dns feature.
 #                       A node without the dns feature (the edge) names a dns node of
-#                       the suite in fleet.dns: `hearth dns challenge` then publishes
+#                       the realm in fleet.dns: `hearth dns challenge` then publishes
 #                       the proof there through its fleet listener (docs/fleet.md).
 #                       Renewal: the same timer runs certbot renew and copies the
 #                       result into place (hearth cert deploy).
 #
-# scope: suite (letsencrypt only; docs/certificates.md "Suite scope: bundles", Hearth::Certificates::Suite) turns
+# scope: suite (letsencrypt only; docs/certificates.md "Bundles for the whole realm", Hearth::Certificates::Suite) turns
 # all of the above around: no node orders for itself. The dns nodes order a few bundles of wildcard pairs for
-# the whole suite (`suite` = base_domain and *.base_domain, `domains-N` = the other domains, apex and wildcard each,
+# the whole realm (`suite` = base_domain and *.base_domain, `domains-N` = the other domains, apex and wildcard each,
 # 40 to a bundle), every other node pulls them over the fleet listener, and node.crt, node-fullchain.crt and node.key
 # become symlinks to the `suite` bundle -- so every consumer works unchanged, and only web (a certificate per site)
 # and mail (SNI for the other domains) look a host up in the bundles (files_for). The timer then runs every 30
@@ -73,12 +73,12 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 sub verbs ($self) {
     return (
         { name => 'metrics', summary => 'write certificates.prom (the numbers the metrics page shows) now -- what every pull, order and the monitor do', code => 'cmd_metrics', root => 1 },
-        { name => 'status', args => '[--json]', summary => 'the names, the certificate, who signed it, when it expires (suite scope: the bundles, the domains set aside)', code => 'cmd_status', read => 1 },
+        { name => 'status', args => '[--json]', summary => 'the names, the certificate, who signed it, when it expires (scope suite: the bundles, the domains set aside)', code => 'cmd_status', read => 1 },
         { name => 'issue',  summary => 'a new certificate now (hearth apply and the timer issue one when due)', code => 'cmd_issue', root => 1 },
-        { name => 'renew',  args => '[--bundle <name>] [--force]', summary => 'reissue if due -- what hearth-certificates.timer runs daily (suite scope: every 30 minutes, ordering the bundles that are due on a dns node, pulling the rest)', code => 'cmd_renew', root => 1 },
-        { name => 'bundles', args => '[--json]', summary => "suite scope: the bundles -- the domains in each, what each covers, when it expires, who ordered it, whether it is installed here", code => 'cmd_bundles', read => 1 },
-        { name => 'pull',   summary => "suite scope: fetch the suite's bundles from the dns nodes (fleet.dns) and install them", code => 'cmd_pull', root => 1 },
-        { name => 'account', args => '[export|import]', summary => "suite scope: the Let's Encrypt account (one per suite) as a text blob on stdout, or read from stdin -- hearth export | import carries it with the rest", code => 'cmd_account', root => 1 },
+        { name => 'renew',  args => '[--bundle <name>] [--force]', summary => 'reissue if due -- what hearth-certificates.timer runs daily (scope suite: every 30 minutes, ordering the bundles that are due on a dns node, pulling the rest)', code => 'cmd_renew', root => 1 },
+        { name => 'bundles', args => '[--json]', summary => "scope suite: the bundles -- the domains in each, what each covers, when it expires, who ordered it, whether it is installed here", code => 'cmd_bundles', read => 1 },
+        { name => 'pull',   summary => "scope suite: fetch the realm's bundles from the dns nodes (fleet.dns) and install them", code => 'cmd_pull', root => 1 },
+        { name => 'account', args => '[export|import]', summary => "scope suite: the Let's Encrypt account (one per realm) as a text blob on stdout, or read from stdin -- hearth export | import carries it with the rest", code => 'cmd_account', root => 1 },
         { name => 'ca',     args => '[export|import]', summary => 'print the Hearth CA certificate (install it on your devices); export/import the CA to share one across the fleet', code => 'cmd_ca', read => 1 },
         { name => 'deploy', summary => "letsencrypt: copy certbot's current certificate into place and reload the services", code => 'cmd_deploy', root => 1 },
     );
@@ -108,7 +108,7 @@ sub renew_days  ($self) { return $self->fcfg->{renew_days} // 30 }
 sub scope       ($self) { return lc($self->fcfg->{scope} // 'node') }
 sub suite_scope ($self) { return ($self->scope eq 'suite' && $self->manager eq 'letsencrypt') ? 1 : 0 }
 sub suite       ($self) { return $self->{suite} //= Hearth::Certificates::Suite->new(certs => $self) }
-# the bundle that holds a host (suite scope), { bundle, crt, key, postfix, ... }, or undef -- what web and mail ask
+# the bundle that holds a host (scope suite), { bundle, crt, key, postfix, ... }, or undef -- what web and mail ask
 sub files_for   ($self, $host) { return $self->suite_scope ? $self->suite->files_for($host) : undef }
 sub extra_names ($self) { my $n = $self->fcfg->{names} // []; return map { lc } (ref $n eq 'ARRAY' ? @$n : ($n)) }
 
@@ -365,7 +365,7 @@ sub prepare ($self) {
     return @changed;
 }
 
-# suite scope: what an apply does -- the suite's bundles ordered where this node issues, pulled where it does not (Suite::sync).
+# scope suite: what an apply does -- the realm's bundles ordered where this node issues, pulled where it does not (Suite::sync).
 # A failed order of an issuer fails the apply as a failed certbot does under scope node; a node that merely cannot pull yet
 # (the dns node not reachable, its key not allowed) says so and goes on -- the doctor names it
 sub suite_round ($self, @o) {
@@ -375,7 +375,7 @@ sub suite_round ($self, @o) {
     return @c;
 }
 
-# the timer: daily as shipped; every 30 minutes under suite scope (a pull is cheap, and the issuer's push is only the fast path) --
+# the timer: daily as shipped; every 30 minutes under scope suite (a pull is cheap, and the issuer's push is only the fast path) --
 # a drop-in on the shipped unit, as the backup schedule does. $self->{reload} asks reconcile for a daemon-reload.
 sub timer_dropin_path ($self) { return $self->systemd_etc . '/hearth-certificates.timer.d/hearth-schedule.conf' }
 sub timer_dropin_text ($self) { return "# Managed by hearth (certificates feature): features.certificates.scope: suite\n[Timer]\nOnCalendar=\nOnCalendar=*:0/30\nRandomizedDelaySec=5min\n" }
@@ -385,7 +385,7 @@ sub timer_dropin ($self) {
         my $text = $self->timer_dropin_text;
         return () if -f $f && slurp($f) eq $text;
         unless ($self->dry_run) { make_path($f =~ s{/[^/]+$}{}r); spew_atomic($f, $text); $self->{reload} = 1 }
-        return ($self->dry_run ? 'would set' : 'set') . " hearth-certificates.timer to every 30 minutes (suite scope; $f)";
+        return ($self->dry_run ? 'would set' : 'set') . " hearth-certificates.timer to every 30 minutes (scope suite; $f)";
     }
     return () unless -f $f;
     unless ($self->dry_run) { unlink $f; rmdir $f =~ s{/[^/]+$}{}r; $self->{reload} = 1 }
@@ -503,7 +503,7 @@ sub status_text ($self) {
     my $info = $self->cert_info($self->cert_file) or return 'certificate unreadable';
     my $left = $self->days_left($info);
     my $n = scalar @{ $info->{names} };
-    return sprintf('%s, %d name%s%s', $self->manager eq 'internal' ? 'Hearth CA' : $self->suite_scope ? "Let's Encrypt, suite bundle" : "Let's Encrypt", $n, $n == 1 ? '' : 's',
+    return sprintf('%s, %d name%s%s', $self->manager eq 'internal' ? 'Hearth CA' : $self->suite_scope ? "Let's Encrypt, realm bundle" : "Let's Encrypt", $n, $n == 1 ? '' : 's',
                    defined $left ? ($left < 0 ? ', EXPIRED' : sprintf(', %d days left', $left)) : '');
 }
 
@@ -535,7 +535,7 @@ sub cmd_status ($self, @args) {
 }
 
 # the doctor under scope suite: where the bundles come from, whether this node has them and whether they are current,
-# what is due or stuck in the suite's database, the domains set aside. ({ problems, notes })
+# what is due or stuck in the realm's database, the domains set aside. ({ problems, notes })
 sub suite_check ($self, $problems, $notes) {
     my ($suite, $now) = ($self->suite, $self->now);
     push @$problems, "email '" . $self->email . "' is not an address" unless $self->email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -544,11 +544,11 @@ sub suite_check ($self, $problems, $notes) {
     my $issuer = $suite->issuer;
     my @pull = $suite->pull_nodes;
     my %installed = map { $_->{name} => $_ } $suite->installed;
-    if (!$issuer && !@pull) { push @$problems, 'scope suite: this node has no dns feature and fleet.dns names no other dns node, so there is nowhere to get the suite\'s certificates (fleet.dns: <the dns node\'s fleet address>)' }
+    if (!$issuer && !@pull) { push @$problems, 'scope suite: this node has no dns feature and fleet.dns names no other dns node, so there is nowhere to get the realm\'s certificates (fleet.dns: <the dns node\'s fleet address>)' }
     my $wants = $suite->wants_domain_bundles;
-    # the suite's database: what is due, stuck, set aside, and whether this node holds what the suite has
+    # the realm's database: what is due, stuck, set aside, and whether this node holds what the realm has
     my $st = eval { $suite->store };
-    if ($issuer && !$st) { push @$problems, 'scope suite: a dns node orders the bundles and needs the suite\'s database: ' . ($suite->store_why // 'no database') }
+    if ($issuer && !$st) { push @$problems, 'scope suite: a dns node orders the bundles and needs the realm\'s database: ' . ($suite->store_why // 'no database') }
     if ($st) {
         my @members = $st->domains;
         for my $b ($st->bundles) {
@@ -563,8 +563,8 @@ sub suite_check ($self, $problems, $notes) {
             my $have = $installed{$n};
             my $wanted_here = $n eq 'suite' || $wants;
             if (defined $b->{fingerprint} && $wanted_here && ($b->{issued_at} // 0) < $now - Hearth::Certificates::Suite::OLD_AFTER()) {
-                if (!$have) { push @$problems, "bundle $n is not installed here although the suite issued it " . _ago_h($now - $b->{issued_at}) . ' ago (hearth cert pull)' }
-                elsif (($have->{fingerprint} // '') ne $b->{fingerprint}) { push @$problems, "bundle $n here is not the suite's newest (issued " . _ago_h($now - $b->{issued_at}) . ' ago; this one ' . _ago_h($now - ($have->{issued_at} // 0)) . ' ago): hearth cert pull' }
+                if (!$have) { push @$problems, "bundle $n is not installed here although the realm issued it " . _ago_h($now - $b->{issued_at}) . ' ago (hearth cert pull)' }
+                elsif (($have->{fingerprint} // '') ne $b->{fingerprint}) { push @$problems, "bundle $n here is not the realm's newest (issued " . _ago_h($now - $b->{issued_at}) . ' ago; this one ' . _ago_h($now - ($have->{issued_at} // 0)) . ' ago): hearth cert pull' }
             }
         }
         my @aside = grep { defined $_->{set_aside_reason} && !$_->{dropped_at} } @members;
@@ -576,37 +576,37 @@ sub suite_check ($self, $problems, $notes) {
         }
     }
     elsif (!$issuer && $> == 0 && @pull && !$ENV{HEARTH_FLEET_INSIDE}) {
-        # no database here (the edge): the dns nodes' own list says what the suite has
+        # no database here (the edge): the dns nodes' own list says what the realm has
         my ($from, $list) = eval { $suite->list_remote(@pull) };
         if (!$from) { push @{ $installed{suite} ? $notes : $problems }, 'scope suite: no dns node answers for the bundles (' . ($list // errmsg($@)) . ')' }
         else {
             for my $b (@$list) {
                 next unless $b->{name} eq 'suite' || $wants;
                 my $have = $installed{ $b->{name} };
-                if (!$have) { push @$problems, "bundle $b->{name} is not installed here although the suite has it (hearth cert pull)" if ($b->{issued_at} // 0) < $now - Hearth::Certificates::Suite::OLD_AFTER() }
+                if (!$have) { push @$problems, "bundle $b->{name} is not installed here although the realm has it (hearth cert pull)" if ($b->{issued_at} // 0) < $now - Hearth::Certificates::Suite::OLD_AFTER() }
                 elsif (($have->{fingerprint} // '') ne ($b->{fingerprint} // '') && ($b->{issued_at} // 0) > ($have->{issued_at} // 0) && ($b->{issued_at} // 0) < $now - Hearth::Certificates::Suite::OLD_AFTER()) {
-                    push @$problems, "bundle $b->{name} here is not the suite's newest (issued " . _ago_h($now - $b->{issued_at}) . ' ago): hearth cert pull';
+                    push @$problems, "bundle $b->{name} here is not the realm's newest (issued " . _ago_h($now - $b->{issued_at}) . ' ago): hearth cert pull';
                 }
             }
         }
     }
-    # this node's own certificate: the suite bundle, linked as the node certificate
-    if (!$installed{suite}) { push @$problems, 'no suite bundle installed here yet (' . ($issuer ? 'hearth apply orders it' : 'hearth cert pull') . ')' unless $st && !grep { $_->{name} eq 'suite' && defined $_->{not_after} } $st->bundles }
+    # this node's own certificate: the realm bundle (suite), linked as the node certificate
+    if (!$installed{suite}) { push @$problems, 'no realm bundle (suite) installed here yet (' . ($issuer ? 'hearth apply orders it' : 'hearth cert pull') . ')' unless $st && !grep { $_->{name} eq 'suite' && defined $_->{not_after} } $st->bundles }
     else {
         my $left = defined $installed{suite}{not_after} ? ($installed{suite}{not_after} - $now) / 86400 : undef;
-        push @$problems, 'the suite bundle here has expired (hearth cert pull)' if defined $left && $left < 0;
-        push @$problems, "the node certificate is not the suite bundle (node.crt, node-fullchain.crt, node.key should link to " . $self->tls_dir . '/bundles/suite): hearth cert pull'
+        push @$problems, 'the realm bundle (suite) here has expired (hearth cert pull)' if defined $left && $left < 0;
+        push @$problems, "the node certificate is not the realm bundle (node.crt, node-fullchain.crt, node.key should link to " . $self->tls_dir . '/bundles/suite): hearth cert pull'
             unless -l $self->cert_file && -l $self->chain_file && -l $self->key_file;
     }
     # every name this node serves must be under an installed bundle
     my @uncovered = grep { my $h = $_; !grep { Hearth::Certificates::Suite::covers($_->{names} // [], $h) } values %installed } $self->names;
-    push @$notes, 'no installed bundle covers ' . join(', ', @uncovered) . ($issuer ? ' (a name under no zone this dns node serves, or one the wildcard does not reach: features.dns.zones)' : ' (the suite does not know the name yet, or this node has not pulled it)') if @uncovered && $installed{suite};
+    push @$notes, 'no installed bundle covers ' . join(', ', @uncovered) . ($issuer ? ' (a name under no zone this dns node serves, or one the wildcard does not reach: features.dns.zones)' : ' (the realm does not know the name yet, or this node has not pulled it)') if @uncovered && $installed{suite};
     push @$notes, eval { @{ $suite->wanted->{notes} } } if $issuer;
     return { problems => $problems, notes => $notes };
 }
 sub _ago_h ($s) { return $s >= 7200 ? sprintf('%d h', $s / 3600) : sprintf('%d min', $s / 60) }
 
-# hearth cert status under scope suite: the role, the node certificate (the suite bundle), every bundle, the domains set aside
+# hearth cert status under scope suite: the role, the node certificate (the realm bundle, suite), every bundle, the domains set aside
 sub suite_status ($self, @args) {
     my $suite = $self->suite;
     my @rows = $self->bundle_rows;
@@ -621,9 +621,9 @@ sub suite_status ($self, @args) {
                  bundles => \@rows, set_aside => \@aside };
     if ($self->opt('json') || grep { $_ eq '--json' } @args) { $self->json($data); return 0 }
     $self->say('certificates: letsencrypt, scope suite' . (($self->staging || $self->staging_in_place) ? ' (' . STAGING_WORDS . ')' : ''),
-               '  role:         ' . ($suite->issuer ? 'issuer: the dns feature is here, the bundles are ordered here and published to the suite' : 'pulls the bundles from ' . (join(', ', $suite->pull_nodes) || 'no dns node (fleet.dns is not set)')));
+               '  role:         ' . ($suite->issuer ? 'issuer: the dns feature is here, the bundles are ordered here and published to the realm' : 'pulls the bundles from ' . (join(', ', $suite->pull_nodes) || 'no dns node (fleet.dns is not set)')));
     if ($info) {
-        $self->say('  certificate:  ' . $self->cert_file . (-l $self->cert_file ? ' (the suite bundle; chain ' : ' (not linked to the suite bundle yet; chain ') . $self->chain_file . ')', "  issuer:       $info->{issuer}",
+        $self->say('  certificate:  ' . $self->cert_file . (-l $self->cert_file ? ' (the realm bundle, suite; chain ' : ' (not linked to the realm bundle, suite, yet; chain ') . $self->chain_file . ')', "  issuer:       $info->{issuer}",
                    '  expires:      ' . ($info->{not_after_text} // '?') . (defined $left ? sprintf(' (%d days)', $left) : ''), '  covers:       ' . join(' ', @{ $info->{names} }));
     }
     else { $self->say('  certificate:  none yet (hearth cert pull, or hearth apply)') }
@@ -659,7 +659,7 @@ sub cmd_renew ($self, @args) {
         die "usage: hearth cert renew [--bundle <name>] [--force]  (--bundle: suite, domains-1, ...)\n" if defined $o{bundle} && !$self->suite->bundle_names_ok($o{bundle});
         my @c = $self->suite->sync(force => $force, bundle => $o{bundle});
         my @e = @{ $self->suite->{errors} // [] };
-        $self->say(@c ? @c : 'the suite\'s bundles are current (' . $self->status_text . ')');
+        $self->say(@c ? @c : 'the realm\'s bundles are current (' . $self->status_text . ')');
         return @e ? 1 : 0;
     }
     die "usage: hearth cert renew [--force]  (--bundle is for scope suite)\n" if defined $o{bundle};
@@ -676,7 +676,7 @@ sub cmd_renew ($self, @args) {
     return 0;
 }
 
-# suite scope: fetch what the dns nodes hold and install it (the consumers told, the node files linked)
+# scope suite: fetch what the dns nodes hold and install it (the consumers told, the node files linked)
 sub cmd_pull ($self, @args) {
     die "usage: hearth cert pull\n" if @args;
     die "certificates: pull is for scope suite (features.certificates.scope: suite)\n" unless $self->suite_scope;
@@ -686,7 +686,7 @@ sub cmd_pull ($self, @args) {
     return @e ? 1 : 0;
 }
 
-# the bundles, one row each: from the suite's database where this node has it, else what is installed here
+# the bundles, one row each: from the realm's database where this node has it, else what is installed here
 sub bundle_rows ($self) {
     my $suite = $self->suite;
     my %inst = map { $_->{name} => $_ } $suite->installed;
@@ -736,12 +736,12 @@ sub cmd_bundles ($self, @args) {
 
 # ---- the admin page: facts, and the certificates.renew request (docs/fleet.md "Admin requests and facts") -----------
 
-# does this node order the suite's bundles (suite scope, the dns feature here): the only place a renew request can run
+# does this node order the realm's bundles (scope suite, the dns feature here): the only place a renew request can run
 sub orders_bundles ($self) { return ($self->suite_scope && $self->suite->issuer) ? 1 : 0 }
 
-# what the page shows for this node: the certificates installed here (the bundles under suite scope, each with the bundle's
-# name; the node's own one otherwise), and -- where this node orders -- the suite's bundles with their domains, who ordered
-# each and when, whether it is installed here. Files on disk and the suite's database only; nothing is asked of any node.
+# what the page shows for this node: the certificates installed here (the bundles under scope suite, each with the bundle's
+# name; the node's own one otherwise), and -- where this node orders -- the realm's bundles with their domains, who ordered
+# each and when, whether it is installed here. Files on disk and the realm's database only; nothing is asked of any node.
 sub admin_facts ($self) {
     my $now = $self->now;
     my $days = sub ($t) { return defined $t ? int(($t - $now) / 86400) : undef };
@@ -764,21 +764,21 @@ sub admin_facts ($self) {
     }
     return \%f;
 }
-sub admin_requests ($self) { return ('certificates.renew' => { summary => "reissue one of the suite's certificate bundles now, due or not (what hearth cert renew --bundle <name> --force does on a dns node); without a bundle, every one that is due", code => 'request_renew' }) }
+sub admin_requests ($self) { return ('certificates.renew' => { summary => "reissue one of the realm's certificate bundles now, due or not (what hearth cert renew --bundle <name> --force does on a dns node); without a bundle, every one that is due", code => 'request_renew' }) }
 sub serves_requests ($self) { return $self->orders_bundles }
 # the request's args: { bundle => 'suite' | 'domains-N' | undef (all), force => 1|0 }; the lines of the round, or a die with them
 sub request_renew ($self, $args) {
     $args = {} unless ref $args eq 'HASH';
-    die "certificates.renew: this node does not order the suite's bundles (" . ($self->suite_scope ? 'the dns feature is not enabled here' : 'scope is node: hearth cert renew --force on the node itself reissues its certificate') . ")\n" unless $self->orders_bundles;
+    die "certificates.renew: this node does not order the realm's bundles (" . ($self->suite_scope ? 'the dns feature is not enabled here' : 'scope is node: hearth cert renew --force on the node itself reissues its certificate') . ")\n" unless $self->orders_bundles;
     my $bundle = defined $args->{bundle} && length $args->{bundle} ? $args->{bundle} : undef;
     die "certificates.renew: no bundle '$bundle' (suite, domains-1, ...)\n" if defined $bundle && !$self->suite->bundle_names_ok($bundle);
     my @c = $self->suite->sync(force => bool($args->{force}), bundle => $bundle);
     my @e = @{ $self->suite->{errors} // [] };
     die join("\n", (map { "error: $_" } @e), @c) . "\n" if @e;
-    return @c ? @c : ('the suite\'s bundles are current (' . $self->status_text . ')');
+    return @c ? @c : ('the realm\'s bundles are current (' . $self->status_text . ')');
 }
 
-# the Let's Encrypt account, one per suite: /etc/letsencrypt/accounts as a tar, base64, on stdout -- or read from stdin
+# the Let's Encrypt account, one per realm: /etc/letsencrypt/accounts as a tar, base64, on stdout -- or read from stdin
 sub accounts_dir ($self) { return $self->le_dir . '/accounts' }
 sub account_blob ($self) {
     return undef unless -d $self->accounts_dir;

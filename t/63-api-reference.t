@@ -3,7 +3,7 @@
 # agrees with `scope`, no example holds an address outside example.com or a string that looks like a
 # token; Hearth::API::Abilities holds the records (the contract both daemons load) and says which an
 # account may use; Hearth::API::Reference writes every file from the records, the install block for
-# hearth-cli from the suite's apt source (read from the node's own sources when the config names none);
+# hearth-cli from the realm's apt source (read from the node's own sources when the config names none);
 # Hearth::API (the feature module) registers the OAuth client, writes the reference on prepare/reconcile
 # and `docs` -- the full set and the user set under user/ -- lists and revokes personal tokens, and says
 # what is wrong in check.
@@ -214,7 +214,7 @@ ok !exists $j->{abilities}[0]{handler}, 'without the code'; is $j->{abilities}[2
 # getting started and the skill
 like $files->{'getting-started.md'}, qr/^# Getting started with the Hearth API at api\.example\.com$/m;
 my $gs = $files->{'getting-started.md'};
-like $gs, qr/It serves the accounts of this suite -- an address under `example\.com` or\none of its mail domains; an account of another suite signs in at that suite's own `api\.<its domain>`\./, 'which accounts this api serves';
+like $gs, qr/It serves the accounts of this realm -- an address under `example\.com` or\none of its mail domains; an account of another realm signs in at that realm's own `api\.<its domain>`\./, 'which accounts this api serves';
 # the sign-in: Basic first (one line, curl asks for the password), then the body form for a script -- the password read
 # silently into a 0600 body file, sent with -d \@login.json, the file removed; never on the command line
 like $gs, qr{^umask 077; curl -sS -u you\@example\.com -X POST 'https://api\.example\.com/api/v1/auth/login' > session\.json$}m, 'the Basic form: one line, curl asks for the password';
@@ -242,22 +242,22 @@ like $files->{'skill/SKILL.md'}, qr/run on the one-hour admin token/, 'the admin
 # getting started: the reference behind the token, the admin token, hearth-cli (no apt source known here: the line says so)
 like $gs, qr/The reference answers to the same token as the API\s+\(section 2\), and lists what\s+your account may use/, 'getting started says the pages want the token';
 like $gs, qr/^## 1\. Get a token -- three ways in$/m; like $gs, qr/^\*\*With curl\.\*\* /m; like $gs, qr/^\*\*With hearth-cli\.\*\* /m; like $gs, qr/^\*\*As an app or a Claude\.\*\* /m, 'the three ways in';
-like $gs, qr/^## 2\. Send it with every call -- one token, everywhere$/m; like $gs, qr/\*\*One token, everywhere\.\*\* The token is good at every app of the suite/, 'the one-token-everywhere rule';
+like $gs, qr/^## 2\. Send it with every call -- one token, everywhere$/m; like $gs, qr/\*\*One token, everywhere\.\*\* The token is good at every app of the realm/, 'the one-token-everywhere rule';
 like $gs, qr/^## 6\. Limits$/m; like $gs, qr/20 requests a second per client address on each of its nodes, with a burst of 60/, 'the limits'; like $gs, qr/^\| 502, 503 \|/m, 'the relay statuses';
 like $gs, qr{^## 4\. Scopes, and the admin token$}m; like $gs, qr{POST https://api\.example\.com/api/v1/auth/admin-token}, 'the step-up'; like $gs, qr/one-hour admin token/;
 like $gs, qr{^## 5\. hearth-cli, and a Claude Code skill$}m;
-like $gs, qr/^# the suite's apt source is not named yet \(features\.api\.apt_source\): ask your administrator for its line, then\nsudo apt install hearth-cli\nhearth-cli login you\@example\.com$/m, 'no apt source: the install block says so';
+like $gs, qr/^# the realm's apt source is not named yet \(features\.api\.apt_source\): ask your administrator for its line, then\nsudo apt install hearth-cli\nhearth-cli login you\@example\.com$/m, 'no apt source: the install block says so';
 like $gs, qr{^curl -sS -K ~/\.config/hearth-api/curlrc 'https://api\.example\.com/skill/SKILL\.md' > ~/\.claude/skills/hearth-api/SKILL\.md$}m, 'the skill is fetched with the token';
-unlike $gs, qr/--ca/, 'no CA word for a suite that is not on its own authority';
-# the install block with an apt source and a key URL, on a suite with its own CA
+unlike $gs, qr/--ca/, 'no CA word for a realm that is not on its own authority';
+# the install block with an apt source and a key URL, on a realm with its own CA
 {
     my $r = Hearth::API::Reference->new(abilities => [], base_domain => 'example.com', apt_source => 'deb [signed-by=/etc/apt/keyrings/suite.asc] https://apt.example.com/apt unstable main', apt_key_url => 'https://apt.example.com/apt/suite.asc', own_ca => 1);
     is_deeply [ $r->install_lines ], [ 'sudo install -d /etc/apt/keyrings', "curl -fsSL 'https://apt.example.com/apt/suite.asc' | sudo tee /etc/apt/keyrings/suite.asc >/dev/null",
                                         "echo 'deb [signed-by=/etc/apt/keyrings/suite.asc] https://apt.example.com/apt unstable main' | sudo tee /etc/apt/sources.list.d/hearth.list >/dev/null", 'sudo apt update && sudo apt install hearth-cli' ], 'the install block: the key, the line, the install';
-    is $r->login_line('ann@example.com'), 'hearth-cli login ann@example.com --ca <the suite CA certificate>', 'a suite on its own CA: --ca';
-    like $r->getting_started, qr/This suite signs its certificates with its own authority: `--ca` names its certificate, which your administrator\nprints with `sudo hearth cert ca` on a node/, 'and getting started says where the certificate comes from';
+    is $r->login_line('ann@example.com'), 'hearth-cli login ann@example.com --ca <the realm CA certificate>', 'a realm on its own CA: --ca';
+    like $r->getting_started, qr/This realm signs its certificates with its own authority: `--ca` names its certificate, which your administrator\nprints with `sudo hearth cert ca` on a node/, 'and getting started says where the certificate comes from';
     my $r2 = Hearth::API::Reference->new(abilities => [], base_domain => 'example.com', apt_source => 'deb [signed-by=/etc/apt/keyrings/suite.asc] https://apt.example.com/apt unstable main');
-    is(($r2->install_lines)[1], '# /etc/apt/keyrings/suite.asc: the key the packages are signed with -- copy it from a machine of the suite, or ask your administrator for it', 'no key URL: the keyring is named for the administrator');
+    is(($r2->install_lines)[1], '# /etc/apt/keyrings/suite.asc: the key the packages are signed with -- copy it from a machine of the realm, or ask your administrator for it', 'no key URL: the keyring is named for the administrator');
     is $r2->login_line, 'hearth-cli login you@example.com';
     check_files($r->files); check_files($r2->files);
 }
@@ -368,7 +368,7 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
 }
 
 # ---- the HTML view (Hearth::API::App + Hearth::API::Reference's html_*): the same records as pages for a browser, behind the
-# token or the suite's cookie, filtered by the role as the files are; a stranger in a browser goes to the login
+# token or the realm's cookie, filtered by the role as the files are; a stranger in a browser goes to the login
 {
     package FakeDocsStore;
     my %ann = (account_id => 1, email => 'ann@example.com', display_name => 'Ann', roles => ['user'], status => 'active');
@@ -398,7 +398,7 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
       ->element_exists('.app__body > label.pane-backdrop[for=pane-toggle]', 'the backdrop that closes the drawer')->element_exists('main > .pane-bar > label[for=pane-toggle]', 'the bar button that opens it')
       ->element_exists('main > .pane-bar > input.ref-search', 'the search box in the bar as well')
       ->element_exists_not('#g-admin', 'no admin family for a user')->element_exists_not('#fleet', 'no admin ability')->content_like(qr/as <strong>ann\@example\.com<\/strong>/, 'as the person')
-      ->content_like(qr/The abilities your account may use are listed; the administrator's are not\./)->element_exists('header.topbar', 'the suite\'s header')->content_like(qr/_theme\/theme\.css/, 'the skin\'s stylesheet');
+      ->content_like(qr/The abilities your account may use are listed; the administrator's are not\./)->element_exists('header.topbar', 'the realm\'s header')->content_like(qr/_theme\/theme\.css/, 'the skin\'s stylesheet');
     my $dom = $t->tx->res->dom;
     is_deeply [ map { $_->attr('id') } $dom->find('details.ref-ability')->each ], [ map { $_->{id} } @user ], 'the index lists exactly the user abilities, in order';
     my $idx = JSON::PP->new->decode($dom->at('script#ref-index')->text); is_deeply [ map { $_->{id} } @$idx ], [ map { $_->{id} } @user ], 'the search index is the same list';
@@ -408,12 +408,12 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
     like $dom->at('#drive-list .ref-pane[data-pane=cli]')->all_text, qr/^hearth-cli drive ls Photos --viewable 1 --all 1\n/, 'the hearth-cli pane holds the line'; like $dom->at('#drive-list .ref-pane[data-pane=curl]')->all_text, qr/^curl -s 'https:\/\/api\.example\.com\/api\/v1\/drive\/list\?path=Photos/, 'the cURL pane';
     like $dom->at('#drive-list .ref-pane[data-pane=mcp]')->all_text, qr/"method" : "tools\/call"/, 'the MCP pane'; like $dom->at('#drive-download .ref-pane[data-pane=mcp]')->all_text, qr/^No MCP tool: it carries bytes/, 'and why there is none for a download';
     ok $dom->at('#drive-list .ref-params td'), 'the parameters table'; like $dom->at('#drive-list .ref-call')->all_text, qr/GET\s+\/api\/v1\/drive\/list\s+a signed-in account, with a token of scope read or above/, 'the call line';
-    unlike $t->tx->res->body, qr/<script[^>]+src="(?!\/_theme\/)|<link[^>]+href="(?!\/_theme\/)|url\(https?:|\@import/, 'nothing fetched from outside the suite: no script or stylesheet of another origin (the skin\'s come from /_theme/)';
+    unlike $t->tx->res->body, qr/<script[^>]+src="(?!\/_theme\/)|<link[^>]+href="(?!\/_theme\/)|url\(https?:|\@import/, 'nothing fetched from outside the realm: no script or stylesheet of another origin (the skin\'s come from /_theme/)';
     # the admin token: the admin family too
     $t->get_ok('/' => { %HTML, Authorization => $A })->status_is(200)->element_exists('#g-admin')->element_exists('#fleet', 'an admin ability is there')->content_like(qr/You are an administrator/)->content_like(qr/needs the one-hour admin token/);
     is scalar($t->tx->res->dom->find('details.ref-ability')->size), scalar @all, 'an administrator sees every ability';
     like $t->tx->res->dom->at('#fleet .ref-pane[data-pane=curl]')->all_text, qr/Bearer [\$]ADMIN_TOKEN/, 'an admin example holds the admin token';
-    # the suite's cookie, as a browser carries it: a user's, an administrator's
+    # the realm's cookie, as a browser carries it: a user's, an administrator's
     $t->get_ok('/' => { %HTML, Cookie => $C })->status_is(200)->element_exists_not('#g-admin')->content_like(qr/as <strong>ann\@example\.com<\/strong>/, 'the user\'s cookie: the user set');
     $t->get_ok('/' => { %HTML, Cookie => $D })->status_is(200)->element_exists('#g-admin')->content_like(qr/as <strong>bob\@example\.com<\/strong>/, 'the administrator\'s cookie: everything');
     $t->get_ok('/reference' => { %HTML, Cookie => $C })->status_is(200)->text_like('h1' => qr/The API/, '/reference is the index too');

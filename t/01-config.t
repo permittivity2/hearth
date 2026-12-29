@@ -11,7 +11,7 @@ mkdir "$d/config.d";
 
 # no file at all -> defaults
 my $c = Hearth::Config->new(conf_path => "$d/none.conf");
-is_deeply $c->load, { base_domain => 'example.com', features => {} }, 'defaults when no config exists';
+is_deeply $c->load, { base_domain => 'example.com', realm => 'example.com', features => {} }, 'defaults when no config exists (realm: the same name)';
 is $c->conf_d, '/etc/hearth/config.d', 'default drop-in dir when there is no include';
 
 spew_atomic("$d/hearth.conf", <<"EOT");

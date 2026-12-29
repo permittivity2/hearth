@@ -42,7 +42,7 @@ sub sources ($self, $scheme = 'https', @set) {
     my %urls = map { $_->[0] => "$scheme://$_->[1].$bd" } grep { $self->on($_->[0]) } ([ notes => 'notes' ], [ drive => 'drive' ], [ calendar => 'calendar' ], [ contacts => 'contacts' ]);
     my $dbh = eval { $self->identity->dbh };
     my $notes_ok = $dbh && eval { my ($ok) = $dbh->selectrow_array("SELECT to_regclass('notes.notes') IS NOT NULL"); $ok };
-    $urls{notes} //= "$scheme://notes.$bd" if $notes_ok;     # the notes app is somewhere in the suite whenever its table is: a hit links to it even from a node that does not run it
+    $urls{notes} //= "$scheme://notes.$bd" if $notes_ok;     # the notes app is somewhere in the realm whenever its table is: a hit links to it even from a node that does not run it
     my $drive = $self->on('drive');
     my $cal = $self->on('calendar');
     return Hearth::Search::Sources->new(
@@ -53,7 +53,7 @@ sub sources ($self, $scheme = 'https', @set) {
     );
 }
 
-# Ask mode: Hearth::Search::AI on the suite's AI service (Hearth::AI::Client) and the database's
+# Ask mode: Hearth::Search::AI on the realm's AI service (Hearth::AI::Client) and the database's
 # consent table; a test sets a fake with ->ai($fake). Built for each request: the config is current.
 sub ai ($self, @set) {
     if (@set) { $self->{ai} = $set[0]; return $self }
@@ -155,8 +155,8 @@ sub api ($c) {
         my $ai = $c->app->ai;
         my $me = $c->current;
         my $st = $ai->status($me->{account_id});
-        return $c->render(json => { error => 'Ask (the search\'s AI) is off in this suite: features.search.ai.enabled is not set on the search nodes', ai => \0 }, status => 503) unless $st->{enabled};
-        return $c->render(json => { error => 'Ask has no AI service to ask in this suite (the ai feature, or fleet.ai)', ai => \0 }, status => 503) unless $st->{configured};
+        return $c->render(json => { error => 'Ask (the search\'s AI) is off in this realm: features.search.ai.enabled is not set on the search nodes', ai => \0 }, status => 503) unless $st->{enabled};
+        return $c->render(json => { error => 'Ask has no AI service to ask in this realm (the ai feature, or fleet.ai)', ai => \0 }, status => 503) unless $st->{configured};
         return $c->render(json => { error => 'Ask needs your agreement to the search\'s AI notice first: read it with ai-consents and agree with ai-consent-agree (use "search"), or on the search page', consent_required => \1, use => 'search',
                                     notice => Hearth::Search::AI::notice_text(), sha => Hearth::Search::AI::notice_sha256() }, status => 409) unless $st->{consented};
         $answer = $ai->ask($me, $q, $src, @$kinds);
@@ -230,7 +230,7 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 % if ($asked) {
 %   my $s = $answer->{state} // '';
 %   if ($s eq 'not_configured') {
-<div class="ask-box ask-off"><p>Ask is not available: no AI service is set up for this suite. The search below works as always.</p></div>
+<div class="ask-box ask-off"><p>Ask is not available: no AI service is set up for this realm. The search below works as always.</p></div>
 %   } elsif ($s eq 'not_consented') {
 <div class="ask-box ask-consent"><h2>Before Ask answers</h2>
 <pre class="notice"><%= $notice %></pre>

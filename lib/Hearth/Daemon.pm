@@ -22,7 +22,7 @@ use Hearth::Util qw(run_cmd errmsg);
 #
 # What every daemon gets from here:
 #   prepare()     the hearth group, the hearth-<name> user, the database password
-#                 readable by the group (the daemon connects as the suite role)
+#                 readable by the group (the daemon connects as the realm role)
 #   reconcile()   wait for the daemon to answer; restart one left over from an
 #                 older hearthd, or one that lost its database
 #   check()       listen must be http://host:port; a daemon that answers 503 is a problem

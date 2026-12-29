@@ -11,10 +11,10 @@ use Hearth::DB::Schema ();
 use Hearth::Fleet::Client ();
 use Hearth::Util qw(table read_secret write_secret random_token valid_ipv4 node_label);
 
-# Feature module `ai` (docs/ai.md): the suite's one Anthropic client, hearth-ai.service --
+# Feature module `ai` (docs/ai.md): the realm's one Anthropic client, hearth-ai.service --
 # Hearth::AI::App behind /usr/bin/hearth-ai. Other features (search's Ask mode, the calendar's
 # proposals) never hold an API key: they send the Messages API request they would have sent to
-# Anthropic to this daemon, with the suite's token, and get Anthropic's answer back untouched
+# Anthropic to this daemon, with the realm's token, and get Anthropic's answer back untouched
 # (Hearth::AI::Client is what they call). The daemon adds the key, holds each client to a daily
 # budget and records every call in ai.requests.
 #
@@ -38,7 +38,7 @@ use Hearth::Util qw(table read_secret write_secret random_token valid_ipv4 node_
 #   fleet:
 #     ai: [203.0.113.9, 203.0.113.10]   # the nodes that run it, tried in order (every node that calls it)
 #
-# Two suite secrets under /etc/hearth/secrets/ (0640 root:hearth), carried by `hearth export | hearth import`:
+# Two realm secrets under /etc/hearth/secrets/ (0640 root:hearth), carried by `hearth export | hearth import`:
 # ai.anthropic.key (hearth ai key, from stdin) and ai.token (made on the first apply; what callers
 # present). Neither is ever printed -- except by `hearth ai token --show`, on purpose.
 #
@@ -158,7 +158,7 @@ sub health ($self) {
 }
 
 sub forget ($self) { return () }
-# the accounting is the database's; the token and the key are suite secrets that other nodes hold too
+# the accounting is the database's; the token and the key are realm secrets that other nodes hold too
 sub data ($self) { return ({ what => 'the AI accounting (schema ai)', db => 1 }, { what => 'the AI token', path => $self->token_file }, { what => 'the Anthropic API key', path => $self->key_file }) }
 
 # ---- the doctor ----------------------------------------------------------------------------------------
@@ -211,7 +211,7 @@ sub verbs ($self) {
         { name => 'status', summary => 'is the service answering, is the upstream reachable, is the key set, today\'s counts', code => 'cmd_status', root => 1, read => 1 },
         { name => 'usage', args => '[--days N] [--json]', summary => 'requests, tokens, cache reads, searches and refusals per client per day (default 7 days)', code => 'cmd_usage', root => 1, read => 1 },
         { name => 'key', summary => 'set the Anthropic API key (read from stdin, never an argument; never printed)', code => 'cmd_key', root => 1 },
-        { name => 'token', args => '[--show]', summary => 'the suite\'s AI token for a client outside Hearth: printed only with --show', code => 'cmd_token', root => 1 },
+        { name => 'token', args => '[--show]', summary => 'the realm\'s AI token for a client outside Hearth: printed only with --show', code => 'cmd_token', root => 1 },
         { name => 'ping', summary => 'ask the service from here, through fleet.ai (and this node), as a client would', code => 'cmd_ping', root => 1, read => 1 },
     );
 }
@@ -293,7 +293,7 @@ sub cmd_token ($self, @args) {
     my $f = $self->token_file;
     die "no AI token yet (sudo hearth apply makes one)\n" unless -s $f;
     if ($o->{show}) { $self->say(read_secret($f)); return 0 }
-    $self->say("the AI token is set ($f); hearth ai token --show prints it, for a client outside Hearth. Features of the suite read it themselves.");
+    $self->say("the AI token is set ($f); hearth ai token --show prints it, for a client outside Hearth. Features of the realm read it themselves.");
     return 0;
 }
 

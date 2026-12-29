@@ -130,7 +130,7 @@ def test_no_profile_in_use_says_what_to_do(run):
 
 
 def test_before_a_sign_in_only_the_built_ins_exist(run, api, secrets):
-    """No profile: the help says to sign in; a suite command is not there yet, with the same hint."""
+    """No profile: the help says to sign in; a realm command is not there yet, with the same hint."""
     import pytest
     with pytest.raises(SystemExit) as e:
         run("--help")

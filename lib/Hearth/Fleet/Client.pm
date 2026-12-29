@@ -21,11 +21,11 @@ use Hearth::Util qw(slurp spew_atomic errmsg cert_covers);
 #   my $r = $c->run($node, 'apply', on_log => sub ($text) { print $text });   # start, follow, { node, job, state, rc, log }
 #   my $v = $c->verb($node, [qw(mail quota x@example.com 5G)]);   # POST /verb: { node, rc, out, err } -- dies with the reason when it could not run
 #   my $h = $c->healthz($node);                            # unsigned: { node, ok, hearthd, name } or { node, error }
-#   $c->trust($node, 'node.other.example');                # pin a certificate name by hand (a node of another suite)
+#   $c->trust($node, 'node.other.example');                # pin a certificate name by hand (a node of another realm)
 #   my $p = $c->dns_challenge($node, 'set', 'www.example.com', $validation);   # a DNS-01 proof published on the dns node
 #   $c->dns_challenge($node, 'clear', 'www.example.com');                        # ... and removed (docs/fleet.md, "DNS-01 through the listener")
 #   my $w = $c->dns_answers($node);                        # { node, ok, base_domain } or { node, error, refused | no_dns }
-#   my $l = $c->cert_bundles($node);                      # the suite's bundles a dns node holds: { node, ok, bundles } (docs/certificates.md)
+#   my $l = $c->cert_bundles($node);                      # the realm's bundles a dns node holds: { node, ok, bundles } (docs/certificates.md)
 #   my $b = $c->cert_bundle($node, 'suite');           # one bundle, certificate chain and key: { node, ok, name, names, fullchain, key, ... }
 #   $c->cert_refresh($node);                               # tell a node a bundle changed: it pulls now
 #
@@ -40,9 +40,9 @@ use Hearth::Util qw(slurp spew_atomic errmsg cert_covers);
 # -- afterwards the certificate must carry the pinned name before a request is sent, or the
 # node is refused ("hearth fleet forget <node>" clears a pin). A pinned name wins over the
 # base_domain rule: `hearth fleet trust <node> <name>` pins a name by hand (by_hand: 1) for a
-# node of another suite this one asks (an edge in front of two suites). Errors are one line
+# node of another realm this one asks (an edge in front of two realms). Errors are one line
 # that says what to do: no listener there, refused with the listener's reason, a clock out
-# of step, a certificate of another suite. A connect that fails for a moment (the handshake
+# of step, a certificate of another realm. A connect that fails for a moment (the handshake
 # not answered while the listener was busy, a reset) is tried again, 1 s then 2 s later,
 # before the node is called unreachable. A status or doctor answer the node served from its
 # cache (docs/fleet.md) carries its age: ask() returns it as `age` (seconds; 0 when fresh).
@@ -176,7 +176,7 @@ sub request ($self, $node, $method, $path, $body = undef, %o) {
         $r->{pinned} = 1;
     }
     else {
-        return { error => "$host: the certificate carries no name of this node under .$bd (" . (join(', ', @names) || 'no name') . ($claimed ? "; it calls itself $claimed" : '') . ") -- is that a Hearth node of this suite? (a node of another suite: sudo hearth fleet trust $host <its name>)" };
+        return { error => "$host: the certificate carries no name of this node under .$bd (" . (join(', ', @names) || 'no name') . ($claimed ? "; it calls itself $claimed" : '') . ") -- is that a Hearth node of this realm? (a node of another realm: sudo hearth fleet trust $host <its name>)" };
     }
     my $hearthd = ref $r->{json} eq 'HASH' ? ($r->{json}{hearthd} // $r->{json}{hearth}) : undef;
     eval { $self->remember($host, name => $r->{name}, (defined $hearthd ? (hearthd => $hearthd) : ())); 1 } or warn 'cannot record the node: ' . errmsg($@) . "\n";
@@ -416,14 +416,14 @@ sub dns_answers ($self, $node) {
     return { node => $node, ok => 1, base_domain => $j->{base_domain}, zones => [ map { lc } @zones ], name => $r->{name} // $j->{node} };
 }
 
-# ---- the suite's certificate bundles (docs/certificates.md "Suite scope: bundles") -------------------------------
+# ---- the realm's certificate bundles (docs/certificates.md "Bundles for the whole realm") -------------------------------
 
 # GET /cert/bundles on a dns node: { node, ok, bundles => [ { name, names, fingerprint, not_before, not_after, issued_by, issued_at } ] } or { node, error }
 sub cert_bundles ($self, $node) {
     my $r = $self->request($node, 'GET', '/cert/bundles');
     return { node => $node, error => $r->{error} } if $r->{error};
     my $said = ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef;
-    return { node => $node, error => host_of($node) . " answered HTTP $r->{status}: " . ($said // $r->{reason}) . ' (a hearthd older than the suite scope?)' } unless $r->{status} == 200 && ref $r->{json} eq 'HASH' && ref $r->{json}{bundles} eq 'ARRAY';
+    return { node => $node, error => host_of($node) . " answered HTTP $r->{status}: " . ($said // $r->{reason}) . ' (a hearthd older than scope suite?)' } unless $r->{status} == 200 && ref $r->{json} eq 'HASH' && ref $r->{json}{bundles} eq 'ARRAY';
     return { node => $node, ok => 1, bundles => $r->{json}{bundles}, scope => $r->{json}{scope}, name => $r->{name} };
 }
 

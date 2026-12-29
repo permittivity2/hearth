@@ -221,7 +221,7 @@ is_deeply \@again, [], 'second reconcile changes nothing at all' or diag explain
     my @ch = $mn->reconcile;
     like "@ch", qr/postgres listens on localhost, 203\.0\.113\.9, allows 203\.0\.113\.0\/24, 198\.51\.100\.0\/24.*restarted postgresql/, 'access opened and postgres restarted' or diag explain \@ch;
     is slurp("$d/pgetc/18/main/conf.d/hearth.conf"), "# Managed by hearth (db feature) -- do not edit; change features.db.listen or features.db.max_connections and run `hearth apply`.\nlisten_addresses = 'localhost, 203.0.113.9'\n"
-      . "# every Hearth daemon holds one idle connection: about three per node of the suite, plus the roles (docs/db.md, Connections)\nmax_connections = 200\n", 'conf.d written: the listen addresses and the connection limit (default 200)';
+      . "# every Hearth daemon holds one idle connection: about three per node of the realm, plus the roles (docs/db.md, Connections)\nmax_connections = 200\n", 'conf.d written: the listen addresses and the connection limit (default 200)';
     like slurp("$d/pgetc/18/main/pg_hba.conf"), qr/^local   all   all   peer\nhost    all   all   127\.0\.0\.1\/32   scram-sha-256\n# BEGIN hearth .*\nhost    all             all             203\.0\.113\.0\/24\s+scram-sha-256\nhost\s+all\s+all\s+198\.51\.100\.0\/24\s+scram-sha-256\n# END hearth\n$/s, 'pg_hba block appended, the rest kept';
     ok((grep { "@{ $_->{argv} }" =~ /systemctl --no-ask-password restart -- postgresql\.service/ } @cmds), 'restart command');
     @cmds = ();
@@ -237,7 +237,7 @@ is_deeply \@again, [], 'second reconcile changes nothing at all' or diag explain
 {
     my @journal;
     my $mc = sub (%f) { Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, %f }, runner => $runner, connect => sub { $fake }, journal => sub (@l) { push @journal, @l }) };
-    like join("\n", @{ $mc->(max_connections => 'lots')->check->{problems} }), qr/^max_connections must be a whole number of connections, at least 10 \(the default is 200: about three per node of the suite, plus the roles\)$/m, 'a bad value is a problem';
+    like join("\n", @{ $mc->(max_connections => 'lots')->check->{problems} }), qr/^max_connections must be a whole number of connections, at least 10 \(the default is 200: about three per node of the realm, plus the roles\)$/m, 'a bad value is a problem';
     like join("\n", @{ $mc->(max_connections => 5)->check->{problems} }), qr/max_connections must be a whole number/, 'too small too';
     like join("\n", @{ $mc->(lock_wait_seconds => 'soon')->check->{problems} }), qr/^lock_wait_seconds must be a whole number of seconds, at least 5 \(the default is 60: how long an apply waits at a database lock that another node holds\)$/m, 'lock_wait_seconds: a word is a problem';
     like join("\n", @{ $mc->(lock_wait_seconds => 2)->check->{problems} }), qr/lock_wait_seconds must be a whole number/, 'under 5 too';
@@ -269,11 +269,11 @@ is_deeply \@again, [], 'second reconcile changes nothing at all' or diag explain
     $survey{rows} .= "mail|203.0.113.6|10\nhearth|local|5\n";          # 165 of 200
     $r = $mc->()->check;
     is_deeply $r->{problems}, [], '165 of 200: no problem';
-    is_deeply $r->{notes}, [ "database connections: 165 of 200 in use (82 %; the last 3 are the superuser's): hearth from 203.0.113.5: 60, pdns from 203.0.113.7: 40, badips from 203.0.113.8: 30, hearth from 203.0.113.9: 20, mail from 203.0.113.6: 10 and 5 more -- features.db.max_connections raises the limit (about three per node of the suite, plus the roles)" ], 'a note from 80 %, the holders by role and client node' or diag explain $r;
+    is_deeply $r->{notes}, [ "database connections: 165 of 200 in use (82 %; the last 3 are the superuser's): hearth from 203.0.113.5: 60, pdns from 203.0.113.7: 40, badips from 203.0.113.8: 30, hearth from 203.0.113.9: 20, mail from 203.0.113.6: 10 and 5 more -- features.db.max_connections raises the limit (about three per node of the realm, plus the roles)" ], 'a note from 80 %, the holders by role and client node' or diag explain $r;
     # 95 %: a problem
     $survey{rows} = "hearth|203.0.113.5|120\npdns|203.0.113.7|72\n";   # 192 of 200
     $r = $mc->()->check;
-    is_deeply $r->{problems}, [ "database connections: 192 of 200 in use (96 %; the last 3 are the superuser's): hearth from 203.0.113.5: 120, pdns from 203.0.113.7: 72 -- features.db.max_connections raises the limit (about three per node of the suite, plus the roles)" ], 'a problem from 95 %' or diag explain $r;
+    is_deeply $r->{problems}, [ "database connections: 192 of 200 in use (96 %; the last 3 are the superuser's): hearth from 203.0.113.5: 120, pdns from 203.0.113.7: 72 -- features.db.max_connections raises the limit (about three per node of the realm, plus the roles)" ], 'a problem from 95 %' or diag explain $r;
     is_deeply $r->{notes}, [], 'and not a note as well';
     like slurp("$d/textfile/db.prom"), qr/^hearth_db_connections_used 192$/m, 'db.prom follows';
     # postgres still runs the old limit: a note while there is room, a problem past 80 % of what runs
@@ -285,7 +285,7 @@ is_deeply \@again, [], 'second reconcile changes nothing at all' or diag explain
     $survey{rows} = "hearth|203.0.113.5|85\n";
     $r = $mc->()->check;
     is_deeply $r->{problems}, [ 'max_connections 200 is set but PostgreSQL still runs with 100: `sudo hearth db restart` applies it (postgresql restarts, a few seconds)' ], 'past 80 % of the running limit the pending restart is a problem' or diag explain $r;
-    is_deeply $r->{notes}, [ "database connections: 85 of 100 in use (85 %; the last 3 are the superuser's): hearth from 203.0.113.5: 85 -- features.db.max_connections raises the limit (about three per node of the suite, plus the roles)" ], 'and the 85 % stays a note (a problem from 95 %)';
+    is_deeply $r->{notes}, [ "database connections: 85 of 100 in use (85 %; the last 3 are the superuser's): hearth from 203.0.113.5: 85 -- features.db.max_connections raises the limit (about three per node of the realm, plus the roles)" ], 'and the 85 % stays a note (a problem from 95 %)';
     # the verb: a plain restart; --pending asks pg_settings first
     @cmds = (); @journal = ();
     is $mc->()->cmd_restart, 0, 'hearth db restart';
@@ -366,7 +366,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
 # what superuser SQL looks like on psql's stdin: one transaction under the catalog lock, with the deadline (Hearth::DB::_under_catalog_lock)
 sub locked ($sql, $wait = 60) { return "BEGIN;\nSET LOCAL lock_timeout = '${wait}s';\nSELECT pg_advisory_xact_lock(hashtext('hearth.catalog')) AS locked \\gset\n${sql}COMMIT;\n" }
 
-# ---- liveness: postgresql running with no cluster online, or unreachable as the suite role
+# ---- liveness: postgresql running with no cluster online, or unreachable as the realm role
 {
     local $pg{lsclusters} = "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n";
     my $lm = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, connect => sub { $fake });
@@ -374,7 +374,7 @@ sub locked ($sql, $wait = 60) { return "BEGIN;\nSET LOCAL lock_timeout = '${wait
     { local $pg{lsclusters} = "18  main    5432 down   postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n";
       like join("\n", @{ $lm->check->{problems} }), qr/postgresql is running but no cluster is online/, 'no cluster online' }
     my $dead = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, connect => sub { die "cannot connect to the database hearth on 127.0.0.1:5432 as hearth: connection refused\n" });
-    like join("\n", @{ $dead->check->{problems} }), qr/cannot connect to the database as the suite role: cannot connect to the database hearth on 127\.0\.0\.1:5432 as hearth: connection refused/, 'unreachable as the suite role';
+    like join("\n", @{ $dead->check->{problems} }), qr/cannot connect to the database as the realm role: cannot connect to the database hearth on 127\.0\.0\.1:5432 as hearth: connection refused/, 'unreachable as the realm role';
 }
 
 
@@ -402,7 +402,7 @@ sub locked ($sql, $wait = 60) { return "BEGIN;\nSET LOCAL lock_timeout = '${wait
     ok !-e "$d/pgetc/18/main/conf.d/hearth.conf", 'file gone'; is slurp("$d/pgetc/18/main/pg_hba.conf"), "local all all peer\n", 'only hearth\'s lines left the hba';
     my @data = $fm->data;
     is_deeply [ map { $_->{path} } @data ], [ '/var/lib/postgresql/18/main', "$d/secrets/db.password", "$d/secrets/db.superuser.password" ], 'the cluster, then the passwords (the role\'s, the superuser\'s)';
-    like $data[0]{what}, qr/the suite's whole database, every feature's schema/, 'the cluster is explained';
+    like $data[0]{what}, qr/the realm's whole database, every feature's schema/, 'the cluster is explained';
     @cmds = ();
     my @fd = $fm->forget_data;
     like "@fd", qr/dropped cluster 18\/main \(\/var\/lib\/postgresql\/18\/main\) removed the hearth role's password/, '--data drops the cluster and the password' or diag explain \@fd;
@@ -427,7 +427,7 @@ sub locked ($sql, $wait = 60) { return "BEGIN;\nSET LOCAL lock_timeout = '${wait
                              role_connect => sub ($role, $pw, $db) { push @tried, [ $role, $pw, $db ]; return $role_err{$role} });
     my ($su, $why) = $rm->superuser_access;
     ok !$su, 'no superuser without the secret';
-    is $why, "no password for the superuser of the database on 203.0.113.30 here: hearth import from a node of the suite brings $suf", 'the reason names the fix';
+    is $why, "no password for the superuser of the database on 203.0.113.30 here: hearth import from a node of the realm brings $suf", 'the reason names the fix';
     like exception(sub { $rm->superuser_sql('SELECT 1') }), qr/^cannot run SQL as the database superuser: no password for the superuser of the database on 203\.0\.113\.30 here: hearth import/, 'superuser SQL dies with it';
     is $rm->superuser_value('SELECT 1'), undef, 'superuser_value: undef'; is $rm->role_exists('pdns'), 0, 'role_exists: 0';
     spew_atomic($suf, "su-secret\n", 0600);
@@ -493,14 +493,14 @@ sub locked ($sql, $wait = 60) { return "BEGIN;\nSET LOCAL lock_timeout = '${wait
     $role_err{pdns} = 'FATAL: password authentication failed for user "pdns"';
     is_deeply [ $rm->role_doctor('pdns', file => $rolef) ], [ 'the pdns role cannot connect to the database on 203.0.113.30:5432 (FATAL: password authentication failed for user "pdns"): sudo hearth apply makes the role, or says that it exists with another password' ], 'doctor: with the superuser at hand, apply is the fix';
     unlink $suf;
-    is_deeply [ $rm->role_doctor('pdns', file => $rolef) ], [ "the pdns role cannot connect to the database on 203.0.113.30:5432 (FATAL: password authentication failed for user \"pdns\"); this node cannot make it: no password for the superuser of the database on 203.0.113.30 here: hearth import from a node of the suite brings $suf, then sudo hearth apply" ], 'doctor: without it, the import first';
+    is_deeply [ $rm->role_doctor('pdns', file => $rolef) ], [ "the pdns role cannot connect to the database on 203.0.113.30:5432 (FATAL: password authentication failed for user \"pdns\"); this node cannot make it: no password for the superuser of the database on 203.0.113.30 here: hearth import from a node of the realm brings $suf, then sudo hearth apply" ], 'doctor: without it, the import first';
     delete $role_err{pdns};
     is_deeply [ $rm->role_doctor('pdns', file => $rolef) ], [], 'doctor: quiet when the role connects';
     is_deeply [ $rm->role_doctor('pdns', file => "$d/secrets/none") ], [], 'doctor: quiet without a readable secret (an unprivileged hearth status)';
     # no superuser at all: the role must exist and open with the file
     is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', file => $rolef) ], [], 'no superuser, the role opens: fine';
     $role_err{pdns} = 'FATAL: password authentication failed for user "pdns"';
-    like exception(sub { $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef) }), qr/^the pdns role cannot connect to the database on 203\.0\.113\.30:5432 \(FATAL: password authentication failed for user "pdns"\); this node cannot make or fix it: no password for the superuser of the database on 203\.0\.113\.30 here: hearth import from a node of the suite brings \Q$suf\E$/, 'no superuser, the role does not open: the import is the fix';
+    like exception(sub { $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef) }), qr/^the pdns role cannot connect to the database on 203\.0\.113\.30:5432 \(FATAL: password authentication failed for user "pdns"\); this node cannot make or fix it: no password for the superuser of the database on 203\.0\.113\.30 here: hearth import from a node of the realm brings \Q$suf\E$/, 'no superuser, the role does not open: the import is the fix';
     delete $role_err{pdns};
     # the local path is as it was: a cluster here wins, runuser over the socket, a new file sets the password of a role that exists
     { local $pg{lsclusters} = "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/x.log\n";

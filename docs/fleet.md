@@ -41,12 +41,12 @@ address>)` -- there is no ssh fallback; enable the feature there and allow this 
   before a request is sent. A node that was rebuilt under another hostname is refused until
   `hearth fleet forget <node>`.
 - **A pinned name wins; a name can be pinned by hand.** The base_domain rule only decides the first contact.
-  A node of **another suite** -- its name is under another base_domain -- is refused by that rule ("the
-  certificate carries no name of this node under .example.com ... a node of another suite: sudo hearth fleet
+  A node of **another realm** -- its name is under another base_domain -- is refused by that rule ("the
+  certificate carries no name of this node under .example.com ... a node of another realm: sudo hearth fleet
   trust"); **`hearth fleet trust <node> <name>`** pins its certificate name by hand (`by_hand: 1` in
   `nodes.yml`; `hearth fleet nodes` shows "by hand"), and from then on that node is held to that name like
-  any other. The case: one edge in front of two suites asks both suites' nodes for their sites. Its
-  certificate must still verify here -- Let's Encrypt does by itself; the other suite's Hearth CA has to be
+  any other. The case: one edge in front of two realms asks both realms' nodes for their sites. Its
+  certificate must still verify here -- Let's Encrypt does by itself; the other realm's Hearth CA has to be
   imported (`hearth cert ca import`) first. `trust` writes the pin at once and then asks the listener whether
   it shows that name, as information; `forget` clears a hand pin like any other.
 - **The master's key says who asked.** `hearth fleet key` makes an ed25519 key on the asking node,
@@ -88,16 +88,16 @@ never a shell):
 | `POST /jobs/apply`, `POST /jobs/upgrade` | yes | starts `hearth apply`, or the apt upgrade of hearthd followed by a full `hearth apply` (the postinst applies without installing packages, so a feature whose package list grew gets them here), as a **transient systemd unit** `hearth-job-<id>` and answers `{ job }` at once (202); 409 while one runs |
 | `GET /jobs/<id>` | yes | `{ job, what, state: running\|done\|failed, rc, started, finished, log }` |
 | `GET /dns/challenge` | yes | does this node publish DNS-01 proofs? `{ ok, base_domain, zones }` (`zones`: base_domain and `features.dns.zones`, every zone it publishes proofs for), or **501** `{ error }` when the dns feature is not enabled here (an asking node's doctor tells that from a refused key) |
-| `POST /dns/challenge` | yes | body `{ "name": "<fqdn>", "value": "<validation>" }`: `/usr/bin/hearth dns challenge set <name> <value>` -- the TXT record `_acme-challenge.<name>` for a node of the suite that runs no dns feature ("DNS-01 through the listener" below). The name must be a DNS name **under a zone this node serves** -- `base_domain` or one of `features.dns.zones`, so a pool node's certificate may carry the sites and mail domains of other zones (a master may not plant records in a zone that is not the suite's), the value `[A-Za-z0-9_-]{1,128}` (what Let's Encrypt hands certbot); anything else is **400** `{ error }` (`'www.elsewhere.example' is not under a zone this node serves (example.com, other.example)`), nothing runs. **501** when the dns feature is not enabled here |
+| `POST /dns/challenge` | yes | body `{ "name": "<fqdn>", "value": "<validation>" }`: `/usr/bin/hearth dns challenge set <name> <value>` -- the TXT record `_acme-challenge.<name>` for a node of the realm that runs no dns feature ("DNS-01 through the listener" below). The name must be a DNS name **under a zone this node serves** -- `base_domain` or one of `features.dns.zones`, so a pool node's certificate may carry the sites and mail domains of other zones (a master may not plant records in a zone that is not the realm's), the value `[A-Za-z0-9_-]{1,128}` (what Let's Encrypt hands certbot); anything else is **400** `{ error }` (`'www.elsewhere.example' is not under a zone this node serves (example.com, other.example)`), nothing runs. **501** when the dns feature is not enabled here |
 | `POST /dns/challenge/clear` | yes | body `{ "name": "<fqdn>" }`: `hearth dns challenge clear <name>`, the same checks |
-| `GET /cert/bundles` | yes | the suite's certificate bundles this node holds (`features.certificates.scope: suite`, docs/certificates.md "Suite scope: bundles"): `{ ok, node, scope, bundles: [ { name, names, fingerprint, not_before, not_after, issued_by, issued_at } ] }`, read from `/etc/hearth/tls/bundles/<name>/meta.json` -- no key in the list. A node that holds none answers an empty list |
-| `GET /cert/bundle/<name>` | yes | one bundle (`suite`, `domains-1`, ...): the list entry plus **`fullchain` and `key`** (PEM) -- for a node of this suite that pulls it (`hearth cert pull`). The key travels inside this listener's TLS and nowhere else; the audit line names the bundle and never the key. **404** when this node holds no such bundle, or the name is none (`domains-x`, `../x`: no such path) |
-| `POST /cert/refresh` | yes | an issuing dns node says a bundle changed: `hearth cert pull` starts here at once, as a transient unit of its own (`hearth-cert-pull-<id>`: the pull ends by restarting this listener when the node certificate changed, which a child of the listener would not survive) and the answer is 202 `{ ok, unit }`; **200** `{ ok, ignored }` on a node that does not run the suite scope. The 30-minute certificates timer is the safety net where a refresh does not arrive |
+| `GET /cert/bundles` | yes | the realm's certificate bundles this node holds (`features.certificates.scope: suite`, docs/certificates.md "Bundles for the whole realm"): `{ ok, node, scope, bundles: [ { name, names, fingerprint, not_before, not_after, issued_by, issued_at } ] }`, read from `/etc/hearth/tls/bundles/<name>/meta.json` -- no key in the list. A node that holds none answers an empty list |
+| `GET /cert/bundle/<name>` | yes | one bundle (`suite`, `domains-1`, ...): the list entry plus **`fullchain` and `key`** (PEM) -- for a node of this realm that pulls it (`hearth cert pull`). The key travels inside this listener's TLS and nowhere else; the audit line names the bundle and never the key. **404** when this node holds no such bundle, or the name is none (`domains-x`, `../x`: no such path) |
+| `POST /cert/refresh` | yes | an issuing dns node says a bundle changed: `hearth cert pull` starts here at once, as a transient unit of its own (`hearth-cert-pull-<id>`: the pull ends by restarting this listener when the node certificate changed, which a child of the listener would not survive) and the answer is 202 `{ ok, unit }`; **200** `{ ok, ignored }` on a node that does not run `scope: suite`. The 30-minute certificates timer is the safety net where a refresh does not arrive |
 
 **Who may ask for a bundle.** Like every route above: a request signed with a key `fleet.masters` allows, from the
-address that key is allowed from -- there is no other proof of "a node of this suite" than the key. Because the key of
-a bundle is the certificate's, `fleet.masters` of a dns node should hold the suite's nodes and nothing else; an edge in
-front of two suites (`hearth fleet trust`) is allowed on both and can fetch both's bundles. `hearth fleet doctor`'s list
+address that key is allowed from -- there is no other proof of "a node of this realm" than the key. Because the key of
+a bundle is the certificate's, `fleet.masters` of a dns node should hold the realm's nodes and nothing else; an edge in
+front of two realms (`hearth fleet trust`) is allowed on both and can fetch both's bundles. `hearth fleet doctor`'s list
 of masters is where to look.
 
 A job is a unit of its own, not a child of the listener: an upgrade of hearthd restarts the listener, and
@@ -106,7 +106,7 @@ the job must outlive it. Its output goes to `/var/lib/hearth/fleet/jobs/<id>.log
 `apply` or `upgrade` runs at a time.
 
 **The listener answers from a 30 s cache: N masters asking cost one run.** `hearth --json status` and
-`doctor` take a node a few seconds of CPU each, and on a real suite many nodes ask them -- the fleet screen's
+`doctor` take a node a few seconds of CPU each, and on a real realm many nodes ask them -- the fleet screen's
 timer, the edges' route refresh, the dns node's records refresh, the metrics server's targets, the monitor --
 so the listener keeps each verb's answer for **`features.fleet.cache_seconds`** (default **30**; `0` turns it
 off) and serves it to every asker within that window: the same JSON body, the same exit code, and
@@ -115,7 +115,7 @@ off) and serves it to every asker within that window: the same JSON body, the sa
 It is emptied when a job (`apply`, `upgrade`) starts or ends here, and whenever **`hearth apply` runs on the
 node** -- every apply touches the stamp `/run/hearth/applied` at its end, and a kept answer is served only
 while the stamp is as it was when the answer was made -- so a change on the node is seen by the next asker.
-Before this, a 13-node suite with nine masters ran up to twenty status/doctor commands a minute on every node
+Before this, a 13-node realm with nine masters ran up to twenty status/doctor commands a minute on every node
 and the hypervisor sat at load 12; with it, one a minute.
 
 Every signed call and every refusal is one line in the journal under the identifier **hearth-fleet**
@@ -136,7 +136,7 @@ when it changes on disk, so `hearth fleet allow` and `deny` take effect at once,
 hearth fleet status [<node>...]        every node in fleet.nodes: version, enabled set, state, in one table (exit 1 if one is not ok)
 hearth fleet doctor [<node>...]        hearth doctor on every node; an unreachable node is not ok
 hearth fleet security [--json] [<node>...]   every node's `hearth security facts` (docs/security.md) through its listener, ten nodes at a
-                                       time: one line of counts per node (unexpected listeners, outbound connections outside the suite,
+                                       time: one line of counts per node (unexpected listeners, outbound connections outside the realm,
                                        foreign units and cron files, unowned setuid binaries, world-writable files, uid 0 accounts,
                                        authorized keys, files dpkg -V finds changed, refused sign-ins, tokens and asks, what could not
                                        be read); --json every node's document as { node, hostname, ok, age, facts } or { node, ok: false,
@@ -169,13 +169,13 @@ hearth fleet run <node> apply|upgrade [--no-wait]  start the job and follow its 
 hearth fleet exec <node> <verb> [<arg>...]   run `hearth <verb> <arg>...` on that node through its listener (POST /verb, "One hearth");
                                        its output and exit code are printed and returned as they were, whatever is enabled here
 hearth fleet job <node> <id>           a job's state and log (after --no-wait, or later)
-hearth fleet trust <node> <name>       pin the node's certificate name by hand (a node of another suite)
+hearth fleet trust <node> <name>       pin the node's certificate name by hand (a node of another realm)
 hearth fleet forget <node>             clear the certificate name pinned for a node (rebuilt, or trusted by hand)
 hearth fleet dns-challenge <node> set <name> <value> | <node> clear <name>
                                        a DNS-01 proof published on (or removed from) the dns node through its listener:
                                        the explicit form of what the certbot hook does on a node without the dns feature
 hearth fleet requests [list|add <kind> [<json>]|run|cancel <id>]
-                                       the admin page's requests in the suite's database and the features' facts (see "Admin
+                                       the admin page's requests in the realm's database and the features' facts (see "Admin
                                        requests and facts"); run is what hearth-fleet-requests.timer does every minute
 ```
 
@@ -197,7 +197,7 @@ is called unreachable (`... (tried 3 times)`); refused, no route or no answer at
 ## Upgrading the fleet: a canary, then waves
 
 `hearth fleet upgrade` runs the hearthd upgrade on every node of `fleet.nodes` as a job through its listener. Since
-every pool of a suite is spread over several nodes, the nodes are upgraded **in waves of one node per pool at once**
+every pool of a realm is spread over several nodes, the nodes are upgraded **in waves of one node per pool at once**
 rather than one after the other; `hearth fleet apply` walks the same waves (an apply storm has the same hazards and
 the same payoff). The roll-out:
 
@@ -212,7 +212,7 @@ the same payoff). The roll-out:
 2. **The canary**: one node, alone, first. `--canary <node>` names it (an address of `fleet.nodes`, or the name the
    fleet screen shows), else `features.fleet.canary`, else it is the first node of `fleet.nodes` that is a plain pool
    member: its status read, no floating address held, not the database leader, no edge (the front door is no place to
-   try an upgrade), not a master, and not the node the command runs on. On a suite where nearly every node is a master
+   try an upgrade), not a master, and not the node the command runs on. On a realm where nearly every node is a master
    (the edges, the web and mail trios, the ops node all asking the fleet) the same rule without the master part picks
    it -- the first quiet master, never an edge or a holder -- and only a fleet with nothing quiet falls back to the
    first node whose status was read. It is upgraded as every node is (the job, then its status asked up to eight times, two seconds
@@ -232,7 +232,7 @@ the same payoff). The roll-out:
    waves, never beside another node (its pools are unknown). It may be back by then; if not, it is reported as
    unreachable and skipped, as always.
 5. **The masters** -- the nodes with a master key and `fleet.nodes`: the operator's box, the metrics server, and on a
-   suite with edges and dns nodes those too, since they ask the fleet for routes and records -- come after the
+   realm with edges and dns nodes those too, since they ask the fleet for routes and records -- come after the
    waves, dealt into waves of their own by the same pool rule (three edges never restart together), numbered on from
    the members' waves (the plan line says `(masters)`), and **the node the command runs on is last of all** (its own
    listener restarts under it, as before).
@@ -262,7 +262,7 @@ sudo hearth fleet upgrade --serial               # the old walk: one node after 
 sudo hearth fleet apply --parallel 1             # the same plan, one node per wave
 ```
 
-**Time.** On a suite of 33 nodes -- ten trios (notes, drive, calendar, search, db, dns, mail, webmail, edges, a
+**Time.** On a realm of 33 nodes -- ten trios (notes, drive, calendar, search, db, dns, mail, webmail, edges, a
 login trio), a backup server, a metrics/monitor node and the operator's box -- the serial walk took 24 minutes: 26
 nodes at 15-30 s each, and the three edges, the three dns nodes and the metrics node at about two minutes each (the
 edge asks every node for its routes and re-renders nginx and the firewall; the dns node refreshes every node's
@@ -327,7 +327,7 @@ hearth: no node in the fleet runs drive            (exit 2)
   root-equivalent already (they start `apply` and the upgrade). The asking side needs root too (the master key is root's).
 - **What is refused (403, a reason, nothing runs):** an argv whose first word is **`enable disable forget apply import export
   mcp fleet help`**, or anything starting with `-`. `apply` and the upgrade have jobs (`hearth fleet run`); `fleet` would
-  recurse; `export` prints the suite's secrets; `import` needs stdin; `enable`, `disable` and `forget` change what a node is
+  recurse; `export` prints the realm's secrets; `import` needs stdin; `enable`, `disable` and `forget` change what a node is
   and stay on the node (or `hearth fleet apply` after a config change); `mcp` and `help` are interactive. A node running a
   verb for a master never forwards it again (`HEARTH_FLEET_INSIDE` is set for it), so a verb cannot bounce between nodes.
   **Not here (409, `<feature> is not enabled on <node>`, nothing runs):** a verb whose first word is a feature's command
@@ -342,7 +342,7 @@ hearth: no node in the fleet runs drive            (exit 2)
   here (also for a feature this node runs, to reach another member of a pool), with no search and no `running on` line.
   `<node>` is an entry of `fleet.nodes` as it stands there, **or the name the fleet screen shows** (the hostname the node's
   status gives, with or without the domain, any case) -- `hearth fleet exec mail82 mail quota x@example.com`; so do
-  `fleet ask`, `fleet run` and `fleet job`. An address is never looked up (another suite's node is reached by its address);
+  `fleet ask`, `fleet run` and `fleet job`. An address is never looked up (another realm's node is reached by its address);
   a name the map does not know is passed as given, and the connect says when it does not resolve. A node of a hearthd
   before this one answers 404 `no such path`; `hearth fleet exec` says so.
 
@@ -375,11 +375,11 @@ Let's Encrypt proves a name by DNS: certbot is handed a value, and a TXT record 
 that value must appear in the zone before the certificate is issued (`docs/certificates.md`). Only the nodes
 that run the **dns** feature serve the zone, so only they can publish the proof -- and the **edge** (or a
 metrics server, a backup server, any node that is not a dns node) has no DNS of its own. Yet every node that
-runs the listener needs a certificate under base_domain with its own name in it, and on a Let's Encrypt suite
+runs the listener needs a certificate under base_domain with its own name in it, and on a Let's Encrypt realm
 that certificate should be Let's Encrypt's too, so that the fleet verifies it from the system store with
 nothing to import.
 
-So a node without the dns feature **names a dns node of the suite**, and asks it:
+So a node without the dns feature **names a dns node of the realm**, and asks it:
 
 ```yaml
 fleet:
@@ -422,7 +422,7 @@ the nodes are tried **in order** and the first whose listener answers (and takes
 `hearth dns challenge` sends the proof to the first that takes it, the certificates doctor and `hearth cert issue`
 probe them in order and fail only when none answers (naming every node's reason on the one line), `hearth cert
 status` names the node in use, the fleet doctor notes each, `hearth fleet nodes` lists each. Every dns node serves
-the same zones from the suite database, so a proof published through any of them is seen by all. (A `clear` that
+the same zones from the realm database, so a proof published through any of them is seen by all. (A `clear` that
 lands on another node than its `set` -- the first went down in between -- leaves the TXT until that node's next
 change of its challenges; harmless.) An edge's Let's Encrypt renewal no longer hangs on one dns node being down.
 
@@ -435,7 +435,7 @@ Rows are the nodes in `fleet.nodes`, columns every feature any node enables; a c
 table), **down** (enabled, and one of its units is not running) or **–** (not enabled there). The host column
 carries the hostname, the fleet address, the hearthd version, uptime, free RAM and disk, an up/down badge and
 "not healthy" when the doctor says so; a node that does not answer is **one red row** with the client's error
-line (no listener there, refused, a certificate of another suite -- the same line `hearth fleet status` prints).
+line (no listener there, refused, a certificate of another realm -- the same line `hearth fleet status` prints).
 Headline numbers on top: nodes, reachable, features with problems. On a phone: one card per node, its
 features as chips. The page repaints itself every 30 s and says "updated N s ago"; an overview older than
 three minutes is called stale, and the page says which timer to look at.
@@ -445,8 +445,8 @@ answered; who is behind) and **Floating addresses** (when any node reports a vip
 the address, which node holds it -- `nobody` or `split: a, b` in red -- and the members of the pool). `hearth fleet
 overview` prints the same vip lines under the terminal grid.
 
-The daemon asks nothing of any node: it **reads what the masters keep** -- the overview is suite state, so a
-master's refresh writes it **into the suite's database** (the one row `fleet.overview`, schema `fleet`,
+The daemon asks nothing of any node: it **reads what the masters keep** -- the overview is realm state, so a
+master's refresh writes it **into the realm's database** (the one row `fleet.overview`, schema `fleet`,
 `schema/fleet/001_overview.sql`) as well as into a file on the master. Every login node shares that database,
 so a login node behind an edge's round robin shows the same grid on every request **without a master key, a
 timer or a file of its own**; the page says whose overview it is and how old ("from node-a, 40 s ago").
@@ -465,7 +465,7 @@ timer or a file of its own**; the page says whose overview it is and how old ("f
 - The run asks every node for `status` and `doctor` through its listener, **in parallel** (forked children,
   ten at a time: a dead node costs its timeout once, about 6 s), merges both with the pins (certificate
   name, version, last contact), stamps the structure with `written_by` (the master's hostname) and
-  `written_at`, and keeps it in two places: the row **`fleet.overview`** in the suite's database (when the
+  `written_at`, and keeps it in two places: the row **`fleet.overview`** in the realm's database (when the
   node has a `database:` block -- a node without one, an edge or the backup server, writes the file alone, no
   error) and **`/var/lib/hearth/fleet-overview.json`**, 0640 `root:hearth`, whole and renamed into place. The
   database never fails the timer's run: when it does not take the overview (the table not there yet, the
@@ -474,8 +474,8 @@ timer or a file of its own**; the page says whose overview it is and how old ("f
   asks no nodes, `--cached` anywhere -- takes the database row while it is **fresh** (not older than three
   minutes, three refreshes); otherwise the fresher of the row and the file here; a node without a database
   block has the file alone. The page and the terminal grid say which it was and whose ("from node-a, 40 s ago
-  (the suite's database)"); with nothing anywhere they say so plainly: *no fleet overview yet: no master of
-  this suite has refreshed it*.
+  (the realm's database)"); with nothing anywhere they say so plainly: *no fleet overview yet: no master of
+  this realm has refreshed it*.
 - **The doctor**: on a refreshing master, no overview yet is a note, one over five minutes old a problem, and
   the database not taking it a problem that says what to do (`hearth apply`, or `hearth db migrate fleet`,
   on a node with a database block, when the schema is missing). On a login node that is not a master, an
@@ -493,7 +493,7 @@ timer or a file of its own**; the page says whose overview it is and how old ("f
 hearth fleet overview              the grid in the terminal, from a fresh ask (exit 1 when anything is wrong)
 hearth fleet overview --json       the structure: generated_at, from, features (the columns), nodes (one row each,
                                    features => { <name> => { state, problems, notes } }, warnings, problems, counts), summary
-hearth fleet overview --cached     what the masters last kept -- the suite's database, else the file here -- with
+hearth fleet overview --cached     what the masters last kept -- the realm's database, else the file here -- with
                                    whose it is and when it was asked (stale after three minutes); the same on a
                                    node that asks no nodes, without the flag
 hearth fleet overview --write      ask and keep it (the database, the file, fleet.prom); what the timer runs; exit 0 always
@@ -520,7 +520,7 @@ fresh ask on a master, from what was kept elsewhere. The MCP server offers `flee
 The login daemon asks nothing of any node, and the admin page runs on nodes that are not masters. So a button on
 the page that needs a node -- **Renew now** on a certificate bundle, **Back up now** on a node, **Upgrade the
 fleet**, the purge of a deleted account's mailbox and files -- does not run anything there: the page writes **one
-row into `fleet.requests`** in the suite's database (schema `fleet`, `schema/fleet/002_requests.sql`; the class
+row into `fleet.requests`** in the realm's database (schema `fleet`, `schema/fleet/002_requests.sql`; the class
 `Hearth::Fleet::Requests`), and the page shows the row's state: *queued*, *running* on which node, *done* or
 *failed* with the result. Beside the queue, **`fleet.facts`** holds, per feature and node, the small set of facts
 each feature's page shows -- the certificates installed and their days left, the last backup, the mail queue, the
@@ -544,9 +544,9 @@ hearthd version and the one apt would install -- replaced every minute.
   `<feature>.<verb-ish>`, the method gets `($self, $args_hashref)`; `admin_facts` returns the hash above;
   `serves_requests` says whether **this node** runs the kinds (default: the feature is enabled here). A kind a
   feature here declares but does not serve is **left in the queue for a node that does** -- `certificates.renew`
-  only where the node orders the suite's bundles (the dns nodes), `fleet.upgrade` only on a master -- and the
+  only where the node orders the realm's bundles (the dns nodes), `fleet.upgrade` only on a master -- and the
   listing marks it with `*`. A kind no node serves expires after the hour.
-- **The kinds today:** `certificates.renew { bundle, force }` (a dns node under suite scope: what `hearth cert
+- **The kinds today:** `certificates.renew { bundle, force }` (a dns node under `scope: suite`: what `hearth cert
   renew --bundle <name> --force` does; without a bundle, every one that is due) and `fleet.upgrade {}` (a master:
   starts `hearth fleet upgrade` as a transient unit `hearth-upgrade-<stamp>` with its output appended to
   `/var/log/hearth-fleet-upgrade-<stamp>.log`, so the roll-out outlives the worker's minute, and answers *started
@@ -562,10 +562,10 @@ hearthd version and the one apt would install -- replaced every minute.
   The domains feature adds **`domains.check { domain }`** (`docs/domains.md`): the admin page's Check now and the API's
   domain-status `fresh=1` queue it for the registrar's half of a check -- a node with the domains feature asks the public
   resolvers and the registrar (where its account is configured there) and records both -- and **`domains.set-glue
-  { domain, to }`**: the one registrar write of Add / Set glue / Remove (setCustom to the suite's nameservers, setDefault
+  { domain, to }`**: the one registrar write of Add / Set glue / Remove (setCustom to the realm's nameservers, setDefault
   back to the registrar), served only where a registrar account is configured (a kind may name its own `serves` method in
   `admin_requests`; otherwise the module's `serves_requests` decides).
-  Each run also calls every enabled feature's `follow_domains` (the domains table is the source of the suite's domain
+  Each run also calls every enabled feature's `follow_domains` (the domains table is the source of the realm's domain
   list, `docs/domains.md`): a mail node renders its files again when its mail domains changed, the domains feature makes
   the registrar writes that wait. Nothing changed: one query each.
 
@@ -637,7 +637,7 @@ hand, or is in the exporter's own masters and travels that way.
 listener answers on its address, that the certificate carries the node's name, and reports a malformed
 `fleet.masters` entry as a problem, and a `cache_seconds` that is not a number; on a master that refreshes
 the overview, an overview over five minutes old is a problem too (the refresh timer is not running it), and so is the
-suite's database not taking it (the words say what to do). Notes (not problems): no master allowed yet (and how to allow one), a
+realm's database not taking it (the words say what to do). Notes (not problems): no master allowed yet (and how to allow one), a
 master that has never asked, no master key on this node (only needed to ask others), no overview yet, and with
 `fleet.dns` set whether each dns node's listener answers (`fleet.dns 203.0.113.9: listener answering (ns.example.com)`;
 `fleet.dns` naming this node while the dns feature is off here is a problem). `hearth fleet nodes` lists the
@@ -664,11 +664,11 @@ waves plans by -- `pools`, `vip_holder`, `db_leader`, `master` ("Upgrading the f
 | `/var/lib/hearth/fleet/nodes.yml` | the certificate name pinned for each node asked from here (`by_hand: 1` when `hearth fleet trust` wrote it) |
 | `/var/lib/hearth/fleet/seen.json` | which master asked last, and when (the doctor's note, `hearth fleet allow`) |
 | `/var/lib/hearth/fleet/jobs/` | job records and logs, a day |
-| `/var/lib/hearth/fleet-overview.json` | the fleet overview as this master last kept it (`hearth fleet overview --write`, the timer; 0640 root:hearth) -- the fallback; the suite's database row `fleet.overview` is what every login node reads |
+| `/var/lib/hearth/fleet-overview.json` | the fleet overview as this master last kept it (`hearth fleet overview --write`, the timer; 0640 root:hearth) -- the fallback; the realm's database row `fleet.overview` is what every login node reads |
 | `/run/hearth/applied` | touched by every `hearth apply` at its end: the listener drops its cached status/doctor answers when it changes |
 | `/var/lib/prometheus/node-exporter/fleet.prom` | the same as numbers for the metrics server, when the metrics feature is on here |
 | `/etc/hearth/tls/node-fullchain.crt`, `node.key` | the certificates feature's; the listener serves them |
-| `fleet.requests`, `fleet.facts` (the suite's database) | the admin page's requests and the features' facts (`hearth fleet requests`, `hearth-fleet-requests.timer`; "Admin requests and facts") |
+| `fleet.requests`, `fleet.facts` (the realm's database) | the admin page's requests and the features' facts (`hearth fleet requests`, `hearth-fleet-requests.timer`; "Admin requests and facts") |
 
 `hearth forget fleet` keeps `/var/lib/hearth/fleet` and the overview file (`--data` removes them) and never touches the master key;
 the overview row in the database is the db feature's (`hearth forget db --data` drops the whole database). A

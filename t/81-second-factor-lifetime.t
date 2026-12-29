@@ -1,4 +1,4 @@
-# The second factor's lifetime (docs/login.md "The second factor"; schema identity 019): one suite-wide setting, in
+# The second factor's lifetime (docs/login.md "The second factor"; schema identity 019): one realm-wide setting, in
 # minutes (60 by default, 5 to 1440), for both doors -- the admin page's step-up and the API's admin token. The
 # migration (idempotent, the backfill of a step-up made before it), the store (the default, the bounds, set/back to the
 # default, audited; each step-up writes its own expiry so a change moves only the step-ups after it; the gate reads
@@ -144,7 +144,7 @@ $tx->get_ok('/api/v1/admin/settings/second-factor-lifetime' => { Authorization =
 $tx->get_ok('/api/v1' => { Authorization => $BT })->status_is(200);
 my %ids = map { $_->{id} => 1 } @{ $tx->tx->res->json('/abilities') // [] };
 ok $ids{'second-factor-lifetime'} && $ids{'set-second-factor-lifetime'}, 'both abilities are in an administrator\'s index';
-# the step-up through the API (the suite asks no factor here): the admin token lives the setting
+# the step-up through the API (the realm asks no factor here): the admin token lives the setting
 $store->set_step_up_minutes(45, via => 'test');
 $tx->post_ok('/api/v1/auth/admin-token' => { Authorization => $BT } => json => {})->status_is(200)->json_is('/expires_in' => 2700, 'admin-token: expires_in is the setting');
 my $ADM = 'Bearer ' . $tx->tx->res->json('/token');

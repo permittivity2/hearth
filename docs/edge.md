@@ -21,7 +21,7 @@ and there can be several (one public address each, one A record each -- the DNS 
 `public_ip`; with `features.dns.health_aware` the edges' public addresses are what the nameserver probes on 443, and a
 dead edge leaves the answers within about 40 s, `docs/dns.md` "Health-aware records"). nginx does the work, with its
 stream module (`libnginx-mod-stream`). The one certificate an
-edge holds is its own node certificate for the fleet listener; on a Let's Encrypt suite it gets a real one
+edge holds is its own node certificate for the fleet listener; on a Let's Encrypt realm it gets a real one
 without a DNS of its own by naming a dns node in `fleet.dns` (`docs/fleet.md`, "DNS-01 through the listener").
 
 ## Where things are: the nodes say
@@ -30,7 +30,7 @@ At every `hearth apply` the edge asks every node in `fleet.nodes` (or `features.
 `hearth status --json` through the node's **fleet listener** (`docs/fleet.md`: `hearth fleet key` on the
 edge, `hearth fleet allow "<the edge's line>" --from <the edge's address>` on every node it asks) and reads
 off which host names its web feature serves and whether mail and dns are enabled there. An edge in front of
-**two suites** asks both suites' nodes: the other suite's node is under another base_domain, so its
+**two realms** asks both realms' nodes: the other realm's node is under another base_domain, so its
 certificate name is pinned by hand once -- `hearth fleet trust <node> <hostname>.<its base_domain>` -- and
 its certificate must verify here (Let's Encrypt does; a Hearth CA is imported with `hearth cert ca import`).
 A node that does not answer keeps its last routes and `hearth edge status` says why it did not. The answers are kept in `/var/lib/hearth/edge/routes.json`, so a node that is down
@@ -75,14 +75,14 @@ hearthd): nothing changes. The nodes themselves need nothing of the edge for thi
 all addresses, so the one that holds the vip answers.
 
 **Mail, in detail.** 25 and 587 (and their PROXY-protocol variants) go round robin to every mail node: Postfix is
-multi-active, the DKIM keys and the suite database are shared. 143 and 993 are the mailbox side, one server at a
+multi-active, the DKIM keys and the realm database are shared. 143 and 993 are the mailbox side, one server at a
 time: when the mail nodes report a `mail` floating address in their status (`vips`, from `features.mail.vip`; the
 vip work floats it among them with keepalived), the pool for 143 and 993 has that one address as its server, on the
 same edge port rule as a node -- the client's address rides along when every mail node takes the PROXY protocol on
 the port; otherwise the first mail node with the rest as `backup`. The mail nodes disagreeing on the vip is noted,
-and the pool falls back to the nodes. **A mail pool is one suite's:** an edge in front of two suites whose nodes both
-run mail pins `routes.mail` (and `routes.dns`) to one suite's nodes, or 25 would be shared between them -- the status
-notes it (`the mail nodes belong to different suites`). The PROXY-protocol decision looks at every member of every
+and the pool falls back to the nodes. **A mail pool is one realm's:** an edge in front of two realms whose nodes both
+run mail pins `routes.mail` (and `routes.dns`) to one realm's nodes, or 25 would be shared between them -- the status
+notes it (`the mail nodes belong to different realms`). The PROXY-protocol decision looks at every member of every
 pool: one node without an edge listener keeps the whole 443 listener plain, as before.
 
 ```
@@ -134,7 +134,7 @@ including its vips with the names at them and whether that node holds each.
   this module keeps) only from the edges, `features.firewall.trusted_nets` and `admin_nets`, never from
   anywhere; nothing reaches a node's 443 but through the front door (`docs/firewall.md`, "Behind the
   edges"). `features.firewall.public: true` keeps a node open to everyone. The edge's own ports are marked
-  public and stay so, also on an edge that is a member of the suite and carries `fleet.edges` itself.
+  public and stay so, also on an edge that is a member of the realm and carries `fleet.edges` itself.
 
 ## Gateway -- the fleet's way out
 
@@ -204,7 +204,7 @@ and changes no route of another edge.
 An edge is a good place for the `monitor` feature (it already holds a master key the nodes allow, it is the
 machine the world reaches, and it has no mail of its own): set `features.login.smtp` to the mail node's fleet address and port
 (`198.51.100.11:25`) so alerts go there, and `bad-ips` bans attackers at the front door with the fleet's shared
-list once the edge has joined the suite (`hearth export | hearth import` for the database).
+list once the edge has joined the realm (`hearth export | hearth import` for the database).
 
 ## Verbs
 
@@ -229,7 +229,7 @@ the failure).
 
 *Live-tested 2026-12-16: two nodes serving `login.example.com` behind one edge -- one pool of two; nginx stopped on
 one member, every request through the edge still answered; started again, the log shows both members serving and
-nginx failing over mid-pool; a second suite's sites on the same edge untouched throughout.*
+nginx failing over mid-pool; a second realm's sites on the same edge untouched throughout.*
 `hearth disable edge` removes the two files and reloads nginx;
 `hearth forget edge` also drops the kept answers.
 

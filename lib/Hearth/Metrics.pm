@@ -21,10 +21,10 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool table valid_ipv4 valid
 #
 # One node has features.metrics.server: true, the SERVER: stock Prometheus scraping every node for
 # every exporter its features declare (file_sd target files written from `hearth fleet`'s view of
-# the nodes, re-asked every ten minutes), Alertmanager mailing the suite's hostmaster through the
-# suite's own mail path the way the monitor does, the blackbox prober checking every site the
+# the nodes, re-asked every ten minutes), Alertmanager mailing the realm's hostmaster through the
+# realm's own mail path the way the monitor does, the blackbox prober checking every site the
 # fleet serves over https (and the certificate's days left), and Grafana with the shipped
-# dashboards -- all on the loopback, behind nginx at metrics.<base_domain> for the suite's admins
+# dashboards -- all on the loopback, behind nginx at metrics.<base_domain> for the realm's admins
 # (the login's cookie or HTTP Basic, the admin role required). Prometheus alerts on trends the
 # doctor cannot see; the doctor stays the "broken or not" alarm.
 #
@@ -37,7 +37,7 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool table valid_ipv4 valid
 #       listen: 198.51.100.11           # the node exporter's address (default: this node's fleet address)
 #       mail_to: you@example.com        # alerts go here (default: the monitor's mail_to, else hostmaster@<base_domain>)
 #       mail_from: hearth@example.com   # (default: the monitor's mail_from, else hearth@<base_domain>)
-#       smtp: 198.51.100.12:25          # the mail server (default: the suite's own, as the monitor mails: no password)
+#       smtp: 198.51.100.12:25          # the mail server (default: the realm's own, as the monitor mails: no password)
 #       smtp_user: alerts@example.com   # a server that wants a password: the user, and the password in
 #       smtp_password_file: /etc/hearth/secrets/metrics-smtp.password     # a 0600 file (never in the config)
 #       targets_extra:                  # scrape targets outside the fleet (a NAS with a node exporter)
@@ -161,7 +161,7 @@ sub fleet_nodes  ($self) { my $f = $self->config->load->{fleet}; return _list(re
 sub monitor_cfg  ($self) { my $m = $self->config->load->{features}{monitor}; return ref $m eq 'HASH' ? $m : {} }
 sub mail_to   ($self) { return $self->fcfg->{mail_to}   // $self->monitor_cfg->{mail_to}   // ('hostmaster@' . $self->base_domain) }
 sub mail_from ($self) { return $self->fcfg->{mail_from} // $self->monitor_cfg->{mail_from} // ('hearth@' . $self->base_domain) }
-# the mail server: the suite's own, found the way the monitor finds it (the local Postfix on a mail node, else the mail host)
+# the mail server: the realm's own, found the way the monitor finds it (the local Postfix on a mail node, else the mail host)
 sub smtp ($self) {
     return $self->fcfg->{smtp} if defined $self->fcfg->{smtp};
     require Hearth::Mailer;
@@ -179,7 +179,7 @@ sub site_scheme ($self) { my $w = $self->web; return ($w && $w->tls) ? 'https' :
 sub site_host   ($self) { return 'metrics.' . $self->base_domain }
 sub url ($self) { return $self->site_scheme . '://' . $self->site_host . '/' }
 # The Hearth CA, when this node has one (the certificates feature's ca.crt: its own when it signs with it, the
-# suite's by import on a node that is itself on Let's Encrypt). The prober and Alertmanager (a TLS mail server) get
+# realm's by import on a node that is itself on Let's Encrypt). The prober and Alertmanager (a TLS mail server) get
 # it in a bundle with the system CAs (ca_bundle, below): in a mixed fleet -- or during a roll-over from the
 # Hearth CA to Let's Encrypt -- half the sites are on one chain and half on the other, and a prober trusting one
 # alone failed the other half. The scrapes themselves never need it: every exporter is read over plain http on
@@ -545,13 +545,13 @@ EOT
     return $y;
 }
 
-# one receiver, the mail: the suite's own path, the monitor's addresses and wording; the Watchdog goes nowhere
+# one receiver, the mail: the realm's own path, the monitor's addresses and wording; the Watchdog goes nowhere
 sub render_alertmanager ($self) {
     my ($to, $from, $smtp, $hello) = ($self->mail_to, $self->mail_from, $self->smtp, $self->hostname);
     my $user = $self->smtp_user;
     my $ca = -f $self->ca_bundle ? $self->ca_bundle : undef;
     my $auth = defined $user ? "  smtp_auth_username: '$user'\n  smtp_auth_password_file: '" . $self->smtp_password_file . "'\n  smtp_require_tls: true\n" . ($ca ? "  smtp_tls_config:\n    ca_file: $ca\n" : '')
-                             : "  smtp_require_tls: false    # the suite's own mail server on the fleet plane, as the monitor mails: no password, no TLS\n";
+                             : "  smtp_require_tls: false    # the realm's own mail server on the fleet plane, as the monitor mails: no password, no TLS\n";
     my $tmpl = $self->prom_dir . '/alertmanager.tmpl';
     return <<"EOT";
 $MARK
@@ -667,8 +667,8 @@ sub render_dropin ($self, $which) {
         return <<"EOT";
 # Managed by hearth (metrics feature) -- do not edit; hearth apply rewrites it. Grafana's settings as GF_*
 # variables (/etc/grafana/grafana.ini stays the stock conffile): the loopback behind nginx at $url
-# the signed-in suite account from the X-Remote-User header the login's auth_request sets (trusted from
-# this box only), everyone who gets that far is a suite admin and so a Grafana admin, no login form of its
+# the signed-in account of the realm from the X-Remote-User header the login's auth_request sets (trusted from
+# this box only), everyone who gets that far is a realm admin and so a Grafana admin, no login form of its
 # own, nothing phoning home.
 [Service]
 Environment=GF_SERVER_HTTP_ADDR=127.0.0.1

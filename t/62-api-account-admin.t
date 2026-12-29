@@ -166,7 +166,7 @@ is Hearth::Identity::Account::footer_link($bl, 1), 1, 'on by default';
 is Hearth::Identity::Account::set_footer_link($store, $bl, 1, 0), 0, 'off'; is Hearth::Identity::Account::footer_link($bl, 1), 0; is $store->{events}[-1]{event}, 'blocklink.off', 'audited';
 is Hearth::Identity::Account::set_footer_link($store, $bl, 1, 1), 1, 'on again'; is Hearth::Identity::Account::footer_link($bl, 1), 1; is $store->{events}[-1]{event}, 'blocklink.on';
 is Hearth::Identity::Account::footer_link(undef, 1), undef, 'no links store: unknown'; $bl->{tables} = 0; is Hearth::Identity::Account::footer_link($bl, 1), undef, 'no opt-out table: unknown';
-ok !eval { Hearth::Identity::Account::set_footer_link($store, $bl, 1, 0); 1 }; is $@, "The block link is not set up in this suite.\n", 'and the switch says so'; $bl->{tables} = 1;
+ok !eval { Hearth::Identity::Account::set_footer_link($store, $bl, 1, 0); 1 }; is $@, "The block link is not set up in this realm.\n", 'and the switch says so'; $bl->{tables} = 1;
 
 # ================================================================================================================
 # Hearth::Identity::Admin
@@ -195,7 +195,7 @@ is Hearth::Util::iso_time('2026-12-23 10:40:12+00'), '2026-12-23T10:40:12Z'; is 
 is Hearth::Util::iso_time('2026-12-23 10:40:12.123456+05:30'), '2026-12-23T05:10:12Z'; is Hearth::Util::iso_time(0 + 86400), '1970-01-02T00:00:00Z' if 0; like Hearth::Util::iso_time(time), qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
 is Hearth::Util::iso_time(undef), undef; is Hearth::Util::iso_time(''), undef; is Hearth::Util::iso_time('later'), 'later', 'anything else as it came';
 is Hearth::Identity::Admin::event_words('limit.set', { feature => 'mail', limit => 2048, via => 'api', token => 'ops' }), 'limit set (mail: 2 GB) through the API (token ops)';
-is Hearth::Identity::Admin::event_words('limit.set', { feature => 'drive', limit => 'default' }), "limit set (drive: the suite's default)";
+is Hearth::Identity::Admin::event_words('limit.set', { feature => 'drive', limit => 'default' }), "limit set (drive: the realm's default)";
 is Hearth::Identity::Admin::event_words('request.added', { kind => 'backup.run', request_id => 8, via => 'api' }), 'request queued (backup.run #8) through the API';
 is Hearth::Identity::Admin::event_words('token.created', { name => 'phone' }), 'API token made (phone)'; is Hearth::Identity::Admin::event_words('account.invited', { via => 'api' }), 'invited through the API';
 
@@ -223,10 +223,10 @@ is_deeply Hearth::Identity::Admin::account_limits($q, 3)->{mail}, { quota_mb => 
 is_deeply Hearth::Identity::Admin::set_limit($q, 'mail', 1, ' 5G '), { mb => 5120 }, 'a size set'; is $q->{f}{mail}{quotas}{1}, 5120;
 is_deeply Hearth::Identity::Admin::set_limit($q, 'mail', 1, 'unlimited'), { mb => 0 }, 'unlimited is 0'; is_deeply Hearth::Identity::Admin::set_limit($q, 'mail', 1, '0'), { mb => 0 };
 is_deeply Hearth::Identity::Admin::set_limit($q, 'mail', 1, 'Default'), { default => 1, default_mb => 1048576 }, 'back to the default'; ok !exists $q->{f}{mail}{quotas}{1};
-ok !eval { Hearth::Identity::Admin::set_limit($q, 'mail', 1, 'lots'); 1 }; is $@, "A limit looks like 500M, 2G or 1T (0 for unlimited, default for the suite's); 'lots' is not one.\n";
+ok !eval { Hearth::Identity::Admin::set_limit($q, 'mail', 1, 'lots'); 1 }; is $@, "A limit looks like 500M, 2G or 1T (0 for unlimited, default for the realm's); 'lots' is not one.\n";
 ok !eval { Hearth::Identity::Admin::set_limit($q, 'notes', 1, '1G'); 1 }; is $@, "feature must be mail or drive.\n";
-ok !eval { Hearth::Identity::Admin::set_limit($q, 'drive', 1, '1G'); 1 }; is $@, "The drive feature's tables are not in this suite's database: nothing to set.\n";
-ok !eval { Hearth::Identity::Admin::set_limit(undef, 'mail', 1, '1G'); 1 }; like $@, qr/tables are not in this suite's database/, 'no store at all: the same words';
+ok !eval { Hearth::Identity::Admin::set_limit($q, 'drive', 1, '1G'); 1 }; is $@, "The drive feature's tables are not in this realm's database: nothing to set.\n";
+ok !eval { Hearth::Identity::Admin::set_limit(undef, 'mail', 1, '1G'); 1 }; like $@, qr/tables are not in this realm's database/, 'no store at all: the same words';
 $q->{f}{mail}{broken} = 1; ok !eval { Hearth::Identity::Admin::set_limit($q, 'mail', 1, '1G'); 1 }; is $@, "Could not set the limit: boom\n"; delete $q->{f}{mail}{broken};
 # the store features
 is_deeply [ Hearth::Identity::Admin::store_features({ features => [qw(login drive mail)] }, $q) ], [qw(mail drive)], 'the overview says which';
@@ -244,7 +244,7 @@ is Hearth::Identity::Admin::delete_words($bob, $r, [qw(mail drive)], 1), 'bob@ex
 is Hearth::Identity::Admin::delete_words($bob, { queued => ['calendar'], failed => [] }, ['calendar'], 1), 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The calendars and contacts are removed by the nodes within a minute: see Requests.';
 is Hearth::Identity::Admin::delete_words($bob, { queued => ['webmail'], failed => [] }, ['webmail'], 1), 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The webmail identities are removed by the nodes within a minute: see Requests.', 'the webmail\'s Roundcube rows, in words';
 is Hearth::Identity::Admin::request_words('webmail.purge-account', { email => 'x@example.com' }), 'remove the webmail identities and settings of x@example.com'; ok Hearth::Identity::Admin::kinds()->{'webmail.purge-account'}, 'a kind the page knows';
-is Hearth::Identity::Admin::delete_words($bob, { queued => [], failed => [] }, [qw(mail drive calendar)], 0), 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The mailbox, drive folder and calendars and contacts stay on the nodes (the request queue is not set up on this suite yet): run sudo hearth account deprovision bob@example.com --purge there.';
+is Hearth::Identity::Admin::delete_words($bob, { queued => [], failed => [] }, [qw(mail drive calendar)], 0), 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The mailbox, drive folder and calendars and contacts stay on the nodes (the request queue is not set up on this realm yet): run sudo hearth account deprovision bob@example.com --purge there.';
 is Hearth::Identity::Admin::delete_words($bob, { queued => ['mail'], failed => ['drive (the queue is full)'] }, [qw(mail drive)], 1), 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The mailbox is removed by the nodes within a minute: see Requests. Could not queue the removal of: drive (the queue is full).';
 my $cid = $store->create(email => 'carl@example.com', roles => ['user']);
 $r = Hearth::Identity::Admin::delete_account(store => $store, requests => undef, account => $store->find('carl@example.com'), features => [qw(mail)], asked_by => 'ann@example.com');
@@ -346,7 +346,7 @@ SKIP: {
     {
         # with the app named and a store, and with the block switched off
         my $keep = $app->hearth; $app->hearth({ %$keep, features => { %{ $keep->{features} }, login => { %{ $keep->{features}{login} }, app => { package => 'com.example.app', android_url => 'https://play.example/app', github_url => '' } } } });
-        $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(200)->json_is('/app/android_url' => 'https://play.example/app')->json_is('/app/github_url' => undef, 'the links as the suite set them');
+        $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(200)->json_is('/app/android_url' => 'https://play.example/app')->json_is('/app/github_url' => undef, 'the links as the realm set them');
         $app->hearth({ %$keep, features => { %{ $keep->{features} }, login => { %{ $keep->{features}{login} }, app => { enabled => 0 } } } });
         $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(200)->json_hasnt('/app', 'features.login.app.enabled false: no block');
         $app->hearth($keep);
@@ -415,8 +415,8 @@ SKIP: {
     ok !exists $last_event->()->{d}{token}, 'and has no name in the audit';
     $t->put_ok('/api/v1/settings/block-link' => $H->('write') => json => {})->status_is(400)->json_is('/error' => 'enabled must be true or false');
     $BL->{tables} = 0;
-    $t->get_ok('/api/v1/settings/block-link' => $H->('read'))->status_is(404)->json_is('/error' => 'the block link is not set up in this suite');
-    $t->put_ok('/api/v1/settings/block-link' => $H->('write') => json => { enabled => 1 })->status_is(404)->json_is('/error' => 'the block link is not set up in this suite');
+    $t->get_ok('/api/v1/settings/block-link' => $H->('read'))->status_is(404)->json_is('/error' => 'the block link is not set up in this realm');
+    $t->put_ok('/api/v1/settings/block-link' => $H->('write') => json => { enabled => 1 })->status_is(404)->json_is('/error' => 'the block link is not set up in this realm');
     $BL->{tables} = 1;
 
     # ---- admin: the guards
@@ -492,7 +492,7 @@ SKIP: {
     is $Q->{f}{mail}{quotas}{2}, 2048; is $last_event->()->{event}, 'limit.set'; is $last_event->()->{account_id}, 2, 'audited on the account'; is $last_event->()->{d}{by}, 'ann@example.com';
     $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => { mail => 'default' })->status_is(200)->json_is('/set' => { mail => 'default' })->json_is('/limits/mail/own_limit' => Mojo::JSON->false);
     $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => { mail => 0 })->status_is(200)->json_is('/set' => { mail => 0 })->json_is('/limits/mail/limit_mb' => 0, 'unlimited');
-    $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => { drive => '1G' })->status_is(400)->json_is('/error' => "the drive feature's tables are not in this suite's database: nothing to set");
+    $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => { drive => '1G' })->status_is(400)->json_is('/error' => "the drive feature's tables are not in this realm's database: nothing to set");
     $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => { mail => 'lots' })->status_is(400)->json_like('/error' => qr/^a limit looks like 500M, 2G or 1T/);
     $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => {})->status_is(400)->json_like('/error' => qr/give mail or drive/);
     # delete: the address typed
@@ -552,13 +552,13 @@ SKIP: {
     $t->get_ok("/api/v1/admin/requests?state=cancelled" => $A)->json_is('/total' => 1)->json_like('/items/0/ended_at' => qr/^\d{4}/);
     # without the queue: 503 with the page's sentence, the fleet reads still answer
     $RQ->{tables} = 0; { no warnings 'redefine'; local *FakeRequests::table_ok = sub ($self) { $self->{tables} // 1 }; delete $app->{stores}{requests}; $app->store_for('requests', 'Hearth::Fleet::Requests', $RQ);
-        $t->get_ok('/api/v1/admin/requests' => $A)->status_is(503)->json_like('/error' => qr/^the request queue is not set up on this suite yet/);
+        $t->get_ok('/api/v1/admin/requests' => $A)->status_is(503)->json_like('/error' => qr/^the request queue is not set up on this realm yet/);
         $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'fleet.upgrade' })->status_is(503);
         $t->post_ok("/api/v1/admin/requests/$rid/cancel" => $A)->status_is(503);
         $t->get_ok('/api/v1/admin/fleet/certificates' => $A)->status_is(200)->json_is('/items' => [])->json_is('/total' => 0, 'no facts without the table');
         $t->get_ok('/api/v1/admin/fleet/features' => $A)->status_is(200)->json_is('/total' => 6, 'the overview alone');
         my $carl = $S->create(email => 'carl@example.com', roles => ['user']);
-        $t->delete_ok("/api/v1/admin/accounts/$carl" => $A => json => { email => 'carl@example.com' })->status_is(200)->json_is('/queued' => [])->json_like('/said' => qr/The mailbox and drive folder stay on the nodes \(the request queue is not set up on this suite yet\): run sudo hearth account deprovision carl\@example\.com --purge there\.$/, 'the overview names the store features (mail, drive); without the queue they stay');
+        $t->delete_ok("/api/v1/admin/accounts/$carl" => $A => json => { email => 'carl@example.com' })->status_is(200)->json_is('/queued' => [])->json_like('/said' => qr/The mailbox and drive folder stay on the nodes \(the request queue is not set up on this realm yet\): run sudo hearth account deprovision carl\@example\.com --purge there\.$/, 'the overview names the store features (mail, drive); without the queue they stay');
     }
     $RQ->{tables} = 1;
 
@@ -572,10 +572,10 @@ SKIP: {
         $t2->get_ok('/api/v1/account' => $A)->status_is(200)->json_is('/limits' => {})->json_is('/usage' => {});
         $t2->get_ok('/api/v1/addresses' => $A)->status_is(200)->json_is('/total' => 1)->json_is('/items/0/address' => 'sales@example.com');
         $t2->get_ok('/api/v1/blocks' => $A)->status_is(200)->json_is('/total' => 0);
-        $t2->get_ok('/api/v1/settings/block-link' => $A)->status_is(404)->json_is('/error' => 'the block link is not set up in this suite');
+        $t2->get_ok('/api/v1/settings/block-link' => $A)->status_is(404)->json_is('/error' => 'the block link is not set up in this realm');
         $t2->put_ok('/api/v1/settings/block-link' => $A => json => { enabled => 0 })->status_is(404);
         $t2->get_ok('/api/v1/admin/accounts/1' => $A)->status_is(200)->json_is('/addresses' => 1)->json_is('/limits' => {});
-        $t2->put_ok('/api/v1/admin/accounts/1/limits' => $A => json => { mail => '2G' })->status_is(400)->json_like('/error' => qr/tables are not in this suite's database/);
+        $t2->put_ok('/api/v1/admin/accounts/1/limits' => $A => json => { mail => '2G' })->status_is(400)->json_like('/error' => qr/tables are not in this realm's database/);
         unlink $ENV{HEARTH_FLEET_OVERVIEW};
         $t2->get_ok('/api/v1/admin/fleet' => $A)->status_is(404)->json_like('/error' => qr/^no fleet overview yet/);
         $t2->get_ok('/api/v1/admin/fleet/features' => $A)->status_is(200)->json_is('/items' => []);

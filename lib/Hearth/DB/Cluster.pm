@@ -93,7 +93,7 @@ sub own ($mod) {
     return $own;
 }
 sub own_address ($mod) { my $o = own($mod); return $o ? $o->{address} : undef }
-# the network this node's fleet address is on: where the suite's role connects from
+# the network this node's fleet address is on: where the realm's role connects from
 sub fleet_net ($mod) { my $o = own($mod) or return undef; return net_of($o->{address}, $o->{prefix}) }
 sub net_of ($addr, $prefix) {
     my $n = unpack('N', pack('C4', split /\./, $addr));

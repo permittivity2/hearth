@@ -27,7 +27,7 @@ Ask sends your data to an AI service, Anthropic, a third party.
 When you ask a question, the question and what your search finds for it (the titles, dates and
 short excerpts of your own notes, the names of your files, your calendar events and your
 contacts, and, when mail is searched here, the subjects, senders and dates of your messages --
-never the text of a message) are sent to Anthropic's API, through this suite's AI service, to write
+never the text of a message) are sent to Anthropic's API, through this realm's AI service, to write
 the answer.
 
 Your personal information is NOT removed first. It is sent as it appears in your things.
@@ -37,7 +37,7 @@ sends nothing anywhere: it works the same whether Ask is on or off, and nothing 
 copied for it.
 
 The connection is encrypted the whole way. Anthropic is a separate company: the people who run
-this suite have no control over what it does with the data once it is sent, and cannot retrieve
+this realm have no control over what it does with the data once it is sent, and cannot retrieve
 or delete it. The request does not carry your name or address, but what is sent can still
 identify you.
 
@@ -256,7 +256,7 @@ sub ask ($self, $account, $question, $sources, @only) {
              results => \%merged, kinds => $gate->{kinds}, queries => $gate->{queries} };
 }
 
-# ---- the store: consent and the day's count, in the suite's database --------------------------------
+# ---- the store: consent and the day's count, in the realm's database --------------------------------
 package Hearth::Search::AI::Store;
 use v5.36;
 

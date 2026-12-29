@@ -1,4 +1,4 @@
-# The mailer: where the suite's mail goes out (the mail feature here, else the mail host;
+# The mailer: where the realm's mail goes out (the mail feature here, else the mail host;
 # features.login.smtp overrides), the message, a transport that fails.
 use v5.36;
 use Test::More;

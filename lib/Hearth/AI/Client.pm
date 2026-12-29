@@ -5,8 +5,8 @@ use File::Temp ();
 use Hearth::Util qw(read_secret bool errmsg);
 
 # What every other feature calls to ask a model something (docs/ai.md): the Messages API request
-# goes to the AI service of the suite (hearth-ai, Hearth::AI::App) over HTTPS and the answer comes
-# back as Anthropic sent it. A caller never holds the API key; it holds the suite's token and says
+# goes to the AI service of the realm (hearth-ai, Hearth::AI::App) over HTTPS and the answer comes
+# back as Anthropic sent it. A caller never holds the API key; it holds the realm's token and says
 # who it is (client), which consent the request is made under (consent) and, if it likes, an opaque
 # key for per-account totals (account).
 #
@@ -55,7 +55,7 @@ sub fcfg ($self) { my $f = $self->cfg->{features}; my $a = ref $f eq 'HASH' ? $f
 sub port ($self) { my $p = $self->fcfg->{port}; return (defined $p && $p =~ /\A\d+\z/) ? $p + 0 : PORT }
 sub local_enabled ($self) { return bool($self->fcfg->{enabled}) }
 
-# the suite's token, or undef (not made yet, or not readable by this user)
+# the realm's token, or undef (not made yet, or not readable by this user)
 sub token ($self) {
     return $self->{token} if defined $self->{token} && length $self->{token};
     my $t = eval { read_secret($self->secrets_dir . '/ai.token') };
@@ -120,7 +120,7 @@ sub ua ($self) {
             $ua->ca($bundle->filename);
         }
         my $bd = lc($self->cfg->{base_domain} // '');
-        # the node is addressed by IP: the name check is "a name of this suite", as the fleet's client's
+        # the node is addressed by IP: the name check is "a name of this realm", as the fleet's client's
         $ua->tls_options({ SSL_verifycn_scheme => { callback => sub ($identity, $cn, @alt) { return scalar grep { /\.\Q$bd\E\z/i } @alt } } }) if length $bd;
         $ua;
     };
@@ -209,7 +209,7 @@ sub _get ($self, $path, %o) {
         if ($e && !$e->{code}) { push @why, _why($url, $tx); next }
         my $r = _result($tx->res);
         if ($r->{status} == 200 && ref $r->{json} eq 'HASH') { $r->{json}{url} = $url; $r->{json}{node} //= $r->{headers}{'x-hearth-node'}; return $r->{json} }
-        push @why, "$url: " . ($r->{status} == 401 ? 'refused the token (is ai.token the suite\'s? hearth export | hearth import)' : "HTTP $r->{status}" . (ref $r->{json} eq 'HASH' && $r->{json}{error} ? ": $r->{json}{error}" : ''));
+        push @why, "$url: " . ($r->{status} == 401 ? 'refused the token (is ai.token the realm\'s? hearth export | hearth import)' : "HTTP $r->{status}" . (ref $r->{json} eq 'HASH' && $r->{json}{error} ? ": $r->{json}{error}" : ''));
     }
     die 'the AI service did not answer: ' . join('; ', @why) . "\n";
 }

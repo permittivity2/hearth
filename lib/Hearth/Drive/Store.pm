@@ -23,7 +23,7 @@ use Hearth::Drive::Crypt ();
 # alone (MODE_PRIVATE 0700). The group-write bit of the old layout (0660/2770) was for nginx's dav module,
 # which wrote files itself; it is gone with it.
 
-# encrypt => 1: new blobs are written encrypted (features.drive.encrypt; "encryption at rest" below); key => the suite key's 32
+# encrypt => 1: new blobs are written encrypted (features.drive.encrypt; "encryption at rest" below); key => the realm key's 32
 # bytes (a verb that reads the key as root before it becomes hearth-drive hands it over), else read from key_file
 # (/etc/hearth/secrets/drive.key) at first need. Reading an encrypted blob needs the key whatever encrypt says.
 sub new ($class, %o) { return bless { dbh => $o{dbh}, root => $o{root}, encrypt => ($o{encrypt} ? 1 : 0), key => $o{key}, key_file => $o{key_file} }, $class }
@@ -791,20 +791,20 @@ SQL
 }
 
 # ---- encryption at rest (Hearth::Drive::Crypt has the format; docs/drive.md "Encryption at rest") -------------------------------
-# The suite key (drive.key) wraps one key per account in drive.keys (008); a blob's key is derived from its account's key and its
+# The realm key (drive.key) wraps one key per account in drive.keys (008); a blob's key is derived from its account's key and its
 # uuid. Writes encrypt when the store does ($self->{encrypt}: features.drive.encrypt); reads tell the two kinds apart by the
 # header and the size, so plain and encrypted blobs are served side by side (an account half way through `hearth drive encrypt`).
 sub key_file ($self) { return $self->{key_file} // (($ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets') . '/drive.key') }
 sub keys_ok ($self) { my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('drive.keys') IS NOT NULL") }; return $ok ? 1 : 0 }
-# the suite key's 32 bytes; dies with the words an operator needs when it is not there
+# the realm key's 32 bytes; dies with the words an operator needs when it is not there
 sub suite_key ($self) {
     return $self->{key} if defined $self->{key} && length $self->{key} == Hearth::Drive::Crypt::KEY_LEN;
     my $f = $self->key_file;
-    open my $fh, '<', $f or die "the drive key $f cannot be read ($!): encrypted files cannot be read or written until it is back (hearth export | hearth import from a node of the suite, or the backup of /etc/hearth)\n";
+    open my $fh, '<', $f or die "the drive key $f cannot be read ($!): encrypted files cannot be read or written until it is back (hearth export | hearth import from a node of the realm, or the backup of /etc/hearth)\n";
     my $text = do { local $/; <$fh> }; close $fh;
     return $self->{key} = Hearth::Drive::Crypt::key_from_text($text);
 }
-# (key_id, key) of the account, made on first need: 32 random bytes wrapped by the suite key, one row per account
+# (key_id, key) of the account, made on first need: 32 random bytes wrapped by the realm key, one row per account
 sub account_key ($self, $id) {
     if (my $c = $self->{akeys_by_account}{$id}) { return @$c }
     my $suite = $self->suite_key;
@@ -825,7 +825,7 @@ sub account_key ($self, $id) {
 sub key_by_id ($self, $key_id, $id) {
     my $c = $self->{akeys}{$key_id};
     unless ($c) {
-        my $row = $self->{dbh}->selectrow_arrayref('SELECT account_id, wrapped FROM drive.keys WHERE key_id = ?', undef, $key_id) or die "no drive key $key_id (the database and the files are not of one suite)\n";
+        my $row = $self->{dbh}->selectrow_arrayref('SELECT account_id, wrapped FROM drive.keys WHERE key_id = ?', undef, $key_id) or die "no drive key $key_id (the database and the files are not of one realm)\n";
         $c = $self->{akeys}{$key_id} = [ $row->[0] + 0, Hearth::Drive::Crypt::unwrap($self->suite_key, $row->[0], $row->[1]) ];
     }
     die "the drive key $key_id is not account ${id}'s\n" unless $c->[0] == $id;
@@ -920,7 +920,7 @@ sub set_encrypted ($self, $id, $on) {
     return 1;
 }
 sub encrypted_flag ($self, $id) { my ($v) = eval { $self->{dbh}->selectrow_array('SELECT value FROM drive.settings WHERE key = ?', undef, "encrypted:$id") }; return (defined $v && $v eq 'yes') ? 1 : 0 }
-# how many accounts carry the flag and how many have a key (the doctor: keys in the database mean files the suite key must open)
+# how many accounts carry the flag and how many have a key (the doctor: keys in the database mean files the realm key must open)
 sub encryption_counts ($self) {
     my ($flagged) = eval { $self->{dbh}->selectrow_array("SELECT count(*) FROM drive.settings s JOIN identity.accounts a ON s.key = 'encrypted:' || a.account_id WHERE s.value = 'yes'") };
     my ($keys) = $self->keys_ok ? eval { $self->{dbh}->selectrow_array('SELECT count(*) FROM drive.keys') } : (0);
@@ -929,7 +929,7 @@ sub encryption_counts ($self) {
 
 # ---- the layout marker: which layout an account's folder is in (LAYOUT_MARKER, declared at the top) -----------------
 # 'blobs-v1' (this layout: the rows and the blobs) or 'tree' (the old layout, names on the disk, which nothing serves any
-# more: a suite upgraded from 0.98 that never ran `hearth drive convert`). Decided from the database first: set_layout
+# more: a realm upgraded from 0.98 that never ran `hearth drive convert`). Decided from the database first: set_layout
 # writes the key layout:<id> in drive.settings beside the marker file, so a verb run as root on a shared store it cannot
 # read still knows (a root row alone is not enough: the convert makes it before the files move, and an interrupted run
 # must still read as a tree so the next run finishes it). Else the marker in the folder says. Else a folder that exists
