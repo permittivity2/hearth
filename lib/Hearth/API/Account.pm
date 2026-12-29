@@ -223,9 +223,56 @@ sub my_addresses ($c) {
 }
 sub blocked_list ($c) {
     my $me = $c->api_current;
-    my @items = map { address_item($_) } Hearth::Identity::Account::blocked_rows(masked($c, $me));
+    my $q = lc($c->param('q') // ''); $q =~ s/^\s+|\s+$//g;
+    my @rows = Hearth::Identity::Account::blocked_rows(masked($c, $me));
+    @rows = grep { CORE::index(lc $_->{address}, $q) >= 0 } @rows if length $q;
+    my @items = map { { %{ address_item($_) }, why => blocked_why($_) } } @rows;
     return $c->render(json => { items => \@items, total => scalar @items });
 }
+# a block in words, for a Settings screen: "blocked 2026-12-10 09:30 from a message's link"
+sub blocked_why ($m) {
+    return 'blocked' unless defined $m->{blocked_at};
+    my $via = $m->{blocked_via} // '';
+    my $how = $via eq 'block_link' ? " from a message's link" : $via eq 'page' ? ' on the account page' : $via eq 'cli' ? ' by an administrator' : $via eq 'api' ? ' through the API' : '';
+    return 'blocked ' . (substr(iso($m->{blocked_at}) // "$m->{blocked_at}", 0, 16) =~ tr/T/ /r) . $how;
+}
+# BEGIN pim-contacts-identities: AI approvals in one place (Hearth::AI::Consents; docs/ai.md "Your AI approvals")
+sub ai_store ($c) {
+    require Hearth::AI::Consents;
+    my $app = $c->app;
+    my $ov = eval { $app->relay->overview };
+    return Hearth::AI::Consents->new(dbh => $app->identity->dbh, available => Hearth::AI::Consents::in_suite($app->hearth, $ov));
+}
+sub ai_item_json ($i) { return { %$i, map { $_ => jbool($i->{$_}) } qw(agreed stale available) } }
+sub ai_failed ($c, $e) {
+    return $c->api_error($e->{status} // 500, $e->{error}) if ref $e eq 'HASH';
+    $c->app->log->error('ai consents: ' . Hearth::Util::errmsg($e));
+    return $c->api_error(503, 'the database that keeps your agreements did not answer; try again in a moment');
+}
+sub ai_consents ($c) {
+    my $me = $c->api_current;
+    my $k = eval { ai_store($c) } or return ai_failed($c, $@);
+    my $items = eval { $k->list($me->{account_id}) } or return ai_failed($c, $@);
+    return $c->render(json => { items => [ map { ai_item_json($_) } @$items ], total => scalar @$items, ai => jbool($k->{available}) });
+}
+sub ai_consent_agree ($c) {
+    my $me = $c->api_current;
+    my $b = body($c) // return;
+    my $use = $c->param('use') // '';
+    my $k = eval { ai_store($c) } or return ai_failed($c, $@);
+    my $item = eval { $k->agree($me->{account_id}, $use, ref $b->{sha} ? undef : $b->{sha}) } or return ai_failed($c, $@);
+    $c->audit('ai.agreed', use => $use);
+    return $c->render(json => ai_item_json($item));
+}
+sub ai_consent_withdraw ($c) {
+    my $me = $c->api_current;
+    my $use = $c->param('use') // '';
+    my $k = eval { ai_store($c) } or return ai_failed($c, $@);
+    my $item = eval { $k->withdraw($me->{account_id}, $use) } or return ai_failed($c, $@);
+    $c->audit('ai.withdrawn', use => $use);
+    return $c->render(json => ai_item_json($item));
+}
+# END pim-contacts-identities
 sub block_address ($c) {
     my $me = $c->api_current;
     my $b = body($c) // return;

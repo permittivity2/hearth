@@ -187,9 +187,10 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | drive | the account's files, relayed to the drive app (below): list, tree, item, find, download, upload, mkdir, rename, move, trash (list, restore, destroy, empty), shares and grants, shared with me, zip |
 | notes | the account's notes, relayed to the notes app: list, create, get, update, delete, restore, versions, notebooks, export |
 | calendar | the account's calendars and events, relayed to the calendar app's JSON family ("Calendar", below): calendars list/create, the events of a range (one row per occurrence), one event or one occurrence of a series, add, change, delete, the settings, the AI's suggestions |
-| contacts | the account's address book, relayed to the contacts app's JSON family ("Contacts", below): the books, the paged list with its filters, one card (as JSON or as a .vcf), add, change, trash and restore, labels, favorites, an import; Merge & fix -- the pairs that may be one person in tiers, a merge, a tier merged whole, not duplicates, the AI's merged card and the consent it needs |
-| search | one search over everything the suite runs, relayed to the search app |
-| mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use |
+| contacts | the account's address book, relayed to the contacts app's JSON family ("Contacts", below): the books, the paged list with its filters, one card (as JSON or as a .vcf), add, change, trash and restore, the trash emptied and one card deleted for good (`confirm=true`), the photo's bytes and setting or taking it off, labels, favorites, an import; Merge & fix -- the pairs that may be one person in tiers, a merge, a tier merged whole, not duplicates, the AI's merged card and the consent it needs |
+| search | one search over everything the suite runs, relayed to the search app; every hit carries the handle its own ability takes; `ai=1` is Ask |
+| mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use; the person's identities as the webmail keeps them (list, show, add, change -- name, reply-to, Bcc, signature, the default -- remove) |
+| AI approvals | every use of the suite's AI that needs the person's agreement -- search's Ask, the calendar's AI, events proposed from incoming mail, Merge & fix's AI -- with its notice and whether the person agreed; agree (by the notice's sha) and withdraw each ("AI approvals", below) |
 | admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed, standing -- Limit, Ban, Reinstate -- and its history, its invite numbers (`set-invite-allowance`: `{left: N}` invites per window, 0 = unlimited, `{days: D}` its own window, or `{default: true}`) and the suite's (`invite-settings`, `set-invite-settings`: `{limit: N, days: D}`), mail out while limited (`send-limit-settings`, `set-send-limit-settings`: `{per_day: N}`; an account's own `send-limit`, `set-send-limit`: `{per_day: N}`, `{unlimited: true}`, `{default: true}`)), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below), the OAuth clients -- the registered apps, and removing one ("Apps and AI clients", below) |
 
 **Your space.** The `account` ability's answer carries `space`, what the account page's *Your space* block shows
@@ -467,10 +468,49 @@ AI's merged card, shown and never applied), `GET /contacts/ai-consent` (the noti
 agreed), `POST /contacts/ai-consent {sha}` (agree to the words read), `DELETE /contacts/ai-consent` (withdraw).
 `/contacts/books`, `trash`, `labels`, `import`, `duplicates`, `merge`, `not-duplicates` and `ai-consent` are routed
 before `/contacts/{uid}`, so a card whose uid is one of those words is reached through the page only.
+**For good, and the photo** (`docs/contacts.md`, "The photo"): `POST /contacts/trash/empty {confirm: true}`
+(contacts-empty-trash: every card in the trash deleted from the server; `{ok, deleted, failed}`), `DELETE
+/contacts/trash/{uid}?confirm=true` (contacts-destroy: one card of the trash, for good; a live card answers 404 --
+contacts-delete moves it to the trash first); without `confirm` both answer 400 and nothing happens. `GET
+/contacts/{uid}/photo` (contacts-photo: the image's bytes with its own Content-Type -- JPEG, PNG, GIF or WebP; 404 when
+the card has none, or `uri` when its photo is a link), `PUT /contacts/{uid}/photo` (contacts-set-photo: the image as
+the body with its type, a multipart part `file`, or JSON `{"data": "<base64 or a data: URI>"}`; 2 MB at most, told by
+its first bytes; `{uid, photo: {mime, bytes}, etag}`), `DELETE /contacts/{uid}/photo` (contacts-remove-photo).
+contacts-create and contacts-update take `photo` too (base64 or a data: URI; `null` takes it off, no `photo` keeps it).
+hearth-cli: `contacts empty-trash --confirm`, `contacts destroy <uid> --confirm`, `contacts photo <uid> -o ann.jpg`,
+`contacts set-photo <uid> ann.jpg`, `contacts rm-photo <uid>`. `API: in (contacts-empty-trash, contacts-destroy,
+contacts-photo, contacts-set-photo, contacts-remove-photo)`; the photo's two byte abilities are no MCP tools.
 
-**Search** (`Hearth::API::Search`; `docs/search.md`): `GET /search?q=&in=&from=&to=` -- the app's `/api/search`:
+**Search** (`Hearth::API::Search`; `docs/search.md`): `GET /search?q=&in=&from=&to=&ai=` -- the app's `/api/search`:
 the sources the node has, the range, and per source the total, the hits and an error line when one could not be
-asked.
+asked. Every hit carries the handle its own ability takes, so an app opens it without reading the link: a note's
+`id` (notes-get), a file's or folder's `id` (drive-item), a message's `uid` and `mailbox` (mail-read), a contact's
+`id` = `uid` (contacts-get) and `book_id`, an event's `calendar_id` and `file` (calendar-event) with its `uid` (`id`
+is the uid too). **`ai=1` is Ask** (`docs/search.md`, "Ask over the API"): the question goes to the suite's AI with
+what the search finds, and `answer` -- `{state, answer, cited, queries, sources}` -- comes beside the results; before
+the account agreed to the search's AI notice it answers 409 `{"error": "Ask needs your agreement to the search's AI
+notice first: ...", "consent_required": true, "use": "search", "notice", "sha"}` (ai-consent-agree takes the sha),
+503 when Ask is off in the suite (`features.search.ai.enabled`) or there is no AI service. hearth-cli: `search
+--ai <words>`.
+
+**AI approvals** (`Hearth::API::Account`, `Hearth::AI::Consents`; `docs/ai.md`, "Your AI approvals"), served
+in-process from the suite's database, for an app's Settings screen: `GET /ai/consents` (ai-consents: one item per use --
+`search`, `calendar`, `calendar-auto`, `contacts` -- with `name` and `what` in plain words, the full `notice`, its
+`sha`, `agreed`, `agreed_at`, `stale` (agreed to words that changed since: asked again) and `available`; `ai` says
+whether the suite has an AI service at all), `POST /ai/consents/{use} {sha}` (ai-consent-agree: the sha of the notice
+read; any other answers 400 -- a stale copy never agrees to words it did not show; agreeing to `calendar-auto` turns
+the calendar's mail links on too, as its settings page does), `DELETE /ai/consents/{use}` (ai-consent-withdraw:
+nothing more is sent for that use; what was sent is not recalled). Each agreement is kept where its feature always
+kept it (search.ai_consent, calendar.ai_consent, calendar.account_settings, contacts.ai_consent), so the search page,
+the calendar's settings, Merge & fix and this list agree; the older contacts-ai-consent | agree | withdraw keep working.
+Every change is audited (`ai.agreed`, `ai.withdrawn`). hearth-cli: `ai consents`, and the built-in `ai consent <use>
+[--agree|--withdraw]`, which prints the notice and asks before agreeing. The account page has the same switches
+(`docs/login.md`, "AI approvals"). `API: in (ai-consents, ai-consent-agree, ai-consent-withdraw)`.
+
+**Blocked addresses** for a Settings screen: blocked-list's items carry `why` -- the block in words ("blocked
+2026-12-10 09:30 from a message's link", "... through the API", "... on the account page", "... by an
+administrator") beside `blocked_at` and `blocked_via` -- and `?q=` filters by part of the address; block-address
+adds one, unblock-address lets one through again.
 
 **In code**: the records -- id, title, method, path, who, scope, summary, description, params, body,
 response, status, notes -- live in **`Hearth::API::Abilities`**, the contract, with no code attached, so
@@ -541,6 +581,23 @@ What a client sees:
   list fills the webmail's identities (`docs/webmail.md`, "Identities filled in by Hearth"); the code is
   `Hearth::Identity::Account::from_addresses`, and `identity.from_addresses` the same in SQL. hearth-cli: `mail
   identities`.
+- **The person's identities** (`Hearth::API::Identities` over `Hearth::Webmail::Identities`; `docs/webmail.md`, "Your
+  identities, over the API and on the account page") -- the From lines the webmail offers, each with its name,
+  organization, reply-to, Bcc and signature, as Roundcube keeps them, read and written in its own `identities` table,
+  the same rows the webmail's Settings > Identities and the account page's "Your identities" show:
+  `GET /mail/identities/list?q=&limit=&offset=` (mail-identity-list: the default first, 100 at a time, `q` by address
+  or name -- an account with a thousand aliases has a thousand; the list is filled in first as a sign-in to the webmail
+  fills it, so an app sees every address before the webmail was ever opened), `GET /mail/identities/{id}`
+  (mail-identity), `POST /mail/identities {email, name, organization, reply_to, bcc, signature, html_signature,
+  default}` (mail-identity-create, 201: the address must be one mail-identities allows -- 400 naming what is -- and not
+  one with an identity already, 409), `PATCH /mail/identities/{id}` (mail-identity-update: a key given is set, `""`
+  clears; `default: true` makes it the default), `DELETE /mail/identities/{id}` (mail-identity-delete: removed the way
+  the webmail removes, and never made again by the suite; the default answers 409). A row: `{id, email, name,
+  organization, reply_to, bcc, signature, html_signature, default, made_by: hearth|you, changed}`. A suite without the
+  webmail answers 404; a node whose role was not granted Roundcube's tables 503 naming the fix (`sudo hearth apply`
+  on a webmail node). Every write is audited (`identity.created`, `identity.changed`, `identity.removed`). hearth-cli:
+  `identities ls|show|new|edit|rm`. `API: in (mail-identity-list, mail-identity, mail-identity-create,
+  mail-identity-update, mail-identity-delete)`.
   ```
   {"default": "ann@example.com", "own_domain": "*@ann.example.com", "total": 4,
    "items": [{"address": "ann@example.com", "kind": "own", "name": "Ann", "default": true, "note": "your address", "identity": "ann@example.com"},

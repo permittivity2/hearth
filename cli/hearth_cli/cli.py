@@ -12,6 +12,8 @@
     hearth-cli 2fa browsers | forget <id> | forget --all                    the trusted browsers
     hearth-cli contacts merge-all [--tier sure|likely] [--yes]              Merge & fix: every pair of a tier, after a confirm
     hearth-cli contacts ai-consent [--agree|--withdraw]                      the contacts' AI notice: read it, agree, withdraw
+    hearth-cli ai consent <use> [--agree|--withdraw]                          one use of the AI (search, calendar, calendar-auto, contacts):
+                                                                            its notice read, agreed to after a yes, or withdrawn
     hearth-cli <group> <command> [<arguments>] [--<field> <value>] [--body <json>] [--body-file <path>] [-o <file>] [--attach <path>]
                                                                             every ability of the suite, from its index (--attach: a local file
                                                                             on an ability that takes one, mail send; the call goes up as multipart)
@@ -515,6 +517,42 @@ def cmd_contacts_ai_consent(args, ctx):
 # ---- end contacts-merge ----
 
 
+# BEGIN pim-contacts-identities: the AI approvals (docs/ai.md "Your AI approvals"): the notice printed and a yes asked before agreeing
+def cmd_ai_consent(args, ctx):
+    session = ctx.session()
+    use = args.use
+    if args.withdraw:
+        _, body, _ = session.call("DELETE", f"/api/v1/ai/consents/{use}")
+        ctx.say(f"withdrawn: nothing more is sent to the AI for {body.get('name') or use}", body)
+        return 0
+    _, listing, _ = session.call("GET", "/api/v1/ai/consents")
+    item = next((i for i in listing.get("items") or [] if i.get("use") == use), None)
+    if item is None:
+        raise ApiError(1, f"no such use of the AI: {use} (they are {', '.join(i.get('use') for i in listing.get('items') or [])})")
+    if not item.get("available"):
+        if ctx.json:
+            ctx.emit(item)
+            return 0
+        raise ApiError(1, f"{item.get('name') or use}: not available in this suite (no AI service, or the feature is not set up)")
+    if item.get("agreed") or (ctx.json and not args.agree):
+        if ctx.json:
+            ctx.emit(item)
+        else:
+            print(item.get("notice", "").rstrip("\n"))
+            print(f"\nYou have agreed to these words{' on ' + item['agreed_at'] if item.get('agreed_at') else ''}. --withdraw takes the agreement back.")
+        return 0
+    if not ctx.json:
+        print(item.get("notice", "").rstrip("\n"))
+        print()
+    if not args.agree and not confirmed(f"Agree to this notice for {item.get('name') or use}? [y/N] "):
+        ctx.say("not agreed: nothing is sent to the AI", {"ok": True, "agreed": False})
+        return 0
+    _, body, _ = session.call("POST", f"/api/v1/ai/consents/{use}", json={"sha": item.get("sha")})
+    ctx.say(f"you agreed: {item.get('name') or use} is on for you", body)
+    return 0
+# END pim-contacts-identities
+
+
 class UsageError(ApiError):
     """A command line that could not be understood once parsed (a required option left out): exit 2, like argparse."""
 
@@ -870,9 +908,12 @@ def run_one_file(cmd, args, ctx):
     if not local or not os.path.isfile(local):
         raise ApiError(1, f"{local or '<file>'}: no such file")
     body = MultipartBody(fields, [("file", local, os.path.basename(local))])
-    status, data, _ = ctx.session().call(cmd.ability["method"], cmd.ability["path"], who=cmd.ability.get("who") or "signed-in", data=body)
-    if not isinstance(data, dict):
-        ctx.emit(data)
+    path = cmd.ability["path"]
+    for name in cmd.path_params:      # contacts set-photo <uid> <file>: the uid fills the path
+        path = path.replace("{" + name + "}", str(getattr(args, abilities.dest({"name": name}, "a"))))
+    status, data, _ = ctx.session().call(cmd.ability["method"], path, who=cmd.ability.get("who") or "signed-in", data=body)
+    if not isinstance(data, dict) or "state" not in data:      # an answer that is no import's row (a photo set): printed as it is
+        ctx.emit(data, columns=cmd.columns)
         return 0
     wait = getattr(args, "x_wait", False)
     path = status_path(ctx, cmd)
@@ -961,7 +1002,7 @@ def add_ability_parser(parent, cmd):
         p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", help=rec.get("about") or f"the {rec['name']}")
     for rec in cmd.positionals:
         nargs = {"1": None, "?": "?", "+": "+", "*": "*"}[rec["nargs"]]
-        help_text = "the local file (.ics, .ical or .zip), streamed up" if cmd.one_file else "local files and folders (a folder goes up whole, with its path)" if cmd.multipart else _field_help(rec)
+        help_text = ("the local image (JPEG, PNG, GIF or WebP, 2 MB at most)" if cmd.ability["id"] == "contacts-set-photo" else "the local file (.ics, .ical or .zip), streamed up") if cmd.one_file else "local files and folders (a folder goes up whole, with its path)" if cmd.multipart else _field_help(rec)
         p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", nargs=nargs, help=help_text)
     for rec in cmd.options:
         # a required field is checked after parsing (run_ability), since --body or --body-file may carry it
@@ -1079,6 +1120,16 @@ def build_parser(index=None, profile_names=None):
         g.add_argument("--withdraw", action="store_true", help="withdraw the agreement: nothing more is sent")
         p.set_defaults(func=cmd_contacts_ai_consent)
     # ---- end contacts-merge ----
+    # BEGIN pim-contacts-identities: ai consent <use>, where the suite has the abilities
+    if ("ai",) in parsers and "ai-consent-agree" in ids:
+        p = parsers[("ai",)].add_parser("consent", help="one use of the AI: print its notice and ask to agree; --agree, --withdraw",
+                                         description="The notice that says what one use of the suite's AI sends and to whom (search, calendar, calendar-auto, contacts). Printed, then a yes asked for (--agree skips the question); --withdraw takes the agreement back.")
+        p.add_argument("use", metavar="<use>", help="search, calendar, calendar-auto or contacts")
+        g = p.add_mutually_exclusive_group()
+        g.add_argument("--agree", action="store_true", help="agree without being asked")
+        g.add_argument("--withdraw", action="store_true", help="withdraw the agreement: nothing more is sent")
+        p.set_defaults(func=cmd_ai_consent)
+    # END pim-contacts-identities
     for c in cmds:
         add_ability_parser(parsers[c.group], c)
     return parser

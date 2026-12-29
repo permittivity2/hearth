@@ -38,7 +38,7 @@ $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";     # the fleet overview
 {
     my @all = Hearth::API::Abilities::all();
     is scalar @all, scalar(Hearth::API::Abilities::auth()) + scalar(Hearth::API::Abilities::account()) + scalar(Hearth::API::Abilities::mail()) + scalar(Hearth::API::Abilities::drive()) + scalar(Hearth::API::Abilities::notes()) + scalar(Hearth::API::Abilities::calendar()) + scalar(Hearth::API::Abilities::contacts()) + scalar(Hearth::API::Abilities::search()) + scalar(Hearth::API::Abilities::admin()), 'all = auth, account, mail, drive, notes, calendar, contacts, search, admin';
-    is scalar(Hearth::API::Abilities::calendar()), 15, 'fifteen calendar abilities'; is scalar(Hearth::API::Abilities::contacts()), 23, 'twenty-three contacts abilities (fifteen, and Merge & fix\'s eight)';
+    is scalar(Hearth::API::Abilities::calendar()), 15, 'fifteen calendar abilities'; is scalar(Hearth::API::Abilities::contacts()), 28, 'twenty-eight contacts abilities (fifteen, Merge & fix\'s eight, the trash for good\'s two and the photo\'s three)';
     my %order; my $n = 0; $order{ $_->{id} } = $n++ for @all;
     ok $order{'mailboxes'} > $order{'set-block-link'} && $order{'drive-list'} > $order{'mail-usage'} && $order{'notes-list'} > $order{'drive-zip'} && $order{'search'} > $order{'notebooks'} && $order{'list-accounts'} > $order{'search'}, 'mail and the relayed groups sit between the account and the admin';
     ok $order{'notes-export'} < $order{'notes-get'}, 'notes-export is registered before notes-get: /notes/export is never read as an id';
@@ -288,7 +288,7 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
     ok scalar(keys %$u) >= 100, 'a usage line for every generated command (' . scalar(keys %$u) . ')';
     is $u->{'block-address'}, 'hearth-cli blocks add <address>', 'a required body field is a positional';
     is $u->{'drive-move'}, 'hearth-cli drive mv [<paths>...] <to> [--ids <value>]', 'ARGUMENTS: the positionals of a command the rule would spell badly';
-    is $u->{'search'}, 'hearth-cli search <q>... [--in <value>] [--from <value>] [--to <value>]', 'a command at the top of the tree';
+    is $u->{'search'}, 'hearth-cli search <q>... [--in <value>] [--from <value>] [--to <value>] [--ai]', 'a command at the top of the tree (--ai: a switch, Ask)';
     is $u->{'drive-download'}, 'hearth-cli drive get [<path>] [--id <value>] [-o <file>]', 'a bytes ability takes -o';
     ok !exists $u->{'sign-in'} && !exists $u->{'admin-token'} && !exists $u->{'second-factor'} && !exists $u->{'refresh-token'}, 'the built-ins and the hidden paths are not generated commands';
     my %by = map { $_->{id} => $_ } @shipped;

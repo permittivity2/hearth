@@ -334,6 +334,16 @@ sub startup ($self) {
     $act->post('/recovery/confirm')->to('main#recovery_confirm_mail');
     $act->post('/browsers/forget')->to('main#browser_forget');
     $me->get('/suggest')->to('main#account_suggest');      # the account's own addresses for the Block/Unblock box
+    # BEGIN pim-contacts-identities: Your identities (the webmail's From lines) and AI approvals, each a page of its own
+    $me->get('/identities')->to('main#account_identities');
+    $me->get('/identities/:id' => [ id => qr/\d{1,10}/ ])->to('main#account_identity');
+    $act->post('/identities/add')->to('main#identity_add');
+    $act->post('/identities/:id' => [ id => qr/\d{1,10}/ ])->to('main#identity_save');
+    $act->post('/identities/:id/remove' => [ id => qr/\d{1,10}/ ])->to('main#identity_remove');
+    $me->get('/ai')->to('main#account_ai');
+    $act->post('/ai/agree')->to('main#ai_agree');
+    $act->post('/ai/withdraw')->to('main#ai_withdraw');
+    # END pim-contacts-identities
     # the second factor at the sign-in (no session yet: the attempt cookie names the challenge), the approve page the mail links
     # to, the recovery address's confirmation page
     $r->get('/login/second-factor')->to('main#login_factor_form');
@@ -536,7 +546,7 @@ sub account_data ($c) {
 # the admin pages'); on the API page they lead back to the account page's blocks and the API item is the one marked. The
 # API item shows when the suite runs the api feature.
 sub account_nav ($c, $d, $active = 'addresses') {
-    my $to = sub ($id) { $active eq 'api' ? "/account#$id" : "#$id" };
+    my $to = sub ($id) { $active =~ /^(?:api|identities|ai)$/ ? "/account#$id" : "#$id" };     # from a page of its own, back to the account page's blocks
     my @nav = ((@{ $d->{space} // [] } ? { key => 'space', href => $to->('space'), label => 'Your space', badge => space_badge($d->{space}) } : ()),
                ($d->{standing_sum} ? ({ key => 'standing', href => $to->('standing'), label => 'Standing', badge => $d->{standing_sum}{score} },
                                        { key => 'invites', href => $to->('invites'), label => 'Invites', badge => ($d->{standing_sum}{invites}{unlimited} ? "\x{221e}" : $d->{standing_sum}{invites}{left}) }) : ()),
@@ -554,6 +564,10 @@ sub account_nav ($c, $d, $active = 'addresses') {
                # ---- app connect ----
                ($c->app->app_settings->{enabled} ? { key => 'app', href => $to->('app'), label => 'Get the app' } : ()),
                # ---- end app connect ----
+               # BEGIN pim-contacts-identities
+               ($c->feature_in_suite('webmail') ? { key => 'identities', href => '/account/identities', label => 'Your identities' } : ()),
+               { key => 'ai', href => '/account/ai', label => 'AI approvals' },
+               # END pim-contacts-identities
                ($c->api_in_suite ? { key => 'api', href => '/account/api', label => 'API' } : ()));
     $_->{active} = $_->{key} eq $active ? 1 : 0 for @nav;
     return \@nav;
@@ -1135,6 +1149,141 @@ sub account_api ($c) {
               own_ca => $own_ca, api_on => $c->api_in_suite, own_domain => $c->own_domain, nav => $c->account_nav(\%d, 'api'), nav_label => 'Your account');
     return $c->render('account_api');
 }
+# BEGIN pim-contacts-identities ---------------------------------------------------------------------------------------
+# GET /account/identities: the person's identities as the webmail keeps them (Hearth::Webmail::Identities, the same code as the
+# API's mail-identity-* abilities; docs/webmail.md "Your identities, over the API and on the account page") -- a search box over
+# them (an account with a thousand aliases has a thousand), fifty to a page, an Add form, each row opening its edit page
+sub identities_handle ($c) {
+    my $w = eval { require Hearth::Webmail::Identities; Hearth::Webmail::Identities->for_app($c->app) };
+    return ($w, undef) if $w;
+    my (undef, $msg) = Hearth::Webmail::Identities::failure($@);
+    return (undef, $msg);
+}
+sub identities_render ($c, $template, %stash) {
+    my $s = $c->current;
+    my %d = $c->account_data;
+    $c->stash(s => $s, own_domain => $c->own_domain, notice => $c->flash('notice'), error => undef, nav => $c->account_nav(\%d, $stash{nav_key} // 'identities'), nav_label => 'Your account', %stash);
+    return $c->render($template, status => $stash{status} // 200);
+}
+sub account_identities ($c, %o) {
+    my $s = $c->current;
+    my ($w, $err) = $c->identities_handle;
+    my $q = $c->param('q') // ''; $q =~ s/^\s+|\s+$//g; $q = substr($q, 0, 128);
+    my $offset = ($c->param('offset') // '') =~ /^\d{1,6}$/ ? $c->param('offset') + 0 : 0;
+    my $list = $w ? eval { $w->list($s->{email}, q => $q, limit => 50, offset => $offset) } : undef;
+    $err //= (Hearth::Webmail::Identities::failure($@))[1] if $w && !$list;
+    return $c->identities_render('account_identities', list => $list, q => $q, offset => $offset, error => $o{error} // $err, notice => $o{notice} // $c->flash('notice'),
+                                 add_email => $o{add_email} // '', from_words => $c->from_short, status => ($o{error} ? 400 : 200));
+}
+# the addresses the account may write from (Hearth::Identity::Account::from_addresses, what the API's mail-identities answers)
+sub from_rows ($c) {
+    my $s = $c->current;
+    return Hearth::Identity::Account::from_addresses($c->app->store, { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name} }, $c->app->mail_domains);
+}
+# undef when the account may write from the address (the rule the submission port enforces), else the sentence
+sub identity_refused ($c, $address) {
+    my $s = $c->current;
+    return undef if eval { $c->app->store->address_kind($s->{account_id}, $address, $c->app->mail_domains) };
+    return "$address is not one of your addresses: you may write only from " . $c->from_short . '.';
+}
+# the rule in one short sentence (a thousand aliases are counted, not listed): "ann@example.com, any address at ann.example.com,
+# your 3 aliases or any address at your 2 catch-all domains"
+sub from_short ($c) {
+    my @rows = $c->from_rows;
+    my @w = map { $_->{kind} eq 'own' ? $_->{address} : $_->{address} =~ /^\*@(.+)$/ ? "any address at $1" : () } grep { $_->{kind} =~ /^(?:own|own-domain-pattern)$/ } @rows;
+    my $n = grep { $_->{kind} eq 'alias' } @rows;
+    my $d = grep { $_->{kind} eq 'catch-all-domain' } @rows;
+    push @w, $n == 1 ? (map { $_->{address} } grep { $_->{kind} eq 'alias' } @rows) : "your $n aliases" if $n;
+    push @w, $d == 1 ? (map { $_->{address} =~ s/^\*@/any address at /r } grep { $_->{kind} eq 'catch-all-domain' } @rows) : "any address at your $d catch-all domains" if $d;
+    return @w <= 1 ? ($w[0] // '') : join(', ', @w[0 .. $#w - 1]) . ' or ' . $w[-1];
+}
+sub account_identity ($c, %o) {
+    my $s = $c->current;
+    my ($w, $err) = $c->identities_handle;
+    my $row = $w ? eval { $w->get($s->{email}, $c->param('id')) } : undef;
+    if (!$row) {
+        my ($status, $msg) = $w ? Hearth::Webmail::Identities::failure($@) : (503, $err);
+        $c->flash(notice => $msg);
+        return $c->redirect_to('/account/identities');
+    }
+    $row = { %$row, %{ $o{form} } } if $o{form};
+    return $c->identities_render('account_identity', row => $row, error => $o{error}, notice => $c->flash('notice'), status => ($o{error} ? 400 : 200));
+}
+# the form's fields: the text boxes as given, the two checkboxes as on or off
+sub identity_form ($c) {
+    my %b = map { $_ => scalar $c->param($_) } grep { defined $c->param($_) } qw(email name organization reply_to bcc signature);
+    $b{html_signature} = $c->param('html_signature') ? 1 : 0;
+    $b{default} = 1 if $c->param('default');
+    return \%b;
+}
+sub identity_add ($c) {
+    my $s = $c->current;
+    my ($w, $err) = $c->identities_handle;
+    return $c->account_identities(error => $err) unless $w;
+    my $b = { email => $c->param('email') // '', name => ($c->param('name') // '') =~ /\S/ ? $c->param('name') : ($s->{display_name} // '') };
+    my $f = eval { Hearth::Webmail::Identities::fields($b, create => 1) } or return $c->account_identities(error => (Hearth::Webmail::Identities::failure($@))[1], add_email => $b->{email});
+    if (defined(my $no = $c->identity_refused($f->{email}))) { return $c->account_identities(error => $no, add_email => $b->{email}) }
+    my $row = eval { $w->create($s->{email}, $f) } or return $c->account_identities(error => (Hearth::Webmail::Identities::failure($@))[1], add_email => $b->{email});
+    eval { $c->app->store->_audit($s->{account_id}, 'identity.created', { via => 'page', identity => $row->{id}, address => $row->{email} }) };
+    $c->flash(notice => "$row->{email} is an identity now: give it a name and a signature here, or leave it as it is.");
+    return $c->redirect_to("/account/identities/$row->{id}");
+}
+sub identity_save ($c) {
+    my $s = $c->current;
+    my ($w, $err) = $c->identities_handle;
+    return $c->account_identities(error => $err) unless $w;
+    my $b = $c->identity_form;
+    my $f = eval { Hearth::Webmail::Identities::fields($b) } or return $c->account_identity(error => (Hearth::Webmail::Identities::failure($@))[1], form => $b);
+    if (defined $f->{email} && defined(my $no = $c->identity_refused($f->{email}))) { return $c->account_identity(error => $no, form => $b) }
+    my $row = eval { $w->update($s->{email}, $c->param('id'), $f) } or return $c->account_identity(error => (Hearth::Webmail::Identities::failure($@))[1], form => $b);
+    eval { $c->app->store->_audit($s->{account_id}, 'identity.changed', { via => 'page', identity => $row->{id}, address => $row->{email} }) };
+    $c->flash(notice => "Saved: $row->{email}.");
+    return $c->redirect_to("/account/identities/$row->{id}");
+}
+sub identity_remove ($c) {
+    my $s = $c->current;
+    my ($w, $err) = $c->identities_handle;
+    return $c->account_identities(error => $err) unless $w;
+    my $id = $c->param('id');
+    my $row = eval { my $r = $w->get($s->{email}, $id); $w->remove($s->{email}, $id); $r };
+    return $c->account_identity(error => (Hearth::Webmail::Identities::failure($@))[1]) unless $row;
+    eval { $c->app->store->_audit($s->{account_id}, 'identity.removed', { via => 'page', identity => $row->{id}, address => $row->{email} }) };
+    $c->flash(notice => "$row->{email} is gone from your identities (you may still write from it: it stays yours).");
+    return $c->redirect_to('/account/identities');
+}
+
+# GET /account/ai: every use of the suite's AI that needs the person's agreement (Hearth::AI::Consents, the API's ai-consents):
+# what each sends, its notice, agreed or not, a switch each (Agree posts the notice's sha; Withdraw)
+sub ai_consents_store ($c) {
+    require Hearth::AI::Consents;
+    return Hearth::AI::Consents->new(dbh => $c->app->store->dbh, available => Hearth::AI::Consents::in_suite($c->app->hearth, scalar eval { $c->fleet_overview }));
+}
+sub account_ai ($c, %o) {
+    my $s = $c->current;
+    my $k = eval { $c->ai_consents_store };
+    my $items = $k ? eval { $k->list($s->{account_id}) } : undef;
+    return $c->identities_render('account_ai', items => $items // [], ai => ($k ? $k->{available} : 0), nav_key => 'ai',
+                                 error => $o{error} // ($items ? undef : 'The database that keeps your agreements did not answer; try again in a moment.'), notice => $c->flash('notice'));
+}
+sub ai_agree ($c) {
+    my $s = $c->current;
+    my $use = $c->param('use') // '';
+    my $item = eval { $c->ai_consents_store->agree($s->{account_id}, $use, scalar $c->param('sha')) };
+    return $c->account_ai(error => ref $@ eq 'HASH' ? $@->{error} : 'The database that keeps your agreements did not answer; try again in a moment.') unless $item;
+    eval { $c->app->store->_audit($s->{account_id}, 'ai.agreed', { via => 'page', use => $use }) };
+    $c->flash(notice => "$item->{name}: on. You can withdraw here at any time.");
+    return $c->redirect_to('/account/ai');
+}
+sub ai_withdraw ($c) {
+    my $s = $c->current;
+    my $use = $c->param('use') // '';
+    my $item = eval { $c->ai_consents_store->withdraw($s->{account_id}, $use) };
+    return $c->account_ai(error => ref $@ eq 'HASH' ? $@->{error} : 'The database that keeps your agreements did not answer; try again in a moment.') unless $item;
+    eval { $c->app->store->_audit($s->{account_id}, 'ai.withdrawn', { via => 'page', use => $use }) };
+    $c->flash(notice => "$item->{name}: off. Nothing more is sent to the AI for it (what was sent is not recalled).");
+    return $c->redirect_to('/account/ai');
+}
+# END pim-contacts-identities -----------------------------------------------------------------------------------------
 # ---- app connect ----
 # what the account page's "Get the app" block and the connect page show (Hearth::Login::Connect): the links for the address (or
 # for the suite alone), where the QR is, whether this node can draw one; undef when features.login.app.enabled is false
@@ -1178,6 +1327,13 @@ sub assetlinks ($c) {
 # and curl then need the CA certificate
 sub api_own_ca ($cfg) { my $f = ref $cfg->{features}{certificates} eq 'HASH' ? $cfg->{features}{certificates} : {}; return ($f->{manager} // 'internal') eq 'letsencrypt' ? 0 : 1 }
 # does the suite run the API: the feature on this node, or on a node of the fleet overview (read from the suite's database)
+# does the suite run a feature: here, or on a node of the fleet overview
+sub feature_in_suite ($c, $name) {
+    my $f = $c->app->hearth->{features}{$name};
+    return 1 if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});
+    my $ov = eval { $c->fleet_overview } or return 0;
+    return (grep { $_ eq $name } @{ $ov->{features} // [] }) ? 1 : 0;
+}
 sub api_in_suite ($c) {
     my $f = $c->app->hearth->{features}{api};
     return 1 if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});
@@ -3006,6 +3162,134 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <div class="api-page"><%== $a->{html} %></div>
 </details>
 % }
+</div></section>
+% }
+</div>
+
+@@ account_identities.html.ep
+%# Your identities (docs/webmail.md "Your identities, over the API and on the account page"): the webmail's From lines, the default
+%# first, a search box, fifty to a page, an Add form. Stash: list ({ items, total, offset, limit, next, default }), q, offset, error,
+%# notice, add_email, from_words.
+% layout 'hearth', title => 'Your identities', app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Admin' } ] : []);
+% my $esc = sub { Mojo::Util::url_escape($_[0] // '') };
+<div class="wide identities">
+<h1>Your identities<% if ($list) { %> <small>(<%= $list->{total} %><%= length $q ? ' matching' : '' %>)</small><% } %></h1>
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+<p class="lead">An identity is a From line you write from -- the address, the name beside it, a reply-to, a Bcc and a signature. The webmail offers them when you write, and the phone app reads the same list. You may write from <%= $from_words %>; an identity for each of those is made for you, and one you remove stays removed.</p>
+
+<section class="panel" id="identity-add"><div class="panel__head"><h2 class="panel__title">Add an identity</h2></div><div class="panel__body">
+<form method="post" action="/account/identities/add" class="identity-add">
+  <div class="form-row"><label class="form-label" for="add-email">Address <small>(any address at <%= $own_domain ? "\@$own_domain" : 'your own domain' %>, or one of yours)</small></label>
+  <input class="form-input" id="add-email" name="email" type="email" required maxlength="128" value="<%= $add_email %>" placeholder="<%= $own_domain ? "shop\@$own_domain" : 'you@example.com' %>" autocomplete="off" spellcheck="false"></div>
+  <div class="form-row"><label class="form-label" for="add-name">Name <small>(your display name when left empty)</small></label>
+  <input class="form-input" id="add-name" name="name" maxlength="128" value=""></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Add</button></div>
+</form>
+</div></section>
+
+% if ($list) {
+<section class="panel" id="identity-list"><div class="panel__head"><h2 class="panel__title">The list</h2></div><div class="panel__body">
+<form method="get" action="/account/identities" class="toolbar" role="search"><label class="sr-only" for="identities-q">Search your identities</label>
+<input type="search" id="identities-q" name="q" class="form-input" value="<%= $q %>" placeholder="Search (part of an address or a name)" autocomplete="off" spellcheck="false">
+<button type="submit" class="btn btn-ghost">Search</button><% if (length $q) { %> <a class="btn btn-ghost" href="/account/identities">All</a><% } %></form>
+%   if (!@{ $list->{items} }) {
+<p class="text-muted"><%= length $q ? 'No identity matches.' : 'No identities yet.' %></p>
+%   }
+<div class="rows">
+%   for my $i (@{ $list->{items} }) {
+  <div class="item" data-id="<%= $i->{id} %>"><div class="who"><a class="addr" href="/account/identities/<%= $i->{id} %>"><%= $i->{email} %></a><small><%= length $i->{name} ? $i->{name} : '(no name)' %><%= length $i->{signature} ? ' · a signature' : '' %><%= length $i->{reply_to} ? " · replies to $i->{reply_to}" : '' %><%= $i->{made_by} eq 'hearth' ? ' · made for you' : '' %></small></div>
+  <div class="acts"><% if ($i->{default}) { %><span class="pill">default</span><% } %><a class="btn btn-sm btn-ghost" href="/account/identities/<%= $i->{id} %>">Edit</a></div></div>
+%   }
+</div>
+%   if ($list->{offset} > 0 || defined $list->{next}) {
+<p class="pager"><% if ($list->{offset} > 0) { %><a class="btn btn-sm btn-ghost" href="/account/identities?q=<%= $esc->($q) %>&amp;offset=<%= $list->{offset} > 50 ? $list->{offset} - 50 : 0 %>">Previous</a><% } %>
+<small><%= $list->{offset} + 1 %>-<%= $list->{offset} + @{ $list->{items} } %> of <%= $list->{total} %></small>
+<% if (defined $list->{next}) { %><a class="btn btn-sm btn-ghost" href="/account/identities?q=<%= $esc->($q) %>&amp;offset=<%= $list->{next} %>">Next</a><% } %></p>
+%   }
+</div></section>
+% }
+</div>
+
+@@ account_identity.html.ep
+%# One identity, its edit form (docs/webmail.md "Your identities, over the API and on the account page"). Stash: row, error, notice.
+% layout 'hearth', title => "Identity: $row->{email}", app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Admin' } ] : []);
+<div class="wide identity">
+<p><a href="/account/identities">&larr; Your identities</a></p>
+<h1><%= $row->{email} %><% if ($row->{default}) { %> <small>(the default)</small><% } %></h1>
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+<section class="panel"><div class="panel__body">
+<form method="post" action="/account/identities/<%= $row->{id} %>">
+  <div class="form-row"><label class="form-label" for="i-email">Address</label>
+  <input class="form-input" id="i-email" name="email" type="email" required maxlength="128" value="<%= $row->{email} %>" spellcheck="false"></div>
+  <div class="form-row"><label class="form-label" for="i-name">Name <small>(beside the address on the From line)</small></label>
+  <input class="form-input" id="i-name" name="name" maxlength="128" value="<%= $row->{name} %>"></div>
+  <div class="form-row"><label class="form-label" for="i-org">Organization</label>
+  <input class="form-input" id="i-org" name="organization" maxlength="128" value="<%= $row->{organization} %>"></div>
+  <div class="form-row"><label class="form-label" for="i-reply">Reply-to <small>(where replies go; empty: this address)</small></label>
+  <input class="form-input" id="i-reply" name="reply_to" maxlength="128" value="<%= $row->{reply_to} %>" spellcheck="false"></div>
+  <div class="form-row"><label class="form-label" for="i-bcc">Bcc <small>(a copy of every message from this identity)</small></label>
+  <input class="form-input" id="i-bcc" name="bcc" maxlength="128" value="<%= $row->{bcc} %>" spellcheck="false"></div>
+  <div class="form-row"><label class="form-label" for="i-sig">Signature</label>
+  <textarea class="form-input" id="i-sig" name="signature" rows="5" maxlength="20000"><%= $row->{signature} %></textarea></div>
+  <div class="form-row"><label class="check"><input type="checkbox" name="html_signature" value="1"<%== $row->{html_signature} ? ' checked' : '' %>> The signature is HTML</label>
+% unless ($row->{default}) {
+  <label class="check"><input type="checkbox" name="default" value="1"> Make it the default</label>
+% }
+  </div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Save</button></div>
+</form>
+% unless ($row->{default}) {
+<form method="post" action="/account/identities/<%= $row->{id} %>/remove" onsubmit="return confirm('Remove <%= $row->{email} %> from your identities? You may still write from it.')">
+  <p class="form-hint">Removing it takes the From line, its name and signature away; the address stays yours, and it is not made again for you.</p>
+  <button type="submit" class="btn btn-danger">Remove this identity</button>
+</form>
+% }
+<p class="form-hint"><%= $row->{made_by} eq 'hearth' ? 'Made for you from the addresses you may write from.' : 'Made by you.' %><%= $row->{changed} ? ' Last changed ' . substr($row->{changed}, 0, 16) =~ tr/T/ /r . ' UTC.' : '' %></p>
+</div></section>
+</div>
+
+@@ account_ai.html.ep
+%# AI approvals (docs/ai.md "Your AI approvals"): every use of the suite's AI that needs the person's agreement, what it sends,
+%# its notice, agreed or not, Agree (with the notice's sha) and Withdraw. Stash: items (Hearth::AI::Consents::list), ai, error, notice.
+% layout 'hearth', title => 'AI approvals', app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Admin' } ] : []);
+<div class="wide ai-approvals">
+<h1>AI approvals</h1>
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+<p class="lead">Some things here can ask an AI, Anthropic's, through this suite's own AI service. Nothing of yours is sent for any of them until you agree to its notice -- the words that say what is sent and to whom. Each is on its own; withdrawing stops all further sending for it (what was sent is not recalled). The phone app shows the same switches.</p>
+% unless ($ai) {
+<p class="banner banner--error error">This suite has no AI service: none of these can be turned on here.</p>
+% }
+% for my $i (@$items) {
+<section class="panel" id="ai-<%= $i->{use} %>"><div class="panel__head"><h2 class="panel__title"><%= $i->{name} %> <small><%= $i->{agreed} ? 'on' : 'off' %></small></h2></div><div class="panel__body">
+<p><%= $i->{what} %></p>
+%   if ($i->{stale}) {
+<p class="form-hint">The notice has changed since you agreed: read it again to turn this back on.</p>
+%   }
+<details><summary>Read the notice</summary><pre class="notice-text" style="white-space:pre-wrap"><%= $i->{notice} %></pre></details>
+%   if ($i->{agreed}) {
+<form method="post" action="/account/ai/withdraw"><input type="hidden" name="use" value="<%= $i->{use} %>">
+<p class="form-hint">You agreed<%= $i->{agreed_at} ? ' on ' . substr($i->{agreed_at}, 0, 10) : '' %>.</p><button type="submit" class="btn btn-ghost">Withdraw</button></form>
+%   } elsif ($i->{available}) {
+<form method="post" action="/account/ai/agree"><input type="hidden" name="use" value="<%= $i->{use} %>"><input type="hidden" name="sha" value="<%= $i->{sha} %>">
+<button type="submit" class="btn btn-primary">I have read the notice: agree</button></form>
+%   } else {
+<p class="form-hint">Not available in this suite.</p>
+%   }
 </div></section>
 % }
 </div>

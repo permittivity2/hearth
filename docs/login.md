@@ -112,6 +112,18 @@ that block and marks the item, and the address bar's `#blocked` does the same on
   body and answer, the notes, a cURL and a Perl example, rendered from the reference's Markdown
   (`Hearth::API::Reference`, `Hearth::Markdown`). The page's bar marks *API*; its other items lead back to the
   account page's blocks.
+- **Your identities** (`/account/identities`, its own page; the item shows when the suite runs the webmail -- here, or
+  on a node of the fleet overview) -- the From lines the webmail offers, each with its name, organization, reply-to,
+  Bcc and signature, as Roundcube keeps them (`docs/webmail.md`, "Your identities, over the API and on the account
+  page"; the same code and rows as the API's mail-identity-*): the default first, a search box over address and name,
+  fifty to a page (an account with 1,600 aliases has 1,600 identities), an *Add* form (an address the account may write
+  from -- the page says the rule in one sentence, the aliases counted, not listed), and each row's edit page with
+  *Save*, *Make it the default* and *Remove this identity* (not on the default; a removed one is not made again).
+- **AI approvals** (`/account/ai`, its own page) -- every use of the suite's AI that needs the person's agreement --
+  Ask in the search, the calendar's AI, events proposed from incoming mail, Merge & fix's AI -- each a panel with
+  what it sends in a sentence, the full notice behind *Read the notice*, and *I have read the notice: agree* (it
+  posts the notice's sha) or *Withdraw*; on a suite without an AI service the page says so and offers no Agree
+  (`docs/ai.md`, "Your AI approvals"; the same records as the API's ai-consents and each feature's own page).
 - The suite's apps are in the header's launcher, as on every page (`docs/theme.md`); an account with the
   admin role also finds the admin page there, and the metrics site when the metrics feature runs somewhere.
 
@@ -130,6 +142,14 @@ POST /account/second-factor/totp      start enrolling an authenticator app: the 
 POST /account/second-factor/confirm   code (the app's first code): the factor counts from then on
 POST /account/second-factor/off       code (the app's, or a recovery code): the app and its codes go
 GET  /account/api              the API section: the abilities this account may use, hearth-cli, a token, the skill (signed in)
+GET  /account/identities       ?q=&offset=: your identities (the webmail's From lines), fifty to a page
+GET  /account/identities/<id>  one identity's form
+POST /account/identities/add   email, name (an address you may write from)
+POST /account/identities/<id>  email, name, organization, reply_to, bcc, signature, html_signature, default
+POST /account/identities/<id>/remove
+GET  /account/ai               AI approvals: each use of the AI, its notice, agreed or not
+POST /account/ai/agree         use, sha (the notice's, as the page carried it)
+POST /account/ai/withdraw      use
 GET  /app/connect              ?u=<email>: the phone app's connect page, for anyone (below, "The phone app")
 GET  /app/qr                   ?u=<email>: the QR of the connect link, a PNG
 GET  /.well-known/assetlinks.json   Android App Links: the app's package and signing fingerprints, or []

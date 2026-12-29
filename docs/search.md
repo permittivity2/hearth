@@ -138,6 +138,25 @@ Mail is part of Ask when the mail source is on: the model receives the subjects,
 message text -- the snippet of a mail hit is `From ... · To ...`), and the notice says so, so everyone is asked to agree again
 to the new wording. Notes, files (names), calendar and contacts are, as before.
 
+## Over the API: the handles, and Ask
+
+`GET /api/search` (the API's `search`, `docs/api.md`) answers every hit with the handle its own ability takes, so an
+app opens it without reading the link: a note's `id`, a file's or folder's `id`, a message's `uid` and `mailbox`, a
+contact's `id` (its UID, what contacts-get takes; `uid` the same) with `book_id` (the address book's slug), an event's
+`calendar_id` (the calendar's slug) and `file` (what calendar-event takes) with its `uid` (`id` the same; for a card or
+an event without a UID, `id` is null). `calendar` and `book` keep their display names.
+
+### Ask over the API
+
+`ai=1` (`true`, `yes`, `on` too) is Ask mode for a call: the same gate, the same live sources, the same answer as the
+page's box, given as `answer` -- `{state, answer, cited, queries, sources}`; `state` is `answered`, `off_topic`,
+`capped`, `busy` or `error` -- beside the results the answer relied on. It needs the account's agreement to the notice
+above, recorded the same way whether it was given on this page, on the account page's "AI approvals" or through the
+API's ai-consent-agree (`docs/ai.md`, "Your AI approvals"); before it, 409 `{"error": "Ask needs your agreement to the
+search's AI notice first: ...", "consent_required": true, "use": "search", "notice", "sha"}` and nothing is sent. With
+Ask off (`features.search.ai.enabled` not set on the search nodes) or no AI service in the suite: 503 in words. The
+day's cap counts these too. hearth-cli: `search --ai <words>`.
+
 ## The verbs
 
 ```

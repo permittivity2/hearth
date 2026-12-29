@@ -248,7 +248,11 @@ XML
                 my $href = $xpc->findvalue('D:href', $resp);
                 next if $seen{$href}++;
                 my $p = _ical($xpc->findvalue('.//C:calendar-data', $resp), 'VEVENT');
+                # the handles an app passes to calendar-event: the calendar's slug and the event's file (the last two segments of
+                # the href, as calendar-events names them), and the event's UID
+                my ($slug, $file) = map { Mojo::Util::url_unescape($_) } (split m{/}, $href =~ s{/+$}{}r)[-2, -1];
                 push @hits, { kind => 'event', title => ($p->{SUMMARY} // '(no title)'), snippet => _trim(join(' - ', grep { length } $p->{LOCATION}, $p->{DESCRIPTION}), 140), calendar => $c->{name},
+                              id => (length($p->{UID} // '') ? $p->{UID} : $file), uid => $p->{UID}, calendar_id => $slug, file => $file,
                               when => _ical_when($p->{DTSTART}), sort => ($p->{DTSTART} // ''), url => ($self->{urls}{calendar} ? $self->{urls}{calendar} . $href : undef) };
             }
         }
@@ -277,8 +281,10 @@ XML
                 my $p = _ical($xpc->findvalue('.//CR:address-data', $resp), 'VCARD');
                 # the contacts app's card when that feature is on (urls.contacts), else the card itself on the calendar site
                 my $url = $self->{urls}{contacts} && length($p->{UID} // '') ? $self->{urls}{contacts} . '/c/' . Mojo::Util::url_escape($p->{UID}) : $self->{urls}{calendar} ? $self->{urls}{calendar} . $href : undef;
+                # the handle an app passes to contacts-get: the card's UID (id and uid), and the address book's slug
+                my ($book) = map { Mojo::Util::url_unescape($_) } (split m{/}, $c->{href} =~ s{/+$}{}r)[-1];
                 push @hits, { kind => 'contact', title => ($p->{FN} // '(no name)'), snippet => _trim(join(' - ', grep { length } @{ $p->{_all}{EMAIL} // [] }, @{ $p->{_all}{TEL} // [] }, $p->{ORG}), 140),
-                              book => $c->{name}, when => '', url => $url };
+                              id => $p->{UID}, uid => $p->{UID}, book_id => $book, book => $c->{name}, when => '', url => $url };
             }
         }
     }

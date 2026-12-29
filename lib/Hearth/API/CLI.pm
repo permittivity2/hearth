@@ -66,6 +66,13 @@ my %NAMES = (
     'contacts-merge-suggestion' => [qw(contacts merge-suggest)],
     'contacts-merge-all' => undef, 'contacts-ai-consent' => undef, 'contacts-ai-agree' => undef, 'contacts-ai-withdraw' => undef,
     # ---- end contacts-merge ----
+    # BEGIN pim-contacts-identities: the trash for good, the photo; the identities (the webmail's From lines); the AI approvals
+    'contacts-empty-trash' => [qw(contacts empty-trash)], 'contacts-destroy' => [qw(contacts destroy)],
+    'contacts-photo' => [qw(contacts photo)], 'contacts-set-photo' => [qw(contacts set-photo)], 'contacts-remove-photo' => [qw(contacts rm-photo)],
+    'mail-identity-list' => [qw(identities ls)], 'mail-identity' => [qw(identities show)], 'mail-identity-create' => [qw(identities new)],
+    'mail-identity-update' => [qw(identities edit)], 'mail-identity-delete' => [qw(identities rm)],
+    'ai-consents' => [qw(ai consents)], 'ai-consent-agree' => undef, 'ai-consent-withdraw' => undef,
+    # END pim-contacts-identities
     'search' => [qw(search)],
     'mailboxes' => [qw(mail boxes)], 'mail-list' => [qw(mail ls)], 'mail-changes' => [qw(mail changes)], 'mail-read' => [qw(mail read)], 'mail-attachment' => [qw(mail attachment)],
     'mail-send' => [qw(mail send)], 'mail-move' => [qw(mail mv)], 'mail-flag' => [qw(mail flag)], 'mail-delete' => [qw(mail rm)], 'mail-usage' => [qw(mail usage)],
@@ -105,18 +112,22 @@ my %ARGUMENTS = (
     # ---- contacts-merge ----
     'contacts-merge' => [ [ keep => '1' ], [ drop => '1' ] ], 'contacts-not-duplicates' => [ [ a => '1' ], [ b => '1' ] ], 'contacts-merge-suggestion' => [ [ a => '1' ], [ b => '1' ] ],
     # ---- end contacts-merge ----
+    # BEGIN pim-contacts-identities
+    'contacts-empty-trash' => [], 'contacts-set-photo' => [ [ file => '1' ] ], 'mail-identity-create' => [ [ email => '1' ] ], 'mail-identity-update' => [],
+    # END pim-contacts-identities
 );
 my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive-move ids', 'drive-zip ids', 'mail-send to', 'mail-send cc', 'mail-send bcc',
     'mail-draft-save to', 'mail-draft-save cc', 'mail-draft-save bcc',
     'contacts-create emails', 'contacts-create tels', 'contacts-create urls', 'contacts-create labels',
     'contacts-update emails', 'contacts-update tels', 'contacts-update urls', 'contacts-update labels', 'contacts-label labels');
 my %TEXT_FIELDS = map { $_ => 1 } qw(text body content);
-my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment notes-export contacts-vcard);
-my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import);
+my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment notes-export contacts-vcard contacts-photo);
+my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-photo);
 # BEGIN calendar import
 # FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)
 my %FLAGS = map { $_ => 1 } ('calendar-import replace', 'set-invite-allowance default', 'set-second-factor-lifetime default',
-    'set-send-limit-settings default', 'set-send-limit default', 'set-send-limit unlimited');
+    'set-send-limit-settings default', 'set-send-limit default', 'set-send-limit unlimited',
+    'search ai', 'contacts-empty-trash confirm', 'contacts-destroy confirm', 'mail-identity-create default', 'mail-identity-update default');
 # EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
 my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],
              'drive-upload' => [ [ chunked => 'send every file in parts of part_size (drive-upload-start, -part, -finish); a file over 60 MB goes that way by itself' ],
@@ -140,6 +151,10 @@ my %BUILTIN = (
     'contacts-ai-consent' => 'hearth-cli contacts ai-consent', 'contacts-ai-agree' => 'hearth-cli contacts ai-consent --agree   # prints the notice and asks before agreeing',
     'contacts-ai-withdraw' => 'hearth-cli contacts ai-consent --withdraw',
     # ---- end contacts-merge ----
+    # BEGIN pim-contacts-identities: the AI approvals, the notice read before agreeing
+    'ai-consent-agree' => 'hearth-cli ai consent search --agree   # prints the notice and asks before agreeing; the uses: search, calendar, calendar-auto, contacts',
+    'ai-consent-withdraw' => 'hearth-cli ai consent search --withdraw',
+    # END pim-contacts-identities
     # the mail factor, the mailed code, new recovery codes, the recovery address's confirmation, the trusted browsers (identity 013)
     'sign-in-second-factor' => '(no command: hearth-cli login asks for the code, or mails one with --mail, by itself; --trust keeps this device trusted for 30 days)',
     'enable-mail-factor' => 'hearth-cli 2fa mail on', 'remove-mail-factor' => 'hearth-cli 2fa mail off', 'send-mail-code' => 'hearth-cli 2fa send',
@@ -151,6 +166,7 @@ my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg'
                'mail-send' => "hearth-cli mail send --to ann\@example.com --subject 'Lunch on Friday?' --text 'The menu is attached.' --attach menu.pdf   # or --drive-id 57: a file already in your drive",
 
                'calendar-import' => 'hearth-cli cal import export.zip --wait   # or --calendar family, --replace',
+               'contacts-set-photo' => 'hearth-cli contacts set-photo 8d2e1f ann.jpg',
                'set-password' => 'hearth-cli admin accounts password 12 --reset-link true   # or --password: the new password is asked for at the prompt',
                'add-request' => 'hearth-cli admin requests add backup.run --node node-a');
 

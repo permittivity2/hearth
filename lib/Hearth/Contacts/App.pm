@@ -69,6 +69,13 @@ use Hearth::Contacts::AI::Consent;
 #   POST   /api/merge/suggest {a, b}         the AI's merged card for one pair, shown and never applied: { ok, a, b, suggestion: { name, nickname,
 #                                            emails, tels, org, birthday, why } } (409 / 503 as /api/duplicates?tier=ai)
 #   GET    /api/ai/consent                   { available, agreed, mode, notice, sha };  POST /api/ai/consent {sha}  agrees;  DELETE  withdraws
+#   POST   /api/trash/empty {confirm: true}  every card in the trash deleted for good: { ok, deleted, failed }
+#   DELETE /api/trash/<uid>?confirm=true     one card of the trash deleted for good: { ok, uid, deleted }
+#   GET    /api/contacts/<uid>/photo         the photo's bytes with its own Content-Type (404 without one; a photo that is a link: 404 with `uri`)
+#   PUT    /api/contacts/<uid>/photo         a new photo: the image as the body (image/jpeg, png, gif, webp), a multipart part `file`, or
+#                                            JSON { data: <base64 or a data: URI> }; 2 MB at most; { uid, photo: { mime, bytes }, etag }
+#   DELETE /api/contacts/<uid>/photo         the photo goes: { uid, photo: null, etag }
+#                                            (POST and PATCH /api/contacts take `photo` too: base64, a data: URI or { data }; null takes it off)
 # POSTs must come from a page under base_domain (Origin or Referer). The form knows FN, N, NICKNAME, EMAIL, TEL,
 # ADR, ORG, TITLE, BDAY, URL, NOTE, CATEGORIES and PHOTO; everything else a phone wrote stays as it was. A PHOTO that
 # is a link is shown as the picture only for http(s): the browser fetches it (Hearth never does), sending no referrer.
@@ -154,6 +161,11 @@ sub startup ($self) {
     $me->get('/api/trash')->to('main#api_trash');
     $me->get('/api/labels')->to('main#api_labels');
     $me->get('/api/contacts/#uid/vcard')->to('main#api_vcard');
+    $me->get('/api/contacts/#uid/photo')->to('main#api_photo');
+    $act->put('/api/contacts/#uid/photo')->to('main#api_photo_set');
+    $act->delete('/api/contacts/#uid/photo')->to('main#api_photo_remove');
+    $act->post('/api/trash/empty')->to('main#api_empty_trash');
+    $act->delete('/api/trash/#uid')->to('main#api_destroy');
     $me->get('/api/contacts/#uid')->to('main#api_card');
     $act->post('/api/contacts')->to('main#api_create');
     $act->patch('/api/contacts/#uid')->to('main#api_update');
@@ -178,6 +190,7 @@ package Hearth::Contacts::App::Controller::Main;
 use Mojo::Base 'Hearth::App::Controller', -signatures;
 use Mojo::Util ();
 use Digest::SHA ();
+use MIME::Base64 ();
 use Hearth;
 use Hearth::Calendar::DAV ();
 use Hearth::Calendar::ICal qw(days_from_ymd ymd_from_days days_in_month epoch_local);
@@ -869,7 +882,32 @@ sub _json_fields ($b, $card = undef) {
     return (error => 'name is text') if ref $b->{name};
     $f{fn} = length $parts ? $parts : exists $b->{name} ? _trim($b->{name}) : ($card ? $card->fn : '');
     $f{photo_remove} = 0;
+    if (exists $b->{photo}) {
+        if (!defined $b->{photo}) { $f{photo_remove} = 1 }
+        else { my ($p, $err) = photo_from_json($b->{photo}); return (error => $err) if $err; $f{photo} = $p }
+    }
     return _check_fields(%f);
+}
+# ---- the photo (docs/contacts.md "The photo") -------------------------------------------------------------------------
+use constant PHOTO_MAX => 2 * 1024 * 1024;
+# what an image's first bytes say it is: JPEG, PNG, GIF or WebP (the four a phone and a browser both show), else undef
+sub photo_mime ($bytes) { return $bytes =~ /^\xFF\xD8\xFF/ ? 'image/jpeg' : $bytes =~ /^\x89PNG/ ? 'image/png' : $bytes =~ /^GIF8/ ? 'image/gif' : $bytes =~ /^RIFF.{4}WEBP/s ? 'image/webp' : undef }
+# the bytes checked: ({ mime, data }) or (undef, why not) -- the same words as the form's
+sub photo_check ($bytes) {
+    return (undef, 'The photo is empty.') unless defined $bytes && length $bytes;
+    return (undef, 'The photo is too big (2 MB at most).') if length $bytes > PHOTO_MAX;
+    my $mime = photo_mime($bytes) or return (undef, 'The photo must be a JPEG, PNG, GIF or WebP image.');
+    return ({ mime => $mime, data => $bytes });
+}
+# `photo` of a JSON body: base64, a data: URI, or { data } with either
+sub photo_from_json ($v) {
+    $v = $v->{data} if ref $v eq 'HASH';
+    return (undef, 'photo is base64, a data: URI, or { "data": ... } (null takes the photo off)') if !defined $v || ref $v;
+    $v =~ s/^data:[^,]*;base64,//i;
+    $v =~ s/\s+//g;
+    return (undef, 'photo is not base64') unless length $v && $v =~ m{^[A-Za-z0-9+/_-]+=*$} && length($v) <= int(PHOTO_MAX * 4 / 3) + 8;
+    $v =~ tr{-_}{+/};
+    return photo_check(MIME::Base64::decode_base64($v));
 }
 # the trash and back, as the page does it (restore): a card of the trash goes into the first address book again
 sub _from_trash ($c, $r) {
@@ -1173,6 +1211,67 @@ sub api_merge_suggest ($c) {
     });
 }
 # GET the state and the notice; POST {sha} agrees to today's words; DELETE withdraws. Answered without the cards (no Radicale needed)
+# ---- for good: the trash emptied, one card of it destroyed (docs/contacts.md "The JSON routes"); each asks for confirm=true ----
+sub _confirmed ($c) {
+    my $v = $c->param('confirm');
+    if (!defined $v) { my $b = eval { $c->req->json }; $v = ref $b eq 'HASH' ? $b->{confirm} : undef }
+    return (defined $v && ($v eq '1' || lc("$v") eq 'true' || (ref $v && $v))) ? 1 : 0;
+}
+sub api_empty_trash ($c) {
+    return $c->_api_page(sub {
+        return $c->_jerr(400, 'Emptying the trash deletes every card in it for good: send confirm=true.') unless $c->_confirmed;
+        my $rows = eval { $c->trash_rows };
+        return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($@)) unless $rows;
+        my ($n, $bad) = (0, 0);
+        for my $r (@$rows) { my $res = eval { $c->app->dav->delete($c->me, $r->{href}) }; ($res && !$res->{stale}) ? $n++ : $bad++ }
+        return $c->render(json => { ok => _b(!$bad), deleted => $n, failed => $bad });
+    });
+}
+sub api_destroy ($c) {
+    return $c->_api_page(sub {
+        return $c->_jerr(400, 'This deletes the card for good: send confirm=true.') unless $c->_confirmed;
+        my $r = $c->_find($c->param('uid'), eval { $c->trash_rows } // []);
+        return $c->_jerr(404, 'That contact is not in the trash (contacts-delete moves a card there first).') unless $r;
+        my $res = eval { $c->app->dav->delete($c->me, $r->{href}, etag => $r->{etag}) };
+        return $c->_jerr(503, 'Could not delete it: ' . _clean($@)) unless $res;
+        return $c->_jerr(409, "$r->{name} changed meanwhile; read the trash again.") if $res->{stale};
+        return $c->render(json => { ok => \1, uid => $r->{uid}, deleted => \1 });
+    });
+}
+sub api_photo ($c) {
+    return $c->_api_page(sub {
+        my $r = $c->_find($c->param('uid')) // $c->_find($c->param('uid'), eval { $c->trash_rows } // []);
+        return $c->_jerr(404, 'No such contact.') unless $r;
+        my $p = $r->{card}->photo;
+        return $c->_jerr(404, 'This contact has a photo at a link, not one stored on the card.', uri => $p->{uri}) if $p && !$p->{data} && defined $p->{uri};
+        return $c->_jerr(404, 'This contact has no photo.') unless $p && $p->{data};
+        $c->res->headers->content_type($p->{mime} =~ m{^image/[a-z0-9.+-]+$} ? $p->{mime} : 'application/octet-stream');
+        $c->res->headers->cache_control('private, no-store');
+        $c->res->headers->etag($r->{etag}) if defined $r->{etag};
+        return $c->render(data => $p->{data});
+    });
+}
+sub api_photo_set ($c) {
+    return $c->_api_page(sub {
+        my $r = $c->_api_find // return;
+        my ($p, $err);
+        my $type = lc($c->req->headers->content_type // '');
+        if (my $up = $c->req->upload('file') // $c->req->upload('photo')) { ($p, $err) = photo_check($up->slurp) }
+        elsif ($type =~ m{^application/json}) { my $b = $c->_jbody // return; ($p, $err) = exists $b->{photo} || exists $b->{data} ? photo_from_json($b->{photo} // $b) : (undef, 'the JSON body is { "data": <base64 or a data: URI> }') }
+        elsif ($c->req->body_size > PHOTO_MAX) { $err = 'The photo is too big (2 MB at most).' }
+        else { ($p, $err) = photo_check($c->req->body) }
+        return $c->_jerr(400, $err) if $err;
+        my $row = $c->_json_rewrite($r, sub ($card) { $card->set_photo($p->{mime}, $p->{data}) }) // return;
+        return $c->render(json => { uid => $r->{uid}, photo => { mime => $p->{mime}, bytes => length $p->{data} }, etag => $row->{etag} });
+    });
+}
+sub api_photo_remove ($c) {
+    return $c->_api_page(sub {
+        my $r = $c->_api_find // return;
+        my $row = $c->_json_rewrite($r, sub ($card) { $card->set_photo(undef) }) // return;
+        return $c->render(json => { uid => $r->{uid}, photo => undef, etag => $row->{etag} });
+    });
+}
 sub api_ai_consent ($c) {
     $c->res->headers->cache_control('no-store');
     my $m = $c->req->method;

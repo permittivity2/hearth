@@ -243,7 +243,7 @@ my $W = { Authorization => 'Bearer ' . ('w' x 48) };
 
 # ---- the records are registered
 ok((grep { $_->{id} eq 'mail-send' && $_->{path} eq '/mail/send' && $_->{scope} eq 'write' && $_->{status} == 202 } @{ $app->abilities }), 'the mail abilities are registered from the contract');
-is scalar(grep { $_->{path} =~ m{^/mail/} } @{ $app->abilities }), 14, 'fourteen of them (what came since, the three of the drafts and the identities among them)';
+is scalar(grep { $_->{path} =~ m{^/mail/} } @{ $app->abilities }), 19, 'nineteen of them (what came since, the three of the drafts, the identities and the webmail\'s identities\' five among them)';
 
 # ---- the mailboxes, and the token's life
 $t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(200)->json_is('/total', 4)->json_is('/items/0/name', 'INBOX')->json_is('/items/0/role', 'inbox')->json_is('/items/0/messages', 3)->json_is('/items/0/unseen', 1)

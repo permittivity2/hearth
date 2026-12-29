@@ -448,6 +448,12 @@ jobs:
           grep "Aaron Becker" /tmp/rc-list.txt >/dev/null && grep "Imported One" /tmp/rc-list.txt >/dev/null && grep "Imported Two" /tmp/rc-list.txt >/dev/null || { head -c 3000 /tmp/rc-list.txt; echo; sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
           curl -sS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 "https://webmail.example.com/?_task=mail&_action=autocomplete&_search=aar&_remote=1&_token=$RCTOKEN" > /tmp/rc-ac.txt
           grep "aaron@example.org" /tmp/rc-ac.txt >/dev/null || { head -c 3000 /tmp/rc-ac.txt; echo; sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
+          # Your identities (the webmail's From lines) on the account page, read and written as the suite's own role after the webmail's grants: a signature set there is in Roundcube's own row; the AI approvals page renders
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account/identities > /tmp/ids.html; grep "ann@example.test" /tmp/ids.html >/dev/null || { grep -o 'banner[^<]*<[^<]*' /tmp/ids.html | head -3; exit 1; }
+          IID=$(grep -o 'href="/account/identities/[0-9]*"' /tmp/ids.html | head -1 | grep -o '[0-9][0-9]*'); test -n "$IID"
+          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: http://login.example.com" --data "email=ann@example.test&name=Ann&signature=--+ci+signature" "http://127.0.0.1/account/identities/$IID" | grep 302 >/dev/null
+          sudo -u postgres psql -d roundcube -Atc "SELECT signature FROM identities WHERE identity_id = $IID" | grep -x -- "-- ci signature" >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account/ai | grep "AI approvals" >/dev/null
           # writes from Roundcube, the contacts app's way: its form makes a contact (a 3.0 card in Radicale, listed by the contacts page), changes the name, and deletes it into the suite's trash
           curl -sS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 -o /tmp/rc-save.html -w "%{http_code}\n" --data "_token=$RCTOKEN&_source=hearth_contacts&_cid=&_firstname=Carla&_surname=Dawes&_email[]=carla@example.org&_subtype_email[]=home" "https://webmail.example.com/?_task=addressbook&_action=save" | grep -x 200 >/dev/null
           grep -F "Successfully saved" /tmp/rc-save.html >/dev/null || { grep -o "display_message([^)]*)" /tmp/rc-save.html | head -3; sudo tail -20 /var/log/roundcube/errors.log; exit 1; }

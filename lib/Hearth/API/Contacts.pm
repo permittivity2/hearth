@@ -30,6 +30,11 @@ use Hearth::API::Abilities ();
 #   POST   /api/v1/contacts/<uid>/star               contacts-star    -> POST   /api/contacts/<uid>/star
 #   DELETE /api/v1/contacts/<uid>/star               contacts-unstar  -> DELETE /api/contacts/<uid>/star
 #   GET    /api/v1/contacts/<uid>/vcard              contacts-vcard   -> GET    /api/contacts/<uid>/vcard   (text/vcard, a download)
+#   POST   /api/v1/contacts/trash/empty {confirm}    contacts-empty-trash  -> POST   /api/trash/empty
+#   DELETE /api/v1/contacts/trash/<uid>?confirm=true contacts-destroy      -> DELETE /api/trash/<uid>?confirm=true
+#   GET    /api/v1/contacts/<uid>/photo              contacts-photo        -> GET    /api/contacts/<uid>/photo   (the image's bytes)
+#   PUT    /api/v1/contacts/<uid>/photo              contacts-set-photo    -> PUT    /api/contacts/<uid>/photo   (the body as it came: an image, multipart, JSON)
+#   DELETE /api/v1/contacts/<uid>/photo              contacts-remove-photo -> DELETE /api/contacts/<uid>/photo
 #
 # books, trash, labels, import, duplicates, merge, not-duplicates and ai-consent are registered before contacts-get, so
 # /contacts/trash is never read as a uid (a card whose uid is one of those words is reached through the page).
@@ -81,6 +86,13 @@ sub contacts_unlabel ($c) {
 }
 sub contacts_star ($c) { my $u = uid($c) // return; return relay($c, path => '/api/contacts/' . esc($u) . '/star', method => 'POST') }
 sub contacts_unstar ($c) { my $u = uid($c) // return; return relay($c, path => '/api/contacts/' . esc($u) . '/star', method => 'DELETE') }
+# BEGIN pim-contacts-identities
+sub contacts_empty_trash ($c) { return relay($c, path => '/api/trash/empty', method => 'POST', body => 1) }
+sub contacts_destroy ($c) { my $u = uid($c) // return; return relay($c, path => '/api/trash/' . esc($u), method => 'DELETE', query => query($c)) }
+sub contacts_photo ($c) { my $u = uid($c) // return; return relay($c, path => '/api/contacts/' . esc($u) . '/photo', stream => 1) }
+sub contacts_set_photo ($c) { my $u = uid($c) // return; return relay($c, path => '/api/contacts/' . esc($u) . '/photo', method => 'PUT', body => 1) }
+sub contacts_remove_photo ($c) { my $u = uid($c) // return; return relay($c, path => '/api/contacts/' . esc($u) . '/photo', method => 'DELETE') }
+# END pim-contacts-identities
 sub contacts_vcard ($c) { my $u = uid($c) // return; return relay($c, path => '/api/contacts/' . esc($u) . '/vcard', headers => { Accept => 'text/vcard' }) }
 
 1;

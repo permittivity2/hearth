@@ -22,6 +22,37 @@ the notice in `X-Hearth-Consent` -- the sha256 of its wording is the usual tag (
 the person is: an app may add `X-Hearth-Account: <opaque key>` (a hash is enough) for per-account totals.
 **No prompt and no answer is ever stored or logged here**: `ai.requests` is accounting only.
 
+## Your AI approvals
+
+Every use of the AI that sends something of a person's needs that person's agreement to its own notice first, and
+each keeps its record where its feature always has. One list shows them all, for the account page and the phone
+apps' Settings (`Hearth::AI::Consents`):
+
+| use | what it covers | the record |
+|---|---|---|
+| `search` | Ask in the search box (`docs/search.md` "Ask mode") | `search.ai_consent` (the tag `search:<sha>`) |
+| `calendar` | Propose from text, Find out more, Ask with the events (`docs/calendar.md`) | `calendar.ai_consent` |
+| `calendar-auto` | events proposed from incoming mail as it arrives | `calendar.account_settings.auto_consent` |
+| `contacts` | Merge & fix's AI tier and the merged card (`docs/contacts.md`) | `contacts.ai_consent` |
+
+Each item says `name` and `what` in plain words, carries the full `notice` and its `sha`, and whether the person
+`agreed` (to today's words: a notice changed since reads `stale` and is asked again), when (`agreed_at`) and whether
+it is `available` here (an AI service in the suite -- the ai feature, `fleet.ai`, or a node of the fleet overview --
+and the feature's table). Agreeing takes the sha of the words read; anything else is refused, so a stale page or app
+never agrees to words it did not show. Agreeing to `calendar-auto` turns the calendar's mail links on too, as the
+calendar's settings page does; withdrawing it leaves the links as they are. Withdrawing stops all further sending for
+that use; what was sent is not recalled.
+
+- **The API**: `GET /api/v1/ai/consents` (ai-consents), `POST /api/v1/ai/consents/<use> {sha}` (ai-consent-agree),
+  `DELETE /api/v1/ai/consents/<use>` (ai-consent-withdraw) -- `docs/api.md`, "AI approvals". The contacts' own three
+  (contacts-ai-consent | agree | withdraw) keep working on the same record.
+- **The account page**: `account.<base_domain>/account/ai`, "AI approvals" in its bar: one panel per use with the
+  notice behind "Read the notice", Agree (it posts the sha) or Withdraw (`docs/login.md`).
+- **hearth-cli**: `hearth-cli ai consents`; `hearth-cli ai consent <use> [--agree|--withdraw]` prints the notice and
+  asks before agreeing.
+
+Every change is audited (`ai.agreed`, `ai.withdrawn`, with `via`).
+
 ## The contract
 
 The daemon listens on the node's **fleet address** (`features.ai.address`, else the `fleet.nodes` entry that is

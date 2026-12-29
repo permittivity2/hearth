@@ -2566,9 +2566,8 @@ sub roundcube_identities_probe { return "SELECT count(*) FROM pg_proc WHERE pron
 # suite's database), only the ones with an identity address; [] for an address that is no active account. No list of
 # mail domains is passed: the account's own domain counts as served, as in the plugin (a webmail node rarely carries the list)
 sub identity_rows ($self, $email) {
-    my $dbh = $self->identity->dbh;
-    my $rows = $dbh->selectall_arrayref('SELECT identity, name, is_default FROM identity.from_addresses(?)', { Slice => {} }, $email);
-    return [ map { { address => $_->{identity}, name => $_->{name} // '', default => ($_->{is_default} ? JSON::PP::true : JSON::PP::false) } } grep { defined $_->{identity} } @$rows ];
+    require Hearth::Webmail::Identities;
+    return Hearth::Webmail::Identities::sync_rows($self->identity->dbh, $email);
 }
 # prepare's part: hearth_sync_identities() of this version in the roundcube database (as the roundcube role, which owns it),
 # and EXECUTE on identity.from_addresses() and identity.may_send_from() for the roundcube role -- as the superuser, like the
@@ -2587,7 +2586,30 @@ sub identities_prepare ($self, $db, $su, $cfg) {
         $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.from_addresses(text, text[]) TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.may_send_from(text, text, text[]) TO roundcube;\n", $s->{name}) unless $self->dry_run;
         push @c, 'let the roundcube role call identity.from_addresses() and identity.may_send_from()';
     }
+    # the suite's own role (the one every daemon connects as) on Roundcube's users and identities, for the API's mail-identity-*
+    # abilities and the account page's "Your identities" (Hearth::Webmail::Identities): read, add, change -- never delete a row
+    push @c, $self->identities_grant($db, $s);
     return @c;
+}
+# the grants of the suite's role in database roundcube (docs/webmail.md "Your identities, over the API and on the account page");
+# each privilege asked on its own (has_table_privilege with a list answers true when ANY is held)
+sub identities_grant_sql ($role) {
+    return "GRANT CONNECT ON DATABASE roundcube TO $role;\nGRANT SELECT, INSERT, UPDATE ON users, identities TO $role;\n"
+         . "GRANT SELECT, INSERT, DELETE ON hearth_identities TO $role;\nGRANT USAGE, SELECT ON SEQUENCE users_seq, identities_seq TO $role;\n";
+}
+sub identities_grant_probe ($role) {
+    # a table not made yet (a dry run before the first apply) reads as not granted, never as an error
+    return "SELECT CASE WHEN to_regclass('public.hearth_identities') IS NULL OR to_regclass('public.identities') IS NULL THEN false ELSE " . join(' AND ', "has_database_privilege('$role', 'roundcube', 'CONNECT')",
+        (map { my ($t, $p) = @$_; "has_table_privilege('$role', '$t', '$p')" } [users => 'SELECT'], [users => 'INSERT'], [users => 'UPDATE'], [identities => 'SELECT'], [identities => 'INSERT'], [identities => 'UPDATE'],
+                                                                         [hearth_identities => 'SELECT'], [hearth_identities => 'INSERT'], [hearth_identities => 'DELETE']),
+        "has_sequence_privilege('$role', 'users_seq', 'USAGE')", "has_sequence_privilege('$role', 'identities_seq', 'USAGE')") . ' END';
+}
+sub identities_grant ($self, $db, $s) {
+    my $role = $s->{user} // 'hearth';
+    return () unless $role =~ /^[a-z_][a-z0-9_]*$/ && $role ne 'roundcube';
+    return () if (($db->superuser_value(identities_grant_probe($role), 'roundcube') // '') =~ /^(t|1|true)$/);
+    $db->superuser_sql(identities_grant_sql($role), 'roundcube') unless $self->dry_run;
+    return ("let the suite's role $role read and change Roundcube's identities (the API's mail-identity-* abilities, the account page's Your identities)");
 }
 # one account's identities in sync: how many rows were added or dropped
 sub sync_identities ($self, $email) {

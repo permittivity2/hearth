@@ -186,6 +186,7 @@ class FakeApi:
         self.drafts = {}      # uid -> {to, cc, bcc, subject, text, ...}: the Drafts folder
         # contacts-merge: who agreed to the contacts' AI notice, what was merged and marked
         self.consent = set()
+        self.ai_agreed = set()      # BEGIN/END pim-contacts-identities: (email, use) agreed through ai-consent-agree
         self.merged = []
         self.not_dups = []
         self.imports = []     # the calendar imports: rows as the server answers them, with _email for whose they are
@@ -492,6 +493,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.notes(method, path, query, body, email)
         if path == "/api/v1/search":
             return self.search(method, query, email)
+        # BEGIN pim-contacts-identities: the AI approvals, the identities, the photo and the trash for good (echoed)
+        if path.startswith("/api/v1/ai/consents"):
+            return self.ai_consents(method, path, body, email)
+        if path.startswith("/api/v1/mail/identities/") or (path == "/api/v1/mail/identities" and method == "POST") or re.fullmatch(r"/api/v1/contacts/[^/]+/photo", path) or path.startswith("/api/v1/contacts/trash/"):
+            if path.endswith("/photo") and method == "GET":
+                return self.answer_bytes(b"\x89PNG\r\n\x1a\nfake", None, "image/png")
+            return self.answer(201 if method == "POST" and path == "/api/v1/mail/identities" else 200, {"ok": True, "method": method, "path": path})
+        # END pim-contacts-identities
         if path.startswith("/api/v1/mail/"):
             return self.mail(method, path, query, body, email)
         if path.startswith("/api/v1/contacts/"):
@@ -499,6 +508,28 @@ class Handler(BaseHTTPRequestHandler):
         if api.step_up and path.startswith(("/api/v1/auth/second-factor", "/api/v1/auth/browsers", "/api/v1/auth/recovery-address")) or path == "/api/v1/auth/admin-token":
             return self.second_factor(method, path, body, me, email, query)
         return self.answer(404, {"error": "no such ability"})
+
+    # BEGIN pim-contacts-identities: the AI approvals as the server answers them (docs/ai.md "Your AI approvals")
+    def ai_consents(self, method, path, body, email):
+        api = self.api
+        uses = ["search", "calendar", "calendar-auto", "contacts"]
+
+        def item(use):
+            return {"use": use, "name": f"The {use} AI", "what": "Sends things.", "where": use, "notice": f"The notice of {use}.\n\nFake words.", "sha": "b" * 64,
+                    "agreed": (email, use) in api.ai_agreed, "stale": False, "agreed_at": None, "available": True}
+        if path == "/api/v1/ai/consents" and method == "GET":
+            return self.answer(200, {"items": [item(u) for u in uses], "total": len(uses), "ai": True})
+        use = path.rsplit("/", 1)[-1]
+        if use not in uses:
+            return self.answer(404, {"error": f"no such use of the AI: {use}"})
+        if method == "DELETE":
+            api.ai_agreed.discard((email, use))
+            return self.answer(200, item(use))
+        if body.get("sha") != "b" * 64:
+            return self.answer(400, {"error": "The notice has changed since you read it: read it again (ai-consents) and send its sha."})
+        api.ai_agreed.add((email, use))
+        return self.answer(200, item(use))
+    # END pim-contacts-identities
 
     # ---- contacts-merge: Merge & fix as the server answers it (docs/contacts.md "Merge & fix"); the consent per account, the merges recorded
     def contacts(self, method, path, query, body, email):
