@@ -1,3 +1,14 @@
+hearthd (0.127.0) unstable; urgency=medium
+
+  * mail: a forwarded message (message/rfc822) is attached as 7bit or
+    8bit, not base64 (RFC 2046 5.2.1): Dovecot and other programs show
+    the attached message instead of an empty envelope.
+  * web: `features.web.listen` (the addresses the sites answer on); a
+    reload that cannot open a port now fails the apply naming the
+    program that holds it, and `hearth doctor` reports it. (A GitHub
+    runner's own proxy on 127.0.0.2:443 was the cause of the flaky CI.)
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 29 Dec 2026 13:24:57 -0600
 hearthd (0.126.0) unstable; urgency=medium
 
   * API: the entire email -- `mail-raw` (the message as stored, an .eml
