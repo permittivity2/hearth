@@ -37,7 +37,7 @@ def test_the_arguments_read_as_a_command_line():
     assert cmds["drive-copy"].usage_words() == "drive cp [<paths>...] <to> [--ids <value>] [--to-id <value>]"
     assert cmds["drive-zip"].usage_words() == "drive zip [<paths>...] [--ids <value>] [--dir <value>] [-o <file>]", "by paths, by ids, or both"
     assert cmds["drive-list"].usage_words() == "drive ls [<path>] [--id <value>] [--viewable <value>] [--all <value>]"   # the folder by id too; the drive app's own filters ride along
-    assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--id <value>] [--tree <value>] [--folder <value>] [--chunked] [--resume <upload_id>]"   # the folder by path or by id; --chunked: in parts
+    assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--id <value>] [--tree <value>] [--folder <value>] [--on-conflict <value>] [--chunked] [--resume <upload_id>]"   # the folder by path or by id; --chunked: in parts
     assert "drive-upload-start" not in cmds and "drive-upload-part" not in cmds, "the upload in parts is drive put's own business, no command"
     assert cmds["drive-download"].usage_words() == "drive get [<path>] [--id <value>] [-o <file>]"
     assert cmds["drive-item"].usage_words() == "drive show [<path>] [--id <value>]", "an item by its id (the drive's row model)"
@@ -519,3 +519,36 @@ def test_a_stopped_upload_in_parts_is_resumed(signed_in, run, tmp_path):
     assert code == 1 and "no such upload" in err, "finished: gone"
     code, out, err = run("drive", "put", "--resume", up, str(big), str(other))
     assert code == 2 and "takes the one local file" in err
+
+
+def test_drive_put_on_conflict(signed_in, run, tmp_path):
+    """--on-conflict replace|rename|fail: a form field of the one-request upload, and for a file in parts the finish's (start's too);
+    the renamed files are said; fail is a refusal in words, exit 1."""
+    api = signed_in
+    a = tmp_path / "a.txt"
+    a.write_text("one\n")
+    code, out, err = run("drive", "put", "--dir", "Photos", str(a))
+    assert code == 0, err
+    a.write_text("two\n")
+    code, out, err = run("drive", "put", "--dir", "Photos", "--on-conflict", "rename", str(a))
+    assert code == 0, err
+    assert ("on_conflict", "rename") in api.log[-1][3]["fields"], "a form field of the upload"
+    assert out.strip() == "uploaded 1 file (4 B) to Photos; renamed: a.txt -> a (2).txt"
+    assert api.files["ann@example.com"]["Photos/a.txt"] == b"one\n" and api.files["ann@example.com"]["Photos/a (2).txt"] == b"two\n"
+    code, out, err = run("drive", "put", "--dir", "Photos", "--on-conflict", "fail", str(a))
+    assert code == 1 and "on_conflict=fail" in err, err
+    code, out, err = run("-j", "drive", "put", "--dir", "Photos", "--on-conflict", "rename", str(a))
+    assert code == 0 and json.loads(out)["renamed"] == ["a.txt -> a (3).txt"]
+    # in parts: the choice goes to start and to the finish
+    api.part_size = 10
+    big = tmp_path / "a.txt"
+    big.write_bytes(b"0123456789abcdefghijklmno")
+    code, out, err = run("drive", "put", "--chunked", "--dir", "Photos", "--on-conflict", "rename", str(big))
+    assert code == 0, err
+    start = [r for r in api.log if r[1] == "/api/v1/drive/uploads"][-1]
+    assert start[3]["on_conflict"] == "rename"
+    fin = [r for r in api.log if r[1].endswith("/finish")][-1]
+    assert fin[3] == {"on_conflict": "rename"} and api.finished_with == "rename"
+    assert "finished (renamed a (4).txt) as id 61" in err and out.strip().endswith("renamed: a.txt -> a (4).txt"), (out, err)
+    code, out, err = run("drive", "put", "--chunked", "--dir", "Photos", str(big))
+    assert code == 0 and api.finished_with == "replace" and [r for r in api.log if r[1].endswith("/finish")][-1][3] in (None, {}), "no choice: nothing sent, the server replaces"

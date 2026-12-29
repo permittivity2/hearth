@@ -92,7 +92,13 @@ sub set_calendar_settings ($c) { return relay($c, path => '/app/api/settings', m
 # the API, which reads the mailbox as the person, adds `mailbox` and `uid` -- the message found by that Message-ID in INBOX,
 # else the Archive folder -- so an app opens it with mail-read. A mailbox that cannot be opened, or a message no longer
 # there, leaves both null: the list itself never fails for the mail's sake.
+# Optional filters, each narrowing the list (all given = all must match): `message_id` (with or without the angle brackets)
+# and `uid` + `mailbox` (the message as mail-read names it); `total` counts what is answered.
 sub calendar_suggestions ($c) {
+    my ($mid, $uid, $mbox) = map { my $v = $c->param($_); (defined $v && length $v) ? $v : undef } qw(message_id uid mailbox);
+    return $c->api_error(400, 'uid and mailbox go together: the message as mail-read names it (uid=4120&mailbox=INBOX).') if defined($uid) != defined($mbox);
+    return $c->api_error(400, 'uid is a number, as mail-list gives it.') if defined $uid && $uid !~ /^\d{1,10}$/;
+    $mid = bare_message_id($mid) if defined $mid;
     $c->render_later;
     $c->app->relay->fetch_p($c, feature => 'calendar', path => '/app/api/suggestions', max_bytes => 8 * 1048576)->then(sub ($r) {
         my $j = ($r->{code} // 0) == 200 ? eval { Mojo::JSON::decode_json($r->{body}) } : undef;
@@ -100,12 +106,17 @@ sub calendar_suggestions ($c) {
             $c->res->headers->content_type($r->{headers}->content_type // 'application/json');
             return $c->render(data => $r->{body} // '', status => $r->{code} // 502);
         }
+        if (defined $mid) { $j->{items} = [ grep { ref $_ eq 'HASH' && defined $_->{message_id} && bare_message_id($_->{message_id}) eq $mid } @{ $j->{items} } ] }
         with_mail_places($c, $j->{items});
+        if (defined $uid) { $j->{items} = [ grep { defined $_->{uid} && $_->{uid} == $uid && defined $_->{mailbox} && $_->{mailbox} eq $mbox } @{ $j->{items} } ] }
+        $j->{total} = scalar @{ $j->{items} } if defined $mid || defined $uid;
         $c->res->headers->cache_control('no-store');
         return $c->render(json => $j);
     })->catch(sub ($e) { $c->api_error(502, Hearth::Util::errmsg($e)) });
     return;
 }
+# a Message-ID compared as the id itself: spaces and the angle brackets off, lower case
+sub bare_message_id ($m) { $m =~ s/^\s*<?\s*|\s*>?\s*$//g; return lc $m }
 # each item's mailbox and uid by its message_id, through one mailbox session as the person; null when not found or no session
 sub with_mail_places ($c, $items) {
     my @want = grep { ref $_ eq 'HASH' && defined $_->{message_id} && length $_->{message_id} } @$items;
@@ -123,7 +134,8 @@ sub with_mail_places ($c, $items) {
     return;
 }
 # the body (the edited fields, all optional) goes through: the app saves the proposal with them over its own
-sub save_suggestion ($c) { my $t = token($c) // return; return relay($c, path => "/app/api/suggestions/$t/save", method => 'POST', body => 1) }
+# `calendar` (a slug) in the body or the query saves into that calendar instead of the first; the query goes along as it came
+sub save_suggestion ($c) { my $t = token($c) // return; return relay($c, path => "/app/api/suggestions/$t/save", method => 'POST', body => 1, query => query($c)) }
 sub dismiss_suggestion ($c) { my $t = token($c) // return; return relay($c, path => "/app/api/suggestions/$t/dismiss", method => 'POST') }
 # ---- BEGIN calendar import (docs/calendar.md "Importing a calendar") ----
 # the file as it came -- a multipart part `file` with the fields, or the raw body with ?name=&calendar=&replace= -- to the app's import route

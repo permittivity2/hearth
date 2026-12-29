@@ -461,14 +461,15 @@ sub upload_start ($self, $parent, $name, $size, %o) {
     die "bad size\n" unless defined $size && $size =~ /^[1-9]\d{0,15}$/;
     my $sha = $o{sha256}; $sha = defined $sha && length $sha ? lc $sha : undef;
     die "bad sha256\n" if defined $sha && $sha !~ /^[0-9a-f]{64}$/;
-    if (my $have = $self->child($p, $n)) { die "a folder stands where the file would go\n" if $have->{is_dir} }
+    if (my $have = $self->child($p, $n)) { die "a folder stands where the file would go\n" if $have->{is_dir} && ($o{on_conflict} // '') ne 'rename' }
     my $part = $o{part_size} && $o{part_size} =~ /^\d+$/ && $o{part_size} >= 1048576 ? $o{part_size} + 0 : UPLOAD_PART_BYTES;
     my $uid = Hearth::Util::random_token(24, 'alnum');
     my $dir = $self->_uploads_dir_made($p->{account_id}) . "/$uid";
     _mkdir($dir, MODE_PRIVATE);
     my $now = $o{now} // time;
     my $m = _write_manifest($dir, { upload_id => $uid, account_id => $p->{account_id} + 0, parent_id => $p->{item_id} + 0, name => $n, size => $size + 0, sha256 => $sha,
-                                    part_size => $part, parts => int(($size + $part - 1) / $part), created => $now, expires => $now + ($o{seconds} // UPLOAD_SECONDS) });
+                                    part_size => $part, parts => int(($size + $part - 1) / $part), created => $now, expires => $now + ($o{seconds} // UPLOAD_SECONDS),
+                                    (defined $o{on_conflict} ? (on_conflict => $o{on_conflict}) : ()) });
     return { %$m, dir => $dir, expired => 0 };     # as upload() answers it
 }
 # the manifest of an upload of the account, or undef (unknown, another account's, gone); expired => 1 on one past its time
@@ -506,14 +507,14 @@ sub upload_part ($self, $m, $n, $asset) {
 # every part in place -> the parts put together, checked (the size, the sha256 when given) and committed as a file row of the
 # folder (replace: a live file of the name keeps its row); the upload's directory goes. Dies "missing parts: 2, 4" when some are
 # not there, "the folder is gone", "the bytes do not match the sha256 given" (the row is abandoned then). Returns the row, with
-# sha256 (hex) beside it.
-sub upload_finish ($self, $m) {
+# sha256 (hex) beside it. %o: name => the file's name instead of the one start was given (on_conflict=rename's free name).
+sub upload_finish ($self, $m, %o) {
     require Digest::SHA;
     my $missing = $self->upload_missing($m);
     die 'missing parts: ' . join(', ', @$missing) . "\n" if @$missing;
     my $parent = $self->item($m->{parent_id});
     die "the folder is gone\n" unless $parent && $parent->{is_dir} && is_live($parent) && $parent->{account_id} == $m->{account_id};
-    my $row = $self->new_file($parent, $m->{name}, replace => 1, size => $m->{size});
+    my $row = $self->new_file($parent, $o{name} // $m->{name}, replace => 1, size => $m->{size});
     my $sha = Digest::SHA->new(256);
     my $ok = eval {
         my $out = $self->blob_writer($row);           # the parts put together and, with encryption on, encrypted in the same pass

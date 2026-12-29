@@ -664,7 +664,7 @@ def run_upload(cmd, args, ctx):
         value = getattr(args, abilities.dest(p, "a"), None)
         given += value if isinstance(value, list) else [value] if value else []
     if getattr(args, "x_resume", None):
-        return run_resume(cmd, args, ctx, given)
+        return run_resume(cmd, args, ctx, given, on_conflict=dict(fields).get("on_conflict"))
     files, folders, tree = [], [], False
     for local in given:
         if os.path.isdir(local):
@@ -716,6 +716,9 @@ def run_upload(cmd, args, ctx):
             total["uploaded"] += int(data.get("uploaded") or 0)
             total["folders"] += int(data.get("folders") or 0)
             total["skipped"] += list(data.get("skipped") or [])
+            for item in data.get("items") or []:
+                if isinstance(item, dict) and item.get("renamed") is True:
+                    total.setdefault("renamed", []).append(f"{item.get('requested_name')} -> {item.get('name')}")
             if data.get("ok") is False:
                 total["ok"] = False
     here = dict(fields)
@@ -726,7 +729,10 @@ def run_upload(cmd, args, ctx):
     for full, name in big:
         sub, _, leaf = name.rpartition("/")
         where = {"parent_id": int(here["id"])} if here.get("id") and not sub else {"path": "/".join(p for p in (base, sub) if p)}
-        row = chunked_put(ctx, chunked_doors, full, leaf, where, say=None if ctx.json else (lambda line: print(line, file=sys.stderr)))
+        row = chunked_put(ctx, chunked_doors, full, leaf, where, say=None if ctx.json else (lambda line: print(line, file=sys.stderr)),
+                          on_conflict=here.get("on_conflict"))
+        if row.get("renamed") is True:
+            total.setdefault("renamed", []).append(f"{row.get('requested_name')} -> {row.get('name')}")
         total["uploaded"] += 1
         total["requests"] += 2 + int(row.get("_parts") or 0)
         total.setdefault("chunked", []).append({k: v for k, v in row.items() if not k.startswith("_")})
@@ -736,6 +742,8 @@ def run_upload(cmd, args, ctx):
         words += f", {total['folders']} folder{'s' if total['folders'] != 1 else ''} made"
     if total.get("chunked"):
         words += f"; {len(total['chunked'])} in parts"
+    if total.get("renamed"):
+        words += "; renamed: " + ", ".join(total["renamed"])
     if total["skipped"]:
         words += "; skipped: " + ", ".join(str(s) for s in total["skipped"])
     ctx.say(words, total)
@@ -802,36 +810,38 @@ def send_parts(session, doors, local, name, uid, part_size, parts, missing, say=
     return sent
 
 
-def chunked_put(ctx, doors, local, name, where, say=None):
+def chunked_put(ctx, doors, local, name, where, say=None, on_conflict=None):
     """One file up in parts: drive-upload-start with the folder (`where`: {"parent_id": n} or {"path": "..."}), the name, the
     size and the file's SHA-256; then every part (send_parts), then drive-upload-finish, which checks the size and the hash
     and answers the file's row. say(line) tells the progress (standard error), the upload's id first. A part that will not go
-    up leaves the upload on the server for a day and raises with the --resume line that goes on with it."""
+    up leaves the upload on the server for a day and raises with the --resume line that goes on with it. on_conflict (replace,
+    rename, fail) goes to the finish, where the server settles a name already there."""
     size = os.stat(local).st_size
     session = ctx.session()
-    _, start, _ = session.call("POST", doors["start"], json={**where, "name": name, "size": size, "sha256": _file_sha256(local)})
+    _, start, _ = session.call("POST", doors["start"], json={**where, "name": name, "size": size, "sha256": _file_sha256(local), **({"on_conflict": on_conflict} if on_conflict else {})})
     uid, part_size, parts = start["upload_id"], int(start["part_size"]), int(start["parts"])
     if say:
         say(f"{name}: {render.human_size(size)} in {parts} part{'s' if parts != 1 else ''} of {render.human_size(part_size)} (upload {uid}; if it stops: hearth-cli drive put --resume {uid} {shlex.quote(local)})")
     send_parts(session, doors, local, name, uid, part_size, parts, range(1, parts + 1), say=say)
-    row = _finish(session, doors, local, name, uid, say)
+    row = _finish(session, doors, local, name, uid, say, on_conflict)
     row["_parts"] = parts
     return row
 
 
-def _finish(session, doors, local, name, uid, say):
+def _finish(session, doors, local, name, uid, say, on_conflict=None):
     try:
-        _, row, _ = session.call("POST", doors["finish"].replace("{upload_id}", uid))
+        _, row, _ = session.call("POST", doors["finish"].replace("{upload_id}", uid), **({"json": {"on_conflict": on_conflict}} if on_conflict else {}))
     except ApiError as e:
         if e.status in (0, 409):      # parts still missing, a sha that does not match, the server away: the upload stays for another go
             raise ApiError(e.status, f"{name}: the finish was refused: {e.message} ({_resume_hint(uid, local)})", e.body, e.headers) from e
         raise
     if say:
-        say(f"  {name}: finished as id {row.get('id')} ({render.human_size(int(row.get('size') or 0))}, sha256 {str(row.get('sha256') or '')[:12]}...)")
+        said = f" (renamed {row.get('name')})" if row.get("renamed") is True else ""
+        say(f"  {name}: finished{said} as id {row.get('id')} ({render.human_size(int(row.get('size') or 0))}, sha256 {str(row.get('sha256') or '')[:12]}...)")
     return row
 
 
-def resume_put(ctx, doors, local, uid, say=None):
+def resume_put(ctx, doors, local, uid, say=None, on_conflict=None):
     """drive put --resume <upload_id> <file>: where the upload stands (drive-upload-status), the local file checked against it (the
     size, and the SHA-256 when start was given one), the missing parts sent, the finish. Answers the file's row."""
     if not doors.get("status"):
@@ -851,19 +861,19 @@ def resume_put(ctx, doors, local, uid, say=None):
     if say:
         say(f"{name}: upload {uid} has {len(st.get('received') or [])} of {parts} parts; sending {len(missing)}")
     sent = send_parts(session, doors, local, name, uid, part_size, parts, missing, say=say)
-    row = _finish(session, doors, local, name, uid, say)
+    row = _finish(session, doors, local, name, uid, say, on_conflict)
     row["_parts"] = sent
     return row
 
 
-def run_resume(cmd, args, ctx, given):
+def run_resume(cmd, args, ctx, given, on_conflict=None):
     """drive put --resume: one local file, the upload named; the answer as drive put's."""
     doors = upload_doors(ctx)
     if not doors:
         raise ApiError(1, "this realm's API has no upload in parts (drive-upload-start is not in its index): hearthd before it")
     if len(given) != 1 or not os.path.isfile(given[0]):
         raise UsageError("drive put --resume <upload_id> takes the one local file the upload was started with")
-    row = resume_put(ctx, doors, given[0], args.x_resume, say=None if ctx.json else (lambda line: print(line, file=sys.stderr)))
+    row = resume_put(ctx, doors, given[0], args.x_resume, say=None if ctx.json else (lambda line: print(line, file=sys.stderr)), on_conflict=on_conflict)
     total = {"ok": True, "uploaded": 1, "folders": 0, "skipped": [], "bytes": os.stat(given[0]).st_size, "requests": 3 + int(row.get("_parts") or 0),
              "resumed": args.x_resume, "chunked": [{k: v for k, v in row.items() if not k.startswith("_")}]}
     ctx.say(f"uploaded {row.get('path') or row.get('name')} ({render.human_size(total['bytes'])}), resumed: {row.get('_parts')} part{'s' if row.get('_parts') != 1 else ''} sent now", total)

@@ -171,7 +171,7 @@ like $idx{'mail-read'}{description}, qr/`html`.*`html_truncated`.*`content_id`.*
 my $resp = JSON::PP->new->decode($idx{'mail-read'}{response});
 is_deeply [ sort keys %{ $resp->{attachments}[1] } ], [ sort qw(index name type size content_id inline) ], 'the example answer shows them';
 ok exists $resp->{html} && exists $resp->{html_truncated} && exists $resp->{text} && exists $resp->{text_from}, 'the example keeps text and text_from beside html';
-is_deeply [ map { $_->{name} } @{ $idx{'save-suggestion'}{params} } ], [ qw(token title start end location all_day description) ], 'save-suggestion takes the edited fields';
+is_deeply [ map { $_->{name} } @{ $idx{'save-suggestion'}{params} } ], [ qw(token calendar title start end location all_day description) ], 'save-suggestion takes the edited fields';
 my $sresp = JSON::PP->new->decode($idx{'calendar-suggestions'}{response});
 ok exists $sresp->{items}[0]{$_}, "calendar-suggestions' example has $_" for qw(message_id mailbox uid token dated);
 

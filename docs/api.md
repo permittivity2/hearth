@@ -387,6 +387,15 @@ it unless `on_conflict=rename`. Both answer `items`, the new or moved rows as `d
 starts: 507 over the quota, 413 over `features.drive.max_copy_mb`/`max_copy_items` (2048 MB, 10,000 items) -- nothing
 is copied. `docs/drive.md` "Copy and move".
 
+**A name already there on upload.** `drive-upload`, `drive-upload-start` and `drive-upload-finish` (and the page's
+`POST /upload`, hearth-cli `drive put --on-conflict`) take `on_conflict`: `replace` (the default, the behaviour before
+it: the file of that name takes the new bytes and keeps its id), `rename` (the new file takes the next free name,
+`a (2).jpg`, `(3)` ..., the numbering `drive-copy` uses) or `fail` (409 with a sentence, nothing written). An
+upload's `items` say each file's final `name` with `requested_name` and `renamed`; for an upload in parts the choice
+is made at the finish (its own `on_conflict`, else the one start was given, else replace) and the finish answers
+`name`, `requested_name`, `renamed` and `on_conflict`; `fail` at the finish keeps the parts, so the client finishes
+again with another choice.
+
 **Ids.** Every item the drive abilities answer carries `id`, `parent_id`, `is_dir`, `kind`, `size`, `modified` and
 `created` (ISO 8601, UTC): the row's own id (`docs/drive.md` "The layout on disk"), which a rename or a move never
 changes. A link is one row wherever it is answered (`drive-shares`, and the `links` of `drive-share`, `drive-grant`,
@@ -435,7 +444,8 @@ in the same file -- else the series; `etag` in the body refuses the change over 
 event in `current`), `DELETE ...[?recurrence_id=&etag=]` (the file, or an EXDATE on the master; `deleted` event,
 series or occurrence), `GET/PUT /calendar/settings` (the realm's zone and week start -- the calendar keeps none per
 account -- and the account's mail-links switches; the PUT sets `mail_links`; automatic proposals are agreed to on the
-page), `GET /calendar/suggestions`, `POST /calendar/suggestions/{token}/save|dismiss` (the AI's proposals from
+page), `GET /calendar/suggestions[?message_id=|?uid=&mailbox=]` (one message's suggestions alone when filtered),
+`POST /calendar/suggestions/{token}/save|dismiss` (save takes `calendar`, a slug, for another calendar than the first; the AI's proposals from
 incoming mail, for an account that turned them on; 404 on a realm whose calendar AI is off; each item carries the mail it
 came from: `message_id` from the app (the Message-ID the mail-links milter recorded, null when none), and `mailbox` and
 `uid` added by the API, which searches the person's INBOX, else the Archive folder, for that Message-ID over the same
@@ -610,7 +620,7 @@ What a client sees:
   beyond that, so an app shows it sandboxed: no scripts, no remote loads until the person asks; past 1 MiB of characters
   cut there, a tag left half open dropped, and `html_truncated` (boolean) true), and the attachments listed with an index,
   name, type and size, plus `content_id` (string or null: the Content-ID without its angle brackets, what a `cid:` in the
-  HTML names) and `inline` (boolean: a part marked inline or one inside multipart/related -- an image the HTML shows).
+  HTML names) and `inline` (boolean: a part marked inline, one inside multipart/related with a Content-ID, or one the HTML references by `cid:` even when marked attachment -- an image the HTML shows).
   mail-attachment serves an inline part by its index like any other, so an app swaps `cid:<content_id>` for the bytes of
   that index. Every field earlier releases answered is there with its type unchanged. Reading does not mark the message read unless `seen=1` says so (one call instead of a read and
   a `mail-flag`; a write token, since marking is a write). For a reply's From menu: `reply_from`, the masked address a

@@ -143,6 +143,12 @@ my $mixed = join "\r\n",
     my $m = Hearth::Mail::Client::parse_message($mixed);
     is $m->{text}, 'See the menu.', 'the plain alternative is the text (the line end before the boundary is the boundary\'s)'; is $m->{text_from}, 'plain';
     is_deeply $m->{attachments}, [ { index => 1, name => 'menu.pdf', type => 'application/pdf', size => 9, content_id => undef, inline => 0 }, { index => 2, name => 'logo.png', type => 'image/png', size => 8, content_id => undef, inline => 1 } ], 'the attachments, indexed, with name, type and size (and inline for the one marked so)';
+    # an image marked attachment that the HTML shows by cid: inline all the same (the iOS app's report, 2026-12-29); a PDF with a Content-ID nobody references stays an attachment
+    my $cid = join "\r\n", 'From: a@example.com', 'Subject: x', 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary="o"', '',
+        '--o', 'Content-Type: text/html; charset=UTF-8', '', '<p>Hi</p><img src="cid:Pic%401@Example.com">',
+        '--o', 'Content-Type: image/png; name="pic.png"', 'Content-Disposition: attachment; filename="pic.png"', 'Content-ID: <pic@1@example.com>', 'Content-Transfer-Encoding: base64', '', 'iVBORw0KGgo=',
+        '--o', 'Content-Type: application/pdf; name="a.pdf"', 'Content-Disposition: attachment; filename="a.pdf"', 'Content-ID: <unused@example.com>', 'Content-Transfer-Encoding: base64', '', 'JVBERi0xLjQK', '--o--', '';
+    is_deeply [ map { $_->{inline} } @{ Hearth::Mail::Client::parse_message($cid)->{attachments} } ], [ 1, 0 ], 'referenced by cid: (escaped, any case) inline though marked attachment; an unreferenced Content-ID not';
     is $m->{html}, '<p>See the <b>menu</b>.</p>', 'the html alternative beside the text';
     is $m->{parts}[0]->body, "%PDF-1.4\n", 'the bytes behind an attachment';
     my $html_only = "From: a\@example.com\r\nTo: b\@example.com\r\nSubject: x\r\nContent-Type: text/html\r\n\r\n<div>Only <i>HTML</i> here</div>\r\n";

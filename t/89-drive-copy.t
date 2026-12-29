@@ -3,7 +3,8 @@
 # folder copied to new rows and new blobs, the modified time kept, nothing of the original's links, a folder whole or not at all,
 # an encrypted blob copied under its own key (and a plain one encrypted on the way when the store encrypts); then the page's /copy
 # (the same folder and a taken name give "name (2).ext", renamed, to_id, the quota and the size cap weighed first, a folder into
-# itself) and /move's additions (to_id, on_conflict=rename, items), and drive-copy / drive-move through the API's relay.
+# itself) and /move's additions (to_id, on_conflict=rename, items), uploads' on_conflict (replace|rename|fail, one request and in
+# parts), and drive-copy / drive-move / drive-upload through the API's relay.
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -183,6 +184,52 @@ $ann->get_ok('/')->status_is(200)->element_exists('form#sel button.selbar__copy[
     $ann->post_ok('/move' => \%h => form => { id => $m->{item_id}, to => '' })->status_is(200)->json_is('/ok' => $F)->json_is('/notice' => 'Say which folder to move to (/ is My Drive).', 'an empty box: as before');
 }
 
+# ---- uploads: on_conflict=replace (the default, as before), rename ("name (2).ext", copy's numbering), fail (409, nothing written) ---------
+{
+    my $up = $S->make_folder($R, 'Up');
+    my $first = put($up, 'u.txt', 'one');
+    my $file = sub ($name, $bytes) { return { content => $bytes, filename => $name } };
+    $ann->post_ok('/upload' => \%h => form => { id => $up->{item_id}, file => $file->('u.txt', 'two') })->status_is(200)->json_is('/uploaded' => 1)->json_is('/items/0/id' => $first->{item_id})->json_is('/items/0/name' => 'u.txt')
+        ->json_is('/items/0/renamed' => $F)->json_is('/items/0/requested_name' => 'u.txt')->json_is('/on_conflict' => 'replace', 'no on_conflict: replaced, the same id (as before)');
+    is bytes_of($S->item($first->{item_id})), 'two', 'the new bytes';
+    $ann->post_ok('/upload' => \%h => form => { id => $up->{item_id}, on_conflict => 'rename', file => [ $file->('u.txt', 'three'), $file->('u.txt', 'four'), $file->('new.txt', 'n') ] })->status_is(200)->json_is('/uploaded' => 3)
+        ->json_is('/items/0/name' => 'u (2).txt')->json_is('/items/0/renamed' => $T)->json_is('/items/0/requested_name' => 'u.txt')->json_is('/items/0/path' => 'Up/u (2).txt')
+        ->json_is('/items/1/name' => 'u (3).txt', 'the same name twice in one request: (2), then (3)')->json_is('/items/2/name' => 'new.txt')->json_is('/items/2/renamed' => $F)->json_is('/on_conflict' => 'rename');
+    is bytes_of($S->item($first->{item_id})), 'two', 'the old file untouched'; is bytes_of($S->resolve($ANN, 'Up/u (3).txt')), 'four';
+    my $n = ($dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ?', undef, $ANN))[0];
+    $ann->post_ok('/upload' => \%h => form => { id => $up->{item_id}, on_conflict => 'fail', file => [ $file->('fresh.txt', 'f'), $file->('u.txt', 'five') ] })->status_is(409)
+        ->json_is('/error' => 'there is already something called u.txt there (on_conflict=fail): nothing was uploaded', 'fail: 409 naming the taken name');
+    is +($dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ?', undef, $ANN))[0], $n, 'nothing written, not even the free one';
+    $ann->post_ok('/upload' => \%h => form => { id => $up->{item_id}, on_conflict => 'FAIL', file => $file->('fresh.txt', 'f') })->status_is(200)->json_is('/items/0/name' => 'fresh.txt')->json_is('/on_conflict' => 'fail', 'fail with every name free: in (case does not matter)');
+    $ann->post_ok('/upload' => \%h => form => { dir => 'Up', on_conflict => 'fail', tree => 1, file => $file->('Deep/x.txt', 'x') })->status_is(200, 'fail with a tree: a folder not there yet is no conflict');
+    $ann->post_ok('/upload' => \%h => form => { dir => 'Up', on_conflict => 'fail', tree => 1, file => $file->('Deep/x.txt', 'x') })->status_is(409)->json_like('/error' => qr{^there is already something called Deep/x\.txt there}, 'and once it is: 409 with its path');
+    $ann->post_ok('/upload' => \%h => form => { dir => 'Up', on_conflict => 'rename', tree => 1, file => $file->('Deep/x.txt', 'y') })->status_is(200)->json_is('/items/0/path' => 'Up/Deep/x (2).txt', 'rename inside a tree');
+    $S->make_folder($up, 'dir.txt');
+    $ann->post_ok('/upload' => \%h => form => { id => $up->{item_id}, on_conflict => 'rename', file => $file->('dir.txt', 'd') })->status_is(200)->json_is('/items/0/name' => 'dir (2).txt', 'a folder of the name: rename steps past it');
+    $ann->post_ok('/upload' => \%h => form => { id => $up->{item_id}, on_conflict => 'maybe', file => $file->('z.txt', 'z') })->status_is(400)->json_is('/error' => 'on_conflict is replace, rename or fail');
+    # an upload in parts: the choice made at the finish (its own, else start's, else replace); fail keeps the parts
+    my $start = sub (%f) { $ann->post_ok('/uploads' => \%h => form => { id => $up->{item_id}, name => 'u.txt', size => 3, %f })->status_is(201); return $ann->tx->res->json->{upload_id} };
+    my $u1 = $start->();
+    $ann->put_ok("/uploads/$u1/1" => { %h, 'Content-Type' => 'application/octet-stream' } => 'abc')->status_is(200)->json_is('/missing' => []);
+    $ann->post_ok("/uploads/$u1/finish" => \%h => form => { on_conflict => 'fail' })->status_is(409)->json_like('/error' => qr/^there is already something called u\.txt there \(on_conflict=fail\): the parts are kept/, 'finish with fail: 409');
+    $ann->get_ok("/uploads/$u1" => \%h)->status_is(200)->json_is('/missing' => [], 'the parts kept');
+    $ann->post_ok("/uploads/$u1/finish" => \%h => form => { on_conflict => 'rename' })->status_is(200)->json_is('/name' => 'u (4).txt')->json_is('/renamed' => $T)->json_is('/requested_name' => 'u.txt')->json_is('/on_conflict' => 'rename')->json_is('/path' => 'Up/u (4).txt', 'then rename: the next free name');
+    is bytes_of($S->resolve($ANN, 'Up/u (4).txt')), 'abc';
+    my $u2 = $start->(on_conflict => 'rename');
+    $ann->put_ok("/uploads/$u2/1" => { %h, 'Content-Type' => 'application/octet-stream' } => 'def')->status_is(200);
+    $ann->post_ok("/uploads/$u2/finish" => \%h)->status_is(200)->json_is('/name' => 'u (5).txt')->json_is('/on_conflict' => 'rename', 'start\'s choice is the finish\'s when it gives none');
+    my $u3 = $start->();
+    $ann->put_ok("/uploads/$u3/1" => { %h, 'Content-Type' => 'application/octet-stream' } => 'ghi')->status_is(200);
+    $ann->post_ok("/uploads/$u3/finish" => \%h)->status_is(200)->json_is('/id' => $first->{item_id})->json_is('/name' => 'u.txt')->json_is('/renamed' => $F)->json_is('/on_conflict' => 'replace', 'no choice anywhere: replaced, the same id (as before)');
+    is bytes_of($S->item($first->{item_id})), 'ghi';
+    $ann->post_ok('/uploads' => \%h => form => { id => $up->{item_id}, name => 'u.txt', size => 3, on_conflict => 'fail' })->status_is(409)->json_like('/error' => qr/^there is already something called u\.txt there/, 'start with fail and the name taken: 409 at once');
+    $ann->post_ok('/uploads' => \%h => form => { id => $up->{item_id}, name => 'dir.txt', size => 3 })->status_is(409, 'a folder of the name: 409 at start as before');
+    my $u4 = $start->(name => 'dir.txt', on_conflict => 'rename');
+    $ann->put_ok("/uploads/$u4/1" => { %h, 'Content-Type' => 'application/octet-stream' } => 'jkl')->status_is(200);
+    $ann->post_ok("/uploads/$u4/finish" => \%h)->status_is(200)->json_is('/name' => 'dir (3).txt', 'rename lets an upload start beside a folder of the name');
+    $ann->post_ok('/uploads' => \%h => form => { id => $up->{item_id}, name => 'v.txt', size => 3, on_conflict => 'sometimes' })->status_is(400)->json_is('/error' => 'on_conflict is replace, rename or fail');
+}
+
 # ---- drive-copy and drive-move through the API (the relay to this drive app) --------------------------------------------------------
 SKIP: {
     require Hearth::API::App; require Hearth::API::Relay; require Mojo::IOLoop; require Mojo::Server::Daemon; require IO::Socket::IP;
@@ -205,6 +252,15 @@ SKIP: {
     my $rp = $S->resolve($ANN, 'Photos/report.txt');
     $t->post_ok('/api/v1/drive/move' => \%w => json => { ids => [ $rp->{item_id} ], to_id => $work->{item_id}, on_conflict => 'rename' })->status_is(200)->json_is('/items/0/name' => 'report (3).txt')->json_is('/items/0/renamed' => $T, 'drive-move with to_id and on_conflict');
     $t->post_ok('/api/v1/drive/move' => \%w => json => { ids => [ $rp->{item_id} ], to => 'Photos' })->status_is(200)->json_is('/done' => [ 'Work/report (3).txt' ], 'drive-move by to as before');
+    # drive-upload and the upload in parts with on_conflict, through the relay
+    $t->post_ok('/api/v1/drive/upload' => \%w => form => { dir => 'Up', on_conflict => 'rename', file => { content => 'api', filename => 'u.txt' } })->status_is(200)->json_is('/items/0/name' => 'u (6).txt')->json_is('/items/0/renamed' => $T, 'drive-upload: on_conflict as a form field');
+    $t->post_ok('/api/v1/drive/upload?on_conflict=fail' => \%w => form => { dir => 'Up', file => { content => 'api', filename => 'u.txt' } })->status_is(409)->json_like('/error' => qr/on_conflict=fail/, 'drive-upload: on_conflict in the query');
+    $t->post_ok('/api/v1/drive/upload?on_conflict=nope' => \%w => form => { dir => 'Up', file => { content => 'api', filename => 'u.txt' } })->status_is(400)->json_is('/error' => 'on_conflict is replace, rename or fail.');
+    $t->post_ok('/api/v1/drive/uploads' => \%w => json => { path => 'Up', name => 'u.txt', size => 3 })->status_is(201); my $uid = $t->tx->res->json->{upload_id};
+    $t->put_ok("/api/v1/drive/uploads/$uid/1" => { %w, 'Content-Type' => 'application/octet-stream' } => 'xyz')->status_is(200);
+    $t->post_ok("/api/v1/drive/uploads/$uid/finish" => \%w => json => { on_conflict => 'fail' })->status_is(409, 'drive-upload-finish: fail');
+    $t->post_ok("/api/v1/drive/uploads/$uid/finish" => \%w => json => { on_conflict => 'rename' })->status_is(200)->json_is('/name' => 'u (7).txt')->json_is('/renamed' => $T)->json_is('/requested_name' => 'u.txt')->json_is('/on_conflict' => 'rename', 'drive-upload-finish: rename');
+    $t->post_ok('/api/v1/drive/uploads' => \%w => json => { path => 'Up', name => 'u.txt', size => 3, on_conflict => 'fail' })->status_is(409, 'drive-upload-start passes on_conflict on');
     $daemon->stop;
 }
 

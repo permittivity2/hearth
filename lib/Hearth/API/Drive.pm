@@ -15,7 +15,7 @@ use Hearth::API::Abilities ();
 #   GET    /api/v1/drive/item?path=|id=          drive-item        -> GET  /api/item        the file's facts (size, mtime, mime, the index's rows)
 #   GET    /api/v1/drive/find?q=                 drive-find        -> GET  /api/find        names and facts under the folder
 #   GET    /api/v1/drive/file?path=|id=          drive-download    -> GET  /d/<path> | /i/<id>   the bytes, Content-Type and Content-Disposition the app's
-#   POST   /api/v1/drive/upload                  drive-upload      -> POST /upload          multipart as it came: dir (or id), file (one or more), tree
+#   POST   /api/v1/drive/upload                  drive-upload      -> POST /upload          multipart as it came: dir (or id), file (one or more), tree, on_conflict
 #   POST   /api/v1/drive/uploads {parent_id|path, name, size, sha256}   drive-upload-start  -> POST /uploads   201 { upload_id, part_size, parts, expires, ... }
 #   GET    /api/v1/drive/uploads/<upload_id>                     drive-upload-status -> GET  /uploads/<id>   { upload_id, name, size, part_size, parts, received, missing, expires, sha256 }
 #   PUT    /api/v1/drive/uploads/<upload_id>/<n>  the bytes      drive-upload-part   -> PUT  /uploads/<id>/<n>   { upload_id, received, missing }
@@ -83,15 +83,19 @@ sub drive_download ($c) {
 }
 sub drive_upload ($c) {
     return $c->api_error(400, 'the body is multipart/form-data: dir, one or more file parts, tree') unless $c->req->content->is_multipart;
-    return relay($c, path => '/upload', method => 'POST', body => 1);
+    return $c->api_error(400, 'on_conflict is replace, rename or fail.') unless conflict_ok($c->req->url->query->param('on_conflict'));
+    return relay($c, path => '/upload', method => 'POST', body => 1, query => query($c));      # on_conflict as a form field or in the query
 }
 # an upload in parts (docs/api.md "Drive", docs/drive.md "Large files"): start names the folder (parent_id, or path) and the file, the
 # parts are PUT as raw bodies the relay streams through, finish makes the file
+# on_conflict of an upload: replace (the default), rename or fail; absent is fine
+sub conflict_ok ($v) { return !defined $v || !length $v || lc($v) =~ /^(?:replace|rename|fail)$/ ? 1 : 0 }
 sub upload_id ($c) { my $u = $c->param('upload_id') // ''; return $u if $u =~ /^[A-Za-z0-9]{24}$/; $c->api_error(404, 'no such upload'); return undef }
 sub drive_upload_start ($c) {
     my $b = body($c);
     my %f = (name => str($b, 'name'), size => str($b, 'size'));
     $f{sha256} = str($b, 'sha256') if length str($b, 'sha256');
+    $f{on_conflict} = str($b, 'on_conflict') if length str($b, 'on_conflict');
     if (str($b, 'parent_id') =~ /^\d+$/) { $f{id} = str($b, 'parent_id') }
     elsif (str($b, 'id') =~ /^\d+$/) { $f{id} = str($b, 'id') }
     else { $f{dir} = length str($b, 'path') ? str($b, 'path') : str($b, 'dir') }
@@ -105,7 +109,12 @@ sub drive_upload_part ($c) {
     return relay($c, path => "/uploads/$u/$n", method => 'PUT', body => 1);
 }
 sub drive_upload_status ($c) { my $u = upload_id($c) // return; return relay($c, path => "/uploads/$u") }
-sub drive_upload_finish ($c) { my $u = upload_id($c) // return; return relay($c, path => "/uploads/$u/finish", method => 'POST', form => {}) }
+sub drive_upload_finish ($c) {
+    my $u = upload_id($c) // return;
+    my $b = body($c);
+    my $oc = length str($b, 'on_conflict') ? str($b, 'on_conflict') : ($c->req->url->query->param('on_conflict') // '');
+    return relay($c, path => "/uploads/$u/finish", method => 'POST', form => { (length $oc ? (on_conflict => $oc) : ()) });
+}
 sub drive_upload_cancel ($c) { my $u = upload_id($c) // return; return relay($c, path => "/uploads/$u", method => 'DELETE') }
 sub drive_mkdir ($c) { my $b = body($c); return relay($c, path => '/mkdir', method => 'POST', form => { dir => str($b, 'dir'), (str($b, 'id') =~ /^\d+$/ ? (id => str($b, 'id')) : ()), name => str($b, 'name') }) }
 sub drive_rename ($c) {

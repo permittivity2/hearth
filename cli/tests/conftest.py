@@ -614,6 +614,15 @@ class Handler(BaseHTTPRequestHandler):
                     made += 1
             return so_far, made
 
+        def free_name(folder, name):
+            # the drive's numbering: "a (2).txt", (3) ...
+            base, dot, ext = name.rpartition(".") if "." in name[1:] else (name, "", "")
+            for i in range(2, 10000):
+                n = f"{base} ({i}).{ext}" if dot else f"{name} ({i})"
+                if (f"{folder}/{n}" if folder else n) not in files:
+                    return n
+            return name
+
         if method == "GET" and path == "/api/v1/drive/list":
             d = (query.get("path") or "").strip("/")
             if d and d not in folders:
@@ -650,7 +659,7 @@ class Handler(BaseHTTPRequestHandler):
             api.nu += 1
             uid = f"up{api.nu:02d}" + "u" * 20
             size = int(body["size"])
-            api.chunked[uid] = {"email": email, "dir": d, "name": body["name"], "size": size, "sha256": body.get("sha256"), "part_size": api.part_size, "parts": -(-size // api.part_size), "data": {}}
+            api.chunked[uid] = {"email": email, "dir": d, "name": body["name"], "size": size, "sha256": body.get("sha256"), "part_size": api.part_size, "parts": -(-size // api.part_size), "data": {}, "on_conflict": body.get("on_conflict")}
             u = api.chunked[uid]
             return self.answer(201, {"upload_id": uid, "part_size": u["part_size"], "parts": u["parts"], "expires": "2026-12-27T10:00:00Z", "name": u["name"], "size": size, "parent_id": 12, "path": f"{d}/{u['name']}" if d else u["name"]})
         m = re.fullmatch(r"/api/v1/drive/uploads/([A-Za-z0-9]{24})(?:/(\d+)|/(finish))?", path)
@@ -683,11 +692,20 @@ class Handler(BaseHTTPRequestHandler):
                 data = b"".join(u["data"][n] for n in range(1, u["parts"] + 1))
                 if u["sha256"] and hashlib.sha256(data).hexdigest() != u["sha256"]:
                     return self.answer(409, {"error": "the bytes do not match the sha256 given"})
-                rel = f"{u['dir']}/{u['name']}" if u["dir"] else u["name"]
+                oc = (body.get("on_conflict") if isinstance(body, dict) else None) or u.get("on_conflict") or "replace"
+                api.finished_with = oc
+                name = u["name"]
+                taken = (f"{u['dir']}/{name}" if u["dir"] else name) in files
+                if taken and oc == "fail":
+                    return self.answer(409, {"error": f"there is already something called {name} there (on_conflict=fail): the parts are kept, finish again with on_conflict=rename or replace"})
+                if taken and oc == "rename":
+                    name = free_name(u["dir"], name)
+                rel = f"{u['dir']}/{name}" if u["dir"] else name
                 files[rel] = data
                 del api.chunked[uid]
-                return self.answer(200, {"ok": True, "upload_id": uid, "id": 61, "parent_id": 12, "name": u["name"], "path": rel, "rel": rel, "kind": None, "size": len(data), "is_dir": False,
-                                         "modified": "2026-12-26T10:12:44Z", "created": "2026-12-26T10:12:44Z", "sha256": hashlib.sha256(data).hexdigest()})
+                return self.answer(200, {"ok": True, "upload_id": uid, "id": 61, "parent_id": 12, "name": name, "path": rel, "rel": rel, "kind": None, "size": len(data), "is_dir": False,
+                                         "modified": "2026-12-26T10:12:44Z", "created": "2026-12-26T10:12:44Z", "sha256": hashlib.sha256(data).hexdigest(),
+                                         "renamed": name != u["name"], "requested_name": u["name"], "on_conflict": oc})
             if method == "DELETE" and not m.group(2) and not m.group(3):
                 del api.chunked[uid]
                 return self.answer(200, {"ok": True, "upload_id": uid})
@@ -701,7 +719,12 @@ class Handler(BaseHTTPRequestHandler):
             if d and d not in folders:
                 return self.answer(404, {"error": "no such folder"})
             tree = (form.get("tree") or ["0"])[0] == "1"
-            n, made, skipped = 0, 0, []
+            oc = (form.get("on_conflict") or ["replace"])[0]
+            n, made, skipped, items = 0, 0, [], []
+            if oc == "fail":
+                taken = [u["filename"] for u in ups if u["name"] == "file" and (f"{d}/{u['filename']}" if d else u["filename"]) in files]
+                if taken:
+                    return self.answer(409, {"error": "there is already something called " + ", ".join(taken) + " there (on_conflict=fail): nothing was uploaded"})
             api.uploads.append({"dir": d, "tree": tree, "fields": fields, "files": [{k: v for k, v in u.items() if k != "data"} for u in ups]})
             for folder in (form.get("folder") or []) if tree else []:
                 placed, m = ensure(f"{d}/{folder}" if d else folder)
@@ -722,9 +745,13 @@ class Handler(BaseHTTPRequestHandler):
                 if ":" in name:
                     skipped.append(f"{name} (not a usable name)")
                     continue
+                asked = name
+                if oc == "rename" and (f"{into}/{name}" if into else name) in files:
+                    name = free_name(into, name)
                 files[f"{into}/{name}" if into else name] = u["data"]
+                items.append({"id": 70 + n, "path": f"{into}/{name}" if into else name, "name": name, "size": len(u["data"]), "renamed": name != asked, "requested_name": asked})
                 n += 1
-            return self.answer(200, {"ok": True, "uploaded": n, "folders": made, "skipped": skipped, "notice": f"{n} files uploaded."})
+            return self.answer(200, {"ok": True, "uploaded": n, "folders": made, "skipped": skipped, "notice": f"{n} files uploaded.", "items": items, "on_conflict": oc})
         if method == "POST" and path == "/api/v1/drive/mkdir":
             d = (body.get("dir") or "").strip("/")
             name = body.get("name") or ""

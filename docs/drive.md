@@ -195,6 +195,13 @@ SHA-256 on the way (409 names the missing parts, or says the bytes do not match;
 the daemon's hourly sweep and by `hearth drive purge`. The quota and `max_file_mb` are checked at the start and again at
 the finish. The finished file's row carries its `sha256`.
 
+**A name already there.** An upload -- `POST /upload`, `POST /uploads` and its finish -- takes `on_conflict`: `replace`
+(the default: the file of that name takes the new bytes and keeps its row and id), `rename` (`Store::free_name`, the
+numbering a copy uses: `a (2).jpg`, `(3)` ...) or `fail` (409, nothing written; for `POST /upload` every file is checked
+before any is written). The answer's items carry `renamed` and `requested_name`. For an upload in parts the choice is
+made at the finish (its `on_conflict`, else the one start was given and the manifest keeps, else replace); `fail` there
+keeps the parts for a finish with another choice.
+
 ## Finding by name (for the search page)
 
 `GET /api/find?q=<words>[&limit=N][&since=<epoch>][&until=<epoch>]` for the signed-in account (the session

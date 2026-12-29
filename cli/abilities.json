@@ -1592,6 +1592,12 @@
           "in" : "body",
           "name" : "folder",
           "required" : false
+        },
+        {
+          "about" : "A name already there: replace (the default: a file of that name takes the new bytes and keeps its id), rename (the file goes in as 'name (2).ext', (3) ..., the numbering drive-copy uses) or fail (409 with a sentence, nothing written).",
+          "in" : "body",
+          "name" : "on_conflict",
+          "required" : false
         }
       ],
       "path" : "/api/v1/drive/upload",
@@ -1632,6 +1638,12 @@
           "about" : "Its SHA-256, 64 hexadecimal characters; checked at the finish when given.",
           "in" : "body",
           "name" : "sha256",
+          "required" : false
+        },
+        {
+          "about" : "What the finish does with a name already there when it is given none itself: replace (the default: a file of that name takes the new bytes and keeps its id), rename (the file goes in as 'name (2).ext', (3) ..., the numbering drive-copy uses) or fail (409 with a sentence, nothing written).",
+          "in" : "body",
+          "name" : "on_conflict",
           "required" : false
         }
       ],
@@ -1690,6 +1702,12 @@
           "in" : "path",
           "name" : "upload_id",
           "required" : true
+        },
+        {
+          "about" : "A name already there: replace (the default: a file of that name takes the new bytes and keeps its id), rename (the file goes in as 'name (2).ext', (3) ..., the numbering drive-copy uses) or fail (409 with a sentence, nothing written).",
+          "in" : "body",
+          "name" : "on_conflict",
+          "required" : false
         }
       ],
       "path" : "/api/v1/drive/uploads/{upload_id}/finish",
@@ -2816,7 +2834,26 @@
     {
       "id" : "calendar-suggestions",
       "method" : "GET",
-      "params" : [],
+      "params" : [
+        {
+          "about" : "Only the suggestions from the mail with this Message-ID (angle brackets optional).",
+          "in" : "query",
+          "name" : "message_id",
+          "required" : false
+        },
+        {
+          "about" : "With mailbox: only the suggestions from that message.",
+          "in" : "query",
+          "name" : "uid",
+          "required" : false
+        },
+        {
+          "about" : "With uid: the folder the message is in.",
+          "in" : "query",
+          "name" : "mailbox",
+          "required" : false
+        }
+      ],
       "path" : "/api/v1/calendar/suggestions",
       "scope" : "read",
       "summary" : "The events the AI found in your incoming mail, waiting for you to save or dismiss them.",
@@ -2832,6 +2869,12 @@
           "in" : "path",
           "name" : "token",
           "required" : true
+        },
+        {
+          "about" : "The calendar to save into, by its slug (calendar-list); the first when not given.",
+          "in" : "body",
+          "name" : "calendar",
+          "required" : false
         },
         {
           "about" : "The title instead of the proposal's.",
@@ -2872,7 +2915,7 @@
       ],
       "path" : "/api/v1/calendar/suggestions/{token}/save",
       "scope" : "write",
-      "summary" : "The suggested event goes into your first calendar: as proposed, or with the fields you changed.",
+      "summary" : "The suggested event goes into your first calendar (or the one `calendar` names): as proposed, or with the fields you changed.",
       "title" : "Save a suggestion",
       "who" : "signed-in"
     },

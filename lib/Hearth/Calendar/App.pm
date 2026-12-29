@@ -68,7 +68,7 @@ use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 #   GET    /app/api/settings                       { timezone, week_start, mail_links: { enabled, auto_propose } | null, ai }
 #   PUT    /app/api/settings {mail_links}          the same, after the switch (auto_propose is agreed to on the page, where the notice is)
 #   GET    /app/api/suggestions                    { items: [ { token, title, when, where, kind, why, confidence, sender, subject, dated } ], total }
-#   POST   /app/api/suggestions/<token>/save       201 the event made in the first calendar;  POST .../dismiss  { ok }
+#   POST   /app/api/suggestions/<token>/save       201 the event made in the first calendar (or `calendar`, a slug);  POST .../dismiss  { ok }
 #   POST   /app/api/imports                        the import (above) for the API's calendar-import: a multipart part `file` with the fields
 #                                                  `calendar` and `replace`, or the file as the body with ?name=&calendar=&replace= -- 200 the
 #                                                  row, done at once (a small file), 202 the row, queued (a big one); 400 not a calendar, too big
@@ -1072,18 +1072,18 @@ sub suggestions ($c) {
         return $c->render('suggestions');
     });
 }
-# Save: the event as proposed, in the first calendar (the account can still change everything by opening the link); 409 once this account made one
+# Save: the event as proposed, in the first calendar or the one $into names (the account can still change everything by opening the link); 409 once this account made one
 # a suggestion saved as an event in the first calendar: ({ cal, uid, title }, undef) or (undef, 'why', $status)
 # $edits (the JSON route's body): title, start, end, location, all_day, description over the proposal's own -- read as
 # calendar-add reads them (_json_fields), a start given alone moving the end with it; a proposal without a date needs a start.
 my %SAVE_EDITS = map { $_ => 1 } qw(title start end location all_day description);
-sub _save_suggestion ($c, $id, $token, $edits = undef) {
+sub _save_suggestion ($c, $id, $token, $edits = undef, $into = undef) {
     my $row = defined $id ? eval { $c->mail_links->link_for($token, $id) } : undef;
     return (undef, $NOT_VALID, 404) unless $row && ref $row->{proposal} eq 'HASH';
     my $made = eval { $c->mail_links->events_for($token, $id) } // [];
     return (undef, 'You already made an event from that mail.', 409) if @$made;
     my $form = Hearth::Calendar::AI::to_form($row->{proposal}, $c->tz);
-    my $cal = $c->cals->[0];
+    my $cal = $into // $c->cals->[0];
     my %f;
     if ($edits && %$edits) {
         my @other = sort grep { !$SAVE_EDITS{$_} } keys %$edits;
@@ -1595,7 +1595,11 @@ sub api_suggestion_save ($c) {
         return $c->_jerr(404, 'No calendar yet: make one first (POST /app/api/calendars).') unless @{ $c->cals };
         my $b = $c->_jbody;
         return $b unless ref $b eq 'HASH';
-        my ($made, $err, $status) = $c->_save_suggestion($c->my_id, $c->param('token'), $b);
+        # `calendar` (a slug, in the body or the query) saves into that calendar instead of the first
+        my $slug = delete $b->{calendar} // $c->param('calendar');
+        my $cal;
+        if (defined $slug && length $slug) { $cal = $c->_cal("$slug") or return $c->_jerr(404, 'No such calendar: ' . (ref $slug ? 'the calendar must be a slug' : $slug) . ' is not one of your calendars (calendar-list names them).') }
+        my ($made, $err, $status) = $c->_save_suggestion($c->my_id, $c->param('token'), $b, $cal);
         return $c->_jerr($status, $err) if $err;
         my ($it) = $c->_item($made->{cal}{slug}, "$made->{uid}.ics");
         return $c->render(json => ($it ? $c->_event_json($it) : { calendar => $made->{cal}{slug}, file => "$made->{uid}.ics", uid => $made->{uid}, title => $made->{title} }), status => 201);

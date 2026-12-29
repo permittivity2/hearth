@@ -403,7 +403,8 @@ sub anchor_text ($attrs, $inner) {
 # the first text/html one with its tags stripped), and the attachments -- every leaf that is not that text: a part with a
 # file name or marked attachment, or of another type -- each with its index (what mail-attachment takes), name, type and
 # size, `content_id` (its Content-ID without the angle brackets, undef when none: what a cid: link in the HTML names) and
-# `inline` (1 for a part marked inline or one inside a multipart/related -- an image the HTML shows -- else 0); `parts`
+# `inline` (1 for a part marked inline, one inside a multipart/related without an attachment disposition or with a
+# Content-ID, or one the HTML references by cid: -- an image the HTML shows -- else 0); `parts`
 # holds the Email::MIME parts behind the attachments, in the same order, for the caller that wants the bytes. `html` is
 # the first text/html leaf decoded to characters (undef when there is none): the message's own HTML, nothing cleaned.
 # Needs Email::MIME (the mail feature's package libemail-mime-perl; the API's too).
@@ -446,9 +447,14 @@ sub parse_message ($raw) {
             my $cid = $p->header_raw('Content-ID');
             $cid =~ s/^\s*<?\s*|\s*>?\s*$//g if defined $cid;
             $cid = undef if defined $cid && !length $cid;
-            my $inline = ($disp =~ /^\s*inline\b/i || ($related && $disp !~ /^\s*attachment\b/i)) ? 1 : 0;
+            my $inline = ($disp =~ /^\s*inline\b/i || ($related && (defined $cid || $disp !~ /^\s*attachment\b/i))) ? 1 : 0;
             push @att, { index => scalar(@att) + 1, name => (defined $name ? decode_header($name) : "part-$n"), type => $type, size => length $body, content_id => $cid, inline => $inline };
         }
+    }
+    # a part the HTML shows by cid: is inline whatever its Content-Disposition says (a sender may mark the image attachment)
+    if (defined $html && grep { !$_->{inline} && defined $_->{content_id} } @att) {
+        my %ref = map { (lc(s/%([0-9A-Fa-f]{2})/chr hex $1/ger) => 1) } $html =~ /\bcid:([^"'\s)>]+)/gi;
+        $_->{inline} = 1 for grep { !$_->{inline} && defined $_->{content_id} && $ref{ lc $_->{content_id} } } @att;
     }
     my $text = defined $plain ? $plain : defined $html ? strip_html($html) : '';
     $text =~ s/\r\n/\n/g;

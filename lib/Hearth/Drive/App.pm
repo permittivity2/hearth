@@ -63,10 +63,10 @@ use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 #   GET  /api/item?id=<id>    JSON: what the file says about itself (the details pane); ?path= as well
 #   GET  /api/find?q=         the search page's files source (a session, or the search daemon's own token)
 #   GET  /share?id=<id>       the sharing panel (and the item's rename/move/trash) as a page; as JSON the row's share_payload; ?path= as well
-#   POST /upload              dir (or id) + file(s) [tree=1: names carry paths, folder=path]   POST /mkdir    dir (or id) + name
-#   POST /uploads             dir (or id) + name + size [+ sha256] -> 201 { upload_id, part_size, parts, expires }: an upload in parts (the API's
+#   POST /upload              dir (or id) + file(s) [tree=1: names carry paths, folder=path] [on_conflict=replace|rename|fail]   POST /mkdir    dir (or id) + name
+#   POST /uploads             dir (or id) + name + size [+ sha256, on_conflict] -> 201 { upload_id, part_size, parts, expires }: an upload in parts (the API's
 #                             drive-upload-start); GET /uploads/<id> -> where it stands (received, missing: a client resuming); PUT /uploads/<id>/<n>
-#                             the bytes of part n -> { received, missing }; POST /uploads/<id>/finish -> the
+#                             the bytes of part n -> { received, missing }; POST /uploads/<id>/finish [on_conflict] -> the
 #                             file's row; DELETE /uploads/<id>. Parts live a day under the account's tmp/uploads/ (Hearth::Drive::Store)
 #   POST /rename              id (or path) + name      POST /delete   id... (to the trash)  [all=1 folder=<rel> instead of id...: every entry of that folder]
 #   POST /move                id... + to (a folder; '' or '/' is the top) or to_id (the folder's id) [+ on_conflict=rename]: each on its
@@ -734,10 +734,18 @@ sub _store_upload ($c, $folder, $name, $upload) {
     unless ($done) { my $e = $@; eval { $store->abandon_blob($row) }; die "cannot place the file: " . ($e =~ s/\s+$//r) . "\n" }
     return $done;
 }
+# on_conflict for an upload: replace (the default: a file of the name keeps its row and takes the new bytes), rename ("name (2).ext",
+# the numbering drive-copy uses) or fail (409, nothing written); undef for anything else
+sub _upload_conflict ($c, $v = $c->param('on_conflict')) {
+    return 'replace' unless defined $v && length $v;
+    $v = lc $v;
+    return (grep { $_ eq $v } qw(replace rename fail)) ? $v : undef;
+}
 sub upload ($c) {
     my ($rel, $dir) = resolve($c, dir_param($c));
     return $c->bad unless defined $rel;
     return $c->missing('folder') unless $dir && $dir->{is_dir};
+    my $mode = _upload_conflict($c) // return $c->bad('on_conflict is replace, rename or fail.');
     $rel = $dir->{rel};
     # tree=1 comes from the page's script with a dropped (or picked) folder: every file's name carries its path inside the drop
     # ("Trip/Day 1/a.jpg"), folders may come alone (folder=Trip/Empty), and the script sends a big folder in several requests and
@@ -772,17 +780,36 @@ sub upload ($c) {
         return $placed{$path} = $f;
     };
     my $bad_parent = sub ($path) { my @p = split m{/+}, $path; while (@p) { my $k = join '/', @p; return $k if exists $under{$k}; pop @p } return undef };
-    $place->($_) for @folders;
-    for my $u (@ups) {
+    # each file's folder (inside the drop) and its name, as it came
+    my $split = sub ($u) {
         my $name = $u->filename // '';
         my $sub = '';
         if ($tree) { ($sub, $name) = $name =~ m{^(?:(.*)/)?([^/]*)\z}s; $sub //= '' }
         else       { $name =~ s{.*[/\\]}{} }
+        return ($sub, $name);
+    };
+    # on_conflict=fail: a name taken anywhere the files would go refuses the whole upload before anything is written
+    if ($mode eq 'fail') {
+        my @taken;
+        for my $u (@ups) {
+            my ($sub, $name) = $split->($u);
+            my $f = $dir;
+            for my $part (grep { length } split m{/+}, $sub) { $f = $store->child($f, $part); last unless $f && $f->{is_dir} }
+            next unless $f && $f->{is_dir} && length $name;
+            push @taken, (length $sub ? "$sub/$name" : $name) if $store->child($f, $name);
+        }
+        return $c->refuse(409, 'There is already something called ' . join(', ', @taken) . ' there (on_conflict=fail): nothing was uploaded.') if @taken;
+    }
+    $place->($_) for @folders;
+    for my $u (@ups) {
+        my ($sub, $name) = $split->($u);
         my $into = length $sub ? $place->($sub) : $dir;
         if (!defined $into) { my $k = $bad_parent->($sub); $under{$k}++ if defined $k; next }
         my $shown = length $sub ? "$sub/$name" : $name;
         if (!_name_ok($name)) { push @skipped, ($shown || 'a file') . ' (not a usable name)'; next }
         if ($u->size > $max) { push @skipped, "$shown (bigger than " . $c->app->max_file_mb . ' MB)'; next }
+        my $asked = $name;
+        $name = $store->free_name($into, $name) if $mode eq 'rename';
         my $have = $store->child($into, $name);
         my $was = $have && !$have->{is_dir} ? $have->{size} : undef;
         if ($limit && $used - ($was // 0) + $u->size > $limit) { push @skipped, "$shown (over your quota of " . size_text($limit / 1048576) . ')'; next }
@@ -790,7 +817,7 @@ sub upload ($c) {
         unless ($row) { push @skipped, "$shown (" . ($@ =~ s/\.?\s*$//r) . ')'; next }
         $used += $u->size - ($was // 0);
         $n++;
-        push @rows, $row;
+        push @rows, { %$row, _asked => $asked };
         # the new file's own facts, now: ExifTool reads headers in milliseconds, so a photo shows its camera and date the moment it
         # is there (best effort: the nightly sweep catches whatever this misses)
         $c->app->with_index(sub ($ix) { $ix->record_row($row, $store) });
@@ -798,7 +825,7 @@ sub upload ($c) {
     for (@skipped) { next unless exists $under{$_}; my $k = $under{$_}; $_ .= ' (not a usable name' . ($k ? ", $k file" . ($k == 1 ? '' : 's') . ' in it' : '') . ')' }
     my $notice = ($n == 1 ? '1 file uploaded.' : "$n files uploaded.") . ($made ? ($made == 1 ? ' 1 folder created.' : " $made folders created.") : '') . (@skipped ? ' Skipped: ' . join(', ', @skipped) : '');
     $c->flash(notice => $notice) if ($n || $made || @skipped) && !$tree;
-    return $c->_done($rel, uploaded => $n, folders => $made, skipped => \@skipped, notice => $notice, items => [ map { { id => $_->{item_id} + 0, path => $_->{rel}, name => $_->{name}, size => $_->{size} + 0 } } @rows ]);
+    return $c->_done($rel, uploaded => $n, folders => $made, skipped => \@skipped, notice => $notice, items => [ map { { id => $_->{item_id} + 0, path => $_->{rel}, name => $_->{name}, size => $_->{size} + 0, renamed => ($_->{name} ne $_->{_asked} ? \1 : \0), requested_name => $_->{_asked} } } @rows ], on_conflict => $mode);
 }
 # ---- an upload in parts (the API's drive-upload-start|part|finish|cancel): the manifest, the parts, the file ---------------------
 # a row as one JSON item (what finish answers, the shape drive-list's items have): id, parent_id, name, path (and rel), kind, size,
@@ -834,12 +861,17 @@ sub upload_start ($c) {
     return $c->refuse(413, 'That file is bigger than the drive allows (' . $c->app->max_file_mb . ' MB).') if $size > $c->app->max_file_mb * 1048576;
     my $sha = $c->param('sha256'); $sha = undef unless defined $sha && length $sha;
     return $c->bad('sha256 is the file\'s SHA-256 as 64 hexadecimal characters.') if defined $sha && $sha !~ /^[0-9a-fA-F]{64}$/;
+    # on_conflict given here is what finish does when it is given none there (finish may still say otherwise)
+    my $given = $c->param('on_conflict');
+    my $mode = _upload_conflict($c) // return $c->bad('on_conflict is replace, rename or fail.');
     my ($id, $store) = (me($c), store($c));
     my $have = $store->child($dir, $name);
-    return $c->refuse(409, "A folder called $name is there already.") if $have && $have->{is_dir};
+    return $c->refuse(409, "There is already something called $name there (on_conflict=fail).") if $have && $mode eq 'fail';
+    return $c->refuse(409, "A folder called $name is there already.") if $have && $have->{is_dir} && $mode ne 'rename';
+    $have = undef if $mode eq 'rename';
     my ($limit, $used) = ($c->app->limit_bytes($id), $c->app->usage($id));
     return $c->refuse(413, 'That file would take you over your quota of ' . size_text($limit / 1048576) . '.') if $limit && $used - ($have ? $have->{size} // 0 : 0) + $size > $limit;
-    my $m = eval { $store->upload_start($dir, $name, $size, sha256 => $sha, part_size => $c->app->upload_part_mb * 1048576) };
+    my $m = eval { $store->upload_start($dir, $name, $size, sha256 => $sha, part_size => $c->app->upload_part_mb * 1048576, (defined $given && length $given ? (on_conflict => $mode) : ())) };
     return $c->refuse(500, 'Cannot start the upload: ' . ($@ =~ s/\s+$//r) . '.') unless $m;
     $c->res->headers->cache_control('no-store');
     return $c->render(json => { upload_id => $m->{upload_id}, part_size => $m->{part_size} + 0, parts => $m->{parts} + 0, expires => iso_time($m->{expires}), name => $m->{name}, size => $m->{size} + 0, parent_id => $m->{parent_id} + 0,
@@ -869,12 +901,18 @@ sub upload_finish ($c) {
     my ($id, $store) = (me($c), store($c));
     my $missing = $store->upload_missing($m);
     return $c->refuse(409, 'Missing parts: ' . join(', ', @$missing) . " (of $m->{parts}).") if @$missing;
+    # on_conflict: finish's own, else the one start was given, else replace; a refusal here keeps the parts (finish again with another)
+    my $given = $c->param('on_conflict');
+    my $mode = _upload_conflict($c, (defined $given && length $given) ? $given : $m->{on_conflict}) // return $c->bad('on_conflict is replace, rename or fail.');
     my $parent = $store->item($m->{parent_id});
     return $c->missing('folder') unless $parent && $parent->{is_dir} && Hearth::Drive::Store::is_live($parent) && $parent->{account_id} == $id;
-    my $have = $store->child($parent, $m->{name});
+    my $name = $m->{name};
+    my $have = $store->child($parent, $name);
+    return $c->refuse(409, "There is already something called $name there (on_conflict=fail): the parts are kept, finish again with on_conflict=rename or replace.") if $have && $mode eq 'fail';
+    if ($have && $mode eq 'rename') { $name = $store->free_name($parent, $name); $have = undef }
     my ($limit, $used) = ($c->app->limit_bytes($id), $c->app->usage($id));
     return $c->refuse(413, 'That file would take you over your quota of ' . size_text($limit / 1048576) . '.') if $limit && $used - ($have && !$have->{is_dir} ? $have->{size} // 0 : 0) + $m->{size} > $limit;
-    my $row = eval { $store->upload_finish($m) };
+    my $row = eval { $store->upload_finish($m, name => $name) };
     unless ($row) {
         my $e = $@ =~ s/\s+$//r;
         return $c->refuse(409, ucfirst($e) . '.') if $e =~ /^(?:missing parts|the bytes do not match|the parts add up)/;
@@ -884,7 +922,7 @@ sub upload_finish ($c) {
     }
     $c->app->with_index(sub ($ix) { $ix->record_row($row, $store) });
     $c->res->headers->cache_control('no-store');
-    return $c->render(json => { ok => \1, upload_id => $m->{upload_id}, %{ row_json($row) }, sha256 => $row->{sha256} });
+    return $c->render(json => { ok => \1, upload_id => $m->{upload_id}, %{ row_json($row) }, sha256 => $row->{sha256}, renamed => ($row->{name} ne $m->{name} ? \1 : \0), requested_name => $m->{name}, on_conflict => $mode });
 }
 # DELETE /uploads/<id>: the parts go now (a run-out upload too)
 sub upload_cancel ($c) {
