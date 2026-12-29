@@ -1,0 +1,98 @@
+package Hearth::Domains::Source;
+use v5.36;
+use JSON::PP ();
+use Hearth::Util qw(slurp spew_atomic);
+
+# The domains table as the other features read it (docs/domains.md "The table is the source"): the suite's domain list
+# is the config (features.mail.domains, features.dns.zones) PLUS the rows of identity.domains (schema identity 021/022).
+# A row says what the suite does for its domain in `serves`: 'mail' (a mail domain: Postfix takes it, a DKIM key, MX,
+# SPF, DMARC), 'dns' (a zone the suite's nameservers serve), 'names' (mail.<domain> at the edges in that zone). Which
+# states count:
+#
+#   mail     added, glue-pending, active          (removing: mail to it is refused from the moment the removal starts)
+#   dns      added, glue-pending, active, removing (the zone is served until the registrar no longer sends the world here)
+#   certs    the dns and mail lists without the removing ones (a removed domain leaves its bundle at the next renewal)
+#
+# The base domain is never a row the readers take (its own config makes it everything). Rows that serve nothing --
+# stage 1's, before `hearth domains import` runs again -- are taken by nobody, so turning the table on changes nothing.
+#
+#   my @rows = Hearth::Domains::Source::for_module($mod);   # a feature module: its config, its {connect} (tests), its
+#                                                           # {domains_rows} (tests: the rows outright); memo on the module
+#   my @rows = Hearth::Domains::Source::rows(cfg => $cfg, dbh => $dbh | sub { $dbh }, cache_file => $f)
+#   mail(@rows)  dns(@rows)  names(@rows)  removing(@rows)  certs(@rows)   the domain names of each list, sorted
+#
+# The database may not answer (a restart of the leader, a node cut off): the last list read is kept on disk
+# (/var/lib/hearth/domains-source.json, written by root when it changes) and used then -- a mail node must never drop a
+# domain from Postfix's list because one query failed. No database block, or no table yet: no rows, the config alone.
+
+use constant MAIL_STATES => qw(added glue-pending active);
+use constant DNS_STATES  => qw(added glue-pending active removing);
+use constant MEMO_SECONDS => 20;
+
+sub cache_file () { return $ENV{HEARTH_DOMAINS_SOURCE} // '/var/lib/hearth/domains-source.json' }
+
+# the rows from one handle: [ { domain, state, serves => [...] } ], the base domain left out; dies when the query fails,
+# answers () when the table or its 022 columns are not there yet
+sub rows_from_dbh ($dbh) {
+    my ($ok) = $dbh->selectrow_array(q{SELECT count(*) FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'domains' AND column_name IN ('serves', 'pending')});
+    return () unless ($ok // 0) == 2;
+    my $r = $dbh->selectall_arrayref(q{SELECT domain, state, array_to_json(serves)::text AS serves FROM identity.domains WHERE NOT base ORDER BY domain}, { Slice => {} });
+    return map { +{ domain => lc $_->{domain}, state => $_->{state}, serves => (eval { JSON::PP->new->decode($_->{serves} // '[]') } // []) } } @$r;
+}
+
+sub _save ($file, @rows) {
+    return unless defined $file && $> == 0;
+    my $text = JSON::PP->new->canonical->encode({ rows => \@rows });
+    my $old = -f $file ? eval { slurp($file) } // '' : '';
+    return if $old eq $text;
+    eval { (my $dir = $file) =~ s{/[^/]+$}{}; mkdir $dir unless -d $dir; spew_atomic($file, $text, 0644); 1 };
+}
+sub _load ($file) {
+    return () unless defined $file && -f $file;
+    my $j = eval { JSON::PP->new->decode(slurp($file)) };
+    return ref $j eq 'HASH' && ref $j->{rows} eq 'ARRAY' ? @{ $j->{rows} } : ();
+}
+
+# rows(cfg => $cfg, dbh => $dbh|coderef [, cache_file => ...]): () without a database block or a password this process may read
+sub rows (%o) {
+    my $cfg = $o{cfg} // {};
+    my $file = exists $o{cache_file} ? $o{cache_file} : cache_file();
+    my $dbh = $o{dbh};
+    unless ($dbh) {
+        return () unless ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+        require Hearth::DB::Client;
+        return () unless eval { Hearth::DB::Client::secret_readable($cfg) };
+    }
+    my @rows = eval {
+        my $h = ref $dbh eq 'CODE' ? $dbh->() : $dbh;
+        unless ($h) { require Hearth::DB::Client; $h = Hearth::DB::Client->connect($cfg) }
+        my @r = rows_from_dbh($h);
+        _save($file, @r);
+        @r;
+    };
+    return @rows unless $@;
+    return _load($file);        # the database did not answer: the last list read
+}
+
+# a feature module's rows, remembered on the module for a few seconds (a module object lives for one run or one request)
+sub for_module ($mod) {
+    return @{ $mod->{domains_rows} } if ref $mod->{domains_rows} eq 'ARRAY';
+    my $m = $mod->{_domains_source};
+    return @{ $m->{rows} } if $m && time - $m->{at} < MEMO_SECONDS;
+    my $cfg = eval { $mod->config->load } // {};
+    my @rows = rows(cfg => $cfg, ($mod->{connect} ? (dbh => sub { $mod->{connect}->($cfg) }) : ()));
+    $mod->{_domains_source} = { at => time, rows => \@rows };
+    return @rows;
+}
+
+sub _serves ($r, $what) { return (grep { $_ eq $what } @{ $r->{serves} // [] }) ? 1 : 0 }
+sub _in ($state, @states) { return (grep { $_ eq ($state // '') } @states) ? 1 : 0 }
+sub _names (@rows) { my %s; return sort grep { !$s{$_}++ } map { $_->{domain} } @rows }
+
+sub mail     (@rows) { return _names(grep { _serves($_, 'mail') && _in($_->{state}, MAIL_STATES) } @rows) }
+sub dns      (@rows) { return _names(grep { _serves($_, 'dns')  && _in($_->{state}, DNS_STATES) } @rows) }
+sub names    (@rows) { return _names(grep { _serves($_, 'names') && _serves($_, 'dns') && _in($_->{state}, DNS_STATES) } @rows) }
+sub removing (@rows) { return _names(grep { ($_->{state} // '') eq 'removing' } @rows) }
+sub certs    (@rows) { return _names(grep { (_serves($_, 'dns') || _serves($_, 'mail')) && _in($_->{state}, MAIL_STATES) } @rows) }
+
+1;

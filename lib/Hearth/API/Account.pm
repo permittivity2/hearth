@@ -60,10 +60,17 @@ sub fleet_store ($app) { return scalar eval { $app->store_for('fleet', 'Hearth::
 # the suite's domains (identity.domains, schema identity 021; docs/domains.md), or undef before that table is there
 sub domains_store ($app) { my $s = scalar eval { require Hearth::Domains::Store; $app->store_for('domains', 'Hearth::Domains::Store') }; return $s && eval { $s->table_ok } ? $s : undef }
 # the mail domains: base_domain and features.mail.domains -- an account under one owns <local>.<domain>
+# -- and the domains table's mail domains (Hearth::Domains::Source; at most once a minute through the identity store's handle)
 sub mail_domains ($app) {
     my $m = $app->feature('mail');
+    my $memo = $app->{mail_domains_memo};
+    unless ($memo && time - $memo->{at} < 60) {
+        require Hearth::Domains::Source;
+        my @t = eval { my $s = $app->identity; $s->can('dbh') && $s->dbh ? Hearth::Domains::Source::mail(Hearth::Domains::Source::rows(cfg => $app->hearth, dbh => $s->dbh, cache_file => undef)) : () };
+        $memo = $app->{mail_domains_memo} = { at => time, domains => \@t };
+    }
     my %seen;
-    return [ grep { !$seen{$_}++ } map { lc } ($app->base_domain, (ref $m->{domains} eq 'ARRAY' ? @{ $m->{domains} } : ())) ];
+    return [ grep { !$seen{$_}++ } map { lc } ($app->base_domain, (ref $m->{domains} eq 'ARRAY' ? @{ $m->{domains} } : ()), @{ $memo->{domains} }) ];
 }
 # the request's JSON body as a hash: {} for none, undef (a 400 rendered) when it is not a JSON object
 sub body ($c) {

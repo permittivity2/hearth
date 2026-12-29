@@ -100,7 +100,8 @@ registrar is a class `Hearth::Registrar::Provider::<Name>` that
 
 1. says its `type` and checks its config entry in `validate_cfg($class, $name, $cfg)` (a list of problems in words);
 2. implements what the registrar's API can do -- `domains`, `info`, `nameservers` for reading (the domains checks need
-   these three), `set_nameservers`, `set_default_nameservers`, `glue`, `glue_set`, `glue_delete`, `contacts`,
+   these three), `set_nameservers` and `set_default_nameservers` (the domains feature's one write per domain: Add, Set
+   glue, Remove with restore_registrar_dns -- docs/domains.md), `glue`, `glue_set`, `glue_delete`, `contacts`,
    `set_contacts`, `check_available`, `verify`; a method it leaves out dies "not supported by <type> accounts";
 3. never takes a secret from the command line (a key file read at call time) and never puts one in an error;
 4. is named in `%TYPES` in `Hearth::Registrar::Provider`.

@@ -1704,7 +1704,53 @@ my @ADMIN = (
         params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.org' },
                     { name => 'fresh', in => 'query', about => 'true: ask the resolvers now and queue the registrar\'s check.', example => 'true' } ],
         response => '{"domain": "example.org", "state": "active", "level": "ok", "headline": "ok", "glue": {"ok": true}, "registration": {"ok": true, "expires": "2027-12-20", "days_left": 356}, "words": ["example.org belongs to ann@example.com."], "fresh": true, "request_id": 41}',
-        notes => [ 'A domain that is not in the table answers 404.', 'Read-only in this release: adding, assigning, re-pointing and removing domains come with the next stages (docs/domains.md).' ],
+        notes => [ 'A domain that is not in the table answers 404.', 'domain-add, domain-assign, domain-set-glue and domain-remove change a domain; this one only looks (and, with fresh=1, asks).' ],
+    },
+    {
+        id => 'domain-add', title => 'Add a domain', method => 'POST', path => '/admin/managed-domains', who => 'admin', status => 201,
+        summary => 'Bring a domain the suite\'s registrar account already holds into the suite: its zone, its mail, its DKIM key, its certificate, then the registrar\'s nameservers pointed at the suite. Never buys anything.',
+        description => 'The row is made at once (state `added`, what the suite does for it: mail, dns, names) with the owner given (the catch-all @<domain> goes to that account) or none (mail to it is refused at RCPT until it is assigned). From the next minute the suite\'s nameservers serve its zone (SOA, NS, MX, SPF, DMARC, its DKIM key, CAA where Let\'s Encrypt signs, mail.<domain>), every mail node takes its mail with one DKIM key, and it joins a certificate bundle at that bundle\'s next order. '
+                     . 'The one registrar write -- the domain\'s nameservers set to the suite\'s (Namecheap: domains.dns.setCustom) -- is queued as the fleet request `domains.set-glue` for the node that holds the registrar account (the API never holds a registrar key); that node first waits until the suite\'s nameservers answer for the zone, then checks with a read that the account holds the domain, that it has not expired and may be changed, and writes only if the registrar does not name the suite\'s nameservers already. The state is then `glue-pending`, and the checker asks 8.8.8.8 and 1.1.1.1 every 5 minutes until both agree: `active`, and a mail to the administrators. '
+                     . '`registrar` names the registrar account (domains-list shows the ones the suite holds; one alone is taken by itself); `none` makes no registrar call at all: set the nameservers at the registrar by hand. `dry_run` answers the steps and writes nothing (201 is then 200).',
+        params => [ { name => 'domain', in => 'body', required => 1, about => 'The domain, as registered.', example => 'example.org' },
+                    { name => 'registrar', in => 'body', about => 'The registrar account\'s name, or `none` (by hand). Left out: the only account the suite holds.', example => 'main' },
+                    { name => 'owner', in => 'body', about => 'The account it belongs to: an address or an id. Left out: no user.', example => 'ann@example.com' },
+                    { name => 'dry_run', in => 'body', about => 'true: answer the steps only; nothing is written and no request is queued.', example => 'true' } ],
+        body => '{"domain": "example.org", "registrar": "main", "owner": "ann@example.com"}',
+        response => '{"domain": "example.org", "state": "added", "registrar": "main", "owner": "ann@example.com", "request_id": 52, "dry_run": false, "steps": ["check the registrar: ...", "make the row example.org (state added), ..."], "said": "example.org is added: the suite serves its zone and takes its mail within a minute. ...", "item": {"domain": "example.org", "state": "added", "level": "waiting", "headline": "added, waiting for the registrar"}}',
+        notes => [ '400 with the reasons when the domain cannot be added: not a domain name, the suite\'s own domain or a name under it, one of the suite\'s domains already, in the config already, no such registrar account or owner.', 'Never a purchase, a renewal or a payment: the domain must be in the registrar account already.' ],
+    },
+    {
+        id => 'domain-assign', title => 'Assign a domain', method => 'PUT', path => '/admin/managed-domains/#domain/owner', who => 'admin',
+        summary => 'Give a domain to an account -- mail to any address at it goes there -- or to nobody, so mail to it is refused when it is sent.',
+        description => 'The owner and the catch-all @<domain> move in one step: every catch-all row at the domain goes and one to the new owner comes. `owner` `none` (or null) leaves the domain with no user: no catch-all, and the mail servers refuse a message to an address at it at RCPT with "Nobody receives mail at <domain> here: the domain has no owner in this suite" -- an account or an alias row at the exact address still gets its mail. The suite\'s own domain belongs to no account; a domain being removed cannot be assigned. Audited (domain.assigned).',
+        params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.org' },
+                    { name => 'owner', in => 'body', required => 1, about => 'An address or an account id, or `none` for no user.', example => 'ann@example.com' } ],
+        body => '{"owner": "ann@example.com"}',
+        response => '{"domain": "example.org", "from": null, "to": "ann@example.com", "said": "example.org belongs to ann@example.com now: mail to any address at it goes to that account (the catch-all @example.org).", "item": {"domain": "example.org", "owner": "ann@example.com"}}',
+    },
+    {
+        id => 'domain-set-glue', title => 'Set a domain\'s nameservers', method => 'PUT', path => '/admin/managed-domains/#domain/nameservers', who => 'admin', status => 202,
+        summary => 'Point a domain\'s nameservers at the suite (setCustom) or hand its DNS back to the registrar (setDefault), the domain typed to confirm.',
+        description => '`to` `suite`: the registrar is to name the suite\'s nameservers -- written once the suite\'s nameservers answer for the zone, and not at all when the registrar names them already; the state goes to glue-pending until both public resolvers agree. `to` `registrar`: the registrar is to use its own DNS again; the suite keeps serving the zone and the mail, and the checks stop calling the delegation a fault. '
+                     . 'The write is queued as the fleet request `domains.set-glue` for the node that holds the registrar account (the API holds no key) and the row shows it as `pending` until it is made; a refusal (the account does not hold the domain, it has expired, the registrar\'s error) stops it with the reason, shown in `pending.error`. The suite\'s own domain is refused: its glue records (ns1/ns2 at their addresses) stay with `hearth registrar glue`, by hand. A domain with no registrar account recorded is refused too: change its nameservers at the registrar. Audited (domain.glue; the node that writes records domain.glue-set).',
+        params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.org' },
+                    { name => 'to', in => 'body', required => 1, about => '`suite` or `registrar`.', example => 'suite' },
+                    { name => 'confirm', in => 'body', required => 1, about => 'The domain\'s name typed again.', example => 'example.org' } ],
+        body => '{"to": "suite", "confirm": "example.org"}',
+        response => '{"domain": "example.org", "to": "suite", "request_id": 53, "said": "example.org: the registrar account \\"main\\" is asked to name the suite\'s nameservers (ns1.example.com, ns2.example.com) once they answer for it (request 53); then the public resolvers are watched until both agree.", "item": {"domain": "example.org", "delegate": "suite", "pending": {"action": "set-glue", "to": "suite", "request_id": 53}}}',
+    },
+    {
+        id => 'domain-remove', title => 'Remove a domain', method => 'DELETE', path => '/admin/managed-domains/#domain', who => 'admin', status => 202,
+        summary => 'Take a domain out of the suite, its name typed to confirm: mail to it is refused at once, its zone goes once the registrar no longer sends the world here. Mailboxes stay.',
+        description => 'Refused while an account has its own address at the domain (the answer names them: give them another address or delete them first), for the suite\'s own domain, and for a domain the config names (take it out of features.mail.domains / features.dns.zones there). Otherwise the state is `removing` at once: every alias row at the domain goes (the catch-all among them; listed in the answer), the mail nodes refuse its mail from the next minute and archive its DKIM keys, and it leaves its certificate bundle at that bundle\'s next renewal. '
+                     . 'The zone stays on the suite\'s nameservers until both public resolvers send the domain elsewhere (or do not know it), then the row is deleted (an audit row, domain.removed, keeps the record) and the dns nodes drop the zone; `force` true drops it at the next check without waiting. The registrar is left alone by default -- it still names the suite\'s nameservers -- and the answer says so; `restore_registrar_dns` true queues the write that hands the DNS back to the registrar (setDefault) first. Mailboxes are accounts\', never removed here.',
+        params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.org' },
+                    { name => 'confirm', in => 'body', required => 1, about => 'The domain\'s name typed again.', example => 'example.org' },
+                    { name => 'force', in => 'body', about => 'true: drop the zone at the next check, without waiting for the resolvers.', example => 'false' },
+                    { name => 'restore_registrar_dns', in => 'body', about => 'true: ask the registrar to use its own DNS again (setDefault) as part of the removal.', example => 'false' } ],
+        body => '{"confirm": "example.org"}',
+        response => '{"domain": "example.org", "state": "removing", "aliases": ["@example.org"], "request_id": null, "force": false, "restore_registrar_dns": false, "said": "example.org is being removed: mail to it is refused from the next minute on (1 address at it removed: @example.org); mailboxes stay, they belong to accounts. The registrar is left alone: ..."}',
     },
 # ---- the OAuth clients: the apps that registered themselves (docs/api.md "Apps and AI clients") --------------------
     {

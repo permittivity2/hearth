@@ -90,6 +90,17 @@ takes the XOAUTH2 and OAUTHBEARER mechanisms: a client that holds an access toke
 `/etc/dovecot/hearth-oauth2.conf.ext`). Passwords keep working for every other client. Submission goes
 through Dovecot's SASL, so the same holds for sending. `features.mail.oauth: false` turns it off.
 
+## DKIM in a pool, and domains from the domains table
+
+The mail domains are `base_domain`, `features.mail.domains` and the domains table's mail rows (docs/domains.md "The
+table is the source"): a domain added through the domains API is a mail domain on every mail node within a minute, with no
+config edit -- `hearth fleet requests run` (every minute) renders the mail files again when the list changed. A new
+domain's DKIM key is made once: the first mail node records it in `mail.dkim_keys` (mail 007) and every other node takes
+that key, so a pool signs with one key and the zone publishes one record; a key already on a node's disk is never
+replaced from the database. A domain being removed is no mail domain any more (its mail is refused) and its keys move
+to `/var/lib/hearth/dkim-archive/`. A domain with no owner refuses mail at RCPT with "Nobody receives mail at <domain>
+here: the domain has no owner in this suite" (the mail role's grant on `identity.domains`, made at apply).
+
 ## Bringing a DKIM key along
 
 `hearth mail dkim import <domain> <selector> < key.pem` takes the private key another system signed with

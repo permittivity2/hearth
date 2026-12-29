@@ -113,7 +113,22 @@ sub _config_stamp ($self) {
 }
 sub base_domain ($self) { return lc($self->hearth->{base_domain} // 'example.com') }
 # the zones the dns feature serves here: base_domain and features.dns.zones, as Hearth::DNS reads them
-sub zones ($self) { my $f = $self->hearth->{features}; return Hearth::DNS::Records::zones($self->base_domain, (ref $f eq 'HASH' && ref $f->{dns} eq 'HASH') ? $f->{dns}{zones} : undef) }
+# ... and the domains table's zones (Hearth::Domains::Source; read at most once a minute, the last list kept when the
+# database does not answer): a domain added through the domains API takes its DNS-01 proofs here like a config zone
+sub zones ($self) {
+    my $f = $self->hearth->{features};
+    my $z = (ref $f eq 'HASH' && ref $f->{dns} eq 'HASH') ? $f->{dns}{zones} : undef;
+    return Hearth::DNS::Records::zones($self->base_domain, [ (ref $z eq 'ARRAY' ? @$z : defined $z ? ($z) : ()), $self->table_zones ]);
+}
+sub table_zones ($self) {
+    return @{ $self->{table_zones} } if ref $self->{table_zones} eq 'ARRAY' && $self->{table_zones_pinned};
+    my $m = $self->{table_zones_memo};
+    return @{ $m->{zones} } if $m && time - $m->{at} < 60;
+    require Hearth::Domains::Source;
+    my @z = eval { Hearth::Domains::Source::dns(Hearth::Domains::Source::rows(cfg => $self->hearth)) };
+    $self->{table_zones_memo} = { at => time, zones => \@z };
+    return @z;
+}
 
 # this node's name: the first label of the hostname under base_domain
 sub node_name ($self, @set) {

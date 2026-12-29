@@ -12,7 +12,10 @@ What a row says:
 | domain | lower case; the suite's `base_domain` is a row too (`base`) |
 | owner | an account (`account_id`), or **no user**. A deleted account leaves its domains with no user (ON DELETE SET NULL) |
 | registrar | the name of a registrar account under `features.registrar.providers` (docs/registrar.md); empty = not known, the registration is not checked |
-| state | `added` (nothing checked yet) -> `glue-pending` (waiting for the public resolvers to see the suite's nameservers) -> `active` (both agree); `removing` is the next stage's |
+| state | `added` (nothing checked yet, or a registrar write waiting) -> `glue-pending` (waiting for the public resolvers to see the suite's nameservers) -> `active` (both agree); `removing` (mail refused, the zone kept until the world no longer asks the suite) |
+| serves | what the suite does for it: `mail`, `dns`, `names` (identity 022; "The table is the source") |
+| delegate | where its DNS is meant to be: `suite`, or `registrar` (handed back) |
+| pending | the registrar write that waits for the node holding the account, with what it waits for or why it was refused |
 | glue | per public resolver: the NS set it names for the domain, each nameserver's addresses, ok or not and why, when |
 | expected | what the glue was compared with: the suite's nameservers (ns1/ns2.<base_domain>, `features.dns.nameservers`) at their public addresses (the i-th name at the i-th `features.dns.public_ip`, as the zone and the registrar's glue have them) |
 | registration | the registrar's word at its last ask: good standing (not expired, an ordinary status, owned by the account), the expiry and days left, transfer lock, auto-renew, WHOIS privacy, the nameservers it holds; or the error when it could not be asked |
@@ -94,10 +97,132 @@ features:
     public_ip: [203.0.113.5]        #   on a dns node, else the dns nodes' facts in the suite's database)
 ```
 
-## What is not here yet
+## The table is the source
 
-This is stage 1: the table, the registrar framework, the read-only status and the periodic checks. Adding a domain
-(the zone, the mail domain, its DKIM key, the certificate bundle, the catch-all to its owner, then the registrar's
-nameservers and the wait for the glue), assigning it to another account or to no user, re-pointing its nameservers
-and removing it are the next stages. No registrar write call is made by this feature. Hearth never buys or renews a
-domain and never pays for anything.
+Every feature that needs the suite's domain list reads **the config plus the table** (`Hearth::Domains::Source`):
+
+| reader | what it takes from the table |
+|---|---|
+| mail (`Hearth::Mail::domains`: Postfix's domains, the own-domain rule, DKIM keys and their records, MX/SPF/DMARC) | rows that serve `mail`, in `added`, `glue-pending` or `active` -- a domain being removed is no mail domain any more |
+| dns (`Hearth::DNS::zones`, the fleet listener's DNS-01 names) | rows that serve `dns`, in any state but gone -- a zone stays served while it is being removed; rows that serve `names` get `mail.<domain>` at the public addresses |
+| certificates (the suite bundles' `domains-N`) | the zones and mail domains above, without the ones being removed: a removed domain falls off its bundle at the next renewal |
+| the login and the API (an account's own domain, the From menu) | the mail domains, as mail does |
+
+A row says what the suite does for its domain in `serves` (identity 022): `mail`, `dns`, `names`. `hearth domains import`
+records what the config and the nodes' facts do today -- a mail domain gets `mail`, a zone `dns` -- so with the table
+filled by the import **every derived list is exactly what it was** (t/88 proves the mail domains, every record of every
+zone and the certificate domains equal before and after). A row of stage 1 serves nothing until the import runs again;
+no reader takes it. A domain added through the API serves all three.
+
+Web sites stay in the config (`features.web.sites`, `web-sites.yml`): a site is content somebody serves, not something a
+domain brings by itself. Neither is the base domain ever taken from the table: its config makes it everything.
+
+How the nodes follow: the dns nodes rewrite their zones every minute (`hearth-dns-refresh.timer`; a dns node alone in its
+fleet writes them too, since this release); every node with a database runs `hearth fleet requests run` each minute, which
+calls each feature's `follow_domains` -- a mail node whose mail domains changed renders its files again and reloads, as
+`hearth apply` would. The database may not answer: the last list read is kept in `/var/lib/hearth/domains-source.json`
+and used then, so a mail node never drops a domain because one query failed.
+
+**A DKIM key in a pool** (mail 007): the first mail node that needs a key for a new domain makes it and records it in
+`mail.dkim_keys`; every other mail node takes that one instead of making its own, so the pool signs with one key and the
+zone publishes one record. A key already on a node's disk is never replaced from there.
+
+**Config domains.** A domain the config names (`features.mail.domains`, `features.dns.zones`) is the config's: it can
+be assigned and re-pointed here, but not removed -- take it out of the config. Once every node runs this release and the
+import has filled `serves`, the config's entries for those domains may go (the table then brings the same lists); until
+then they are harmless duplicates.
+
+## Adding a domain
+
+```sh
+sudo hearth domains add example.org --dry-run                  # every step, nothing written (the registrar read included, where its account is here)
+sudo hearth domains add example.org [--registrar main|none] [--owner ann@example.com]
+hearth-cli admin domains add example.org [--registrar main] [--owner ann@example.com] [--dry-run]     # or the admin page: Domains -> Add a domain
+```
+
+Only a domain the registrar account already holds: Hearth never buys, renews or pays for anything. Refused: not a domain
+name, the base domain or a name under it, one of the suite's domains already (or under one), a config domain (import it),
+an unknown registrar account or owner. Then:
+
+1. The row is made: state `added`, serves mail, dns and names, the owner (its catch-all `@<domain>` to that account) or no
+   user, and a **pending registrar write** (`pending`: set-glue to the suite) with the fleet request `domains.set-glue`.
+2. Within a minute the dns nodes serve its zone (SOA, NS, MX, SPF, DMARC, its DKIM record, CAA where Let's Encrypt signs,
+   `mail.<domain>`), the mail nodes take its mail and make its DKIM key once, and it joins a `domains-N` certificate
+   bundle at that bundle's next order (`features.certificates.batch_minutes`).
+3. The node that holds the registrar account (the request, or its own minute) waits until **the suite's nameservers
+   answer for the zone** -- SOA at each nameserver's public address -- so the resolvers are never sent to a lame
+   delegation; then a read: the account holds the domain, it has not expired, it may be changed; then **the one write**,
+   the domain's nameservers set to the suite's (Namecheap `domains.dns.setCustom`) -- not at all when the registrar names
+   them already. State `glue-pending`. A refusal (not the account's, expired, the registrar's error) stops the write with
+   its reason on the row and in the doctor; set glue again to retry. Waiting for the zone costs no registrar call.
+4. The checker asks 8.8.8.8 and 1.1.1.1 every 5 minutes; when both name the suite's nameservers the state is `active` and
+   every administrator gets a mail.
+
+`--registrar none` makes no registrar call at all: once the suite answers for the zone the domain is glue-pending, and its
+words say to set the nameservers at the registrar by hand. `hearth domains add` on the node that holds the account asks
+the registrar at once (refusing before any row is made) and tries the write right away; anywhere else the request does it.
+
+## Assigning
+
+```sh
+sudo hearth domains assign example.org ann@example.com     # hearth-cli admin domains assign example.org ann@example.com
+sudo hearth domains assign example.org --none              # hearth-cli admin domains assign example.org none
+```
+
+The owner and the catch-all move in one step: every `@<domain>` row goes and one to the new owner comes. **No user**
+means no catch-all, and the mail servers refuse a message to an address at the domain at RCPT with "Nobody receives mail at
+<domain> here: the domain has no owner in this suite" -- an account or an alias row at the exact address still gets its
+mail; a catch-all that forwards outside counts as an owner. (The refusal needs the mail role's grant on the table, made
+by `hearth apply` on a mail node; until then the domain answers "User unknown" as before.) Audited: `domain.assigned`.
+
+## Set glue: the domain's nameservers
+
+```sh
+sudo hearth domains set-glue example.org suite --confirm example.org         # setCustom: the suite's nameservers
+sudo hearth domains set-glue example.org registrar --confirm example.org     # setDefault: the registrar's own DNS again
+```
+
+The domain typed to confirm. The write is the node's that holds the registrar account (`domains.set-glue`), with the same
+care as on Add. Handed back to the registrar, the domain keeps being served by the suite (zone and mail) and the checks no
+longer call its delegation a fault (a doctor note says it is handed back). The base domain's own glue records (ns1/ns2 at
+their addresses) are not this: they stay with `hearth registrar glue`, by hand -- the whole suite rides on them.
+
+## Removing
+
+```sh
+sudo hearth domains remove example.org --confirm example.org [--force] [--restore-registrar-dns]
+```
+
+Refused while an account has its own address at the domain (named: give them another address or delete them first), for
+the base domain, and for a config domain. Otherwise, at once: state `removing`, every alias row at the domain goes (listed
+in the answer and the audit), the mail nodes refuse its mail from the next minute and move its DKIM keys to
+`/var/lib/hearth/dkim-archive/<domain>-<stamp>`, and it leaves its certificate bundle at the bundle's next renewal.
+Mailboxes are accounts', never removed here.
+
+The zone stays on the suite's nameservers **until the public resolvers no longer send the domain here** (both name other
+nameservers, or do not know it); then the row is deleted -- `domain.removed` in the audit keeps the record -- and the dns
+nodes drop the zone at their next refresh (only a zone they served from the table: a config zone is never dropped this
+way). `--force` drops it at the next check without waiting. **The registrar is left alone by default**, and the answer
+says so: it keeps naming the suite's nameservers until someone changes that there; `--restore-registrar-dns` hands the DNS
+back to the registrar (setDefault, by the node that holds the account) as part of the removal.
+
+## The fleet requests and who writes
+
+- `domains.check { domain }`: Check now's registrar half (any node with the domains feature).
+- `domains.set-glue { domain, to }`: the registrar write, served only where a registrar account is configured
+  (`features.registrar.providers`). The same write is tried every minute by that node (`follow_domains`) and every 5
+  minutes by the checker, one node at a time (the advisory lock `hearth.domains.write`), so a request that comes before the
+  zone answers is no loss.
+
+Neither the API nor the admin page ever holds a registrar key, and no registrar write runs anywhere but on that node.
+Hearth never buys or renews a domain and never pays for anything.
+
+## Before the first live write
+
+The registrar writes are built and proven against the fake registrar only. Before Hearth makes its first real one:
+
+1. Pick the node that holds the registrar account (one is enough), enable `domains` and `registrar` there and add the
+   account with its key file (`hearth registrar provider add`, docs/registrar.md).
+2. Whitelist the address the node's calls leave from at the registrar (Namecheap: Profile -> Tools -> API Access), and
+   set `client_ip` to it.
+3. `sudo hearth domains import` on it (fills `serves`), then `hearth domains add <a spare domain> --dry-run`.

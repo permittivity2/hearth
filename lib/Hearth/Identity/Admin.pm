@@ -81,6 +81,7 @@ my %KIND = (
     'calendar.purge-account' => { words => "remove a deleted account's calendars and contacts" },
     'webmail.purge-account'  => { words => "remove a deleted account's webmail rows (identities, settings)" },
     'domains.check'          => { words => 'check a domain now (its glue and its registration)' },     # the Domains page's Check now (docs/domains.md)
+    'domains.set-glue'       => { words => 'point a domain\'s nameservers at the suite or back at the registrar' },     # Add / Set glue / Remove (docs/domains.md)
 );
 sub kinds () { return { map { $_ => { %{ $KIND{$_} } } } keys %KIND } }
 sub button_kinds () { return sort grep { $KIND{$_}{button} } keys %KIND }
@@ -92,6 +93,7 @@ sub request_words ($kind, $args = {}, $target = undef) {
     return 'back up ' . ($target // 'a node') . ' now' if $kind eq 'backup.run';
     return 'upgrade the fleet' . ($target ? " from $target" : '') if $kind eq 'fleet.upgrade';
     return 'check the domain ' . ($args->{domain} // '?') . ' now (glue and registration)' if $kind eq 'domains.check';
+    return 'set the nameservers of ' . ($args->{domain} // '?') . (($args->{to} // 'suite') eq 'registrar' ? ' back to the registrar\'s own DNS' : ' to the suite\'s') if $kind eq 'domains.set-glue';
     if ($kind =~ /^(\w+)\.purge-account$/) {
         my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts', webmail => 'webmail identities and settings');
         return 'remove the ' . ($what{$1} // "$1 data") . ' of ' . ($args->{email} // ('account ' . ($args->{account_id} // '?')));
@@ -129,6 +131,8 @@ sub event_words ($event, $d) {
         'browser.trusted' => 'a browser was trusted for 30 days', 'browser.forgotten' => 'a trusted browser was forgotten', 'browsers.forgotten' => 'every trusted browser was forgotten',
         'app.registered' => 'an app registered itself', 'app.connected' => 'an app was allowed in', 'app.revoked' => 'an app was disconnected', 'app.removed' => 'an app was removed by an administrator',
         'invite.allowance' => 'number of invites set by an administrator', 'invite.settings' => 'the suite\'s invite numbers set by an administrator', 'settings.changed' => 'a suite setting was changed', 'send.limit' => 'mail out while limited set by an administrator',
+        'domain.added' => 'domain added', 'domain.assigned' => 'domain assigned', 'domain.glue' => 'domain\'s nameservers to be changed', 'domain.glue-set' => 'domain\'s nameservers changed at the registrar',
+        'domain.glue-refused' => 'registrar write refused', 'domain.removing' => 'domain removal started', 'domain.removed' => 'domain removed',
         'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
     );
     my $w = $w{$event} // $event;
@@ -144,6 +148,15 @@ sub event_words ($event, $d) {
     $w .= ": $d->{tool}" . (defined $d->{status} ? " ($d->{status})" : '') if $event eq 'mcp.call' && defined $d->{tool};
     $w .= " -- $d->{reason}" if $event eq 'token.revoked' && defined $d->{reason};
     $w .= ' with a recovery code' if $event eq 'admin.step_up' && ($d->{method} // '') eq 'recovery';
+    if ($event =~ /^domain\./ && defined $d->{domain}) {
+        $w .= ": $d->{domain}";
+        $w .= ' to ' . ($d->{to} // 'no user') if $event eq 'domain.assigned';
+        $w .= ' (to the ' . ($d->{to} // 'suite') . ($d->{to} && $d->{to} eq 'registrar' ? '\'s own DNS' : '\'s nameservers') . ($event eq 'domain.glue-set' && defined $d->{wrote} && !$d->{wrote} ? ', already so: nothing written' : '') . ')' if $event =~ /^domain\.glue(?:-set)?$/;
+        $w .= " -- $d->{why}" if $event eq 'domain.glue-refused' && defined $d->{why};
+        $w .= ' (forced)' if $event =~ /^domain\.remov/ && ($d->{force} || $d->{forced});
+        $w .= " (by $d->{by})" if defined $d->{by} && ($d->{via} // '') ne 'api' && ($d->{via} // '') ne 'page';
+    }
+    $w .= ' (' . ($d->{domain} // '') . ')' if $event eq 'request.added' && defined $d->{domain} && $d->{kind} && $d->{kind} =~ /^domains\./;
     $w =~ s/\(an operator\)$/($d->{reason})/ if $event eq 'second_factor.required' && defined $d->{reason};
     $w .= ' (a session that may only set up a second factor)' if $event eq 'login.ok' && $d->{enrol_only};
     if ($event eq 'invite.allowance' && defined $d->{left}) {

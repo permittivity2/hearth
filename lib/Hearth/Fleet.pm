@@ -1086,7 +1086,13 @@ sub request_kinds ($self) {
         next unless $mod->can('admin_requests');
         my %k = eval { $mod->admin_requests } or next;
         my $serves = $mod->can('serves_requests') ? (eval { $mod->serves_requests } ? 1 : 0) : 1;
-        for my $kind (sort keys %k) { if ($serves) { $served{$kind} = [ $name, $mod, $k{$kind} ] } else { push @left, $kind } }
+        for my $kind (sort keys %k) {
+            # a kind may say for itself whether this node serves it (`serves` => a method of the module: the domains feature's
+            # registrar writes only where the registrar account is configured); otherwise the module's answer
+            my $ok = $serves;
+            if (ref $k{$kind} eq 'HASH' && defined $k{$kind}{serves}) { my $m = $k{$kind}{serves}; $ok = (eval { $mod->$m } ? 1 : 0) }
+            if ($ok) { $served{$kind} = [ $name, $mod, $k{$kind} ] } else { push @left, $kind }
+        }
     }
     return (\%served, \@left);
 }
@@ -1122,6 +1128,16 @@ sub requests_run ($self) {
     }
     $rq->set_facts(feature => 'node', node => $host, facts => $self->node_facts);
     $rq->drop_facts(node => $host, keep => [ 'node', @facts ]);
+    # the features that follow the suite's domains table (docs/domains.md "The table is the source"): a mail node renders its
+    # files again when its mail domains changed, the domains feature makes the registrar writes that wait -- once a minute
+    my @followed;
+    for my $e (@mods) {
+        my ($name, $mod) = @$e;
+        next unless $mod->can('follow_domains');
+        my @l = eval { $mod->follow_domains };
+        push @followed, $@ ? "$name: could not follow the domains table: " . errmsg($@) : map { "$name: $_" } @l;
+    }
+    $self->journal("follow: $_") for @followed;
     my $expired = $rq->expire(minutes => EXPIRE_MINUTES);
     my ($served, $left) = $self->request_kinds;
     my @done;
@@ -1138,7 +1154,7 @@ sub requests_run ($self) {
         $self->journal("requests: #$row->{request_id} $row->{kind} (asked by $row->{asked_by}) " . ($err ? 'FAILED' : 'done') . ': ' . ((split /\n/, $result)[0] // ''));
     }
     my $purged = $rq->purge(days => PURGE_DAYS);
-    return { node => $host, facts => [ 'node', @facts ], served => [ sort keys %$served ], left => $left, expired => $expired, purged => $purged, requests => \@done };
+    return { node => $host, facts => [ 'node', @facts ], served => [ sort keys %$served ], left => $left, expired => $expired, purged => $purged, requests => \@done, followed => \@followed };
 }
 # one line per request into the journal (ident hearth, like the roll-out's lines: journalctl -t hearth), as root
 sub journal ($self, @l) {
@@ -1222,6 +1238,7 @@ sub cmd_requests ($self, @args) {
     return 0 if $o->{quiet};
     $self->say("facts of " . join(', ', @{ $r->{facts} }) . " written for $r->{node}",
                'kinds served here: ' . (@{ $r->{served} } ? join(', ', @{ $r->{served} }) : 'none') . (@{ $r->{left} } ? '; declared here but left to other nodes: ' . join(', ', @{ $r->{left} }) : ''));
+    $self->say(map { "followed the domains table: $_" } @{ $r->{followed} // [] });
     $self->say("#$_->{request_id} $_->{kind} (asked by $_->{asked_by}): " . ($_->{state} eq 'done' ? 'done' : 'FAILED') . ($_->{result} =~ /\S/ ? "\n" . join("\n", map { "  $_" } split /\n/, $_->{result}) : '')) for @{ $r->{requests} };
     $self->say("expired $r->{expired} request" . ($r->{expired} == 1 ? '' : 's') . ' nobody took within an hour') if $r->{expired};
     $self->say("purged $r->{purged} finished request" . ($r->{purged} == 1 ? '' : 's') . ' older than 30 days') if $r->{purged};
