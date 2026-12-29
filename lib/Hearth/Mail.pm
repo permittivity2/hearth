@@ -618,6 +618,7 @@ sub blocked_query ($self = undef) {
     $q .= ' UNION ' . nobody_query() . ' UNION ' . removed_query() if $self && $self->domains_ready;
     return $q;
 }
+sub removed_cf ($self) { return $self->postfix_dir . '/hearth-removed.cf' }
 # A domain removed from the realm (identity 023's tombstone: removing or removed, a config domain too): no mail domain any
 # more, and the sender is told so in a sentence of its own instead of "Relay access denied". The base domain never.
 sub removed_query () {
@@ -925,7 +926,9 @@ sub postfix_settings ($self) {
         smtpd_tls_protocols => '>=TLSv1.2', smtpd_tls_mandatory_protocols => '>=TLSv1.2',
         smtpd_helo_required => 'yes', disable_vrfy_command => 'yes',
         smtpd_client_auth_rate_limit => '30',        # AUTH attempts per client per minute (anvil; mynetworks exempt): brute force gets slow
-        smtpd_relay_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination',
+        # a domain removed from the realm (identity 023) is no mail domain any more, so the relay check would answer "Relay
+        # access denied" before the recipient checks are asked: its own sentence comes first (hearth-removed.cf)
+        smtpd_relay_restrictions => ($self->domains_ready ? 'check_recipient_access proxy:pgsql:' . $self->removed_cf . ', ' : '') . 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination',
         smtpd_recipient_restrictions => 'check_recipient_access proxy:pgsql:' . $self->postfix_dir . '/hearth-blocked.cf, permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname',
         message_size_limit => '52428800',
     );
@@ -1151,6 +1154,10 @@ sub prepare ($self) {
     if ($self->_write_if_changed($acf, $self->pgsql_cf($pw, $self->alias_query), 0640, 'postfix')) { push @changed, "wrote $acf"; $self->{postfix_changed} = 1 }
     my $bcf = $self->postfix_dir . '/hearth-blocked.cf';
     if ($self->_write_if_changed($bcf, $self->pgsql_cf($pw, $self->blocked_query), 0640, 'postfix')) { push @changed, "wrote $bcf"; $self->{postfix_changed} = 1 }
+    if ($self->domains_ready) {
+        my $rcf = $self->removed_cf;
+        if ($self->_write_if_changed($rcf, $self->pgsql_cf($pw, removed_query()), 0640, 'postfix')) { push @changed, "wrote $rcf"; $self->{postfix_changed} = 1 }
+    }
     if ($self->standing_ready) {
         my $tcf = $self->standing_cf;
         if ($self->_write_if_changed($tcf, $self->pgsql_cf($pw, standing_query()), 0640, 'postfix')) { push @changed, "wrote $tcf"; $self->{postfix_changed} = 1 }

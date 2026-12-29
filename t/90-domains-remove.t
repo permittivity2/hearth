@@ -162,6 +162,8 @@ ok $in->('exittenwest.example', $l->{mail}), 'the other config domains untouched
     is_deeply $dbh->selectcol_arrayref($q), [], 'a domain not removed: not this sentence';
     my $m = $mail->(); $m->{domains_ready} = 1;
     like $m->blocked_query, qr/was removed from this realm/, 'the blocked map asks it once the mail role may read the table';
+    # ... and the relay check asks it first: a removed domain is no mail domain, so "Relay access denied" would come before
+    like((eval { $m->postfix_settings->{smtpd_relay_restrictions} } // $@), qr{^check_recipient_access proxy:pgsql:\S+/hearth-removed\.cf, permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination$}, 'smtpd_relay_restrictions: the removed map first');
 }
 # the mail node follows: the config domain's DKIM keys archived
 mkdir "$d/dkim"; mkdir "$d/dkim/superchump.example"; spew_atomic("$d/dkim/superchump.example/sel1.private", "k", 0600);
@@ -346,6 +348,50 @@ SKIP: {
     $t->get_ok('/api/v1/admin/managed-domains?state=removing' => $H)->status_is(200)->json_is('/items/0/domain', 'superchump.example');
     $t->post_ok('/api/v1/admin/managed-domains/superchump.example/restore' => $H)->status_is(200)->json_is('/state', 'glue-pending')->json_like('/said', qr/is restored/);
     $t->post_ok('/api/v1/admin/managed-domains/superchump.example/restore' => $H)->status_is(400)->json_like('/error', qr/nothing to restore/);
+}
+
+# ---- production's case of 2026-12-29: a CONFIG domain whose row 0.122.0 deleted (its removal found no config naming it on the
+# API node, went through, and the checker deleted the row) -- every config still named it: mail, zone and bundle stayed.
+# Removed now from an API node whose own config names nothing, with facts from nodes before identity 023 (no config_* lists)
+{
+    spew_atomic("$d/conf.d/zz-exitnet.yml", "features:\n  mail:\n    domains: [superchump.example, exittenwest.example, exitnet.example]\n  dns:\n    zones: [superchump.example, exittenwest.example, gamma.example, exitnet.example]\n");
+    my $cfg2 = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    my $mail2 = sub { Hearth::Mail->new(cli => $cli, name => 'mail', config => $cfg2, fcfg => $cfg2->feature('mail'), dkim_dir => "$d/dkim", followed_file => "$d/followed2", dkim_archive_dir => "$d/archive") };
+    my $dns2 = sub { Hearth::DNS->new(cli => $cli, name => 'dns', config => $cfg2, fcfg => $cfg2->feature('dns'), state_file => "$d/dns-state2.json", runner => sub { (0, '', '') }) };
+    my $certs2 = sub { Hearth::Certificates->new(cli => $cli, name => 'certificates', command => 'cert', config => $cfg2, fcfg => $cfg2->feature('certificates'), migrate => sub { () }) };
+    my $lists2 = sub { delete $cli->{module}; return { mail => [ sort $mail2->()->domains ], zones => [ sort $dns2->()->zones ], certs => $certs2->()->suite->wanted->{domains} } };
+    $world_parked->('exitnet.example');
+    $store->add(domain => 'exitnet.example', state => 'active', added_by => 'import', serves => [qw(mail dns)]);
+    $store->delete('exitnet.example');                      # what 0.122.0 left: no row, the configs unchanged
+    my $l2 = $lists2->();
+    ok $in->('exitnet.example', $l2->{mail}) && $in->('exitnet.example', $l2->{zones}) && $in->('exitnet.example', $l2->{certs}), 'before: still a mail domain, a zone and a bundle domain (the false success of 0.122.0)';
+    my $suite = $certs2->()->suite;
+    my @sync = $suite->sync_domains($suite->wanted);
+    ok((grep { /exitnet\.example to bundle domains-\d+/ } @sync), 'it sits in a certificate bundle') or diag explain \@sync;
+    # the API node: no mail or dns block of its own; the mail and dns nodes' facts from before identity 023
+    my $old_facts = [ { feature => 'dns', node => 'hearth-pdns74', at => 5, facts => { nameservers => [qw(ns1.example.com ns2.example.com)], public_ip => [qw(203.0.113.4 203.0.113.5)], zones => [qw(example.com exitnet.example)] } },
+                      { feature => 'mail', node => 'hearth-pmail81', at => 5, facts => { dkim => [ { domain => 'example.com', selector => 'hearth1' }, { domain => 'exitnet.example', selector => 'hearth1' } ] } } ];
+    my $api_ctx = { %$ctx, cfg => { base_domain => 'example.com', features => { api => {} } }, facts => $old_facts };
+    my $p2 = Hearth::Domains::Manage::plan_remove($api_ctx, 'exitnet.example');
+    like join(' ', @{ $p2->{words} }), qr/A config names it \(features\.mail\.domains and features\.dns\.zones on hearth-pdns74 \(dns\), hearth-pmail81 \(mail\)\)/, 'no row, but the nodes\' facts know it: the plan names them';
+    $r = Hearth::Domains::Manage::remove($api_ctx, 'exitnet.example', confirm => 'exitnet.example');
+    like $r->{said}, qr/^exitnet\.example is being removed/, 'removed from the API node';
+    my $row2 = $store->get('exitnet.example');
+    is $row2->{state}, 'removing', 'a row made from the config\'s own knowledge, state removing (the tombstone)';
+    is_deeply $row2->{serves}, [qw(mail dns)], 'serving what the configs say';
+    $l2 = $lists2->();
+    ok !$in->('exitnet.example', $l2->{mail}), 'mail refused now, though every config names it';
+    ok !$in->('exitnet.example', $l2->{certs}), 'out of the bundle domains';
+    @sync = $certs2->()->suite->sync_domains($certs2->()->suite->wanted);
+    ok((grep { $_ eq 'exitnet.example is no longer wanted: it leaves bundle domains-1 at the bundle\'s next renewal' } @sync), 'the bundle drops it at its next renewal (the certificate in use keeps the name until then)') or diag explain \@sync;
+    is_deeply $dbh->selectcol_arrayref(Hearth::Mail::removed_query() =~ s/%s/x\@exitnet.example/gr), ['REJECT 5.1.2 exitnet.example was removed from this realm: nobody receives mail at it here'], 'RCPT: the sentence';
+    $dm->()->run_check;
+    is $store->get('exitnet.example')->{state}, 'removed', 'the world asks the registrar\'s parking: removed, the tombstone stays';
+    ok !$in->('exitnet.example', $lists2->()->{zones}), 'the zone is gone, though every config names it';
+    my $imp = Hearth::Domains->new(cli => $cli, name => 'domains', config => $cfg2, fcfg => $cfg2->feature('domains'), probe => $probe, facts => $facts, now => $NOW)->import_domains(by => 'import', no_check => 1);
+    ok((grep { $_ eq 'exitnet.example' } @{ $imp->{removed} }) && !(grep { $_ eq 'exitnet.example' } @{ $imp->{added} }), 'the import with the config naming it: not brought back');
+    is $store->get('exitnet.example')->{state}, 'removed', 'still removed';
+    unlink "$d/conf.d/zz-exitnet.yml";
 }
 
 # ---- the admin page: Remove with its words, the Removed list with Restore, TEST -------------------------------------------------------------

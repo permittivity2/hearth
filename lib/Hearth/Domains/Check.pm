@@ -190,7 +190,9 @@ sub words ($r, %o) {
            : length($r->{registrar} // '') ? "It is registered through the registrar account \"$r->{registrar}\"." : 'No registrar account is recorded for it: its registration is not checked.';
     my $pend = ref $r->{pending} eq 'HASH' ? $r->{pending} : undef;
     my $rm = ref $r->{removal} eq 'HASH' ? $r->{removal} : {};
-    my %sw = ('added' => ($pend ? 'It was added; the registrar is asked to point it at the realm once the realm\'s nameservers answer for it.' : 'It was just added; nothing has been checked yet.'),
+    my $byhand = $r->{no_registrar} || !length($r->{registrar} // '');
+    my %sw = ('added' => ($pend && $byhand ? 'It was added; once the realm\'s nameservers answer for it, it waits for its nameservers to be set at the registrar by hand (no registrar is asked).'
+                         : $pend ? 'It was added; the registrar is asked to point it at the realm once the realm\'s nameservers answer for it.' : 'It was just added; nothing has been checked yet.'),
               'glue-pending' => 'It is waiting for the public resolvers to see the realm\'s nameservers (checked every 5 minutes).',
               'active' => 'It is live' . (defined $r->{active_epoch} ? ' since ' . POSIX::strftime('%Y-%m-%d', gmtime $r->{active_epoch}) : '') . '.',
               'removing' => 'It is being removed' . (defined $rm->{by} ? " (by $rm->{by})" : '') . ': mail to it is refused, and '
@@ -200,7 +202,7 @@ sub words ($r, %o) {
                           . restore_words($r, $now));
     push @l, $sw{$state} // "Its state is $state.";
     push @l, 'Its DNS is handed back to the registrar\'s own nameservers: the realm still serves its zone and its mail, but the world asks the registrar.' if ($r->{delegate} // 'suite') eq 'registrar';
-    if ($pend) {
+    if ($pend && !$byhand) {
         my $what = ($pend->{to} // 'suite') eq 'suite' ? 'to name the realm\'s nameservers' : 'to use its own DNS again';
         push @l, $pend->{stopped} ? "The registrar write ($what) was refused: " . ($pend->{error} // 'no reason given') . '. Set glue again to retry.'
                                   : "The registrar is to be asked $what" . (defined $pend->{request_id} ? " (request $pend->{request_id})" : '') . ($pend->{waiting} ? "; $pend->{waiting}." : ', by the node that holds the registrar account, within a minute.');
@@ -236,7 +238,7 @@ sub words ($r, %o) {
     my $level = @$p ? 'problem' : ($state eq 'active' && ($r->{glue_ok} || ($r->{delegate} // 'suite') eq 'registrar')) ? (@$n ? 'note' : 'ok') : ($state eq 'added' || $state eq 'glue-pending' || $state eq 'removing') ? 'waiting' : $state eq 'removed' ? 'removed' : 'unknown';
     $level = 'unknown' if $state eq 'active' && !defined $r->{glue_ok} && ($r->{delegate} // 'suite') eq 'suite';
     my %head = (problem => (@$p ? $p->[0] =~ s/^\S+: //r : 'a problem'), ok => 'ok', note => ($n->[0] // '') =~ s/^\S+: //r,
-                waiting => ($state eq 'removing' ? 'being removed' : $state eq 'added' ? ($pend ? 'added, waiting for the registrar' : 'added, not checked yet') : 'waiting for the delegation'), unknown => 'not checked yet',
+                waiting => ($state eq 'removing' ? 'being removed' : $state eq 'added' ? ($pend ? ($byhand ? 'added, waiting for the realm\'s nameservers to answer' : 'added, waiting for the registrar') : 'added, not checked yet') : 'waiting for the delegation'), unknown => 'not checked yet',
                 removed => 'removed' . (defined $r->{keep_epoch} && $r->{keep_epoch} > $now ? ', can be restored until ' . POSIX::strftime('%Y-%m-%d', gmtime $r->{keep_epoch}) : ''));
     return { headline => $head{$level}, level => $level, lines => \@l, problems => $p, notes => $n, badge => badge($r) };
 }

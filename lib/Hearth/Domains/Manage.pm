@@ -70,8 +70,11 @@ sub config_named ($x) {
     $n{ lc $_ }{dns} = 1 for grep { defined && length } map { ref $_ eq 'HASH' ? $_->{name} : $_ } _list(ref $f->{dns} eq 'HASH' ? $f->{dns}{zones} : undef);
     for my $row (@{ $x->{facts} // [] }) {
         my $fx = ref $row->{facts} eq 'HASH' ? $row->{facts} : {};
-        if (($row->{feature} // '') eq 'mail') { $n{ lc $_ }{mail} = 1 for grep { defined && !ref } @{ $fx->{config_domains} // [] } }
-        if (($row->{feature} // '') eq 'dns')  { $n{ lc $_ }{dns} = 1 for grep { defined && !ref } @{ $fx->{config_zones} // [] } }
+        # a node before identity 023 reports no config_* lists: what it serves stands in (a mail node's DKIM domains, a dns
+        # node's zones) -- the case of a config domain whose row an older release deleted (0.122.0 removed the row of a
+        # config domain and left every config naming it: nothing was removed)
+        if (($row->{feature} // '') eq 'mail') { $n{ lc $_ }{mail} = 1 for grep { defined && !ref } (ref $fx->{config_domains} eq 'ARRAY' ? @{ $fx->{config_domains} } : map { ref $_ eq 'HASH' ? $_->{domain} : () } @{ $fx->{dkim} // [] }) }
+        if (($row->{feature} // '') eq 'dns')  { $n{ lc $_ }{dns} = 1 for grep { defined && !ref } (ref $fx->{config_zones} eq 'ARRAY' ? @{ $fx->{config_zones} } : @{ $fx->{zones} // [] }) }
     }
     delete $n{ _bd($x) };
     return { map { my $d = $_; ($d => [ grep { $n{$d}{$_} } qw(mail dns) ]) } keys %n };
@@ -82,7 +85,8 @@ sub config_nodes ($x, $d) {
     for my $row (@{ $x->{facts} // [] }) {
         my $fx = ref $row->{facts} eq 'HASH' ? $row->{facts} : {};
         my $k = ($row->{feature} // '') eq 'mail' ? 'config_domains' : ($row->{feature} // '') eq 'dns' ? 'config_zones' : next;
-        push @n, "$row->{node} ($row->{feature})" if grep { defined && !ref && lc($_) eq $d } @{ $fx->{$k} // [] };
+        my @l = ref $fx->{$k} eq 'ARRAY' ? @{ $fx->{$k} } : $k eq 'config_zones' ? @{ $fx->{zones} // [] } : map { ref $_ eq 'HASH' ? $_->{domain} : () } @{ $fx->{dkim} // [] };
+        push @n, "$row->{node} ($row->{feature})" if grep { defined && !ref && lc($_) eq $d } @l;
     }
     return @n;
 }
@@ -335,6 +339,7 @@ sub plan_remove ($x, $domain) {
 
 sub remove ($x, $domain, %o) {
     $x->{store}->need_022;
+    $x->{store}->need_023;      # without the tombstone a removal could not hold against a config that names the domain: never a false success
     my $d = lc($domain // '');
     my $known = Hearth::Util::valid_domain($d) ? $x->{store}->get($d) : undef;
     die "domains: $d is the realm's own domain: it cannot be removed\n" if $d eq _bd($x) || ($known && $known->{base});
