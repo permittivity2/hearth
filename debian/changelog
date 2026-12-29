@@ -1,3 +1,16 @@
+hearthd (0.125.0) unstable; urgency=medium
+
+  * billing: stages 1 and 2 -- a new feature `billing`, OFF by default
+    and inert when off: Stripe as the processor (test mode until the
+    realm says live; a mode guard and a money guard), the catalog in
+    code with `hearth billing catalog sync`, Checkout links (the
+    person confirms in the browser), the webhook endpoint with signature
+    check and idempotency, the event processor and a nightly reconcile,
+    abilities billing, invoices, billing-checkout and the admin's
+    billing-customers, hearth-cli `billing`. Changes no quota and no
+    standing yet. schema billing/001-005.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 29 Dec 2026 10:55:22 -0600
 hearthd (0.124.0) unstable; urgency=medium
 
   * dns: two dns nodes rewriting one zone at the same moment no longer
