@@ -1,3 +1,17 @@
+hearthd (0.121.0) unstable; urgency=medium
+
+  * domains: a new feature `domains` -- the suite's domains as managed
+    rows (owner, registrar, state, expiry), the registrar framework
+    (Namecheap, a fake driver for tests, a documented way to add
+    another), a status check of the registrar's standing and of the
+    glue against 8.8.8.8 and 1.1.1.1, a timer every 5 minutes, doctor
+    notes and alerts. `hearth domains list|status|check|import`, API
+    abilities domains-list, domain-status, my-domains, hearth-cli
+    `admin domains ls|status`, `account domains`, the admin page
+    Domains. Read-only: adding, assigning and removing come next.
+    schema identity/021.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 29 Dec 2026 02:31:36 -0600
 hearthd (0.120.1) unstable; urgency=medium
 
   * calendar: an account with no calendar that says yes or maybe to an
