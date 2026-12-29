@@ -38,6 +38,9 @@ REPO_INDEX = Path(__file__).resolve().parent.parent / "abilities.json"
 # Where an id goes: the group words then the command. None: a built-in command of hearth-cli covers it (login,
 # logout, whoami), so it is not generated. A one-word tuple is a command at the top of the tree (search).
 NAMES = {
+    # chat (docs/chat.md): the relay of the end-to-end encrypted chat; hearth-cli chat comes with the core's Python binding
+    # (python3-hearth-chat, stage M1 of the chat plan) -- a raw call would only move ciphertext about, so no command is generated
+    "chat-devices": None, "chat-device-add": None, "chat-device-remove": None, "chat-keypackages-upload": None, "chat-keypackages-count": None, "chat-keypackages-claim": None, "chat-conversations": None, "chat-conversation": None, "chat-conversation-create": None, "chat-commit": None, "chat-send": None, "chat-changes": None, "chat-wait": None, "chat-ack": None,
     "sign-in": None, "refresh-token": None, "sign-out": None, "check-token": None, "sign-in-second-factor": None,
     "change-password": ("password", "change"),
     "list-sessions": ("sessions", "list"), "end-session": ("sessions", "end"), "sign-out-other-sessions": ("sessions", "end-others"),

@@ -1,5 +1,5 @@
 name: chat
-summary: Chat at chat.<base_domain> -- a placeholder page behind the login until the chat app ships
+summary: Chat at chat.<base_domain> -- the placeholder page, and with preview on the end-to-end encrypted chat's relay (ciphertext only)
 module: Hearth::Chat
 requires: [identity, login, web]
 packages: [libmojolicious-perl]

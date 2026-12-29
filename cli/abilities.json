@@ -3784,6 +3784,325 @@
       "who" : "signed-in"
     },
     {
+      "id" : "chat-devices",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/chat/devices",
+      "scope" : "read",
+      "summary" : "The account's chat devices: label, kind, when made and last seen, removed ones with when; the calling device marked current.",
+      "title" : "List my chat devices",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-device-add",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The person's own name for the device, up to 100 characters.",
+          "in" : "body",
+          "name" : "label",
+          "required" : false
+        },
+        {
+          "about" : "web, android, ios or cli.",
+          "in" : "body",
+          "name" : "kind",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/chat/devices",
+      "scope" : "write",
+      "summary" : "Make this app, browser or terminal one of the account's chat devices; answers its device id.",
+      "title" : "Register a chat device",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-device-remove",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The device's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/devices/{id}",
+      "scope" : "write",
+      "summary" : "Revoke one of the account's devices: the server stops delivering to it at once.",
+      "title" : "Remove a chat device",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-keypackages-upload",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "A list of key packages, base64.",
+          "in" : "body",
+          "name" : "key_packages",
+          "required" : false
+        },
+        {
+          "about" : "The last-resort key package, base64.",
+          "in" : "body",
+          "name" : "last_resort",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/chat/keypackages",
+      "scope" : "write",
+      "summary" : "Put this device's key packages in the directory: up to 100 a call, plus one last resort.",
+      "title" : "Upload key packages",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-keypackages-count",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/chat/keypackages",
+      "scope" : "read",
+      "summary" : "How many of this device's key packages are left in the directory, and whether it has a last resort.",
+      "title" : "Count my key packages",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-keypackages-claim",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "A list of 1 to 50 addresses.",
+          "in" : "body",
+          "name" : "addresses",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/keypackages/claim",
+      "scope" : "write",
+      "summary" : "One key package for every device of each address: what starting a conversation or adding someone takes.",
+      "title" : "Claim key packages",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-conversations",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/chat/conversations",
+      "scope" : "read",
+      "summary" : "The conversations this device is in: id, epoch, the member devices with their addresses, the last post.",
+      "title" : "List my conversations",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-conversation",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The conversation's id (base64url).",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/conversations/{id}",
+      "scope" : "read",
+      "summary" : "One conversation this device is in: its epoch and member devices.",
+      "title" : "Show a conversation",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-conversation-create",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The new conversation's id, 8 to 64 bytes, base64url.",
+          "in" : "body",
+          "name" : "group_id",
+          "required" : true
+        },
+        {
+          "about" : "The group's epoch after the app added the devices.",
+          "in" : "body",
+          "name" : "epoch",
+          "required" : true
+        },
+        {
+          "about" : "A list of the device ids added.",
+          "in" : "body",
+          "name" : "devices",
+          "required" : true
+        },
+        {
+          "about" : "A list of {device_id, body}: each added device's Welcome, base64.",
+          "in" : "body",
+          "name" : "welcomes",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/conversations",
+      "scope" : "write",
+      "summary" : "A new conversation (one to one, or a group): the devices added, each with its Welcome.",
+      "title" : "Start a conversation",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-commit",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The conversation's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The epoch the commit was made at.",
+          "in" : "body",
+          "name" : "epoch",
+          "required" : true
+        },
+        {
+          "about" : "The commit, base64.",
+          "in" : "body",
+          "name" : "body",
+          "required" : true
+        },
+        {
+          "about" : "A list of the device ids it adds.",
+          "in" : "body",
+          "name" : "added_devices",
+          "required" : false
+        },
+        {
+          "about" : "A list of the device ids it removes.",
+          "in" : "body",
+          "name" : "removed_devices",
+          "required" : false
+        },
+        {
+          "about" : "A list of {device_id, body}: a Welcome for each device added.",
+          "in" : "body",
+          "name" : "welcomes",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/chat/conversations/{id}/commits",
+      "scope" : "write",
+      "summary" : "Post a commit (add or remove devices, refresh keys) made at the conversation's epoch now.",
+      "title" : "Change a conversation",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-send",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The conversation's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The epoch the message was made at.",
+          "in" : "body",
+          "name" : "epoch",
+          "required" : true
+        },
+        {
+          "about" : "The message, base64.",
+          "in" : "body",
+          "name" : "body",
+          "required" : true
+        },
+        {
+          "about" : "A random id of the app's for this post, 8 to 64 characters of base64url.",
+          "in" : "body",
+          "name" : "client_id",
+          "required" : true
+        },
+        {
+          "about" : "When the server deletes it (ISO 8601), for disappearing messages.",
+          "in" : "body",
+          "name" : "expires_at",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/chat/conversations/{id}/messages",
+      "scope" : "write",
+      "summary" : "Post an encrypted message: text, a reply, a reaction, a receipt are all this.",
+      "title" : "Send to a conversation",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-changes",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The cursor from the last page (nothing: from the start).",
+          "in" : "query",
+          "name" : "since",
+          "required" : false
+        },
+        {
+          "about" : "Items per page, 1 to 500.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/chat/changes",
+      "scope" : "read",
+      "summary" : "Everything after the cursor in every conversation of this device: messages, commits, Welcomes, in order.",
+      "title" : "Check for new messages",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-wait",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The cursor from the last page.",
+          "in" : "query",
+          "name" : "since",
+          "required" : false
+        },
+        {
+          "about" : "Seconds to wait, 1 to 25.",
+          "in" : "query",
+          "name" : "timeout",
+          "required" : false
+        },
+        {
+          "about" : "Items per page, 1 to 500.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/chat/wait",
+      "scope" : "read",
+      "summary" : "chat-changes held open: answers as soon as there is something after the cursor, or after `timeout` seconds with nothing.",
+      "title" : "Wait for new messages",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-ack",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The cursor of the last page processed.",
+          "in" : "body",
+          "name" : "cursor",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/ack",
+      "scope" : "write",
+      "summary" : "Say this device has everything up to the cursor: what every device has, the server may delete.",
+      "title" : "Acknowledge messages",
+      "who" : "signed-in"
+    },
+    {
       "id" : "list-accounts",
       "method" : "GET",
       "params" : [

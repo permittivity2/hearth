@@ -5,14 +5,14 @@ use JSON::PP ();
 
 # The contract of the API: every ability's record -- id, title, method, path, who, scope, summary, description,
 # parameters, example body and answer, status, notes -- in the order the reference shows them, with no code attached.
-# Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search and ::Admin register the routes from these records
+# Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search, ::Chat and ::Admin register the routes from these records
 # at the API daemon's startup (Hearth::API::App's ability(), the one way a route is added), each binding the handler
 # named after the id: the ability `block-address` runs Hearth::API::Account::block_address. The login daemon loads this
 # module too, with no API running, for the account page's API section (docs/login.md): the abilities an account may
 # use, each with its page from Hearth::API::Reference. Nothing here touches a database.
 #
-#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, drive, notes, calendar, contacts, search, admin
-#   Hearth::API::Abilities::auth|account|mail|drive|notes|calendar|contacts|search|admin()  one module's records
+#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, drive, notes, calendar, contacts, search, chat, admin
+#   Hearth::API::Abilities::auth|account|mail|drive|notes|calendar|contacts|search|chat|admin()  one module's records
 #   Hearth::API::Abilities::visible(@roles)       the records an account with these roles may use: every one for an
 #                                                 administrator, the user ones (who anyone | signed-in) for everyone else
 #   Hearth::API::Abilities::is_admin(@roles)      does the list hold the admin role
@@ -1479,6 +1479,141 @@ my @SEARCH = (
     },
 );
 
+# ---- chat (docs/chat.md): the end-to-end encrypted chat's relay. Every body is ciphertext or a public key package made
+# by hearth-chat-core on the person's device; the server cannot read any of it. Not MCP tools (mcp => 0): a server-side
+# caller holds no keys, so there is nothing for it to read or write. hearth-cli's chat commands come with the core's
+# Python binding (stage M1); until then these are for the core's clients (the apps, the test client).
+my $CHAT_DEVICE = 'The call acts as one of the account\'s chat devices: send `X-Hearth-Device: <device_id>` (from chat-device-add). Without it 400; a device of another account, or one that was removed, 403.';
+my $CHAT_PREVIEW = 'Chat answers only on a realm whose chat nodes run with `features.chat.preview: true` (stage M0 of the chat plan); elsewhere every chat ability answers 503 `{"error": "chat is not open on this realm yet"}`. 503 `{"error": "no node runs chat in this realm"}` when the realm has no chat node.';
+my @CHAT = (
+    {
+        id => 'chat-devices', title => 'List my chat devices', method => 'GET', path => '/chat/devices', who => 'signed-in', scope => 'read', mcp => 0,
+        summary => 'The account\'s chat devices: label, kind, when made and last seen, removed ones with when; the calling device marked current.',
+        description => 'Every phone, browser and terminal that chats as the account is a device of its own, a member of each of the account\'s conversations. `key_packages` counts the free key packages the device keeps in the directory (refill under 20).',
+        response => '{"devices": [{"device_id": "q3Vb8kLm2Xn0Rt5Wy7Za1c", "label": "Pixel", "kind": "android", "created_at": "2026-12-29T10:00:00Z", "last_seen_at": "2026-12-29T11:00:00Z", "revoked_at": null, "key_packages": 99, "current": true}]}',
+        notes => [ $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-device-add', title => 'Register a chat device', method => 'POST', path => '/chat/devices', who => 'signed-in', scope => 'write', status => 201, mcp => 0,
+        summary => 'Make this app, browser or terminal one of the account\'s chat devices; answers its device id.',
+        description => 'The realm makes the id (22 characters of base64url); the device puts it in its MLS credential and sends it as `X-Hearth-Device` from then on. No key travels: the device\'s keys are made and kept on the device.',
+        params => [ { name => 'label', in => 'body', about => 'The person\'s own name for the device, up to 100 characters.', example => 'Pixel' },
+                    { name => 'kind', in => 'body', about => 'web, android, ios or cli.', example => 'android' } ],
+        response => '{"device_id": "q3Vb8kLm2Xn0Rt5Wy7Za1c", "label": "Pixel", "kind": "android", "created_at": "2026-12-29T10:00:00Z", "last_seen_at": null, "revoked_at": null}',
+        notes => [ 'An account has 20 devices at most (409 past that: remove one first).', $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-device-remove', title => 'Remove a chat device', method => 'DELETE', path => '/chat/devices/:id', who => 'signed-in', scope => 'write', mcp => 0,
+        summary => 'Revoke one of the account\'s devices: the server stops delivering to it at once.',
+        description => 'Its posts are refused from now on and its key packages leave the directory; the other members\' apps commit its removal from each conversation at their next sync.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The device\'s id.', example => 'q3Vb8kLm2Xn0Rt5Wy7Za1c' } ],
+        response => '{"device_id": "q3Vb8kLm2Xn0Rt5Wy7Za1c", "label": "Pixel", "kind": "android", "created_at": "2026-12-29T10:00:00Z", "last_seen_at": "2026-12-29T11:00:00Z", "revoked_at": "2026-12-29T12:00:00Z"}',
+        notes => [ 'A device that is not the account\'s answers 404; one removed already 409.', $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-keypackages-upload', title => 'Upload key packages', method => 'POST', path => '/chat/keypackages', who => 'signed-in', scope => 'write', status => 201, mcp => 0,
+        summary => 'Put this device\'s key packages in the directory: up to 100 a call, plus one last resort.',
+        description => 'A key package is a public card (about 280 bytes, base64 here) that lets someone add this device to a conversation; each is handed out once. The last resort is handed out again whenever the others are used up; a new one replaces the old. ' . $CHAT_DEVICE,
+        params => [ { name => 'key_packages', in => 'body', about => 'A list of key packages, base64.', example => '["AAEAAQ...", "AAEAAg..."]' },
+                    { name => 'last_resort', in => 'body', about => 'The last-resort key package, base64.', example => 'AAEAAw...' } ],
+        response => '{"stored": 3, "count": 2, "last_resort": true}',
+        notes => [ 'A device keeps 200 free key packages at most (409 past that).', $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-keypackages-count', title => 'Count my key packages', method => 'GET', path => '/chat/keypackages', who => 'signed-in', scope => 'read', mcp => 0,
+        summary => 'How many of this device\'s key packages are left in the directory, and whether it has a last resort.',
+        description => 'Refill under 20 with chat-keypackages-upload. ' . $CHAT_DEVICE,
+        response => '{"count": 87, "last_resort": true}',
+        notes => [ $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-keypackages-claim', title => 'Claim key packages', method => 'POST', path => '/chat/keypackages/claim', who => 'signed-in', scope => 'write', mcp => 0,
+        summary => 'One key package for every device of each address: what starting a conversation or adding someone takes.',
+        description => 'Each device\'s key package is handed out once (its last resort when none is left). The calling device is left out of its own account\'s. An address the realm has no active account for, or whose account has no chat device, comes back in `missing` and nothing more is said. The app checks every key package against the address and device named beside it before using it. ' . $CHAT_DEVICE,
+        params => [ { name => 'addresses', in => 'body', required => 1, about => 'A list of 1 to 50 addresses.', example => '["ann@example.com"]' } ],
+        response => '{"key_packages": [{"address": "ann@example.com", "device_id": "Kd9fH2sLq0Pz6Vb3Nm8Xa1", "key_package": "AAEAAQ...", "last_resort": false}], "missing": []}',
+        notes => [ 'The server records which device claimed whose key packages (who started a chat with whom): docs/chat.md says what the server sees.', $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-conversations', title => 'List my conversations', method => 'GET', path => '/chat/conversations', who => 'signed-in', scope => 'read', mcp => 0,
+        summary => 'The conversations this device is in: id, epoch, the member devices with their addresses, the last post.',
+        description => 'Names, pictures and every message are encrypted: the server knows only who is in a conversation and when it was last active. ' . $CHAT_DEVICE,
+        response => '{"conversations": [{"group_id": "m0Gq3Zp8VbL2xYt7Kc9WdA", "epoch": 3, "last_seq": "c1.4182", "created_at": "2026-12-29T10:00:00Z", "last_activity_at": "2026-12-29T11:00:00Z", "members": [{"device_id": "q3Vb8kLm2Xn0Rt5Wy7Za1c", "address": "you@example.com", "kind": "android", "revoked": false}, {"device_id": "Kd9fH2sLq0Pz6Vb3Nm8Xa1", "address": "ann@example.com", "kind": "web", "revoked": false}]}]}',
+        notes => [ $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-conversation', title => 'Show a conversation', method => 'GET', path => '/chat/conversations/:id', who => 'signed-in', scope => 'read', mcp => 0,
+        summary => 'One conversation this device is in: its epoch and member devices.',
+        description => $CHAT_DEVICE,
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The conversation\'s id (base64url).', example => 'm0Gq3Zp8VbL2xYt7Kc9WdA' } ],
+        response => '{"group_id": "m0Gq3Zp8VbL2xYt7Kc9WdA", "epoch": 3, "last_seq": "c1.4182", "created_at": "2026-12-29T10:00:00Z", "last_activity_at": "2026-12-29T11:00:00Z", "members": [{"device_id": "Kd9fH2sLq0Pz6Vb3Nm8Xa1", "address": "ann@example.com", "kind": "web", "revoked": false}]}',
+        notes => [ 'A conversation the device is not in (or was removed from) answers 404, as one that does not exist.', $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-conversation-create', title => 'Start a conversation', method => 'POST', path => '/chat/conversations', who => 'signed-in', scope => 'write', status => 201, mcp => 0,
+        summary => 'A new conversation (one to one, or a group): the devices added, each with its Welcome.',
+        description => 'The app makes the group itself (its id: random bytes, base64url here), adds the devices whose key packages it claimed, and posts the epoch it is at and one Welcome per added device. The calling device is a member from the start. ' . $CHAT_DEVICE,
+        params => [ { name => 'group_id', in => 'body', required => 1, about => 'The new conversation\'s id, 8 to 64 bytes, base64url.', example => 'm0Gq3Zp8VbL2xYt7Kc9WdA' },
+                    { name => 'epoch', in => 'body', required => 1, about => 'The group\'s epoch after the app added the devices.', example => 1 },
+                    { name => 'devices', in => 'body', required => 1, about => 'A list of the device ids added.', example => '["Kd9fH2sLq0Pz6Vb3Nm8Xa1"]' },
+                    { name => 'welcomes', in => 'body', required => 1, about => 'A list of {device_id, body}: each added device\'s Welcome, base64.', example => '[{"device_id": "Kd9fH2sLq0Pz6Vb3Nm8Xa1", "body": "AAEAAw..."}]' } ],
+        response => '{"group_id": "m0Gq3Zp8VbL2xYt7Kc9WdA", "epoch": 1, "seq": "c1.4180"}',
+        notes => [ 'An id already taken answers 409; a device removed from its account 409; a device without its Welcome 400.', $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-commit', title => 'Change a conversation', method => 'POST', path => '/chat/conversations/:id/commits', who => 'signed-in', scope => 'write', status => 201, mcp => 0,
+        summary => 'Post a commit (add or remove devices, refresh keys) made at the conversation\'s epoch now.',
+        description => 'The server orders the changes: the first commit made at an epoch wins and moves the conversation to the next; a commit made at an epoch the conversation has left answers 409 with the epoch now, and the app fetches what it missed (chat-changes), applies it and makes its change again. The devices added and removed are said in clear (`added_devices`, `removed_devices`); every member\'s app checks them against the commit itself and refuses a commit they do not match. A removed device still receives this commit (so it learns it was removed) and nothing after it. ' . $CHAT_DEVICE,
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The conversation\'s id.', example => 'm0Gq3Zp8VbL2xYt7Kc9WdA' },
+                    { name => 'epoch', in => 'body', required => 1, about => 'The epoch the commit was made at.', example => 3 },
+                    { name => 'body', in => 'body', required => 1, about => 'The commit, base64.', example => 'AAEAAg...' },
+                    { name => 'added_devices', in => 'body', about => 'A list of the device ids it adds.', example => '[]' },
+                    { name => 'removed_devices', in => 'body', about => 'A list of the device ids it removes.', example => '["Kd9fH2sLq0Pz6Vb3Nm8Xa1"]' },
+                    { name => 'welcomes', in => 'body', about => 'A list of {device_id, body}: a Welcome for each device added.', example => '[]' } ],
+        response => '{"seq": "c1.4183", "epoch": 4}',
+        notes => [ 'A stale epoch answers 409 `{"error": "the conversation moved on", "epoch": 4}`.', 'A device never removes itself by commit (it leaves with a proposal: a later stage); 400.', $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-send', title => 'Send to a conversation', method => 'POST', path => '/chat/conversations/:id/messages', who => 'signed-in', scope => 'write', status => 201, mcp => 0,
+        summary => 'Post an encrypted message: text, a reply, a reaction, a receipt are all this.',
+        description => 'The body is the MLS application message the app made (the text inside it padded to a size bucket first). `client_id` is the app\'s own random key for the post: the same one again answers the first post\'s number with `duplicate: true` (a retry after a lost answer stores nothing twice). A message made up to five epochs back is still accepted. ' . $CHAT_DEVICE,
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The conversation\'s id.', example => 'm0Gq3Zp8VbL2xYt7Kc9WdA' },
+                    { name => 'epoch', in => 'body', required => 1, about => 'The epoch the message was made at.', example => 4 },
+                    { name => 'body', in => 'body', required => 1, about => 'The message, base64.', example => 'AAEAAg...' },
+                    { name => 'client_id', in => 'body', required => 1, about => 'A random id of the app\'s for this post, 8 to 64 characters of base64url.', example => 'p0Vx2Lq8Rk3Wm9Za' },
+                    { name => 'expires_at', in => 'body', about => 'When the server deletes it (ISO 8601), for disappearing messages.', example => '2027-01-05T10:00:00Z' } ],
+        response => '{"seq": "c1.4184"}',
+        notes => [ 'A device that is not a member answers 404; an epoch too far back or not reached yet 409 with the epoch now.', $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-changes', title => 'Check for new messages', method => 'GET', path => '/chat/changes', who => 'signed-in', scope => 'read', mcp => 0,
+        summary => 'Everything after the cursor in every conversation of this device: messages, commits, Welcomes, in order.',
+        description => 'The chat twin of mail-changes: one call, one page (`limit`, 100 by default, 500 at most), `more` when there is another, and a new `cursor` to send next time. Items are `welcome` (join the conversation), `commit` (with `added_devices`, `removed_devices` as the poster declared them) and `app` (a message); `body` is base64 ciphertext for the app to decrypt. The device\'s own posts never come back. After processing, chat-ack lets the server delete. ' . $CHAT_DEVICE,
+        params => [ { name => 'since', in => 'query', about => 'The cursor from the last page (nothing: from the start).', example => 'c1.4180' },
+                    { name => 'limit', in => 'query', about => 'Items per page, 1 to 500.', example => '100' } ],
+        response => '{"items": [{"seq": "c1.4183", "kind": "commit", "group_id": "m0Gq3Zp8VbL2xYt7Kc9WdA", "body": "AAEAAg...", "sender_device": "Kd9fH2sLq0Pz6Vb3Nm8Xa1", "epoch": 3, "added_devices": [], "removed_devices": [], "created_at": "2026-12-29T11:00:00Z"}, {"seq": "c1.4184", "kind": "app", "group_id": "m0Gq3Zp8VbL2xYt7Kc9WdA", "body": "AAEAAg...", "sender_device": "Kd9fH2sLq0Pz6Vb3Nm8Xa1", "epoch": 4, "created_at": "2026-12-29T11:00:05Z"}], "cursor": "c1.4184", "more": false}',
+        notes => [ 'A cursor is opaque: send back what the realm gave. One it did not give answers 400.', $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-wait', title => 'Wait for new messages', method => 'GET', path => '/chat/wait', who => 'signed-in', scope => 'read', mcp => 0,
+        summary => 'chat-changes held open: answers as soon as there is something after the cursor, or after `timeout` seconds with nothing.',
+        description => 'The long poll the apps and terminals use while open (the web client\'s live connection comes with it). Answers exactly as chat-changes; an empty page keeps the cursor. ' . $CHAT_DEVICE,
+        params => [ { name => 'since', in => 'query', about => 'The cursor from the last page.', example => 'c1.4184' },
+                    { name => 'timeout', in => 'query', about => 'Seconds to wait, 1 to 25.', example => '25' },
+                    { name => 'limit', in => 'query', about => 'Items per page, 1 to 500.', example => '100' } ],
+        response => '{"items": [], "cursor": "c1.4184", "more": false}',
+        notes => [ $CHAT_PREVIEW ],
+    },
+    {
+        id => 'chat-ack', title => 'Acknowledge messages', method => 'POST', path => '/chat/ack', who => 'signed-in', scope => 'write', mcp => 0,
+        summary => 'Say this device has everything up to the cursor: what every device has, the server may delete.',
+        description => 'The cursor never goes back; the device\'s Welcomes up to it are deleted at once, the posts once every member device has them (or after the realm\'s retention). ' . $CHAT_DEVICE,
+        params => [ { name => 'cursor', in => 'body', required => 1, about => 'The cursor of the last page processed.', example => 'c1.4184' } ],
+        response => '{"acked": "c1.4184"}',
+        notes => [ $CHAT_PREVIEW ],
+    },
+);
+
 my @ADMIN = (
 # ---- accounts -------------------------------------------------------------------------------------------------
     {
@@ -1863,8 +1998,9 @@ sub notes   { return map { complete($_) } @NOTES }
 sub calendar { return map { complete($_) } @CALENDAR }
 sub contacts { return map { complete($_) } @CONTACTS }
 sub search  { return map { complete($_) } @SEARCH }
+sub chat    { return map { complete($_) } @CHAT }
 sub admin   { return map { complete($_) } @ADMIN }
-sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), admin()) }
+sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), chat(), admin()) }
 
 sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
 sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }
