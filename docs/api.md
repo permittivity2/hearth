@@ -525,7 +525,7 @@ What a client sees:
   a `mail-flag`; a write token, since marking is a write). For a reply's From menu: `reply_from`, the masked address a
   reply goes out from by default (the reply identity's record of the address the message came to -- first on To, else
   Cc, else the envelope, so a Bcc to an alias counts -- while it is still the account's and not blocked; null: the own
-  address), and `delivered_to` / `original_to`, the addresses of the Delivered-To / X-Original-To lines, top first.
+  address), and `delivered_to` / `original_to`, the addresses of the Delivered-To / X-Original-To lines as one line like `to` (`a@x, b@y`), null when there are none.
 - `GET /mail/messages/{uid}/attachments/{n}?mailbox=` -- **the bytes**, not JSON: the attachment's own
   `Content-Type` and a `Content-Disposition` naming it (`curl -OJ`, or `hearth-cli mail attachment -o`).
 - `GET /mail/identities` (mail-identities, a read token) -- **the addresses the account may write from**, for a

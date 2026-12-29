@@ -198,7 +198,7 @@ SKIP: {
     # mail-read: reply_from (the recorded default), delivered_to, original_to
     $mail->{folders}{INBOX}{7} = { raw => "Delivered-To: ann\@example.com\r\nFrom: s\@example.net\r\nTo: x\@example.net\r\nSubject: hi\r\nMessage-ID: <orig-1\@example.net>\r\n\r\nhello\r\n", flags => [] };
     $t->get_ok('/api/v1/mail/messages/7' => $W)->status_is(200)->json_is('/reply_from', 'shop@example.com', 'the masked address the original came to (here by Bcc: the envelope)')
-      ->json_is('/delivered_to', ['ann@example.com'])->json_is('/original_to', []);
+      ->json_is('/delivered_to', 'ann@example.com')->json_is('/original_to', undef);
     $mail->{folders}{INBOX}{8} = { raw => "From: s\@example.net\r\nTo: ann\@example.com\r\nSubject: hi\r\nMessage-ID: <none\@example.net>\r\n\r\nhello\r\n", flags => [] };
     $t->get_ok('/api/v1/mail/messages/8' => $W)->status_is(200)->json_is('/reply_from', undef, 'nothing recorded: null (the own address)');
     $dbh->{replies}{'1|orig-9@example.net'} = { address => 'paused@example.com' };

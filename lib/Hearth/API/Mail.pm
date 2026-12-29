@@ -147,6 +147,9 @@ sub mail_error ($c, $e) {
     return $c->api_error(502, "the mail server failed: $m");
 }
 # run $code with the mailbox open as the person, drop the token afterwards, render what it returns ({json}, or {data, type, disposition})
+# the address lists as one line, like `to` and `cc` (a string, never a list: the apps decode these as text), null when there are none
+sub _addr_line ($l) { return (ref $l eq 'ARRAY' && @$l) ? join(', ', @$l) : undef }
+
 sub with_mailbox ($c, $code) {
     my ($imap, $done) = session($c);
     return unless $imap;
@@ -310,7 +313,7 @@ sub mail_read ($c) {
         return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), from => $m->{from}, from_address => $from_addr, to => $m->{to}, cc => $m->{cc}, reply_to => $m->{reply_to},
                            subject => $m->{subject}, date => iso($m->{date_epoch}), message_id => $m->{message_id}, in_reply_to => $m->{in_reply_to}, flags => flag_set($flags),
                            size => $m->{size}, text => $m->{text}, text_from => $m->{text_from}, attachments => $m->{attachments},
-                           delivered_to => $m->{delivered_to}, original_to => $m->{original_to}, reply_from => $reply_from } };
+                           delivered_to => _addr_line($m->{delivered_to}), original_to => _addr_line($m->{original_to}), reply_from => $reply_from } };
     });
 }
 
