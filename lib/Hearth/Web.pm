@@ -9,6 +9,7 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 use Hearth::DNS::Records ();
 use Hearth::Theme;
 use Hearth::Exporters ();
+use Hearth::Edge ();         # balance_mode: a site's balance (docs/edge.md "Balance")
 
 # Feature module `web`: nginx, with its sites generated from the config and from
 # base_domain. Every file hearth writes is /etc/nginx/sites-available/hearth-<name>.conf
@@ -162,12 +163,15 @@ sub sites ($self) {
                 my @lp = defined $hs->{limit} ? _limit_problems($hs->{name}, $hs->{limit}) : ();
                 push @problems, @lp;
                 push @problems, "site $hs->{name}: limit is for a proxied site (proxy:)" if defined $hs->{limit} && !@lp && $kind ne 'proxy';
+                # balance: how the edges share the site's pool of nodes (docs/edge.md "Balance"; reported in status_extra)
+                push @problems, "site $hs->{name}: balance must be round_robin, hash or least_conn" if defined $hs->{balance} && !defined Hearth::Edge::balance_mode($hs->{balance});
                 push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => (_auth($hs->{auth}) // 0),
                            (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), (defined $hs->{role} ? (role => $hs->{role}) : ()), ($hs->{yield} ? (yield => 1) : ()),
                            ($kind eq 'redirect' && exists $hs->{keep_path} && !$hs->{keep_path} ? (keep_path => 0) : ()),
                            (ref $hs->{proxy_headers} eq 'HASH' && $kind eq 'proxy' ? (proxy_headers => $hs->{proxy_headers}) : ()),
                            (defined $hs->{metrics} && $kind eq 'proxy' ? (metrics => $hs->{metrics} =~ s{/+$}{}r) : ()),
-                           (defined $hs->{limit} && !@lp && $kind eq 'proxy' ? (limit => $hs->{limit}) : ()) };
+                           (defined $hs->{limit} && !@lp && $kind eq 'proxy' ? (limit => $hs->{limit}) : ()),
+                           (defined $hs->{balance} ? (balance => $hs->{balance}) : ()) };
             }
         }
     }
@@ -806,7 +810,9 @@ sub forget ($self) {
 sub status_extra ($self) {
     my ($sites) = eval { $self->sites };
     my %h; $h{$_} = 1 for map { @{ $_->{hosts} // [] } } @{ $sites // [] };
-    return { hosts => [ sort keys %h ], ($self->tls && $self->edges ? (edge_port => $self->edge_port) : ()) };
+    # balance: the sites a feature asks the edges to share otherwise than round robin (chat: hash), host -> mode
+    my %b; for my $site (grep { defined $_->{balance} } @{ $sites // [] }) { my $m = Hearth::Edge::balance_mode($site->{balance}) // next; next if $m eq 'round_robin'; $b{$_} = $m for @{ $site->{hosts} } }
+    return { hosts => [ sort keys %h ], ($self->tls && $self->edges ? (edge_port => $self->edge_port) : ()), (%b ? (balance => \%b) : ()) };
 }
 # the firewall feature: 80 and 443 to the world, the edge listener only from the edges
 sub firewall_ports ($self) {

@@ -463,6 +463,16 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     like $we->render($b{landing}), qr/listen 8443 ssl proxy_protocol default_server;/, 'the default server too';
     is_deeply $we->status_extra, { hosts => [ 'app.home.test', 'home.test', 'shop.home.test', 'www.home.test' ], edge_port => 8443 }, 'status --json tells the edge the port';
     is_deeply [ $we->firewall_ports ], [ { port => 80, proto => 'tcp' }, { port => 443, proto => 'tcp' }, { port => 8443, proto => 'tcp', from => ['10.0.0.2/32', '10.0.0.3/32'] } ], 'firewall: 8443 from the edges only';
+    {   # a module's site with a balance (chat: hash): reported to the edges as host -> mode; round robin is not reported
+        local *Hearth::Module::Shop::http_sites = sub { ({ name => 'shop', host => 'shop', proxy => 'http://127.0.0.1:4000', balance => 'hash' }) };
+        my $wb = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } });
+        is_deeply $wb->status_extra->{balance}, { 'shop.home.test' => 'hash' }, 'status --json tells the edge the balance';
+        local *Hearth::Module::Shop::http_sites = sub { ({ name => 'shop', host => 'shop', proxy => 'http://127.0.0.1:4000', balance => 'round_robin' }) };
+        ok !exists web(sites => { app => { proxy => 'http://127.0.0.1:3000' } })->status_extra->{balance}, 'round robin: nothing reported';
+        local *Hearth::Module::Shop::http_sites = sub { ({ name => 'shop', host => 'shop', proxy => 'http://127.0.0.1:4000', balance => 'sometimes' }) };
+        my (undef, $p) = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } })->sites;
+        like join("\n", @$p), qr/site shop: balance must be round_robin, hash or least_conn/, 'a bad balance is a problem';
+    }
     is_deeply $we->check->{problems}, [], 'edges valid';
     # features.web.listen: named addresses in place of the wildcards, on every port the sites use
     my $wl = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } }, listen => [ '127.0.0.1', '192.0.2.10', '::', '[2001:db8::1]' ]);

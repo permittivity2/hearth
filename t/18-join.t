@@ -296,4 +296,31 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
     $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
 }
 
+# ---- the registrar accounts travel (docs/domains.md "A pool of domains nodes"): settings + key, the pins; a key file that
+# cannot be read leaves its account out; the key lands root-only in b's secrets and the settings point at it; again: nothing
+{
+    spew_atomic("$a/secrets/registrar-main.key", "nc-key-main-1\n", 0600);
+    spew_atomic("$a/config.d/registrar.yml", "features:\n  registrar:\n    enabled: true\n    providers:\n      main:\n        type: namecheap\n        api_user: someone\n        api_key_file: $a/secrets/registrar-main.key\n        client_ip: 203.0.113.5\n        sandbox: true\n      gone:\n        type: namecheap\n        api_user: x\n        api_key_file: $a/secrets/registrar-gone.key\n        client_ip: 203.0.113.5\n    domains:\n      example.org: main\n      example.net: gone\n");
+    my $b = YAML::XS::Load(with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle }));
+    is_deeply $b->{registrar}{providers}, { main => { type => 'namecheap', api_user => 'someone', client_ip => '203.0.113.5', sandbox => 1 } }, 'export: the account with its settings, no key path; one without its key file left out';
+    is_deeply $b->{registrar}{keys}, { main => 'nc-key-main-1' }, 'the key itself';
+    is_deeply $b->{registrar}{domains}, { 'example.org' => 'main' }, 'the pins of the accounts carried';
+    my $bb = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    my @w = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bb) });
+    like "@w", qr/wrote \Q$n\E\/secrets\/registrar-main\.key/, 'import: the key written';
+    like "@w", qr/registrar account main/, 'the account'; like "@w", qr/registrar pins: example\.org -> main/, 'the pin'; like "@w", qr/registrar turned on/, 'on, as on a';
+    is slurp("$n/secrets/registrar-main.key"), "nc-key-main-1\n", 'the same key';
+    is sprintf('%o', (stat "$n/secrets/registrar-main.key")[2] & 07777), '600', 'root-only';
+    my $rf = with_env($n, sub { Hearth::Config->new(conf_path => "$n/hearth.conf")->load })->{features}{registrar};
+    is $rf->{providers}{main}{api_key_file}, "$n/secrets/registrar-main.key", 'the settings point at it';
+    is $rf->{providers}{main}{api_user}, 'someone', 'the settings';
+    ok $rf->{enabled}, 'enabled';
+    is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bb) }) ], [], 'again: nothing';
+    spew_atomic("$a/secrets/registrar-main.key", "nc-key-main-2\n", 0600);
+    $bb = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bb) }) ], [ "replaced $n/secrets/registrar-main.key" ], 'a rotated key: only the key replaced';
+    unlink "$a/config.d/registrar.yml";
+    ok !exists YAML::XS::Load(with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle }))->{registrar}, 'no account: no registrar in the bundle';
+}
+
 done_testing;

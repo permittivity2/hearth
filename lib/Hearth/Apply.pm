@@ -84,6 +84,20 @@ sub run ($self) {
             my $mod = eval { $self->{modules}->($name) } or next;
             next unless $mod->can('reconcile_after_others');
             $self->_reconcile_module($name, $m, \%r);
+            $done{$name} = 1;
+        }
+        # ... and the daemons here that read what this switch changed (Hearth::Daemon::config_view: every feature's enabled
+        # flag, a feature's block some daemon reads -- the API daemon takes billing's and answers chat where it runs): a
+        # daemon whose view differs from the one it was started with is reconciled now, which restarts it, so `hearth
+        # enable billing` on a node whose API daemon runs is answered by billing at once, not after the next full apply
+        for my $name (grep { !$done{$_} } $self->{features}->names) {
+            my $m = eval { $self->{features}->get($name) } or next;
+            next unless $m->{module} && $cfg->{features}{$name} && bool($cfg->{features}{$name}{enabled});
+            my $mod = eval { $self->{modules}->($name) } or next;
+            next unless $mod->can('config_changed') && $mod->can('config_restarts') && $mod->config_restarts;
+            my ($keys) = eval { $mod->config_changed };
+            next unless ref $keys eq 'ARRAY' && @$keys;
+            $self->_reconcile_module($name, $m, \%r);
         }
     }
     # the floating addresses: keepalived rendered from every enabled feature's `vip` (Hearth::VIP), after the

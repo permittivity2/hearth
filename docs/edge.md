@@ -5,7 +5,7 @@ other nodes; the edge passes traffic on to them without opening it:
 
 | port | how it is routed | to |
 |---|---|---|
-| 443 | by the name the client asks for (TLS SNI; the connection is passed through, the certificate stays on the node that serves the site) | the pool of every node that serves that site, round robin -- or, for a site the nodes report under a floating address (`vips[].hosts`: `calendar.<base_domain>` and `contacts.<base_domain>`, one writer at a time behind the calendar vip), that one address |
+| 443 | by the name the client asks for (TLS SNI; the connection is passed through, the certificate stays on the node that serves the site) | the pool of every node that serves that site, round robin (or sticky per client address, or least connections: "Balance" below) -- or, for a site the nodes report under a floating address (`vips[].hosts`: `calendar.<base_domain>` and `contacts.<base_domain>`, one writer at a time behind the calendar vip), that one address |
 | 80 | by the `Host` header (the node answers with its redirect to https) | the same pool |
 | 25, 587 | by port | every mail node, round robin |
 | 143, 993 | by port | the mail pool's floating address (`features.mail.vip`, when the mail nodes report one); else the first mail node, the rest as backups |
@@ -98,9 +98,39 @@ mail   :143               203.0.113.140:10143 +client address                vip
 dns    :53 tcp+udp        198.51.100.11:53, 198.51.100.12:53                 round robin    node-a, node-b
 ```
 
-`HOW` is the pool's mode: `one node`, `round robin`, `vip`, or `active-passive` (143/993 without a vip: the first node,
-the rest `backup`). `--json` gives each row's `members` and `mode`. `hearth edge status` shows per node what it said,
-including its vips with the names at them and whether that node holds each.
+`HOW` is the pool's mode: `one node`, `round robin`, `sticky: hash of the client address`, `least connections` (a
+site's balance, below), `vip`, or `active-passive` (143/993 without a vip: the first node, the rest `backup`). `--json`
+gives each row's `members` and `mode`. `hearth edge status` shows per node what it said, including its vips with the
+names at them and whether that node holds each, and the balance a node asks for a name (`chat.example.com (hash)`);
+`hearth edge status --json` adds `routes.balance` (host -> mode, the sites not shared round robin).
+
+## Balance
+
+A site's pool of several nodes is shared **round robin** unless something says otherwise. Two other ways:
+
+| `balance` | nginx (stream 443 and http 80 alike) | for |
+|---|---|---|
+| `hash` | `hash $remote_addr consistent;` | sticky per client: one client address always reaches the same node while the pool stays the same; a node that leaves moves only its own clients (consistent hashing), and every edge picks the same node for an address, since the ring is built from the members' addresses. Long connections, many clients, state a node keeps per client (chat). |
+| `least_conn` | `least_conn;` | the member with the fewest open connections: long connections of very different lengths. |
+| `round_robin` | (none) | the default. |
+
+Where it comes from, the later winning:
+
+1. **The feature asks**, through its node: a feature's site may carry a balance (`Hearth::Daemon`: `features.<name>.balance`,
+   else the module's `default_balance` -- **chat: `hash`**; the api feature: none unless `features.api.balance` is
+   set). The web feature reports it in `hearth status --json` (`web.balance`: host -> mode, round robin left out) and
+   the edge reads it with the sites at every ask. The nodes of a pool must agree; if they do not, the name is shared
+   round robin and the status notes it (`the nodes disagree on how to share chat.example.com (...): round robin`).
+2. **By hand on the edge**, which wins: `features.edge.balance: { chat.example.com: least_conn }`; `round_robin` there
+   takes a node's ask back. A bad mode or name is a doctor problem.
+
+A pool of one node, or a site at a floating address (one server: the vip), has no directive. The status notes how
+each pool of several is shared (`chat.example.com is pooled over 198.51.100.11, 198.51.100.12 (sticky: hash of the
+client address, as its nodes ask)`), and the status line counts them (`5 sites by name (1 sticky)`).
+
+Behind the edges, the client's address is the real one (the edge reads it from the connection), so a client keeps
+its node across both edges. A client whose address changes (a phone moving from Wi-Fi to mobile) lands on another
+node of the pool once; the API's relay (`docs/api.md`, "Which node") sticks by the client's token instead.
 
 ## Rules
 

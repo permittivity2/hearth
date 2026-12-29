@@ -28,8 +28,20 @@ use Hearth::Exporters ();
 #       keep_days: 14                     # a removal can be restored this long (its tombstone); then purged once no config names it
 #       nameservers: [ns1, ns2]           # optional: what the delegation should be, when the dns feature's own facts are
 #       public_ip: [203.0.113.5]          #   not what to compare with (default: the dns feature's, from its facts)
+#       vip: 198.51.100.243               # a pool of domains nodes (docs/redundancy.md): only the holder runs the once-per-pool
+#                                         #   work -- the 5-minute check, the registrar's reads and writes, the admin page's
+#                                         #   requests; the others stand by with the same registrar accounts (hearth export | import)
+#
+# A pool: every member needs the registrar accounts the holder has (features.registrar.providers and the key files): they
+# travel with `hearth export | hearth import` from a member that has them, and the doctor names a member that lacks one
+# another member has (the fleet's facts). A pool of one (no vip) holds everything, as before.
 
 use constant LOCK => 'hearth.domains.check';
+use Hearth::VIP ();
+
+# the once-per-pool work runs here: no vip (a pool of one), or this node holds features.domains.vip
+sub holder ($self) { return $self->{holder} // (Hearth::VIP::held($self) ? 1 : 0) }
+sub holder_why ($self) { return 'the domains vip ' . (Hearth::VIP::of($self) // '?') . ' is held by another node: it runs the check (hearth domains check from a master runs there)' }
 
 sub init ($self, %o) {
     $self->{connect}   = $o{connect};      # tests: sub ($cfg) -> dbh
@@ -38,6 +50,7 @@ sub init ($self, %o) {
     $self->{facts}     = $o{facts};        # tests: [ fleet facts rows ]
     $self->{now}       = $o{now};
     $self->{mailer}    = $o{mailer};       # tests: the mail to the administrators
+    $self->{holder}    = $o{holder};       # tests: 1|0 in place of Hearth::VIP::held
 }
 
 sub verbs ($self) {
@@ -246,6 +259,7 @@ sub _iso () { return POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime) }
 
 # every minute (Hearth::Fleet requests_run, hearth-fleet-requests.timer): the pending writes this node can make
 sub follow_domains ($self) {
+    return () unless $self->holder;          # a pool: the vip holder makes the registrar writes
     my $store = eval { $self->store } or return ();
     return () unless $store->table_ok && $store->has_022;
     my @rows = grep { $self->can_advance($_) } $store->pending_rows or return ();
@@ -340,6 +354,10 @@ sub mail_admins_active ($self, $d) {
 # one run: the lock, the due rows (or every row, or one), the glue, the registrar, the metrics. Answers what it did.
 sub run_check ($self, %o) {
     my $store = $self->ready;
+    # a pool with a vip: the timer's run is the holder's alone; by hand (--domain, --all) a member may still read -- the glue
+    # and the registrar's word -- but the writes (advance, removals) wait for the holder
+    my $holder = $self->holder;
+    return { skipped => $self->holder_why } unless $holder || defined $o{domain} || $o{all};
     my $dbh = $self->dbh;
     my ($got) = $dbh->selectrow_array('SELECT pg_try_advisory_lock(hashtext(?))', undef, LOCK);
     return { skipped => 'another node is running the check' } unless $got;
@@ -362,7 +380,7 @@ sub run_check ($self, %o) {
             $self->mail_admins_active($d) if $g->{state} eq 'active' && $row->{state} ne 'active';
         }
         $r{registrar} = [ $self->check_registrar(grep { defined } map { $store->get($_) } @$reg) ] if @$reg;
-        unless (defined $o{domain}) {
+        unless (defined $o{domain} || !$holder) {
             push @{ $r{advanced} }, map { { domain => $_->{domain}, %{ $self->advance($_) } } } grep { $self->can_advance($_) } $store->pending_rows;
             push @{ $r{removed} }, $self->finalize_removals;
         }
@@ -472,12 +490,15 @@ sub admin_requests ($self) {
     return ('domains.check' => { summary => 'check one domain now: its glue at the public resolvers and its standing at the registrar (where the account is configured on the node)', code => 'request_check' },
             'domains.set-glue' => { summary => 'the registrar write a domain waits for: its nameservers to the realm (setCustom, once the realm answers for it) or back to the registrar (setDefault) -- on a node that holds the registrar account', code => 'request_set_glue', serves => 'holds_registrar' });
 }
-sub holds_registrar ($self) { return scalar($self->provider_names) ? 1 : 0 }
+# a pool with a vip: only the holder takes the page's requests (the others leave them queued for it)
+sub serves_requests ($self) { return $self->holder }
+sub holds_registrar ($self) { return $self->holder && scalar($self->provider_names) ? 1 : 0 }
 # what the admin page and the API know of this node: the registrar accounts it holds (names and types; never a key)
 sub admin_facts ($self) {
     my $reg = $self->cli ? $self->cli->module_if_any('registrar') : undef;
     my $p = $reg ? $reg->providers_cfg : {};
-    return { registrars => [ map { { name => $_, type => (ref $p->{$_} eq 'HASH' ? $p->{$_}{type} // '' : '') } } $self->provider_names ] };
+    return { registrars => [ map { { name => $_, type => (ref $p->{$_} eq 'HASH' ? $p->{$_}{type} // '' : '') } } $self->provider_names ],
+             (defined Hearth::VIP::of($self) ? (vip => Hearth::VIP::of($self), holder => ($self->holder ? JSON::PP::true : JSON::PP::false)) : ()) };
 }
 sub request_set_glue ($self, $args = {}) {
     my $d = lc($args->{domain} // '');
@@ -517,7 +538,23 @@ sub check ($self) {
     push @notes, 'domains: no domains recorded yet: sudo hearth domains import' unless @rows;
     my $named = (grep { $_->{state} eq 'removed' } @rows) ? (eval { $self->config_named } // {}) : {};
     for my $r (@rows) { my ($p, $n) = Hearth::Domains::Check::problems($r, now => $self->now, config_named => $named); push @problems, @$p; push @notes, @$n }
+    push @notes, $self->pool_notes;
     return { problems => \@problems, notes => \@notes };
+}
+
+# a pool with a vip: a member without a registrar account another member holds could not make that account's reads and
+# writes once it holds the vip -- named, with the way to carry it (from the fleet's facts, fresh in the last day)
+sub pool_notes ($self) {
+    return () unless defined Hearth::VIP::of($self);
+    my $me = lc(eval { $self->cli->node->hostname } // $self->{hostname} // '');
+    my @rows = grep { ($_->{feature} // '') eq 'domains' && ref $_->{facts} eq 'HASH' && ($_->{at} // 0) > time - 86400 } @{ $self->facts };
+    my %mine = map { $_ => 1 } $self->provider_names;
+    my %other;
+    for my $r (grep { lc($_->{node} // '') ne $me } @rows) {
+        for my $g (@{ ref $r->{facts}{registrars} eq 'ARRAY' ? $r->{facts}{registrars} : [] }) { my $n = ref $g eq 'HASH' ? $g->{name} : undef; push @{ $other{$n} }, $r->{node} if defined $n && !$mine{$n} }
+    }
+    return map { "domains: the registrar account $_ is on " . join(', ', sort @{ $other{$_} }) . ' but not here: holding the domains vip, this node could not use it -- sudo hearth export on '
+                 . (sort @{ $other{$_} })[0] . ' | sudo hearth import here (it carries features.registrar.providers and the key)' } sort keys %other;
 }
 
 sub status_text ($self) {
@@ -525,7 +562,9 @@ sub status_text ($self) {
     return undef unless ref $cfg->{database} eq 'HASH' && Hearth::DB::Client::secret_readable($cfg);
     my $c = eval { $self->store->counts } or return undef;
     my $n = 0; $n += $_ for values %$c;
-    return sprintf('%d domain%s (%s)', $n, $n == 1 ? '' : 's', join(', ', map { "$c->{$_} $_" } grep { $c->{$_} } Hearth::Domains::Store::STATES) || 'none');
+    my $vip = Hearth::VIP::of($self);
+    return sprintf('%d domain%s (%s)', $n, $n == 1 ? '' : 's', join(', ', map { "$c->{$_} $_" } grep { $c->{$_} } Hearth::Domains::Store::STATES) || 'none')
+         . (defined $vip ? ($self->holder ? "; vip $vip held here: the checks and registrar writes run here" : "; vip $vip held elsewhere: standing by") : '');
 }
 
 # domains.prom for the node exporter's textfile collector (docs/metrics-exposed.md): per domain, whether the glue is the

@@ -46,6 +46,8 @@ use Hearth::VIP ();
 #           drive.example.com: 198.51.100.12   # 443 by name and 80 by Host go here (a list: the pool)
 #         mail: 198.51.100.11                  # 25, 587, 143, 993 (a list: the mail pool)
 #         dns: [198.51.100.11, 198.51.100.12]     # 53 tcp and udp, spread over them
+#       balance:                            # how a site's pool is shared, by hand (wins over what the nodes say):
+#         chat.example.com: hash             #   hash (sticky: one client address, one node), least_conn, round_robin
 #       gateway: 198.51.100.254             # the fleet's default route: floats between the edges (a vip, Hearth::VIP);
 #                                           # the holder forwards the data network out of its public interface, NATed
 #
@@ -68,6 +70,31 @@ my $MARK = '# Managed by hearth (edge feature) -- do not edit; `hearth edge rout
 my @MAIL_PORTS = (25, 587, 143, 993);
 my %MAILBOX_PORT = (143 => 1, 993 => 1);            # the mailbox side: one node at a time (a vip, or active/passive)
 my $POOL = 'max_fails=2 fail_timeout=10s';          # a member that fails twice is left out for 10 s (ignored by nginx in a pool of one)
+
+# How a site's pool of several nodes is shared (docs/edge.md "Balance"): round robin unless the nodes report another
+# mode for the name (status --json, the web feature's `balance`: a feature asks for it -- chat: hash) or
+# features.edge.balance names one by hand. hash: `hash $remote_addr consistent` -- one client address always reaches
+# the same node while the pool stays the same, and a node that leaves moves only its own clients (long connections,
+# a session's state kept in one place); least_conn: to the member with the fewest open connections. The nginx
+# directive is the same in the stream half (443) and the http half (80). Every edge hashes alike (the consistent
+# ring is built from the members' addresses), so a client is sent to the same node by whichever edge it reaches.
+our %BALANCE = (round_robin => undef, hash => 'hash $remote_addr consistent', least_conn => 'least_conn');
+my %BALANCE_WORDS = (round_robin => 'round robin', hash => 'sticky: hash of the client address', least_conn => 'least connections');
+sub balance_mode ($v) {
+    return undef unless defined $v && !ref $v;
+    my $m = lc("$v") =~ s/[\s-]+/_/gr;
+    $m = 'round_robin' if $m eq 'roundrobin' || $m eq 'rr';
+    $m = 'least_conn' if $m eq 'least_connections' || $m eq 'leastconn';
+    return exists $BALANCE{$m} ? $m : undef;
+}
+sub balance_words ($m) { return $BALANCE_WORDS{ $m // 'round_robin' } // 'round robin' }
+# a node's report: { host => mode } with the default (round robin) and anything malformed left out
+sub _balance_map ($b) {
+    return {} unless ref $b eq 'HASH';
+    my %o;
+    for my $h (keys %$b) { my $m = balance_mode($b->{$h}); next unless defined $m && $m ne 'round_robin' && valid_hostname(lc $h); $o{ lc $h } = $m }
+    return \%o;
+}
 
 sub nginx_dir  ($self) { return $self->{nginx_dir} // $ENV{HEARTH_NGINX_DIR} // '/etc/nginx' }
 sub state_file ($self) { return $self->{state_file} // $ENV{HEARTH_EDGE_STATE} // '/var/lib/hearth/edge/routes.json' }
@@ -139,6 +166,12 @@ sub check ($self) {
             push @problems, "routes.$k: '$_' is not an IPv4 address" for grep { !_addr_ok($_) } _list($r->{$k});
         }
         push @problems, "routes: unknown key '$_'" for grep { !/^(sites|mail|dns)$/ } sort keys %$r;
+    }
+    my $hb = $self->fcfg->{balance};
+    push @problems, 'balance must be a mapping: host name -> round_robin, hash or least_conn' if defined $hb && ref $hb ne 'HASH';
+    for my $h (sort keys %{ ref $hb eq 'HASH' ? $hb : {} }) {
+        push @problems, "balance: '$h' is not a host name" unless valid_hostname(lc $h);
+        push @problems, "balance: $h -> '" . ($hb->{$h} // '') . "' is not round_robin, hash or least_conn" unless defined balance_mode($hb->{$h});
     }
     push @problems, "edge.nodes: '$_' is not an address or host" for grep { my $h = s/^[^@]+@//r; !(valid_ipv4($h) || valid_hostname($h)) } _list($self->fcfg->{nodes});
     push @problems, "listen address '$_' is not an IPv4 address" for grep { !valid_ipv4($_) } _list($self->fcfg->{listen});
@@ -305,6 +338,7 @@ sub ask_nodes ($self) {
             base_domain => (defined $ans->{base_domain} && !ref $ans->{base_domain}) ? lc $ans->{base_domain} : undef,
             hosts    => [ sort { $a cmp $b } @{ ($web && $web->{enabled} ? $web->{hosts} : undef) // [] } ],
             edge_port => ($web && $web->{enabled} && ($web->{edge_port} // '') =~ /^\d+$/) ? $web->{edge_port} + 0 : undef,
+            balance  => ($web && $web->{enabled} ? _balance_map($web->{balance}) : {}),
             mail     => ($seen{mail} && $seen{mail}{enabled}) ? 1 : 0,
             mail_edge_ports => ($seen{mail} && $seen{mail}{enabled} && ref $seen{mail}{edge_ports} eq 'HASH')
                 ? { map { $_ => $seen{mail}{edge_ports}{$_} + 0 } grep { ($seen{mail}{edge_ports}{$_} // '') =~ /^\d+$/ } keys %{ $seen{mail}{edge_ports} } } : undef,
@@ -325,7 +359,7 @@ sub ask_nodes ($self) {
 # what counts as a changed answer: the routes it brings (who holds a vip changes at every failover and
 # changes no route, so it is not in here)
 sub _sig ($n) {
-    return JSON::PP->new->canonical->encode({ hosts => $n->{hosts} // [], mail => $n->{mail} ? 1 : 0, dns => $n->{dns} ? 1 : 0, edge_port => $n->{edge_port}, mail_edge_ports => $n->{mail_edge_ports},
+    return JSON::PP->new->canonical->encode({ hosts => $n->{hosts} // [], balance => $n->{balance} // {}, mail => $n->{mail} ? 1 : 0, dns => $n->{dns} ? 1 : 0, edge_port => $n->{edge_port}, mail_edge_ports => $n->{mail_edge_ports},
                                                base_domain => $n->{base_domain}, vips => [ sort map { "$_->{feature}=$_->{address} " . join(',', @{ $_->{hosts} // [] }) } @{ $n->{vips} // [] } ] });
 }
 
@@ -375,7 +409,20 @@ sub routes ($self) {
             push @notes, "$h goes to the $feature vip $addr[0] (said by " . join(', ', @members) . ')'
                 . (@left ? '; ' . join(', ', @left) . (@left == 1 ? ' serves' : ' serve') . ' it without the vip and ' . (@left == 1 ? 'is' : 'are') . ' left out' : '');
         }
-        push @notes, "$_ is pooled over " . join(', ', @{ $sites{$_} }) . ' (round robin)' for grep { @{ $sites{$_} } > 1 && !$site_vip{$_} } sort keys %sites;
+        # how each site's pool is shared: what its nodes report (they must agree: else round robin, noted), then the config's own
+        my (%balance, %bal_src);
+        for my $h (sort keys %sites) {
+            next if $site_vip{$h};
+            my %said; $said{ ($st->{nodes}{$_}{balance} // {})->{$h} // 'round_robin' }{$_} = 1 for @{ $sites{$h} };
+            my @m = sort keys %said;
+            if (@m > 1) { push @notes, "the nodes disagree on how to share $h (" . join(', ', map { my $m = $_; balance_words($m) . ' from ' . join('/', sort keys %{ $said{$m} }) } @m) . '): round robin'; next }
+            ($balance{$h}, $bal_src{$h}) = ($m[0], 'nodes') if $m[0] ne 'round_robin';
+        }
+        my $hb = $self->fcfg->{balance};
+        if (ref $hb eq 'HASH') {
+            for my $h (sort keys %$hb) { my $m = balance_mode($hb->{$h}) // next; if ($m eq 'round_robin') { delete $balance{ lc $h } } else { $balance{ lc $h } = $m } $bal_src{ lc $h } = 'config' }
+        }
+        push @notes, "$_ is pooled over " . join(', ', @{ $sites{$_} }) . ' (' . balance_words($balance{$_}) . ($bal_src{$_} && $balance{$_} ? ($bal_src{$_} eq 'config' ? ', features.edge.balance' : ', as its nodes ask') : '') . ')' for grep { @{ $sites{$_} } > 1 && !$site_vip{$_} } sort keys %sites;
         my $hand = $self->hand_routes;
         if (ref $hand->{sites} eq 'HASH') {
             for my $h (sort keys %{ $hand->{sites} }) {
@@ -425,7 +472,8 @@ sub routes ($self) {
             elsif (@v > 1) { push @notes, 'the mail nodes report different mail vips (' . join(', ', map { "$_ from " . join('/', sort keys %{ $vips{$_} }) } @v) . '): 143 and 993 go to the nodes, active/passive' }
         }
         my %src = map { $_ => join(', ', @{ $srcs{$_} }) } keys %srcs;
-        { sites => \%sites, site_vip => \%site_vip, mail => \@mail, dns => \@dns, notes => \@notes, source => \%src, edge_port => \%edge_port, proxy_protocol => $pp,
+        delete $balance{$_} for grep { !$sites{$_} || $site_vip{$_} } keys %balance;
+        { sites => \%sites, site_vip => \%site_vip, balance => \%balance, mail => \@mail, dns => \@dns, notes => \@notes, source => \%src, edge_port => \%edge_port, proxy_protocol => $pp,
           mail_edge => \%mail_edge, mail_pp => \%mail_pp, mail_vip => $mail_vip, vip_port => \%vip_port, suites => \%suite };
     };
 }
@@ -443,7 +491,11 @@ sub site_members ($r, $host, $kind = 'tls') {
     if (my $v = $r->{site_vip}{$host}) { return ($kind eq 'tls' ? "$v->{address}:" . ($v->{port} // 443) : "$v->{address}:80") }
     return map { $kind eq 'tls' ? "$_:" . _tls_port($r, $_) : "$_:80" } @{ $r->{sites}{$host} // [] };
 }
-sub site_mode ($r, $host) { return $r->{site_vip}{$host} ? 'vip' : @{ $r->{sites}{$host} // [] } > 1 ? 'round robin' : 'one node' }
+sub site_mode ($r, $host) { return $r->{site_vip}{$host} ? 'vip' : @{ $r->{sites}{$host} // [] } > 1 ? balance_words(site_balance($r, $host)) : 'one node' }
+# the balance mode of a site's pool (round_robin, hash, least_conn): only a pool of several nodes has one
+sub site_balance ($r, $host) { return 'round_robin' if $r->{site_vip}{$host} || @{ $r->{sites}{$host} // [] } < 2; return ($r->{balance} // {})->{$host} // 'round_robin' }
+# the directive line inside a site's upstream for its balance mode ('' for round robin)
+sub _balance_line ($r, $host, $indent) { my $d = $BALANCE{ site_balance($r, $host) }; return defined $d ? "$indent$d;\n" : '' }
 
 # a mail port's pool: { address, port, backup } each, and how the pool is used
 sub mail_members ($r, $p) {
@@ -478,7 +530,7 @@ sub down_backends ($self, $r = undef) { return grep { !$self->_connect($_) } $se
 
 # ---- rendering -----------------------------------------------------------------------------
 
-sub _upstream_block ($name, @servers) { return "    upstream $name {\n" . join('', map { "        server $_;\n" } @servers) . "    }\n" }
+sub _upstream_block ($name, @servers) { my $pre = @servers && ref $servers[0] eq 'SCALAR' ? ${ shift @servers } : ''; return "    upstream $name {\n" . $pre . join('', map { "        server $_;\n" } @servers) . "    }\n" }
 
 sub render_stream ($self, $r = undef) {
     $r //= $self->routes;
@@ -491,7 +543,7 @@ sub render_stream ($self, $r = undef) {
     if (%{ $r->{sites} }) {
         $t .= "\n    # https: the name the client asks for decides the pool; no name, or an unknown one: nothing answers\n";
         $t .= "    # $_: the $r->{site_vip}{$_}{feature} vip $r->{site_vip}{$_}{address} (one writer at a time behind it; said by " . join(', ', @{ $r->{site_vip}{$_}{members} }) . ")\n" for sort keys %{ $r->{site_vip} };
-        $t .= _upstream_block(_upstream('tls', $_), map { "$_ $POOL" } site_members($r, $_, 'tls')) for sort keys %{ $r->{sites} };
+        $t .= _upstream_block(_upstream('tls', $_), \_balance_line($r, $_, '        '), map { "$_ $POOL" } site_members($r, $_, 'tls')) for sort keys %{ $r->{sites} };
         $t .= "    map \$ssl_preread_server_name \$hearth_edge_tls {\n        hostnames;\n        default 127.0.0.1:1;\n";
         my $w = 0; $w = length > $w ? length : $w for keys %{ $r->{sites} };
         $t .= sprintf("        %-*s %s;\n", $w, $_, _upstream('tls', $_)) for sort keys %{ $r->{sites} };
@@ -521,7 +573,7 @@ sub render_stream ($self, $r = undef) {
 sub render_http ($self, $r = undef) {
     $r //= $self->routes;
     my $t = "$MARK\n# The fleet's front door, http half: 80 by Host, to the pool that serves the site (the node answers with its redirect to https).\n";
-    $t .= "upstream " . _upstream('http', $_) . " {\n" . join('', map { "    server $_ $POOL;\n" } site_members($r, $_, 'http')) . "}\n" for sort keys %{ $r->{sites} };
+    $t .= "upstream " . _upstream('http', $_) . " {\n" . _balance_line($r, $_, '    ') . join('', map { "    server $_ $POOL;\n" } site_members($r, $_, 'http')) . "}\n" for sort keys %{ $r->{sites} };
     $t .= "map \$host \$hearth_edge_http {\n    hostnames;\n    default \"\";\n";
     my $w = 0; $w = length > $w ? length : $w for keys %{ $r->{sites} };
     $t .= sprintf("    %-*s %s;\n", $w, $_, _upstream('http', $_)) for sort keys %{ $r->{sites} };
@@ -696,7 +748,9 @@ sub status_text ($self) {
     my @p;
     my $n = keys %{ $r->{sites} };
     my $k = keys %{ $r->{site_vip} // {} };
-    push @p, "$n site" . ($n == 1 ? '' : 's') . ' by name' . ($k ? " ($k at a vip)" : '') if $n;
+    my %bm; $bm{ site_balance($r, $_) }++ for keys %{ $r->{sites} };
+    my @how = (($k ? "$k at a vip" : ()), ($bm{hash} ? "$bm{hash} sticky" : ()), ($bm{least_conn} ? "$bm{least_conn} least connections" : ()));
+    push @p, "$n site" . ($n == 1 ? '' : 's') . ' by name' . (@how ? ' (' . join(', ', @how) . ')' : '') if $n;
     push @p, 'mail -> ' . join('/', @{ $r->{mail} }) . ($r->{mail_vip} ? " (143/993 at the vip $r->{mail_vip})" : '') if @{ $r->{mail} };
     push @p, 'dns -> ' . join('/', @{ $r->{dns} }) if @{ $r->{dns} };
     push @p, 'gateway ' . $self->gateway . (Hearth::VIP::held($self) ? ' held here' : ' held elsewhere') if defined $self->gateway;
@@ -732,7 +786,7 @@ sub cmd_status ($self, @args) {
     my @down = $self->down_backends($r);
     my $g = defined $self->gateway ? ($self->gateway_info // { address => $self->gateway, held => (Hearth::VIP::held($self) ? 1 : 0) }) : undef;
     if ($o->{json}) {
-        $self->json({ routes => { sites => $r->{sites}, site_vip => { map { $_ => $r->{site_vip}{$_}{address} } keys %{ $r->{site_vip} } }, mail => $r->{mail}, mail_vip => $r->{mail_vip}, dns => $r->{dns} }, notes => $r->{notes}, asked_at => $st->{asked_at},
+        $self->json({ routes => { sites => $r->{sites}, site_vip => { map { $_ => $r->{site_vip}{$_}{address} } keys %{ $r->{site_vip} } }, balance => { map { $_ => site_balance($r, $_) } grep { site_balance($r, $_) ne 'round_robin' } keys %{ $r->{sites} } }, mail => $r->{mail}, mail_vip => $r->{mail_vip}, dns => $r->{dns} }, notes => $r->{notes}, asked_at => $st->{asked_at},
                       nodes => $st->{nodes}, down => \@down, files => { stream => $self->stream_file, http => $self->http_file }, gateway => $g });
         return 0;
     }
@@ -746,7 +800,7 @@ sub cmd_status ($self, @args) {
         my %vip = map { $_->{feature} => $_ } @{ $n->{vips} // [] };
         $self->say(sprintf '  %s%s: %s', $node, ($n->{hostname} ? " ($n->{hostname})" : ''),
             $n->{error} ? "not answering: " . ($n->{error} =~ s/\s+/ /gr) . ($n->{asked_at} ? '; routes kept from ' . _ago($n->{asked_at}) : '')
-                        : join(', ', (map { "$_" } @{ $n->{hosts} // [] }),
+                        : join(', ', (map { "$_" . (($n->{balance} // {})->{$_} ? " ($n->{balance}{$_})" : '') } @{ $n->{hosts} // [] }),
                                      (map { "vip $_->{feature} $_->{address}" . (@{ $_->{hosts} // [] } ? ' for ' . join('/', @{ $_->{hosts} }) : '') . ($_->{held} ? ', held here' : '') } grep { $_->{feature} ne 'mail' } @{ $n->{vips} // [] }),
                                      ($n->{mail} ? 'mail' . ($vip{mail} ? " (vip $vip{mail}{address}" . ($vip{mail}{held} ? ', held here' : '') . ')' : '') : ()), ($n->{dns} ? 'dns' : ())) || 'nothing to pass on');
     }

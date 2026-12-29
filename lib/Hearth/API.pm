@@ -104,7 +104,7 @@ use constant LIMIT => { zone => 'hearth_api', rate => '20r/s', burst => 60, path
 # the same name (docs/api.md "The reference")
 sub http_sites ($self) {
     my $bd = $self->config->load->{base_domain} // 'localhost';
-    return ({ name => 'api', host => 'api', proxy => $self->listen, metrics => $self->listen, extra => "    client_max_body_size 64m;\n", limit => LIMIT },
+    return ({ name => 'api', host => 'api', proxy => $self->listen, metrics => $self->listen, extra => "    client_max_body_size 64m;\n", limit => LIMIT, $self->balance_kv },
             { name => 'developer', host => 'developer', redirect => "https://api.$bd/", keep_path => 0, yield => 1 });
 }
 

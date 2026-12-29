@@ -47,7 +47,7 @@ require JSON::PP;
         $self->routes->any('/*whatever' => { whatever => '' } => sub ($c) {
             my $req = $c->req;
             my %seen = (method => $req->method, path => $req->url->path->to_string, query => $req->url->query->to_string, host => $req->headers->host,
-                        auth => $req->headers->authorization, accept => $req->headers->accept, ct => $req->headers->content_type, xff => $req->headers->header('X-Forwarded-For'),
+                        auth => $req->headers->authorization, relayed => $req->headers->header('X-Hearth-Relayed'), sig => $req->headers->header('Stripe-Signature'), accept => $req->headers->accept, ct => $req->headers->content_type, xff => $req->headers->header('X-Forwarded-For'),
                         body => ($req->content->is_multipart ? '' : $req->body), params => { map { $_ => [ @{ $req->every_param($_) } ] } @{ $req->params->names } },
                         uploads => [ map { { name => $_->name, filename => $_->filename, size => $_->size, head => substr($_->slurp, 0, 12) } } @{ $req->uploads } ]);
             push @SEEN, \%seen;
@@ -241,6 +241,60 @@ $t->get_ok('/api/v1/drive/trash' => \%read)->status_is(200)->json_is('/seen/path
 like $log[-2], qr{relay drive -> 127\.0\.0\.3 GET /trash 502 in \d+ ms \(}, 'the dead node\'s line'; like $log[-1], qr{relay drive -> 127\.0\.0\.2 GET /trash 200 in}, 'then the one that answered';
 $t->post_ok('/api/v1/drive/trash/empty' => \%write)->status_is(200, 'a POST too: a connection that was never made changed nothing, the next node takes it');
 
+# ---- sticky features (chat and billing; features.api.relay_sticky): one client, one node -- rendezvous hashing of its token
+$relay->nodes_for(sub ($f, @) { [ { address => '127.0.0.1', name => 'node-a' }, { address => '127.0.0.2', name => 'node-b' } ] });
+@hit = ();
+for (1 .. 4) { $t->get_ok('/api/v1/chat/devices' => \%read)->status_is(200); push @hit, ($log[-1] =~ /relay chat -> (127\.0\.0\.\d)/)[0] }
+is scalar(grep { defined } @hit), 4, 'chat relayed four times';
+is_deeply [ ($hit[0]) x 4 ], \@hit, 'chat: the same client reaches the same node every time';
+{
+    require Digest::MD5;
+    my $key = 't' . Digest::MD5::md5_hex('r' x 48);
+    my ($want) = sort { Digest::MD5::md5_hex("$key\0$b") cmp Digest::MD5::md5_hex("$key\0$a") } qw(127.0.0.1 127.0.0.2);
+    is $hit[0], $want, 'the node is the rendezvous winner for the token: every API node picks the same one';
+}
+my %by_token;
+for my $tok (map { $_ x 48 } qw(r w)) { $t->get_ok('/api/v1/chat/devices' => { Authorization => "Bearer $tok" })->status_is(200); $by_token{$tok} = ($log[-1] =~ /-> (127\.0\.0\.\d)/)[0] }
+is $by_token{'r' x 48}, $hit[0], 'the first client still on its node';
+is_deeply [ sort keys %{ $relay->sticky } ], [qw(billing chat)], 'sticky by default: chat and billing';
+is_deeply [ sort keys %{ Hearth::API::Relay->new(app => do { package StickyApp; sub new { bless {}, shift } sub hearth { { features => { api => { relay_sticky => ['drive'] } } } } __PACKAGE__->new })->sticky } ], [qw(billing chat drive)], 'features.api.relay_sticky adds to them';
+# a dead sticky node: the client goes to the next in its own order
+{
+    my $key = 't' . Digest::MD5::md5_hex('r' x 48);
+    my ($first) = sort { Digest::MD5::md5_hex("$key\0$b") cmp Digest::MD5::md5_hex("$key\0$a") } qw(127.0.0.3 127.0.0.2);
+    $relay->nodes_for(sub ($f, @) { [ { address => '127.0.0.3', name => 'node-dead' }, { address => '127.0.0.2', name => 'node-b' } ] });
+    $t->get_ok('/api/v1/chat/devices' => \%read)->status_is(200, 'a sticky client whose node is away is answered by the next');
+    like $log[-1], qr{relay chat -> 127\.0\.0\.2 GET}, 'the node that answers';
+}
+
+# ---- billing on an API node without it: the call goes to the API of a node that runs billing and api (api.<realm> on that
+# node's address), marked so it is never handed on twice; the webhook with its raw body and Stripe-Signature as they came
+{
+    my @asked;
+    $relay->nodes_for(sub ($f, @also) { push @asked, [ $f, @also ]; [ { address => '127.0.0.2', name => 'node-billing' } ] });
+    $t->get_ok('/api/v1/billing' => \%read)->status_is(200)->json_is('/seen/path' => '/api/v1/billing', 'billing: relayed to the API of a billing node');
+    is_deeply $asked[-1], [ 'billing', 'api' ], 'asked for nodes that run billing AND api';
+    my $s = last_seen();
+    is $s->{host}, "api.example.com:$port", 'through the api site of that node';
+    is $s->{relayed}, '1', 'marked X-Hearth-Relayed';
+    is $s->{auth}, 'Bearer ' . ('r' x 48), 'the token passes through';
+    $t->get_ok('/api/v1/billing/invoices?limit=5' => \%read)->status_is(200)->json_is('/seen/path' => '/api/v1/billing/invoices')->json_is('/seen/query' => 'limit=5');
+    $t->post_ok('/api/v1/billing/checkout' => \%write => json => { product => 'storage-mail', blocks => 2 })->status_is(200)->json_is('/seen/method' => 'POST');
+    like last_seen()->{body}, qr/"product":"storage-mail"/, 'the body as it came';
+    my $body = '{"id":"evt_1","type":"charge.refunded"}';
+    $t->post_ok('/billing/stripe/webhook' => { 'Stripe-Signature' => 't=1,v1=abc', 'Content-Type' => 'application/json' } => $body)->status_is(200)->json_is('/seen/path' => '/billing/stripe/webhook');
+    is last_seen()->{sig}, 't=1,v1=abc', 'the webhook: Stripe-Signature passes through';
+    is last_seen()->{body}, $body, 'the raw body, byte for byte';
+    my $n = seen_count();
+    $t->get_ok('/api/v1/billing' => { %read, 'X-Hearth-Relayed' => 1 })->status_is(200)->json_is('/enabled' => JSON::PP::false, 'a relayed call is never relayed again: billing off here answers itself');
+    $t->post_ok('/billing/stripe/webhook' => { 'X-Hearth-Relayed' => 1 } => $body)->status_is(404, 'nor the webhook');
+    is seen_count(), $n, 'nothing relayed';
+    $relay->nodes_for(sub ($f, @) { [] });
+    $t->get_ok('/api/v1/billing' => \%read)->status_is(200)->json_is('/enabled' => JSON::PP::false, 'no node runs billing: off, as before');
+    $t->post_ok('/billing/stripe/webhook' => $body)->status_is(404, 'the webhook: 404 as before');
+    $relay->nodes_for(sub ($f, @) { $nodes{$f} // [] });
+}
+
 # ---- candidates(): which nodes a fleet overview gives, the local node first, this host not twice
 {
     my $d = tempdir(CLEANUP => 1);
@@ -264,6 +318,16 @@ $t->post_ok('/api/v1/drive/trash/empty' => \%write)->status_is(200, 'a POST too:
     $r = Hearth::API::Relay->new(app => $tiny);
     is_deeply [ map { [ $_->{address}, $_->{local} // 0 ] } @{ $r->candidates('drive') } ], [ [ '127.0.0.1', 1 ], [ '198.51.100.1', 0 ], [ '198.51.100.2', 0 ] ], 'this node runs drive: itself first, on the loopback, and its own row of the overview not again';
     my @o = $r->order('drive'); is $o[0]{address}, '127.0.0.1', 'order: the local node first'; is scalar @o, 3;
+    # billing relayed through the api site: only nodes that run both
+    $T = JSON::PP::true;
+    { my $keep = Hearth::Util::slurp("$d/overview.json");
+      spew_atomic("$d/overview.json", JSON::PP->new->encode({ generated_at => time, features => [qw(billing api)], nodes => [
+        { node => '198.51.100.11', hostname => 'b1', reachable => $T, features => { billing => { state => 'ok' }, api => { state => 'ok' } } },
+        { node => '198.51.100.12', hostname => 'b2', reachable => $T, features => { billing => { state => 'ok' } } } ] }));
+      my $rb = Hearth::API::Relay->new(app => TinyApp->new);
+      is_deeply [ map { $_->{address} } @{ $rb->candidates('billing', 'api') } ], ['198.51.100.11'], 'billing and api: the node without api left out';
+      is_deeply [ map { $_->{address} } @{ $rb->candidates('billing') } ], [qw(198.51.100.11 198.51.100.12)], 'billing alone: both';
+      spew_atomic("$d/overview.json", $keep); }
     my @o2 = $r->order('drive'); is $o2[1]{address}, '198.51.100.2', 'the others turn'; is $o2[2]{address}, '198.51.100.1';
     is_deeply [ $r->order('search') ], [], 'nobody: nothing to order';
     # a stale copy is read again after overview_ttl

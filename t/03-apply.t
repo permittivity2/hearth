@@ -271,6 +271,41 @@ is Hearth::Node::version_certified('9', []), undef, 'nothing certified';
     $cfg->set_feature('hooky', enabled => 0);
 }
 
+# 9b. a partial apply (hearth enable X): the daemons here whose view of the config changed with the switch are reconciled
+#     too (a restart: the API daemon answers billing at once), the others not; not when the catch-up is held back
+{
+    spew_atomic("$d/features/$_.yml", "name: $_\nsummary: s\nmodule: Hearth::Module::Svc\nunits: []\n") for qw(svc calm);
+    spew_atomic("$d/features/flip.yml", "name: flip\nsummary: f\nmodule: Hearth::Module::Flip\nunits: []\n");
+    { package Hearth::Module::Svc; use parent 'Hearth::Module'; our (@calls, %changed);
+      sub config_restarts ($self) { 1 } sub config_changed ($self) { return ($changed{ $self->name }, {}) }
+      sub reconcile ($self) { push @calls, $self->name; return ('restarted hearth-' . $self->name . ' (its configuration changed: features)') } }
+    { package Hearth::Module::Flip; use parent 'Hearth::Module'; sub reconcile ($self) { return () } }
+    $INC{'Hearth/Module/Svc.pm'} = 1; $INC{'Hearth/Module/Flip.pm'} = 1;
+    my %mods = (svc => Hearth::Module::Svc->new(name => 'svc', config => $cfg, fcfg => { enabled => 1 }), calm => Hearth::Module::Svc->new(name => 'calm', config => $cfg, fcfg => { enabled => 1 }),
+                flip => Hearth::Module::Flip->new(name => 'flip', config => $cfg, fcfg => { enabled => 1 }));
+    $cfg->set_feature($_, enabled => 1) for qw(svc calm flip);
+    %Hearth::Module::Svc::changed = (svc => ['features'], calm => []);
+    @Hearth::Module::Svc::calls = ();
+    my (undef, undef, $a3) = world(install => 0, reconcile => 1, only => ['flip'], modules => sub ($n) { $mods{$n} });
+    my $r3 = $a3->run;
+    is_deeply \@Hearth::Module::Svc::calls, ['svc'], 'enable flip: the daemon whose view changed is reconciled, the calm one not' or diag explain $r3;
+    like "@{ $r3->{changed} }", qr/svc: restarted hearth-svc \(its configuration changed: features\)/, 'and says so';
+    @Hearth::Module::Svc::calls = ();
+    (undef, undef, $a3) = world(install => 0, reconcile => 1, only => ['flip'], catchup => 0, modules => sub ($n) { $mods{$n} });
+    $a3->run;
+    is_deeply \@Hearth::Module::Svc::calls, [], 'catchup held back (hearth enable a b c, all but the last): not yet';
+    @Hearth::Module::Svc::calls = ();
+    (undef, undef, $a3) = world(install => 0, reconcile => 1, only => ['svc'], modules => sub ($n) { $mods{$n} });
+    $a3->run;
+    is_deeply \@Hearth::Module::Svc::calls, ['svc'], 'the feature switched itself: reconciled once, not twice';
+    %Hearth::Module::Svc::changed = (svc => undef, calm => undef);
+    @Hearth::Module::Svc::calls = ();
+    (undef, undef, $a3) = world(install => 0, reconcile => 1, only => ['flip'], modules => sub ($n) { $mods{$n} });
+    $a3->run;
+    is_deeply \@Hearth::Module::Svc::calls, [], 'no record yet (the first apply after an upgrade): nothing';
+    $cfg->set_feature($_, enabled => 0) for qw(svc calm flip);
+}
+
 # 10. forget: a disabled feature's packages go (with what only they pulled in), hearth's mask
 #     comes off, the state forgets it; data stays unless asked; the module's hooks run
 {

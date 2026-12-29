@@ -40,6 +40,8 @@ features:
                                     # this node, else the fleet overview's word ("Mail", below); with none the mail abilities answer 503
     mail_name: imap.example.com     # the name its certificate carries for IMAP (default imap.<base_domain> for an address, else the host name)
     smtp_name: smtp.example.com     # ... and for submission (default smtp.<base_domain> for an address)
+    balance: hash                   # how the edges share api.<bd> over the API nodes (default round robin; docs/edge.md "Balance")
+    relay_sticky: [drive]           # more features whose relayed calls stick to one node per client (chat and billing always do)
 ```
 
 ## Placement
@@ -347,8 +349,13 @@ reachable: <why>"}`.
 
 **Which node.** The fleet overview a master keeps in the realm's database (`docs/fleet.md`, "The fleet screen";
 the file on a master when there is no row) says which nodes run the feature and answer; the API node itself comes
-first when it runs the feature (its own nginx, on the loopback), the others take turns per feature; a node whose
-connection fails before anything was answered is passed over for the next. The connection goes to the node's
+first when it runs the feature (its own nginx, on the loopback), the others take turns per feature -- except for the
+features whose calls belong together per client, **chat and billing** (and any `features.api.relay_sticky: [<feature>]`
+adds), where the order is fixed by the client: rendezvous hashing of a digest of the caller's bearer token (else its
+address) with each node's address, highest first. One device's calls then reach one node while the pool stays the
+same, a node that leaves moves only its own clients, and every API node picks the same node for the same client. A
+node whose connection fails before anything was answered is passed over for the next (for a sticky client: the next
+in its own order). The connection goes to the node's
 own address while TLS carries the site's name (what `curl --resolve` does), never through DNS or the edges; the
 realm's CA (`/etc/hearth/tls/ca.crt`, else `/etc/hearth/ca/ca.crt`) and the public CAs (`/etc/ssl/certs`) are
 both trusted, as the fleet client trusts them. Every relayed request is one line in `hearth-api.service`'s
@@ -884,6 +891,13 @@ account, customer id, live subscriptions, invoices, what they paid, a link to th
 
 Stripe's webhook is no ability: `POST /billing/stripe/webhook` on the same address, no token, the `Stripe-Signature`
 header checked on the raw body (docs/billing.md "The webhook"); refusals count in `hearth_billing_webhook_refused_total`.
+
+**An API node without billing** hands every billing call -- the abilities and the webhook, the raw body and
+`Stripe-Signature` as they came -- to the API of a node that runs **both billing and api** (the relay above, through
+`api.<bd>` on that node's own address, sticky per client), marked `X-Hearth-Relayed: 1` so it is never handed on twice.
+The answer is that node's. With no such node in the fleet overview the answers are as before (`enabled: false`, 503,
+the webhook 404). So billing may run on a pool of its own (`hearth enable api billing` on each member) while the
+realm's other API nodes keep answering for it. `features.api.balance: hash` keeps one client on one API node at the edges.
 
 ## The reference
 

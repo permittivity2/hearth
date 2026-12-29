@@ -98,7 +98,33 @@ features:
     registrar_minutes: 60           # the registrar, at most this often per domain
     nameservers: [ns1, ns2]         # optional: what the delegation should be; default the dns feature's own (its block
     public_ip: [203.0.113.5]        #   on a dns node, else the dns nodes' facts in the realm's database)
+    vip: 198.51.100.243             # a pool of domains nodes: only the holder runs the once-per-pool work (below)
 ```
+
+### A pool of domains nodes
+
+The domains feature has no site and serves no client: what a pool gives it is a node that carries on when another
+goes. Set `vip:` on every member (`docs/redundancy.md`) and only the node that holds it does the once-per-pool work:
+
+- the 5-minute check (`hearth-domains-check.timer` runs on every member; on a member that does not hold the vip it
+  stops at once: `the domains vip ... is held by another node`). By hand on a member, `--domain` or `--all` still reads
+  the glue and the registrar's word, never writes;
+- the registrar writes the minute's `follow_domains` makes, the steps a removal finishes with;
+- the admin page's requests (`domains.check`, `domains.set-glue`): a member leaves them queued for the holder.
+
+The database locks stay as a second guard. `sudo hearth domains ...` from a master (the operator's box) runs on the
+holder (`hearth fleet`: a feature's verb runs on the node that holds its vip). `hearth domains` status and the admin
+facts say `vip <address> held here` or `held elsewhere: standing by`.
+
+**The registrar accounts travel with the join.** Every member needs the same accounts, or a failover leaves the new
+holder unable to read or write: `hearth export` carries `features.registrar.providers` with each account's API key
+and the pins (`features.registrar.domains`), `hearth import` writes the key root-only to
+`/etc/hearth/secrets/registrar-<name>.key` and the settings beside it (and turns registrar on when the exporting node
+had it on). So: add the account on one member (`sudo hearth registrar provider add ...`), then
+`sudo hearth export` there `| sudo hearth import` on each other member. The doctor on a member names an account
+another member has and it lacks (from the fleet's facts, written every minute): `domains: the registrar account main
+is on dom-b but not here ...`. Namecheap whitelists the address the call comes from: every member's way out (the
+edges' public addresses, for a node behind them) must be whitelisted.
 
 ## The table is the source
 
@@ -265,7 +291,7 @@ without it.
 
 - `domains.check { domain }`: Check now's registrar half (any node with the domains feature).
 - `domains.set-glue { domain, to }`: the registrar write, served only where a registrar account is configured
-  (`features.registrar.providers`). The same write is tried every minute by that node (`follow_domains`) and every 5
+  (`features.registrar.providers`) -- and, in a pool with a vip, only by the holder (both kinds are). The same write is tried every minute by that node (`follow_domains`) and every 5
   minutes by the checker, one node at a time (the advisory lock `hearth.domains.write`), so a request that comes before the
   zone answers is no loss.
 

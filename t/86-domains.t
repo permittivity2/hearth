@@ -199,6 +199,34 @@ SKIP: {
     $other->selectrow_array("SELECT pg_advisory_lock(hashtext('hearth.domains.check'))");
     is $dm->run_check->{skipped}, 'another node is running the check', 'one node at a time';
     $other->selectrow_array("SELECT pg_advisory_unlock(hashtext('hearth.domains.check'))");
+    # a pool with a vip (features.domains.vip): the timer's run is the holder's alone; by hand a member may read, never write
+    {
+        my $member = Hearth::Domains->new(cli => $cli, name => 'domains', config => $cfg, fcfg => { %{ $cfg->feature('domains') }, vip => '198.51.100.243' }, connect => sub ($c) { $dbh }, probe => $probe,
+                                          providers => sub ($n) { $prov{$n} }, facts => $facts, now => $now, holder => 0);
+        like $member->run_check->{skipped}, qr/^the domains vip 198\.51\.100\.243 is held by another node: it runs the check/, 'not the holder: the timer\'s run skipped';
+        my $c0 = $calls;
+        my $rr = $member->run_check(domain => 'alpha.example');
+        is_deeply [ map { $_->{domain} } @{ $rr->{glue} } ], ['alpha.example'], 'by hand: a member still reads the glue';
+        ok !@{ $rr->{advanced} // [] } && !@{ $rr->{removed} // [] }, 'and writes nothing';
+        $rr = $member->run_check(all => 1);
+        ok !@{ $rr->{advanced} } && !@{ $rr->{removed} }, '--all on a member: reads only';
+        is_deeply [ $member->follow_domains ], [], 'the minute\'s registrar writes: not on a member';
+        ok !$member->serves_requests, 'the page\'s requests: left to the holder';
+        ok !$member->holds_registrar, 'set-glue: not here, whatever accounts it has';
+        my $holder = Hearth::Domains->new(cli => $cli, name => 'domains', config => $cfg, fcfg => { %{ $cfg->feature('domains') }, vip => '198.51.100.243' }, connect => sub ($c) { $dbh }, probe => $probe,
+                                          providers => sub ($n) { $prov{$n} }, facts => $facts, now => $now, holder => 1);
+        ok !exists $holder->run_check->{skipped}, 'the holder runs it';
+        ok $holder->serves_requests && $holder->holds_registrar, 'and takes the requests';
+        is_deeply $holder->admin_facts, { registrars => [ { name => 't', type => '' } ], vip => '198.51.100.243', holder => JSON::PP::true }, 'the facts: the vip and who holds it';
+        ok $dm->serves_requests, 'no vip: a pool of one serves';
+        # a member without an account another member has: the doctor says so, with the way to carry it
+        my $f2 = [ @$facts, { feature => 'domains', node => 'dom-b', at => time, facts => { registrars => [ { name => 't', type => 'namecheap' }, { name => 'other', type => 'namecheap' } ] } } ];
+        my $m2 = Hearth::Domains->new(cli => $cli, name => 'domains', config => $cfg, fcfg => { %{ $cfg->feature('domains') }, vip => '198.51.100.243' }, connect => sub ($c) { $dbh }, probe => $probe,
+                                      providers => sub ($n) { $prov{$n} }, facts => $f2, now => $now, holder => 0);
+        is_deeply [ $m2->pool_notes ], [ 'domains: the registrar account other is on dom-b but not here: holding the domains vip, this node could not use it -- sudo hearth export on dom-b | sudo hearth import here (it carries features.registrar.providers and the key)' ], 'the doctor names the missing account';
+        my $m3 = Hearth::Domains->new(cli => $cli, name => 'domains', config => $cfg, fcfg => $cfg->feature('domains'), connect => sub ($c) { $dbh }, facts => $f2, now => $now);
+        is_deeply [ $m3->pool_notes ], [], 'no vip: no such note';
+    }
     # the doctor
     my $chk = $dm->check;
     like "@{ $chk->{problems} }", qr/beta\.example: the registration expires in 1?\d days .*auto-renew is off/, 'the doctor: beta expires within two weeks';

@@ -143,6 +143,15 @@ feature with a vip to the vip instead of pooling them over the nodes (`docs/edge
 keepalived not running; the flag and the interface disagreeing (a flag without the address on an
 interface, or the address without a flag -- `systemctl restart keepalived` puts them right).
 
+### Sharing a pool without a vip
+
+A pool whose members are all active (web, chat, billing behind the API) needs no vip: the edges spread its sites over
+the members. How they spread them is the site's balance (`docs/edge.md`, "Balance"): round robin by default, `hash`
+(sticky per client address: chat's default) or `least_conn`, from the feature (`features.<name>.balance`) or from the
+edge (`features.edge.balance`). The API relays a sticky feature's calls (chat, billing) by the client's token in the
+same spirit (`docs/api.md`, "Which node"). A pool whose work must run once (domains: the checks and the registrar
+writes) sets a vip and lets the holder do it (`docs/domains.md`, "A pool of domains nodes").
+
 ### The firewall
 
 With a vip wanted, the firewall feature accepts VRRP (IP protocol 112) on the interface that carries

@@ -90,7 +90,16 @@ features:
     preview: false                  # true: the relay answers (stage M0 of the chat plan: sandboxes only)
     epoch_lag: 5                    # how many epochs back a message may be made and still be accepted
     max_body_kb: 1024               # the largest commit, Welcome or message the relay stores
+    balance: hash                   # how the edges share chat.<bd> over the chat nodes (default hash)
 ```
+
+**A pool of chat nodes.** `chat.<base_domain>` is shared by the edges **sticky per client address** (`balance: hash`,
+the default: nginx's `hash $remote_addr consistent`, `docs/edge.md` "Balance"): a client's long connections land on
+the node its last ones did, and a node that leaves the pool moves only its own clients. `least_conn` or `round_robin`
+here (or `features.edge.balance` on the edges) change it. The API's chat abilities are relayed sticky too: one
+device's token reaches one chat node (`docs/api.md`, "Which node"). Every member reads and writes the one schema in
+the realm's database, so any node can answer any client; the stickiness spreads the load and keeps a client's calls
+together, it holds no state of its own.
 
 The doctor notes a node with `preview: true`.
 

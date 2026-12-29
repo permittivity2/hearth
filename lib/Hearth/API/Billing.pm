@@ -20,7 +20,10 @@ use Hearth::Billing::Store ();
 #                                           fresh from Stripe; a refused request counts in hearth_billing_webhook_refused_total
 #
 # Billing answers on a node where the feature is enabled (features.billing on the API node: the key and the signing secret
-# live there); elsewhere the abilities say so and the webhook answers 404. A test sets $app->{billing_ua} (Stripe's double)
+# live there). An API node without it hands the call -- the webhook too, its raw body and Stripe-Signature as they came --
+# to the API of a node that runs both billing and api (Hearth::API::Relay through api.<realm> on that node's address,
+# sticky per client: one client's calls reach one billing node), marked X-Hearth-Relayed so it is never handed on twice;
+# with no such node the abilities say billing is off and the webhook answers 404, as before. A test sets $app->{billing_ua} (Stripe's double)
 # and $app->{billing_secrets_dir}.
 
 sub register ($class, $app) {
@@ -38,7 +41,26 @@ sub core ($app) {
 }
 use constant OFF => 'billing is not enabled on this realm\'s API node (docs/billing.md)';
 
+# billing off here: the call relayed to a node that runs billing and api, when there is one and the call was not relayed
+# here already. 1 when relayed (the answer is on its way), 0 when the caller answers itself.
+use constant RELAYED => 'X-Hearth-Relayed';
+sub elsewhere ($c) {
+    my $app = $c->app;
+    return 0 if $app->on('billing') || defined $c->req->headers->header(RELAYED);
+    my $relay = eval { $app->relay } or return 0;
+    my @nodes = eval { $relay->order('billing', $c, 'api') };
+    return 0 unless @nodes;
+    my $method = uc $c->req->method;
+    my %h = (RELAYED() => 1);
+    my $sig = $c->req->headers->header('Stripe-Signature');
+    $h{'Stripe-Signature'} = $sig if defined $sig;
+    $relay->relay($c, feature => 'billing', also => 'api', site => 'api', path => $c->req->url->path->to_string, query => $c->req->url->query->to_string,
+                  method => $method, headers => \%h, ($method eq 'GET' || $method eq 'HEAD' ? () : (body => 1)));
+    return 1;
+}
+
 sub billing ($c) {
+    return if elsewhere($c);
     my $me = $c->api_current;
     my $b = core($c->app);
     unless ($b && $b->store->table_ok) {
@@ -48,6 +70,7 @@ sub billing ($c) {
 }
 
 sub invoices ($c) {
+    return if elsewhere($c);
     my $me = $c->api_current;
     my $b = core($c->app);
     return $c->render(json => { items => [], total => 0 }) unless $b && $b->store->table_ok;
@@ -58,6 +81,7 @@ sub invoices ($c) {
 }
 
 sub billing_checkout ($c) {
+    return if elsewhere($c);
     my $me = $c->api_current;
     my $b = core($c->app) or return $c->api_error(503, OFF);
     return $c->api_error(503, 'the billing schema is not in the realm\'s database yet') unless $b->store->table_ok;
@@ -82,6 +106,7 @@ sub billing_checkout ($c) {
 
 # the administrator's list (Hearth::API::Admin::billing_customers)
 sub customers ($c) {
+    return if elsewhere($c);
     my $b = core($c->app) or return $c->api_error(503, OFF);
     return $c->api_error(503, 'the billing schema is not in the realm\'s database yet') unless $b->store->table_ok;
     my $limit = $c->param('limit') // 100;
@@ -94,6 +119,7 @@ sub customers ($c) {
 sub webhook ($c) {
     $c->res->headers->cache_control('no-store');
     my $app = $c->app;
+    return if elsewhere($c);
     my $b = core($app);
     return $c->render(json => { error => 'billing is not enabled here' }, status => 404) unless $b;
     my ($status, $json, $refused) = eval { $b->receive($c->req->body, $c->req->headers->header('Stripe-Signature')) };

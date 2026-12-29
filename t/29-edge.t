@@ -674,6 +674,55 @@ spew_atomic("$d/config.d/firewall.yml", "features:\n  firewall:\n    enabled: tr
 isa_ok edge()->firewall, 'Hearth::Firewall', 'the firewall feature enabled: its module';
 unlink "$d/config.d/firewall.yml";
 
+# ---- balance (docs/edge.md "Balance"): a site's pool shared otherwise than round robin -- as the nodes ask
+# (the web feature's status: balance => { host => mode }), or by hand (features.edge.balance), the hand winning
+{
+    my $with = sub ($a, $b) { $a->{features}[0]{balance} = $b; $a };
+    $answers{'10.50.2.11'} = $with->(node_answer(hostname => 'node-a', hosts => ['chat.home.test', 'login.home.test']), { 'chat.home.test' => 'hash' });
+    $answers{'10.50.2.12'} = $with->(node_answer(hostname => 'node-b', hosts => ['chat.home.test', 'login.home.test']), { 'chat.home.test' => 'hash', 'bad name!' => 'hash', 'login.home.test' => 'nonsense' });
+    my $e = edge(); $e->ask_nodes;
+    my $r = $e->routes;
+    is_deeply $r->{balance}, { 'chat.home.test' => 'hash' }, 'chat: hash, as both nodes ask; the malformed reports left out';
+    is Hearth::Edge::site_mode($r, 'chat.home.test'), 'sticky: hash of the client address', 'the mode in words';
+    is Hearth::Edge::site_mode($r, 'login.home.test'), 'round robin', 'the other site as before';
+    like join("\n", @{ $r->{notes} }), qr/^chat\.home\.test is pooled over 10\.50\.2\.11, 10\.50\.2\.12 \(sticky: hash of the client address, as its nodes ask\)$/m, 'noted';
+    my $s = $e->render_stream;
+    like $s, qr/upstream hearth_edge_tls_chat_home_test \{\n\s+hash \$remote_addr consistent;\n\s+server 10\.50\.2\.11:443 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:443 max_fails=2 fail_timeout=10s;\n\s+\}/, '443: hash consistent in the upstream';
+    like $s, qr/upstream hearth_edge_tls_login_home_test \{\n\s+server 10\.50\.2\.11:443/, 'login: no directive (round robin)';
+    like $e->render_http, qr/upstream hearth_edge_http_chat_home_test \{\n\s+hash \$remote_addr consistent;\n\s+server 10\.50\.2\.11:80/, ':80 the same';
+    my ($rc, $out) = run_verb($e, 'routes');
+    like $out, qr/^https\s+chat\.home\.test\s+10\.50\.2\.11:443, 10\.50\.2\.12:443\s+sticky: hash of the client address\s+node-a, node-b$/m, 'routes shows the mode';
+    like $e->status_text, qr/2 sites by name \(1 sticky\)/, 'the status line counts it';
+    ($rc, $out) = run_verb($e, 'status', '--json');
+    is_deeply decode_json($out)->{routes}{balance}, { 'chat.home.test' => 'hash' }, 'status --json: routes.balance';
+    # the nodes disagree: round robin, noted
+    $answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['chat.home.test', 'login.home.test']);
+    $e = edge(); $e->ask_nodes; $r = $e->routes;
+    ok !$r->{balance}{'chat.home.test'}, 'disagreement: round robin';
+    like join("\n", @{ $r->{notes} }), qr/^the nodes disagree on how to share chat\.home\.test \(sticky: hash of the client address from 10\.50\.2\.11, round robin from 10\.50\.2\.12\): round robin$/m, 'noted';
+    # by hand: the config wins (and least_conn, and round_robin taking a node's ask back)
+    $e = edge(fcfg => { balance => { 'chat.home.test' => 'least_conn', 'login.home.test' => 'hash' } }); $r = $e->routes;
+    is_deeply $r->{balance}, { 'chat.home.test' => 'least_conn', 'login.home.test' => 'hash' }, 'the config wins';
+    like $e->render_stream, qr/upstream hearth_edge_tls_chat_home_test \{\n\s+least_conn;\n/, 'least_conn rendered';
+    like join("\n", @{ $r->{notes} }), qr/^login\.home\.test is pooled over .* \(sticky: hash of the client address, features\.edge\.balance\)$/m, 'noted with where it comes from';
+    $answers{'10.50.2.12'} = $with->(node_answer(hostname => 'node-b', hosts => ['chat.home.test', 'login.home.test']), { 'chat.home.test' => 'hash' });
+    $e = edge(fcfg => { balance => { 'chat.home.test' => 'round_robin' } }); $e->ask_nodes;
+    ok !$e->routes->{balance}{'chat.home.test'}, 'round_robin by hand takes the nodes\' ask back';
+    # a pool of one or a vip site: no directive
+    $answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['login.home.test']);
+    $e = edge(); $e->ask_nodes;
+    unlike $e->render_stream, qr/hash \$remote_addr/, 'one node: no directive';
+    is Hearth::Edge::site_mode($e->routes, 'chat.home.test'), 'one node', 'one node';
+    # the config checks
+    my $c = edge(fcfg => { balance => { 'chat.home.test' => 'sticky', 'not a name' => 'hash' } })->check;
+    like join("\n", @{ $c->{problems} }), qr/balance: chat\.home\.test -> 'sticky' is not round_robin, hash or least_conn/, 'a bad mode is a problem';
+    like join("\n", @{ $c->{problems} }), qr/balance: 'not a name' is not a host name/, 'a bad name is a problem';
+    like join("\n", @{ edge(fcfg => { balance => 'hash' })->check->{problems} }), qr/balance must be a mapping/, 'not a mapping';
+    is Hearth::Edge::balance_mode('least-connections'), 'least_conn', 'spellings: least-connections';
+    is Hearth::Edge::balance_mode('Round Robin'), 'round_robin', 'Round Robin';
+    is Hearth::Edge::balance_mode('rotate'), undef, 'unknown: undef';
+}
+
 # ---- disable puts nginx back; forget drops the kept answers too
 $e = edge();
 @ch = $e->disabled;

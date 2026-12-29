@@ -2,6 +2,7 @@ package Hearth::Join;
 use v5.36;
 use POSIX qw(strftime);
 use YAML::XS ();
+use JSON::PP ();
 use Hearth;
 use File::Path qw(make_path);
 use Hearth::Fleet::Sign ();
@@ -21,7 +22,9 @@ use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 # block (nodes, edges, metrics, the masters the exporting node answers to), the
 # exporting node's own master key line with its address (fleet.master), and the
 # realm's look: every file under /etc/hearth/theme (the skin, docs/theme.md, and the
-# landing page's files under landing/, docs/web.md) and the theme: block. `hearth import` on another node reads it on stdin and writes the
+# landing page's files under landing/, docs/web.md) and the theme: block, and the registrar accounts
+# (features.registrar.providers with each account's API key, and the domain pins: every member of a domains pool must
+# be able to make the registrar's reads and writes once it holds the vip, docs/domains.md). `hearth import` on another node reads it on stdin and writes the
 # config drop-ins, secrets, keys and skin files, imports the CA (reissuing its
 # certificate when the certificates feature is on), and allows the masters -- the
 # exporter first of all, so a node trusts its master from the moment it joins
@@ -132,11 +135,37 @@ sub bundle ($self) {
         $out{theme_files} = { map { my $b = $theme->{$_}; $_ => (_is_text($b) ? do { utf8::decode($b); +{ text => $b } } : { base64 => encode_base64($b, '') }) } sort keys %$theme };
     }
     $out{theme} = $cfg->{theme} if ref $cfg->{theme} eq 'HASH' && %{ $cfg->{theme} };
+    my $reg = registrar_bundle($cfg);
+    $out{registrar} = $reg if $reg;
     my $host_name = eval { $cli->node->hostname } // 'this node';
     local $YAML::XS::Boolean = 'JSON::PP';
     return "# hearth export -- the realm's identity for another node; `sudo hearth import` reads it on stdin.\n"
          . "# CONTAINS SECRETS: pipe it, do not keep it. hearthd $Hearth::VERSION, " . strftime('%Y-%m-%d %H:%M', localtime) . " on $host_name.\n"
          . YAML::XS::Dump(\%out);
+}
+
+# the registrar accounts of this node, for the bundle: { providers => { name => its settings with no key file },
+# keys => { name => the API key }, domains => { domain => name }, enabled } -- undef when there is none. A key file that
+# cannot be read here leaves the account out (a member without its key could not use it anyway).
+sub registrar_bundle ($cfg) {
+    my $f = ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{registrar} eq 'HASH' ? $cfg->{features}{registrar} : {};
+    my $p = ref $f->{providers} eq 'HASH' ? $f->{providers} : {};
+    my (%prov, %keys);
+    for my $name (sort grep { /^[a-z][a-z0-9-]*$/ && ref $p->{$_} eq 'HASH' } keys %$p) {
+        my %c = %{ $p->{$name} };
+        my $kf = delete $c{api_key_file};
+        if (defined $kf && length $kf) {
+            next unless -f $kf;
+            my $k = eval { read_secret($kf) };
+            next unless defined $k && length $k;
+            $keys{$name} = $k;
+        }
+        $prov{$name} = \%c;
+    }
+    return undef unless %prov;
+    my %d = ref $f->{domains} eq 'HASH' ? %{ $f->{domains} } : ();
+    delete $d{$_} for grep { !$prov{ $d{$_} // '' } } keys %d;
+    return { providers => \%prov, keys => \%keys, (%d ? (domains => \%d) : ()), enabled => (Hearth::Util::bool($f->{enabled}) ? 1 : 0) };
 }
 
 # the login daemon reads login.secret as hearth-login (group hearth) at its start: readable by the group where the
@@ -252,6 +281,7 @@ sub import_bundle ($self, $text) {
             push @changed, $fl->allow_master($m->{key} =~ s/^\s+|\s+$//gr, \@from);
         }
     }
+    push @changed, $self->_import_registrar($b->{registrar}) if ref $b->{registrar} eq 'HASH';
     if (ref $b->{theme_files} eq 'HASH') {              # the skin: the same files on every node that serves pages (docs/theme.md)
         my $dir = theme_dir();
         for my $rel (sort keys %{ $b->{theme_files} }) {
@@ -275,6 +305,46 @@ sub import_bundle ($self, $text) {
         my $path = $cli->config->update_dropin('theme', sub ($doc) { $doc->{theme} = $b->{theme} }, "# The realm's look (hearth import): theme.skin, product, footer, sites -- docs/theme.md.\n");
         push @changed, 'theme: ' . join(', ', sort keys %{ $b->{theme} }) . " written to $path";
     }
+    return @changed;
+}
+
+# the registrar accounts: each key into its own root-only file (secrets/registrar-<name>.key), the settings into
+# features.registrar.providers pointing at it, the pins merged; an account this node has already keeps its own key file
+# path. Adds and replaces, never removes; turns the registrar feature on only when the exporting node had it on.
+sub _import_registrar ($self, $r) {
+    my $cli = $self->cli;
+    my $prov = ref $r->{providers} eq 'HASH' ? $r->{providers} : {};
+    my $keys = ref $r->{keys} eq 'HASH' ? $r->{keys} : {};
+    my $cur = do { my $f = $cli->config->load->{features}; ref $f eq 'HASH' && ref $f->{registrar} eq 'HASH' ? $f->{registrar} : {} };
+    my $have = ref $cur->{providers} eq 'HASH' ? $cur->{providers} : {};
+    my (@changed, %want);
+    for my $name (sort grep { /^[a-z][a-z0-9-]*$/ && ref $prov->{$_} eq 'HASH' } keys %$prov) {
+        my %c = %{ $prov->{$name} };
+        delete $c{api_key_file};
+        if (defined $keys->{$name} && !ref $keys->{$name} && length $keys->{$name}) {
+            my $kf = (ref $have->{$name} eq 'HASH' && defined $have->{$name}{api_key_file}) ? $have->{$name}{api_key_file} : secrets_dir() . "/registrar-$name.key";
+            my $old = -f $kf ? eval { read_secret($kf) } : undef;
+            unless (defined $old && $old eq $keys->{$name}) { write_secret($kf, $keys->{$name}); push @changed, (defined $old ? 'replaced' : 'wrote') . " $kf" }
+            $c{api_key_file} = $kf;
+        }
+        my %was = ref $have->{$name} eq 'HASH' ? %{ $have->{$name} } : ();
+        my $flat = sub ($h) { return join "\n", map { my $v = $h->{$_}; "$_=" . ((JSON::PP::is_bool($v) || ref($v) =~ /Boolean/) ? ($v ? 1 : 0) : ref $v ? JSON::PP->new->canonical->encode($v) : $v // '') } sort keys %$h };      # true and 1 alike
+        $want{$name} = \%c unless $flat->(\%was) eq $flat->(\%c);
+    }
+    my $pins = ref $r->{domains} eq 'HASH' ? $r->{domains} : {};
+    my $hpins = ref $cur->{domains} eq 'HASH' ? $cur->{domains} : {};
+    my %pin = map { $_ => $pins->{$_} } grep { !ref $pins->{$_} && ($hpins->{$_} // '') ne $pins->{$_} } keys %$pins;
+    my $on = $r->{enabled} && !Hearth::Util::bool($cur->{enabled});
+    return @changed unless %want || %pin || $on;
+    $cli->config->update_feature('registrar', sub ($f) {
+        $f->{providers} = {} unless ref $f->{providers} eq 'HASH';
+        $f->{providers}{$_} = $want{$_} for keys %want;
+        if (%pin) { $f->{domains} = {} unless ref $f->{domains} eq 'HASH'; $f->{domains}{$_} = $pin{$_} for keys %pin }
+        $f->{enabled} = JSON::PP::true if $on;
+    });
+    push @changed, 'registrar account' . (keys %want == 1 ? ' ' : 's ') . join(', ', sort keys %want) if %want;
+    push @changed, 'registrar pins: ' . join(', ', map { "$_ -> $pin{$_}" } sort keys %pin) if %pin;
+    push @changed, 'registrar turned on (as on the exporting node)' if $on;
     return @changed;
 }
 

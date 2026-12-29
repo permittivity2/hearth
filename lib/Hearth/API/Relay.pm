@@ -7,6 +7,7 @@ use Mojo::IOLoop;
 use Socket qw(getaddrinfo AI_NUMERICHOST SOCK_STREAM IPPROTO_TCP);
 use Sys::Hostname ();
 use Time::HiRes ();
+use Digest::MD5 ();
 use Hearth::Fleet::Overview ();
 use Hearth::Util qw(errmsg);
 
@@ -28,7 +29,10 @@ use Hearth::Util qw(errmsg);
 # Which node. The fleet overview a master keeps in the realm's database (Hearth::Fleet::Overview::load -- the row
 # fleet.overview, else the file on a master; read again every overview_ttl seconds) says which nodes run the
 # feature and answer; this node comes first when it runs the feature itself (127.0.0.1 -- its own nginx), the
-# others in round robin per feature. With no overview yet and the feature not here: 503 {"error": "no node runs
+# others in round robin per feature -- or, for a feature whose calls belong together per client (chat and billing by
+# default; features.api.relay_sticky names others), in an order fixed by the client: rendezvous hashing of the
+# caller's token (else its address) with each node's address, so one client's calls reach one node while the pool
+# stays the same, a node that leaves moves only its own clients, and every API node picks the same one. With no overview yet and the feature not here: 503 {"error": "no node runs
 # <feature> in this realm"}. A node whose connection fails before anything was answered is passed over for the
 # next one (nothing reached it); when no node answers: 502 {"error": "<feature> is not reachable: <why>"}.
 #
@@ -52,10 +56,19 @@ has timeout => 60;
 has body_timeout => 600;
 has overview_ttl => 30;
 has nodes_for => undef;          # a code ref ($feature) -> [ { address, name, local } ] in place of candidates(): a test's nodes
+use constant STICKY_DEFAULT => qw(chat billing);
 has round => sub { {} };         # the round robin's position per feature
+has sticky => sub ($self) {      # the features relayed sticky per client: chat and billing, and features.api.relay_sticky
+    my $f = eval { $self->app->hearth->{features}{api} };
+    my $more = ref $f eq 'HASH' ? $f->{relay_sticky} : undef;
+    return { map { $_ => 1 } STICKY_DEFAULT, (ref $more eq 'ARRAY' ? grep { defined && !ref } @$more : ()) };
+};
 
 # the site a feature answers on: <feature>.<base_domain> (the daemon's site host is its name for these)
 sub site_host ($self, $feature) { return $feature . '.' . $self->app->base_domain }
+# the relayed request's site: the feature's own, or the one named (site => 'api': billing, which has no site of its own,
+# answers in the API daemon of a node that runs it)
+sub _site ($self, $o) { return $self->site_host($o->{site} // $o->{feature}) }
 
 # ---- which node ------------------------------------------------------------------------------------------------------
 
@@ -74,26 +87,40 @@ sub this_host ($self) { return $self->{this_host} //= _short(Sys::Hostname::host
 # the nodes that run the feature: this one first when it does (its own nginx on the loopback), then every node of the
 # overview that is reachable and has the feature enabled (ok or problem: a problem is the doctor's word, the daemon may
 # well answer); each { address, name, local }
-sub candidates ($self, $feature) {
+sub candidates ($self, $feature, $also = undef) {
     my @n;
-    push @n, { address => '127.0.0.1', name => 'this node', local => 1 } if $self->app->on($feature);
+    push @n, { address => '127.0.0.1', name => 'this node', local => 1 } if $self->app->on($feature) && (!defined $also || $self->app->on($also));
     my $ov = $self->overview;
     for my $row (@{ $ov->{nodes} // [] }) {
         next unless ref $row eq 'HASH' && $row->{reachable} && defined $row->{node};
         my $f = ref $row->{features} eq 'HASH' ? $row->{features}{$feature} : undef;
         next unless ref $f eq 'HASH' && ($f->{state} // 'off') =~ /^(?:ok|problem)$/;
+        if (defined $also) { my $g = ref $row->{features} eq 'HASH' ? $row->{features}{$also} : undef; next unless ref $g eq 'HASH' && ($g->{state} // 'off') =~ /^(?:ok|problem)$/ }
         next if @n && $n[0]{local} && _short($row->{hostname}) eq $self->this_host;
         push @n, { address => $row->{node}, name => $row->{hostname} // $row->{node} };
     }
     return \@n;
 }
-# the order to try: the local node first, the others from where the round robin stands for this feature
-sub order ($self, $feature) {
-    my @all = @{ ($self->nodes_for // sub ($f) { $self->candidates($f) })->($feature) };
+# the order to try: the local node first, the others from where the round robin stands for this feature -- or, for a
+# sticky feature with a client to stick to ($c: its token, else its address), by rendezvous hashing: each node scored by
+# md5(client key, node address), highest first; the next ones are where the client goes when its node does not answer
+sub order ($self, $feature, $c = undef, $also = undef) {
+    my @all = @{ ($self->nodes_for // sub ($f, @) { $self->candidates($f, $also) })->($feature, (defined $also ? ($also) : ())) };
     my @local = grep { $_->{local} } @all;
     my @rest = grep { !$_->{local} } @all;
-    if (@rest > 1) { my $i = $self->round->{$feature}++ % @rest; @rest = (@rest[$i .. $#rest], @rest[0 .. $i - 1]) }
+    my $key = @rest > 1 && $self->sticky->{$feature} ? client_key($c) : undef;
+    if (defined $key) { @rest = map { $_->[1] } sort { $b->[0] cmp $a->[0] || $a->[1]{address} cmp $b->[1]{address} } map { [ Digest::MD5::md5_hex("$key\0$_->{address}"), $_ ] } @rest }
+    elsif (@rest > 1) { my $i = $self->round->{$feature}++ % @rest; @rest = (@rest[$i .. $#rest], @rest[0 .. $i - 1]) }
     return (@local, @rest);
+}
+# what a client is known by for a sticky relay: a digest of its bearer token (one device, one token -- never the token
+# itself, never logged), else its address; undef without a request
+sub client_key ($c) {
+    return undef unless $c && eval { $c->req };
+    my $auth = $c->req->headers->authorization;
+    return 't' . Digest::MD5::md5_hex($1) if defined $auth && $auth =~ /^Bearer\s+(\S+)/i;
+    my $a = eval { $c->tx->remote_address };
+    return defined $a && length $a ? "a$a" : undef;
 }
 
 # ---- the connection -----------------------------------------------------------------------------------------------------
@@ -117,7 +144,7 @@ sub ua_for ($self, $node, $long) {
 
 # the request to the app: the site's URL, the headers that pass through, the body as the ability says
 sub build_tx ($self, $ua, $c, $o) {
-    my $host = $self->site_host($o->{feature});
+    my $host = $self->_site($o);
     my $default = $self->scheme eq 'https' ? 443 : 80;
     my $url = Mojo::URL->new($self->scheme . '://' . $host . ($self->port == $default ? '' : ':' . $self->port))->path($o->{path});
     $url->query($o->{query}) if defined $o->{query} && length $o->{query};
@@ -145,7 +172,7 @@ sub build_tx ($self, $ua, $c, $o) {
 # ("no node runs drive in this realm", "drive is not reachable: ..."); a node's own refusal (404, 503) comes back as its code.
 sub fetch ($self, $c, %o) {
     my $feature = $o{feature} // die "fetch: feature is required\n";
-    my @nodes = $self->order($feature);
+    my @nodes = $self->order($feature, $c);
     die "no node runs $feature in this realm\n" unless @nodes;
     my $why = 'no answer';
     my $t0 = [ Time::HiRes::gettimeofday ];
@@ -174,7 +201,7 @@ sub fetch ($self, $c, %o) {
 sub fetch_p ($self, $c, %o) {
     require Mojo::Promise;
     my $feature = $o{feature} // die "fetch_p: feature is required\n";
-    my @nodes = $self->order($feature);
+    my @nodes = $self->order($feature, $c);
     return Mojo::Promise->reject("no node runs $feature in this realm\n") unless @nodes;
     my $t0 = [ Time::HiRes::gettimeofday ];
     my $p = Mojo::Promise->new;
@@ -207,7 +234,7 @@ my %DROP = map { $_ => 1 } qw(connection transfer-encoding keep-alive server dat
 
 sub relay ($self, $c, %o) {
     my $feature = $o{feature} // die "relay: feature is required\n";
-    my @nodes = $self->order($feature);
+    my @nodes = $self->order($feature, $c, $o{also});
     return $c->api_error(503, "no node runs $feature in this realm") unless @nodes;
     my $long = ($o{body} || $o{stream} || $o{long}) ? 1 : 0;     # long => 1: an answer that may take minutes (a copy)
     $c->render_later;

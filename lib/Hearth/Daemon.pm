@@ -34,6 +34,8 @@ use Hearth::Util qw(run_cmd errmsg);
 #     <name>:
 #       enabled: true
 #       listen: http://127.0.0.1:<port>   # where the daemon listens (loopback; nginx proxies to it)
+#       balance: hash                     # how the edges share the site among the nodes that run it (docs/edge.md "Balance"):
+#                                         #   round_robin, hash (sticky per client address), least_conn; default_balance()
 
 sub init ($self, %o) { $self->{runner} = $o{runner}; $self->{http} = $o{http} }
 sub runner ($self) { return $self->{runner} // \&run_cmd }
@@ -71,7 +73,12 @@ sub web_module ($self) {
 }
 # metrics: the daemon's /metrics (its own counters, Hearth::App::Metrics), which the web feature serves to the metrics
 # node as /_hearth/metrics/<site>/ on the default server
-sub http_sites ($self) { return ({ name => $self->daemon, host => $self->site_host, proxy => $self->listen, metrics => $self->listen, ($self->site_auth ? (auth => 1) : ()) }) }
+sub http_sites ($self) { return ({ name => $self->daemon, host => $self->site_host, proxy => $self->listen, metrics => $self->listen, ($self->site_auth ? (auth => 1) : ()), $self->balance_kv }) }
+# how the edges share the daemon's site among the nodes that run it: features.<name>.balance, else default_balance (undef:
+# round robin); the web feature reports it to the edges (status --json, `balance`), docs/edge.md "Balance"
+sub default_balance ($self) { return undef }
+sub balance ($self) { my $b = $self->fcfg->{balance}; return defined $b && !ref $b && length $b ? "$b" : $self->default_balance }
+sub balance_kv ($self) { my $b = $self->balance; return defined $b ? (balance => $b) : () }
 sub firewall_ports ($self) { return () }      # listens on the loopback; nginx fronts it
 
 sub health ($self) {
@@ -200,6 +207,7 @@ sub check ($self) {
     my (@problems, @notes);
     my $cfg = eval { $self->config->load };
     push @notes, $self->name . ' needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    if (defined(my $b = $self->fcfg->{balance})) { require Hearth::Edge; push @problems, "balance must be round_robin, hash or least_conn (got '" . (ref $b ? ref $b : $b) . "')" unless !ref $b && defined Hearth::Edge::balance_mode($b) }
     push @problems, "listen must be http://host:port (got '" . $self->listen . "')" unless $self->listen =~ m{^http://[A-Za-z0-9.\[\]:_-]+:\d+/?$};
     my $h = $self->health;
     push @problems, 'the ' . $self->daemon . ' daemon answers but its database is ' . ($h->{db} // 'unknown') . ' (hearth apply restarts it)' if $h->{answers} && !$h->{up};

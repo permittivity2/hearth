@@ -43,6 +43,12 @@ Two realm secrets under `/etc/hearth/secrets/`, mode 0640 root:hearth (the API d
 command line, never printed -- `status` shows a key as its kind (`rk_test_...`) and nothing more -- and `hearth export |
 hearth import` carries them to the realm's other billing nodes.
 
+**A pool of billing nodes.** Billing answers in the API daemon, so each member runs `api` and `billing` (`sudo hearth
+enable api billing`; the enable restarts a running API daemon so it answers billing at once). The timer's work is one
+node at a time by the database lock; any member takes a webhook. An API node of the realm WITHOUT billing hands the
+billing calls and the webhook to a member (`docs/api.md`, "Billing"), sticky per client. At the edges,
+`features.api.balance: hash` on the API nodes keeps one client on one API node.
+
 | file | what | how |
 |---|---|---|
 | `stripe.key` | a Stripe **restricted key** (`rk_test_...` / `rk_live_...`) | `sudo hearth billing key < <file>` |
