@@ -2,7 +2,7 @@ name: calendar
 summary: Calendars and contacts that phones sync (CalDAV + CardDAV, Radicale) at calendar.<base_domain>, sign in with the account; a web view under /app/
 module: Hearth::Calendar
 requires: [identity, login, web]
-packages: [radicale, libmojolicious-perl]
+packages: [radicale, libmojolicious-perl, libmail-imapclient-perl, libio-socket-ssl-perl, libemail-mime-perl]   # the mail half: invitations out over submission, the guests' answers read over IMAP, as the person (docs/calendar.md "Guests and invitations")
 units: [radicale.service, hearth-calendar-web.service, hearth-calendar-purge.timer, hearth-calendar-propose.timer]
 ports: [8085]
 footprint:

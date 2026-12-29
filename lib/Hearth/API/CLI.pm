@@ -54,6 +54,9 @@ my %NAMES = (
     'calendar-add' => [qw(cal new)], 'calendar-update' => [qw(cal edit)], 'calendar-delete' => [qw(cal rm)],
     'calendar-settings' => [qw(cal settings)], 'set-calendar-settings' => [qw(cal set)],
     'calendar-suggestions' => [qw(cal suggestions)], 'save-suggestion' => [qw(cal save-suggestion)], 'dismiss-suggestion' => [qw(cal dismiss-suggestion)],
+    # a calendar renamed, recoloured, deleted; guests and invitations (docs/calendar.md "Guests and invitations")
+    'calendar-change' => [qw(cal setcal)], 'calendar-remove' => [qw(cal rmcal)], 'calendar-invite-resend' => [qw(cal invite)],
+    'calendar-set-attendee-status' => [qw(cal rsvp)], 'calendar-invitations' => [qw(cal invitations)], 'calendar-invitation-answer' => [qw(cal answer)],
     # BEGIN calendar import
     'calendar-import' => [qw(cal import)], 'calendar-imports' => [qw(cal imports)], 'calendar-import-status' => [qw(cal import-status)],
     # END calendar import

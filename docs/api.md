@@ -186,7 +186,7 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the suite's setting, `features.mail.reply_identity`, with no switch per account) |
 | drive | the account's files, relayed to the drive app (below): list, tree, item, find, download, upload, mkdir, rename, move, trash (list, restore, destroy, empty), shares and grants, shared with me, zip |
 | notes | the account's notes, relayed to the notes app: list, create, get, update, delete, restore, versions, notebooks, export |
-| calendar | the account's calendars and events, relayed to the calendar app's JSON family ("Calendar", below): calendars list/create, the events of a range (one row per occurrence), one event or one occurrence of a series, add, change, delete, the settings, the AI's suggestions |
+| calendar | the account's calendars and events, relayed to the calendar app's JSON family ("Calendar", below): calendars list/create/rename/recolour/delete, the events of a range (one row per occurrence), one event or one occurrence of a series, add, change, move, delete, guests and reminders, invitations sent (by mail, iTIP) and received (from accounts of the suite), a guest's answer, the settings, the AI's suggestions |
 | contacts | the account's address book, relayed to the contacts app's JSON family ("Contacts", below): the books, the paged list with its filters, one card (as JSON or as a .vcf), add, change, trash and restore, labels, favorites, an import; Merge & fix -- the pairs that may be one person in tiers, a merge, a tier merged whole, not duplicates, the AI's merged card and the consent it needs |
 | search | one search over everything the suite runs, relayed to the search app |
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use |
@@ -426,7 +426,35 @@ event in `current`), `DELETE ...[?recurrence_id=&etag=]` (the file, or an EXDATE
 series or occurrence), `GET/PUT /calendar/settings` (the suite's zone and week start -- the calendar keeps none per
 account -- and the account's mail-links switches; the PUT sets `mail_links`; automatic proposals are agreed to on the
 page), `GET /calendar/suggestions`, `POST /calendar/suggestions/{token}/save|dismiss` (the AI's proposals from
-incoming mail, for an account that turned them on; 404 on a suite whose calendar AI is off). <!-- BEGIN calendar import -->
+incoming mail, for an account that turned them on; 404 on a suite whose calendar AI is off). **Calendars changed**:
+`PATCH /calendar/calendars/{calendar} {name, color}` (calendar-change: what a phone's "Edit calendar" sets; the slug stays),
+`DELETE /calendar/calendars/{calendar}?confirm=true` (calendar-remove: the calendar and every event in it, for good -- the
+server keeps no trash -- never the account's only one, 409; the guests of its own invitations in it get a cancellation);
+`POST /calendar/calendars` takes `color` too. **Moving an event**: `to_calendar` in the PATCH (the whole series; one occurrence
+cannot move, 400). **Reminders and guests** (`docs/calendar.md`, "Guests and invitations"): every event row and answer carries
+`alarms` (`[{minutes_before, action: display|email}]`, a VALARM each; one a client set at a fixed time or before the end comes as
+`{minutes_before: null, trigger, related}` and goes back as it came), `organizer` (`{email, name}` or null), `attendees`
+(`[{email, name, role: required|optional, rsvp_status: needs-action|accepted|declined|tentative}]`), `is_organizer`, and
+`occurrence_key` (every occurrence of a series has it, the first one too: what `recurrence_id` takes to change or delete that one
+occurrence, so an app need not make a key of its own). POST and PATCH take `alarms` (a list of minutes before the start, strings
+like `"15 email"` or `"1d"`, or objects; `[]` removes them) and `attendees` (the whole list: addresses, `"Ann <ann@example.org>"`,
+or objects; any valid address, inside the suite or out, 100 at most; an answer a guest gave is kept by address), and `notify`
+(false: mail nobody). Saving an event with guests **mails the invitation** -- an iTIP REQUEST (RFC 5546) as iMIP (RFC 6047): plain
+words, the calendar object inline (text/calendar; method=REQUEST) and as invite.ics -- from the account's own address through the
+suite's submission port as the account, counted against its mail-out limit like any mail; a guest added later gets it then; a
+change a guest would see (not a reminder, not an answer recorded) mails the others an update with the SEQUENCE raised; a guest taken
+off the list and every guest of a deleted event (`DELETE ...?notify=false` sends nothing) get a CANCEL. The answer carries
+`invitations: {sent, updated, cancelled, error}`; the event is saved whether or not the mail server took the mail. `POST
+/calendar/events/{calendar}/{file}/invite {to?}` (calendar-invite-resend: again, to every guest or to the ones named), `POST
+/calendar/events/{calendar}/{file}/attendee-status {email, status}` (calendar-set-attendee-status: the organizer records any guest's
+answer, nobody mailed; a guest -- the event's organizer someone else, `email` an address of their own -- answers for themselves, and
+the organizer is told: at once on their event when they are an account here, else by mail, an iTIP REPLY from that address;
+`organizer_told` says which). **Invitations received** from accounts of the suite: `GET /calendar/invitations[?all=true]`
+(calendar-invitations: `state` new | accepted | tentative | declined | cancelled, the event as sent, where it went in the account's
+calendars) and `POST /calendar/invitations/{invitation_id}/answer {answer, calendar?}` (calendar-invitation-answer: yes or maybe
+puts the event in a calendar of the account's with the answer on it, no takes it out; the organizer's event shows the answer at
+once). An answer that comes back **by mail** (Accept in Gmail, Outlook, Apple Mail) to an organizer of this suite is set on the
+event within a minute or two by the reply runner (`hearth calendar invite-replies`). <!-- BEGIN calendar import -->
 **Importing a calendar file** (`docs/calendar.md`, "Importing a calendar"): `POST /calendar/imports` (calendar-import: a
 multipart part `file` -- an .ics, .ical or a .zip of them, Google's export -- with the fields `calendar` (a slug; left out, new
 calendars named as in the file) and `replace` (true: an event there already, by UID, is replaced; off: skipped and counted), or
@@ -759,9 +787,12 @@ grouped by what it is about: `account show|set|activity`, `addresses list`, `blo
 `sessions list|end|end-others`, `tokens list|create|revoke`, `password change`, `invitation accept`; the apps
 through the API, `drive ls|tree|show|find|get|put|mkdir|mv|rename|rm|trash|restore|destroy|empty-trash|shares|share|
 unshare|grant|revoke-grant|shared|zip`, `notes ls|new|show|edit|rm|restore|versions|notebooks|export`, `search <words>
-[--in <source>]`, `mail boxes|ls|read|attachment|send|mv|flag|rm|usage`, `cal ls|mkcal|events|show|new|edit|rm|settings|set|suggestions|save-suggestion|dismiss-suggestion|import|imports|import-status`
+[--in <source>]`, `mail boxes|ls|read|attachment|send|mv|flag|rm|usage`, `cal ls|mkcal|setcal|rmcal|events|show|new|edit|rm|invite|rsvp|invitations|answer|settings|set|suggestions|save-suggestion|dismiss-suggestion|import|imports|import-status`
 (`cal new "Dentist" --start 2026-01-20T16:00 --calendar family`; `cal events --from 2026-01-01 --to 2026-01-31`; `cal rm family 7f3a9c.ics
---recurrence-id 20260121T090000` takes one occurrence out; <!-- BEGIN calendar import -->`cal import export.zip --wait` streams a
+--recurrence-id 20260121T090000` takes one occurrence out; `cal new Lunch --start 2027-02-10T12:00 --attendees ann@example.org --attendees bob@example.net --alarms 15`
+mails the two the invitation; `cal edit family 7f3a9c.ics --to-calendar work` moves it; `cal rsvp family 7f3a9c.ics accepted` answers an
+invitation in your calendar; `cal invitations` and `cal answer 7 accepted` for the ones from this suite; `cal setcal family --color '#2E8B57'`,
+`cal rmcal old --confirm true`; <!-- BEGIN calendar import -->`cal import export.zip --wait` streams a
 calendar file up and, when the server queued it for the background, polls `cal import-status` every two seconds until the counts
 are in; `cal import family.ics --calendar family --replace`; `cal imports` is the table of the account's imports<!-- END calendar import -->), `contacts books|ls|show|new|edit|rm|trash|restore|labels|label|unlabel|star|unstar|vcard|import`
 (`contacts new --given Ann --family Other --emails ann@example.com --labels Friends`; `contacts label <uid> Work Friends`; `contacts import @contacts.vcf`;

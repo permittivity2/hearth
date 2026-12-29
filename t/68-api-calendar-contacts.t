@@ -162,7 +162,8 @@ $ann->post_ok('/app/api/calendars' => \%bearer => 'not json')->status_is(400)->j
 $ann->get_ok('/app/api/events?from=2026-01-01&to=2026-01-31')->status_is(200)->json_is('/from' => '2026-01-01')->json_is('/to' => '2026-01-31')->json_is('/timezone' => 'Europe/Berlin')->json_is('/errors' => []);
 my %row = map { ($_->{file} . ($_->{recurrence_id} // '')) => $_ } @{ $ann->tx->res->json->{items} };
 is_deeply $row{'dentist.ics'}, { calendar => 'family', calendar_name => 'Family', color => '#FF0000', file => 'dentist.ics', uid => 'dentist', etag => $dentist_etag, title => 'Dentist', location => 'Main St, 3', description => "bring the card\nand smile",
-                                 start => '2026-01-20T16:00:00+01:00', end => '2026-01-20T17:00:00+01:00', all_day => Mojo::JSON->false, recurring => Mojo::JSON->false, recurrence_id => undef, changed => Mojo::JSON->false }, 'a UTC event in the account\'s zone, with its offset; the description along';
+                                 start => '2026-01-20T16:00:00+01:00', end => '2026-01-20T17:00:00+01:00', all_day => Mojo::JSON->false, recurring => Mojo::JSON->false, recurrence_id => undef, changed => Mojo::JSON->false,
+                                 occurrence_key => undef, alarms => [ { minutes_before => 30, action => "display" } ], organizer => undef, attendees => [], is_organizer => Mojo::JSON->true }, 'a UTC event in the account\'s zone, with its offset; the description along';
 is $row{'bday.ics'}{start}, '2026-01-15', 'a whole day: a date'; is $row{'bday.ics'}{end}, '2026-01-16', 'its end exclusive'; is $row{'bday.ics'}{all_day}, Mojo::JSON->true;
 is $row{'trip.ics'}{start}, '2026-01-30'; is $row{'trip.ics'}{end}, '2026-02-02', 'a three-day trip: one row, not one per day'; is scalar(grep { $_->{file} eq 'trip.ics' } @{ $ann->tx->res->json->{items} }), 1;
 is $row{'call.ics'}{start}, '2026-01-21T15:00:00+01:00', 'New York 09:00 is 15:00 in Berlin';
@@ -440,7 +441,7 @@ sub seen_count () { return scalar @FakeApps::SEEN }
 # the index: the records are there, with their placeholders
 $t->get_ok('/api/v1' => \%read)->status_is(200);
 my %idx = map { $_->{id} => $_ } @{ $t->tx->res->json->{abilities} };
-is scalar(grep { /^(?:calendars|calendar-|set-calendar|save-suggestion|dismiss-suggestion)/ } keys %idx), 15, 'fifteen calendar abilities in a plain account\'s index';
+is scalar(grep { /^(?:calendars|calendar-|set-calendar|save-suggestion|dismiss-suggestion)/ } keys %idx), 21, 'twenty-one calendar abilities in a plain account\'s index';
 is scalar(grep { /^(?:address-books|contacts-)/ } keys %idx), 23, 'twenty-three contacts abilities (Merge & fix\'s eight among them)';
 is $idx{'calendar-event'}{path}, '/api/v1/calendar/events/{calendar}/{file}', 'an event is named by its calendar and its file'; is $idx{'contacts-get'}{path}, '/api/v1/contacts/{uid}'; is $idx{'contacts-unlabel'}{path}, '/api/v1/contacts/{uid}/labels/{label}';
 is $idx{'calendar-update'}{method}, 'PATCH'; is $idx{'calendar-update'}{scope}, 'write'; is $idx{'contacts-vcard'}{scope}, 'read';

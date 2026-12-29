@@ -73,6 +73,9 @@ NAMES = {
     "calendar-add": ("cal", "new"), "calendar-update": ("cal", "edit"), "calendar-delete": ("cal", "rm"),
     "calendar-settings": ("cal", "settings"), "set-calendar-settings": ("cal", "set"),
     "calendar-suggestions": ("cal", "suggestions"), "save-suggestion": ("cal", "save-suggestion"), "dismiss-suggestion": ("cal", "dismiss-suggestion"),
+    # a calendar renamed, recoloured, deleted; guests and invitations (docs/calendar.md "Guests and invitations")
+    "calendar-change": ("cal", "setcal"), "calendar-remove": ("cal", "rmcal"), "calendar-invite-resend": ("cal", "invite"),
+    "calendar-set-attendee-status": ("cal", "rsvp"), "calendar-invitations": ("cal", "invitations"), "calendar-invitation-answer": ("cal", "answer"),
     # BEGIN calendar import: a file (or a zip of them) into the calendars, the imports so far, one import's status
     "calendar-import": ("cal", "import"), "calendar-imports": ("cal", "imports"), "calendar-import-status": ("cal", "import-status"),
     # END calendar import
@@ -128,7 +131,7 @@ GROUP_HELP = {
     ("drive",): "your drive: list, get and put files, folders, the trash, shares by link or with a person, a zip of several",
     ("notes",): "your notes: list, new, show, edit, trash and restore, versions, notebooks, an export",
     ("mail",): "your mail, as you: mailboxes, messages, what came since (a poll), one message and its attachments, send, move, flag, trash, usage, drafts",
-    ("cal",): "your calendar: the calendars, the events of a range of days, one event, new, edit, rm (a series or one occurrence), the settings, the AI's suggestions, an import of an .ics or a zip of them",
+    ("cal",): "your calendar: the calendars (make, rename, recolour, delete), the events of a range of days, one event, new, edit, rm (a series or one occurrence), guests and reminders, invitations sent and received, the settings, the AI's suggestions, an import of an .ics or a zip of them",
     ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import; Merge & fix (dups, merge, merge-all, not-dups, merge-suggest, ai-consent)",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
     ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete, standing (limit, ban, reinstate) and its history, invites (how many it has left)",
@@ -192,7 +195,8 @@ TABLE_COLUMNS = {
     "mail-list": ("uid", "date", "from", "subject"), "mail-identities": ("address", "kind", "default", "identity"), "mail-drafts": ("uid", "date", "to", "subject"),
     "drive-list": ("id", "name", "kind", "size", "modified"), "drive-find": ("id", "name", "size", "kind"), "drive-trash": ("id", "name", "size", "kind", "deleted_at"),
     "notes-list": ("note_id", "title", "notebook", "folder", "pinned", "updated_at"),
-    "calendars": ("slug", "name", "color"), "calendar-events": ("start", "end", "title", "calendar", "location", "recurrence_id"),
+    "calendars": ("slug", "name", "color"), "calendar-events": ("start", "end", "title", "calendar", "location", "occurrence_key"),
+    "calendar-invitations": ("invitation_id", "state", "start", "title", "address"),
     "calendar-suggestions": ("token", "when", "title", "where", "sender"),
     "calendar-imports": ("import_id", "state", "file", "added", "skipped", "failed", "asked_at"),
     "contacts-list": ("uid", "name", "email", "tel", "org", "starred", "labels"), "contacts-trash": ("uid", "name", "email", "tel", "trashed"),

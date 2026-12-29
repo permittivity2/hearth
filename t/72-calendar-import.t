@@ -457,7 +457,7 @@ SKIP: {
     $dbh->do('SET client_min_messages TO warning');
     my $schema = Hearth::DB::Schema->new(dbh => $dbh, dir => "$root/schema");
     $schema->ensure; $schema->apply('identity');
-    is_deeply [ map { $_->{name} } $schema->apply('calendar') ], [ 'ai_consent', 'mail_links', 'imports' ], 'the calendar schema migrates to the imports';
+    is_deeply [ map { $_->{name} } $schema->apply('calendar') ], [ 'ai_consent', 'mail_links', 'imports', 'invites' ], 'the calendar schema migrates to the imports';
     my ($acct) = $dbh->selectrow_array("INSERT INTO identity.accounts (email) VALUES ('ann\@example.com') RETURNING account_id");
     my $s = Hearth::Calendar::Imports->new(dbh => $dbh);
     ok $s->tables_ok, 'the table is there'; is_deeply [ $s->list($acct) ], [], 'nothing yet'; is $s->in_flight($acct), 0;

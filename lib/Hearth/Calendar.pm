@@ -53,12 +53,16 @@ use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 #         model: claude-sonnet-5-5          # propose, relate, zone
 #         research_model: claude-opus-5-5   # "find out more" (web search)
 #         auto_per_account_per_day: 50      # the arrival runner's proposals per account per 24 hours (mail links, docs/calendar.md)
+#       mail_host: 203.0.113.60             # invitations out (submission) and guests' answers in (IMAP), as the person
+#                                           # (docs/calendar.md "Guests and invitations"); left out: what the API would use
 #       vip: 203.0.113.50                   # the pool's floating address (Hearth::VIP): Radicale is one writer at a
 #                                           # time, so only the node that holds it is reached, and it needs shared storage
 #
 #   hearth calendar status | url
 #   hearth calendar propose-links       the arrival runner, once: mail links with no proposal yet for accounts that turned
 #                                       "propose automatically" on (hearth-calendar-propose.timer, every minute)
+#   hearth calendar invite-replies      the reply runner, once: guests' answers by mail set on the organizers' events (docs/calendar.md
+#                                       "Guests and invitations"; the same timer, every minute; one node of a pool at a time)
 #   hearth calendar purge               drop mail links past their days (hearth-calendar-purge.timer, daily)
 #   hearth calendar accounts [--json]   who has calendars and address books, how many items -- never the content
 #   hearth calendar import <email> <file.ics|file.zip|file.vcf> [--name <display name>]   a calendar (or a zip of them) or an address book from another system
@@ -95,6 +99,7 @@ sub verbs ($self) {
         { name => 'url', summary => 'the address to give a phone or a calendar program', code => 'cmd_url', read => 1 },
         { name => 'accounts', args => '[--json]', summary => 'who has calendars and address books, how many items (never the content)', code => 'cmd_accounts', root => 1, read => 1 },
         { name => 'propose-links', args => '[--dry-run]', summary => 'the arrival runner: ask the AI about mail that came in for accounts that switched "propose automatically" on (what hearth-calendar-propose.timer runs, every minute)', code => 'cmd_propose_links', root => 1 },
+        { name => 'invite-replies', summary => 'the reply runner: guests\' answers by mail (iTIP REPLY) in the organizers\' INBOX set on their events (what hearth-calendar-propose.service runs first, every minute)', code => 'cmd_invite_replies', root => 1 },
         { name => 'purge', summary => 'drop mail links past their days, and the proposals with them (what hearth-calendar-purge.timer runs, daily)', code => 'cmd_purge', root => 1 },
         { name => 'import', args => '<email> <file.ics|file.zip|file.vcf> [--name <display name>] [--dry-run]', summary => 'a calendar (.ics: events, to-dos, journal entries; a .zip of them, one collection each) or an address book (.vcf: cards) from another system becomes a collection of the account; what is there already (by UID) is left alone', code => 'cmd_import', root => 1 },
     );
@@ -381,6 +386,31 @@ sub cmd_propose_links ($self, @args) {
                                           log => sub (@l) { $self->say('calendar: ' . $_) for @l })->run;
     $self->say(sprintf('calendar: %d link%s claimed, %d proposed, %d skipped by the gate, %d failed%s', $r->{claimed}, $r->{claimed} == 1 ? '' : 's', @$r{qw(proposed skipped failed)},
                        $r->{released} ? ", $r->{released} released" : '')) if $r->{claimed};
+    return $r->{failed} ? 1 : 0;
+}
+# the reply runner (Hearth::Calendar::Replies): while someone has an event with guests open, their INBOX is read for answers. One node of
+# a pool at a time (a PostgreSQL advisory lock taken without waiting: the others skip this minute)
+sub cmd_invite_replies ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth calendar invite-replies\n" if @args;
+    require Hearth::Calendar::Invites; require Hearth::Calendar::Replies; require Hearth::Calendar::Post;
+    my $dbh = eval { $self->dbh } or return 0;          # no database here: nothing to do
+    my $store = Hearth::Calendar::Invites->new(dbh => $dbh);
+    return 0 unless $store->tables_ok;
+    return 0 if $self->dry_run;
+    my ($got) = $dbh->selectrow_array("SELECT pg_try_advisory_lock(hashtext('hearth.calendar.invite-replies'))");
+    return 0 unless $got;
+    my $cfg = $self->config->load;
+    my $post = $self->{post} // Hearth::Calendar::Post->new(cfg => $cfg, identity => $self->identity, overview => sub {
+        require Hearth::Fleet::Store; require Hearth::Fleet::Overview;
+        return Hearth::Fleet::Overview::load(store => Hearth::Fleet::Store->new(dbh => $dbh));
+    });
+    my $r = eval { Hearth::Calendar::Replies->new(store => $store, post => $post, dav => $self->dav, log => sub (@l) { $self->say('calendar: ' . $_) for @l })->run };
+    my $err = $@;
+    $dbh->selectrow_array("SELECT pg_advisory_unlock(hashtext('hearth.calendar.invite-replies'))");
+    die "calendar: the reply runner failed: " . errmsg($err) . "\n" unless $r;
+    $self->say(sprintf('calendar: %d organizer%s, %d message%s looked at, %d answer%s, %d set%s', $r->{organizers}, $r->{organizers} == 1 ? '' : 's', $r->{messages}, $r->{messages} == 1 ? '' : 's',
+                       $r->{replies}, $r->{replies} == 1 ? '' : 's', $r->{applied}, $r->{failed} ? ", $r->{failed} failed" : '')) if $r->{replies} || $r->{failed};
     return $r->{failed} ? 1 : 0;
 }
 sub cmd_purge ($self, @args) {

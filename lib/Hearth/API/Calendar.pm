@@ -16,6 +16,12 @@ use Hearth::API::Abilities ();
 #   GET    /api/v1/calendar/events/<cal>/<file>[?recurrence_id=]   calendar-event  -> GET    /app/api/events/<cal>/<file>[?recurrence_id=]
 #   PATCH  /api/v1/calendar/events/<cal>/<file>[?recurrence_id=]   calendar-update -> PATCH  (the same)
 #   DELETE /api/v1/calendar/events/<cal>/<file>[?recurrence_id=&etag=]  calendar-delete -> DELETE (the same)
+#   PATCH  /api/v1/calendar/calendars/<cal> {name, color}    calendar-change       -> PATCH  /app/api/calendars/<cal>
+#   DELETE /api/v1/calendar/calendars/<cal>?confirm=true     calendar-remove       -> DELETE /app/api/calendars/<cal>?confirm=true
+#   POST   /api/v1/calendar/events/<cal>/<file>/invite {to}  calendar-invite-resend -> POST  /app/api/events/<cal>/<file>/invite
+#   POST   /api/v1/calendar/events/<cal>/<file>/attendee-status {email, status}   calendar-set-attendee-status -> POST (the same)
+#   GET    /api/v1/calendar/invitations?all=                 calendar-invitations  -> GET    /app/api/invitations
+#   POST   /api/v1/calendar/invitations/<id>/answer {answer, calendar}   calendar-invitation-answer -> POST /app/api/invitations/<id>/answer
 #   GET    /api/v1/calendar/settings                         calendar-settings     -> GET    /app/api/settings
 #   PUT    /api/v1/calendar/settings {mail_links}            set-calendar-settings -> PUT    /app/api/settings
 #   GET    /api/v1/calendar/suggestions                      calendar-suggestions  -> GET    /app/api/suggestions
@@ -61,7 +67,23 @@ sub calendar_events ($c) { return relay($c, path => '/app/api/events', query => 
 sub calendar_add ($c) { return relay($c, path => '/app/api/events', method => 'POST', body => 1) }
 sub calendar_event ($c) { my $p = event_path($c) // return; return relay($c, path => $p, query => occurrence_query($c)) }
 sub calendar_update ($c) { my $p = event_path($c) // return; return relay($c, path => $p, method => 'PATCH', query => occurrence_query($c), body => 1) }
-sub calendar_delete ($c) { my $p = event_path($c) // return; return relay($c, path => $p, method => 'DELETE', query => occurrence_query($c)) }
+sub calendar_delete ($c) { my $p = event_path($c) // return; my $q = occurrence_query($c); my $n = $c->param('notify'); $q = join '&', grep { length } $q, (defined $n ? 'notify=' . esc($n) : ()); return relay($c, path => $p, method => 'DELETE', query => $q) }
+# a calendar by its slug: /app/api/calendars/<slug>, one path segment as CalDAV names it; 400 otherwise
+sub calendar_path ($c) {
+    my $cal = $c->param('calendar') // '';
+    if (!length $cal || $cal =~ m{/} || $cal =~ /^\./ || length $cal > 255) { $c->api_error(400, 'the calendar is its slug, as calendars gives it'); return undef }
+    return '/app/api/calendars/' . esc($cal);
+}
+sub calendar_change ($c) { my $p = calendar_path($c) // return; return relay($c, path => $p, method => 'PATCH', body => 1) }
+sub calendar_remove ($c) { my $p = calendar_path($c) // return; my $v = $c->param('confirm') // ''; return relay($c, path => $p, method => 'DELETE', query => 'confirm=' . esc($v)) }
+sub calendar_invite_resend ($c) { my $p = event_path($c) // return; return relay($c, path => "$p/invite", method => 'POST', body => 1) }
+sub calendar_set_attendee_status ($c) { my $p = event_path($c) // return; return relay($c, path => "$p/attendee-status", method => 'POST', body => 1) }
+sub calendar_invitations ($c) { return relay($c, path => '/app/api/invitations', query => query($c)) }
+sub calendar_invitation_answer ($c) {
+    my $id = $c->param('invitation_id') // '';
+    return $c->api_error(404, 'No such invitation.') unless $id =~ /^\d{1,18}$/;
+    return relay($c, path => "/app/api/invitations/$id/answer", method => 'POST', body => 1);
+}
 sub calendar_settings ($c) { return relay($c, path => '/app/api/settings') }
 sub set_calendar_settings ($c) { return relay($c, path => '/app/api/settings', method => 'PUT', body => 1) }
 sub calendar_suggestions ($c) { return relay($c, path => '/app/api/suggestions') }

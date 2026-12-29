@@ -17,6 +17,8 @@ use XML::LibXML;
 #   $dav->put($email, $href, $ics, etag => $e)      { status, etag, stale } (If-Match; create => 1 sends If-None-Match: * instead)
 #   $dav->delete($email, $href, etag => $e)         { status, stale }
 #   $dav->mkcalendar($email, $href, $name)          { status }
+#   $dav->proppatch($email, $href, name => .., color => ..)   { status }: a calendar renamed, recoloured (displayname, calendar-color)
+#   $dav->items($email, $href)                      [ { href, etag, ics } ] every item of a calendar (a REPORT without a range)
 #   $dav->ping                                      1 when Radicale answers (its own web page, no account needed)
 # http: ($method, $url, \%headers, $body) -> { status, headers => {...}, content }, a fake in tests.
 
@@ -123,6 +125,31 @@ XML
     return \%u;
 }
 
+sub items ($self, $email, $href) {
+    my $r = $self->request($email, 'REPORT', $href, depth => 1, body => <<'XML');
+<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop>
+<C:filter><C:comp-filter name="VCALENDAR"/></C:filter></C:calendar-query>
+XML
+    return [] if $r->{status} == 404;
+    _fail('REPORT', $r) unless $r->{status} == 207;
+    my $xpc = _xpc($r->{content});
+    my @e;
+    for my $resp ($xpc->findnodes('//D:response')) {
+        my $ics = $xpc->findvalue('.//C:calendar-data', $resp);
+        next unless length $ics;
+        push @e, { href => $xpc->findvalue('D:href', $resp), etag => $xpc->findvalue('.//D:getetag', $resp), ics => $ics };
+    }
+    return \@e;
+}
+# a calendar's name and colour, as a phone's "Edit calendar" sets them
+sub proppatch ($self, $email, $href, %p) {
+    my $x = sub ($s) { return $s =~ s/&/&amp;/gr =~ s/</&lt;/gr =~ s/>/&gt;/gr };
+    my $props = join '', (defined $p{name} ? '<D:displayname>' . $x->($p{name}) . '</D:displayname>' : ''), (defined $p{color} ? '<ICAL:calendar-color>' . $x->($p{color}) . '</ICAL:calendar-color>' : '');
+    my $r = $self->request($email, 'PROPPATCH', $href, body => qq{<D:propertyupdate xmlns:D="DAV:" xmlns:ICAL="http://apple.com/ns/ical/"><D:set><D:prop>$props</D:prop></D:set></D:propertyupdate>});
+    _fail('PROPPATCH', $r) unless $r->{status} == 207 || $r->{status} == 200;
+    if ($r->{status} == 207 && $r->{content} =~ /HTTP\/1\.[01] (4\d\d|5\d\d)/) { die "the calendar server refused the change ($1)\n" }
+    return { status => $r->{status} };
+}
 sub get ($self, $email, $href) {
     my $r = $self->request($email, 'GET', $href);
     return undef if $r->{status} == 404;

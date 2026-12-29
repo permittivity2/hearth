@@ -229,7 +229,7 @@ delete $dav->{acct}{'ann@home.test'}{work}{items}{$_} for grep { $dav->{acct}{'a
 $ann->get_ok('/app/e/family/dentist.ics?back=/app/day/2026-01-20')->status_is(200)->text_like('title' => qr/^Dentist .{1,2} home\.test/)->element_exists('form#event[action="/app/e/family/dentist.ics"]')
     ->element_exists(qq{input[name=etag][value='$dentist_etag']})->element_exists('input[name=title][value=Dentist]')->element_exists('input[name=start_date][value=2026-01-20]')->element_exists('input[name=start_time][value="16:00"]', 'UTC 15:00 shown as Berlin 16:00')
     ->element_exists('input[name=end_date][value=2026-01-20]')->element_exists('input[name=end_time][value="17:00"]')->element_exists('input[name=location][value="Main St, 3"]')->text_is('textarea[name=notes]' => "bring the card\nand smile")
-    ->element_exists('input[name=back][value="/app/day/2026-01-20"]')->element_exists_not('select[name=cal]')->content_like(qr/Family/)->element_exists('form[action="/app/e/family/dentist.ics/delete"] button.btn-danger')->content_unlike(qr/This event repeats/);
+    ->element_exists('input[name=back][value="/app/day/2026-01-20"]')->element_exists('select[name=cal] option[value=family][selected]', 'the calendar can be changed: the event moves')->content_like(qr/Family/)->element_exists('form[action="/app/e/family/dentist.ics/delete"] button.btn-danger')->content_unlike(qr/This event repeats/);
 $ann->get_ok('/app/e/family/nope.ics')->status_is(404)->content_like(qr/No such event/);
 $ann->get_ok('/app/e/nocal/x.ics')->status_is(404)->content_like(qr/No such calendar/);
 $ann->get_ok('/app/e/work/todo.ics')->status_is(404)->content_like(qr/not an event/);
