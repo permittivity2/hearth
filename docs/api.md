@@ -522,7 +522,10 @@ What a client sees:
 - `GET /mail/messages/{uid}?mailbox=` -- one message: the headers, `text` (the text/plain part, else the
   text/html one with its tags stripped; `text_from` says which), and the attachments listed with an index,
   name, type and size. Reading does not mark the message read unless `seen=1` says so (one call instead of a read and
-  a `mail-flag`; a write token, since marking is a write).
+  a `mail-flag`; a write token, since marking is a write). For a reply's From menu: `reply_from`, the masked address a
+  reply goes out from by default (the reply identity's record of the address the message came to -- first on To, else
+  Cc, else the envelope, so a Bcc to an alias counts -- while it is still the account's and not blocked; null: the own
+  address), and `delivered_to` / `original_to`, the addresses of the Delivered-To / X-Original-To lines, top first.
 - `GET /mail/messages/{uid}/attachments/{n}?mailbox=` -- **the bytes**, not JSON: the attachment's own
   `Content-Type` and a `Content-Disposition` naming it (`curl -OJ`, or `hearth-cli mail attachment -o`).
 - `GET /mail/identities` (mail-identities, a read token) -- **the addresses the account may write from**, for a
@@ -559,7 +562,12 @@ What a client sees:
   it with its mail domain's key (an own domain's mail with its parent's); Reply-To and Sender are not set -- the reply
   goes to the From. `from` left out is the account's address; the display name
   on the From line is the account's. A reply (`in_reply_to`) to mail that came to a masked address leaves from
-  that address by the reply identity when the suite has it on. **Attachments** come two ways, together or apart:
+  that address by the reply identity when the suite has it on -- **unless the From was chosen**: `from_chosen`
+  (true/false) says so, and a request that names `from` is chosen unless it says `from_chosen: false`. A chosen
+  reply From the account's own address goes to submission with `X-Hearth-From-Chosen: yes`, which the milter honours
+  and strips (`docs/mail.md`, "A From the person chose"); the answer carries `from_chosen`. An app that only defaulted
+  its From menu sends `from_chosen: false` (or no `from`); mail-read's `reply_from` is the default to show.
+  **Attachments** come two ways, together or apart:
   the body as `multipart/form-data` (what `drive-upload` takes) with the same text fields and one or more parts
   named `file` -- each part's filename and content type are the attachment's -- and files already in the drive
   by their id (`drive-list` says them): `attachments`, a list of `{"drive_id": <id>}`, or `drive_id` repeated (a
@@ -575,7 +583,7 @@ What a client sees:
   `mail send --to ann@example.com --subject Menu --text @body.txt --attach menu.pdf --drive-id 57` (`--attach`
   repeats; with it the call goes up as multipart). Audited as `mail.sent` (from, how many recipients, how many
   attachments, the Message-ID -- never the text). **A saved draft** goes with `{"draft_uid": <uid>}` alone (any other
-  field beside it is `400`: one or the other): the stored message is read from the Drafts folder and sent as it is -- its
+  field beside it is `400`: one or the other; `from_chosen` may go with it, else the draft's own marker counts): the stored message is read from the Drafts folder and sent as it is -- its
   To, Cc and text, its own MIME parts (a draft webmail saved with files goes with them), the Bcc line moved into the
   envelope and out of the headers -- with a new Date and Message-ID and the From line set as above (the draft's sender,
   checked as the account's); then the draft is deleted, and the answer carries `draft_uid` and `draft_deleted`. A draft

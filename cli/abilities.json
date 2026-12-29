@@ -913,6 +913,12 @@
           "in" : "body",
           "name" : "draft_uid",
           "required" : false
+        },
+        {
+          "about" : "true or false: the From is the person's choice: the suite keeps it as written. True when `from` is given, false otherwise; false lets the suite's reply identity pick the masked address the original came to.",
+          "in" : "body",
+          "name" : "from_chosen",
+          "required" : false
         }
       ],
       "path" : "/api/v1/mail/send",
@@ -994,6 +1000,12 @@
           "about" : "The Message-ID this answers, for a reply.",
           "in" : "body",
           "name" : "in_reply_to",
+          "required" : false
+        },
+        {
+          "about" : "true or false: the From is the person's choice (kept when the draft is sent); true when `from` is given.",
+          "in" : "body",
+          "name" : "from_chosen",
           "required" : false
         }
       ],

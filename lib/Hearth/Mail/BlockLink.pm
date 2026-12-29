@@ -27,6 +27,9 @@ use Hearth::Util qw(bool spew_atomic);
 # address, leaves From the recorded address instead: the From header (display name kept, a
 # Reply-To or Sender naming the own address too) and the envelope sender (chgfrom). A From the
 # client already set to a masked address is left alone; so is everything else about the message.
+# The rewrite is a DEFAULT: a submission carrying `X-Hearth-From-Chosen: yes` (the API sets it when the person picked
+# the From -- docs/mail.md "A From the person chose") keeps its From. The milter removes that header from every message
+# it sees, submitted or inbound, so it never reaches a mailbox; on port 25 it never means anything.
 # Postfix puts this milter FIRST on the submission service, so opendkim signs the rewritten From.
 #
 # What it never does: block anything itself (the page does, on a POST by the signed-in
@@ -196,12 +199,7 @@ sub reply_possible ($rcpts) { return wants_link($rcpts) }
 # A Message-ID or In-Reply-To value -> the bare id between the angle brackets (the first, if several), or a bare
 # left@right token when the client wrote no brackets. Whitespace dropped, CASE KEPT (RFC 5322 ids compare byte for
 # byte); capped at one header line (998) so a pathological header never becomes a huge key. undef when there is none.
-sub message_id ($raw) {
-    return undef unless defined $raw;
-    my ($id) = $raw =~ /<\s*([^<>\s]+)\s*>/;
-    ($id) = $raw =~ /\A\s*([^\s<>]+\@[^\s<>]+)\s*\z/ unless defined $id;
-    return (defined $id && length $id && length $id <= 998) ? $id : undef;
-}
+sub message_id ($raw) { return Hearth::Mail::BlockLink::Store::message_id_of($raw) }
 # the LAST id in a References header is the direct parent (RFC 5322 3.6.4); used when a client sent References but no In-Reply-To
 sub last_reference ($raw) {
     return undef unless defined $raw;
@@ -303,6 +301,14 @@ my @KEEP = qw(content-type content-transfer-encoding mime-version);
 my @META = qw(message-id subject from date to cc); # what the calendar's row records of the message, To/Cc for the reply line, Message-ID for the reply identity (the first of each)
 my @REPLY = qw(from reply-to sender in-reply-to references);   # what a submitted message's rewrite reads (the first of each)
 
+# The marker of a chosen From: on an authenticated submission, `yes` keeps the From the client wrote (the reply identity
+# is a default, not an override). Only the account itself can set it (the {auth_authen} login), and all it can do is
+# keep the account's own choice of its own addresses -- Postfix's sender maps still decide what it may send from. The
+# milter deletes every copy of the header from every message it sees (submitted, inbound, a client's own), so it never
+# reaches a mailbox and one arriving from outside means nothing.
+use constant CHOSEN_HEADER => 'X-Hearth-From-Chosen';
+sub chosen_value ($v) { return (defined $v && $v =~ /^\s*(?:yes|true|1)\s*$/i) ? 1 : 0 }
+
 # the calendar half of a message: a row, the header value (the link), and the excerpt kept. Own eval at the call: a calendar that
 # cannot be written costs the message its calendar link, never its block link or its delivery.
 sub cal_link ($self, $priv) {
@@ -334,6 +340,7 @@ sub record_replies ($self, $priv) {
 sub reply_rewrite ($self, $ctx, $priv) {
     my $login = $priv->{submission};
     my $h = $priv->{hdr};
+    return (undef, 'the sender chose this From') if $priv->{chosen};
     my $from = single_address($h->{from}) // return (undef, 'From is not one plain mailbox');
     return (undef, 'From is not the own address') unless $from eq $login;    # the client chose a sender of its own (an identity): left alone
     my $parent = message_id($h->{'in-reply-to'}) // last_reference($h->{references}) // return (undef, 'not a reply');
@@ -408,8 +415,13 @@ sub callbacks ($self) {
         },
         header => sub ($ctx, $name, $value) {
             my $priv = $ctx->getpriv or return $cont->();
-            return $cont->() if $priv->{skip};
             my $n = lc($name // '');
+            if ($n eq lc CHOSEN_HEADER) {        # counted whatever else happens: every copy is deleted at end-of-message
+                $priv->{chosen_n}++;
+                $priv->{chosen} = 1 if $priv->{submission} && chosen_value($value);
+                return $cont->();
+            }
+            return $cont->() if $priv->{skip};
             if ($priv->{submission}) { $priv->{hdr}{$n} //= $value if grep { $n eq $_ } @REPLY; return $cont->() }
             return $cont->() unless $priv->{keep} || $priv->{reply};
             if ($priv->{keep} && grep { $n eq $_ } @KEEP) { $priv->{headers} .= "$name: $value\n" }
@@ -430,11 +442,15 @@ sub callbacks ($self) {
         },
         eom => sub ($ctx) {
             my $priv = $ctx->getpriv or return $cont->();
-            return $cont->() if $priv->{skip};
+            if (my $n = $priv->{chosen_n}) {     # the marker never travels on: deleted last to first (a header's index is 1-based)
+                $guard->('eom', sub { $ctx->chgheader(CHOSEN_HEADER, $_, '') for reverse 1 .. $n });
+            }
+            if ($priv->{skip}) { $ctx->setpriv({}); return $cont->() }
             if ($priv->{submission}) {
                 $guard->('eom', sub {
                     my ($id, $kind, $env) = $self->reply_rewrite($ctx, $priv);
                     $self->log("reply identity: a reply by account $id goes out from the masked address ($kind) the original came to -- From" . ($env ? ' and the envelope sender' : ' (the envelope sender could not be changed)') . ' rewritten') if defined $id;
+                    $self->log('reply identity: the sender chose its From -- left as written') if !defined $id && $priv->{chosen} && defined($priv->{hdr}{'in-reply-to'} // $priv->{hdr}{references});
                 });
                 $ctx->setpriv({});
                 return $cont->();

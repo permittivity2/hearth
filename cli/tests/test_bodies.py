@@ -37,8 +37,8 @@ def test_the_arguments_read_as_a_command_line():
     assert cmds["drive-download"].usage_words() == "drive get [<path>] [--id <value>] [-o <file>]"
     assert cmds["drive-item"].usage_words() == "drive show [<path>] [--id <value>]", "an item by its id (the drive's row model)"
     assert cmds["drive-restore"].usage_words() == "drive restore [<name>] [--id <value>]"
-    assert cmds["mail-send"].usage_words() == "mail send [--to <value>] [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>] [--drive-id <value>] [--draft <value>] [--attach <path>]", "a file parameter is --attach, repeatable; drive_id an option; draft_uid is --draft"
-    assert cmds["mail-draft-save"].usage_words() == "mail draft-save [--uid <value>] [--to <value>] [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>]"
+    assert cmds["mail-send"].usage_words() == "mail send [--to <value>] [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>] [--drive-id <value>] [--draft <value>] [--from-chosen <value>] [--attach <path>]", "a file parameter is --attach, repeatable; drive_id an option; draft_uid is --draft"
+    assert cmds["mail-draft-save"].usage_words() == "mail draft-save [--uid <value>] [--to <value>] [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>] [--from-chosen <value>]"
     assert cmds["mail-draft-delete"].usage_words() == "mail draft-rm <uid>" and "drive-upload-status" not in cmds
     assert cmds["mail-send"].file_fields and cmds["mail-send"].file_fields[0]["name"] == "file" and not cmds["drive-upload"].file_fields, "an upload's file parts stay its positionals"
     assert cmds["notes-create"].usage_words() == "notes new <title> [--body <value>] [--format <value>] [--notebook <value>] [--folder <value>] [--pinned <value>]"

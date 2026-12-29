@@ -316,6 +316,8 @@ sub parse_headers ($text) {
     return %h;
 }
 # a MIME-encoded header value -> characters
+# an X-Hearth-From-Chosen value: does it say the From was chosen? (Hearth::Mail::BlockLink::chosen_value, the milter's reading)
+sub chosen_line ($v) { return (defined $v && $v =~ /^\s*(?:yes|true|1)\s*$/i) ? 1 : 0 }
 sub decode_header ($v) { return undef unless defined $v; my $d = eval { Encode::decode('MIME-Header', $v) }; return $d // $v }
 
 # one word as an IMAP string: quoted, or a literal when it is not plain ASCII (the search says CHARSET UTF-8)
@@ -383,6 +385,8 @@ sub parse_message ($raw) {
     $h{$_} = undef for grep { defined $h{$_} && !length $h{$_} } keys %h;
     my %raw = map { $_->[0] => scalar($msg->header_raw($_->[1])) } ([ date => 'Date' ], [ message_id => 'Message-ID' ], [ in_reply_to => 'In-Reply-To' ], [ references => 'References' ]);
     $_ =~ s/\s+/ /g for grep { defined } values %raw;
+    # where the message was delivered: every Delivered-To (Dovecot's LMTP writes the envelope recipient) and X-Original-To line, top first, as addresses
+    my %dest = map { my $n = $_->[1]; ($_->[0] => do { my %s; [ grep { !$s{$_}++ } map { addresses_of($_) } $msg->header_raw($n) ] }) } ([ delivered_to => 'Delivered-To' ], [ original_to => 'X-Original-To' ]);
     my ($plain, $html, @att, @parts);
     my $n = 0;
     $msg->walk_parts(sub ($p) {
@@ -405,12 +409,12 @@ sub parse_message ($raw) {
     });
     my $text = defined $plain ? $plain : defined $html ? strip_html($html) : '';
     $text =~ s/\r\n/\n/g;
-    return { %h, %raw, date_epoch => parse_date($raw{date}), text => $text, text_from => (defined $plain ? 'plain' : defined $html ? 'html' : 'none'), attachments => \@att, parts => \@parts, size => length $raw };
+    return { %h, %raw, %dest, date_epoch => parse_date($raw{date}), text => $text, text_from => (defined $plain ? 'plain' : defined $html ? 'html' : 'none'), attachments => \@att, parts => \@parts, size => length $raw };
 }
 
 # a message to send: text/plain in UTF-8, the headers encoded, Date and Message-ID set; returns ($raw, $message_id).
 #   compose(from => { address, name }, to => [..], cc => [..], bcc => [..] (a draft's: written as a Bcc line), subject => ..., text => ..., in_reply_to => ..., references => ..., now => epoch, host => for the Message-ID,
-#           attachments => [ { name, type, body (bytes) }, ... ])
+#           attachments => [ { name, type, body (bytes) }, ... ], headers => [ name => value, ... ] (extra lines))
 # With attachments the message is multipart/mixed: the text first, then each file as its own part, base64, with the
 # name on the Content-Type and the Content-Disposition (RFC 2231 `filename*=` beside an ASCII `filename=` when the
 # name has characters outside ASCII, as mail-attachment serves one).
@@ -426,6 +430,7 @@ sub compose (%m) {
     push @hdr, 'Subject' => ($m{subject} // ''), 'Date' => Email::Date::Format::email_date($m{now} // time), 'Message-ID' => $mid;
     push @hdr, 'In-Reply-To' => $m{in_reply_to} if defined $m{in_reply_to} && length $m{in_reply_to};
     push @hdr, 'References' => $m{references} if defined $m{references} && length $m{references};
+    push @hdr, @{ $m{headers} } if ref $m{headers} eq 'ARRAY';     # extra lines as [ name, value, ... ] (a draft's X-Hearth-From-Chosen)
     my $text = $m{text} // '';
     $text =~ s/\r?\n/\n/g;
     $text .= "\n" unless $text eq '' || $text =~ /\n\z/;

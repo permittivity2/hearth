@@ -61,6 +61,14 @@ sub purge ($self) {
 # account; on submission it asks for the address a reply's In-Reply-To names. A row lives `reply_days` (400:
 # people answer old mail; old prod kept its records that long), purged by the same timer as the links.
 sub reply_days ($self) { return $self->{reply_days} // 400 }
+# A Message-ID or In-Reply-To value -> the bare id between the angle brackets (the first, if several), or a bare id@host;
+# capped at one header line (998). undef when there is none. (Hearth::Mail::BlockLink::message_id; the API's reply_from too)
+sub message_id_of ($raw) {
+    return undef unless defined $raw;
+    my ($id) = $raw =~ /<\s*([^<>\s]+)\s*>/;
+    ($id) = $raw =~ /\A\s*([^\s<>]+\@[^\s<>]+)\s*\z/ unless defined $id;
+    return (defined $id && length $id && length $id <= 998) ? $id : undef;
+}
 sub reply_table_ok ($self) {
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('mail.reply_identity') IS NOT NULL") };
     return $ok ? 1 : 0;

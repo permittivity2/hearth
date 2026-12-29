@@ -23,14 +23,19 @@ use Mojo::Util ();
 #   GET    /api/v1/mail/mailboxes                      mailboxes        the folders with counts and roles (inbox, sent, trash ...)
 #   GET    /api/v1/mail/messages?mailbox=&limit=&before=&q=   mail-list   the headers, newest first by UID; q = the server's search
 #   GET    /api/v1/mail/changes?since=&mailboxes=      mail-changes     what came since a cursor of an earlier answer, per mailbox, with the counts (a phone's poll)
-#   GET    /api/v1/mail/messages/:uid?mailbox=&seen=1  mail-read        headers, the text (plain, else html stripped), the attachments' list; seen=1 marks it read too
+#   GET    /api/v1/mail/messages/:uid?mailbox=&seen=1  mail-read        headers, the text (plain, else html stripped), the attachments' list; seen=1 marks it read too;
+#                                                                       delivered_to / original_to (the Delivered-To / X-Original-To lines) and reply_from (the
+#                                                                       masked address a reply goes out from by default, as the reply identity recorded it)
 #   GET    /api/v1/mail/messages/:uid/attachments/:n   mail-attachment  the bytes, with their type and name
 #   GET    /api/v1/mail/identities                     mail-identities  the addresses the account may write from (own, the own-domain pattern, aliases, catch-all domains): no mail server asked
 #   POST   /api/v1/mail/send                           mail-send        {to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments: [{drive_id}]} -> 202; from must
 #                                                                       be the account's (Hearth::Identity::Store::address_kind: the rule Postfix enforces); or
 #                                                                       multipart/form-data with the same fields, `file` parts and `drive_id` fields -- the files
 #                                                                       attached, a drive file fetched through the relay as the person (send_body, drive_attachment);
-#                                                                       or {draft_uid} alone: the stored draft sent as it is, then deleted (send_draft)
+#                                                                       or {draft_uid} alone: the stored draft sent as it is, then deleted (send_draft).
+#                                                                       from_chosen (default: true when from is given) keeps the From: a reply From the own
+#                                                                       address carries X-Hearth-From-Chosen to submission, so the reply-identity milter
+#                                                                       leaves it (docs/mail.md "A From the person chose"; the milter strips the header)
 #   GET    /api/v1/mail/drafts?limit=&before=          mail-drafts      the Drafts folder's rows (uid, subject, to, cc, bcc, date, size, has_attachments)
 #   POST   /api/v1/mail/drafts                         mail-draft-save  the text fields of mail-send, all optional, uid? -> { uid }: APPEND with \Draft, the old uid deleted
 #   DELETE /api/v1/mail/drafts/:uid                    mail-draft-delete  gone for good (a draft is no mail to keep in the Trash)
@@ -53,6 +58,7 @@ use constant TOKEN_SECONDS => 120;
 use constant TIMEOUT       => 20;
 use constant MAX_RECIPIENTS => 100;
 use constant FLEET_SECONDS  => 60;      # how long the mail server the fleet overview gave is kept before the overview is read again
+use constant CHOSEN_HEADER  => 'X-Hearth-From-Chosen';    # Hearth::Mail::BlockLink::CHOSEN_HEADER: the From was the person's choice
 use constant NO_MAIL_SERVER => 'no mail server is known to this node: the fleet overview names no mail node, and features.api.mail_host is not set';
 
 sub register ($class, $app) {
@@ -298,12 +304,35 @@ sub mail_read ($c) {
         my $raw = $imap->message($uid);
         my $m = Hearth::Mail::Client::parse_message($raw);
         my ($from_addr) = Hearth::Mail::Client::addresses_of($m->{from});
+        my $reply_from = reply_from($c, $m->{message_id});
         my $flags = $imap->flags($uid);
         if ($mark && !grep { lc($_) eq '\\seen' } @{ $flags // [] }) { $imap->set_flags($uid, add => ['\\Seen']); $flags = $imap->flags($uid) }
         return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), from => $m->{from}, from_address => $from_addr, to => $m->{to}, cc => $m->{cc}, reply_to => $m->{reply_to},
                            subject => $m->{subject}, date => iso($m->{date_epoch}), message_id => $m->{message_id}, in_reply_to => $m->{in_reply_to}, flags => flag_set($flags),
-                           size => $m->{size}, text => $m->{text}, text_from => $m->{text_from}, attachments => $m->{attachments} } };
+                           size => $m->{size}, text => $m->{text}, text_from => $m->{text_from}, attachments => $m->{attachments},
+                           delivered_to => $m->{delivered_to}, original_to => $m->{original_to}, reply_from => $reply_from } };
     });
+}
+
+# The address a reply to this message goes out from by default: the masked address it came to, as the reply identity
+# recorded it on arrival (mail.reply_identity: first on To, else Cc, else the envelope -- so a Bcc to an alias counts),
+# while that address is still the account's and not blocked; undef when nothing is recorded (the own address, then), the
+# record is past its days, or the suite's database cannot say. The same answer the milter's rewrite would give.
+sub reply_from ($c, $message_id) {
+    my $me = $c->api_current;
+    return undef unless defined $message_id && defined $me->{account_id};
+    my $r = eval {
+        require Hearth::Mail::BlockLink::Store;
+        my $id = Hearth::Mail::BlockLink::Store::message_id_of($message_id) // return undef;
+        my $ident = $c->app->identity;
+        my $st = Hearth::Mail::BlockLink::Store->new(dbh => $ident->dbh // return undef);
+        return undef unless $st->reply_table_ok;
+        my $addr = $st->reply_address($me->{account_id}, $id) // return undef;
+        my $k = $ident->address_kind($me->{account_id}, $addr, Hearth::API::Account::mail_domains($c->app)) // return undef;
+        return undef if $k->{kind} eq 'primary' || $st->paused($addr);
+        $addr;
+    };
+    return $r;
 }
 
 sub mail_attachment ($c) {
@@ -339,7 +368,7 @@ sub send_body ($c) {
     if ($req->content->is_multipart || $ct =~ m{^application/x-www-form-urlencoded}) {
         my %f;
         for my $k (qw(to cc bcc drive_id)) { my @v = map { split /\s*,\s*/ } grep { defined && length } @{ $req->every_param($k) }; $f{$k} = \@v if @v }
-        for my $k (qw(subject text from in_reply_to attachments draft_uid uid)) { my $v = $req->param($k); $f{$k} = $v if defined $v }
+        for my $k (qw(subject text from from_chosen in_reply_to attachments draft_uid uid)) { my $v = $req->param($k); $f{$k} = $v if defined $v }
         return { fields => \%f, uploads => [ grep { defined $_->filename && length $_->filename } @{ $req->every_upload('file') } ] };
     }
     my $b = Hearth::API::Account::body($c) // return undef;
@@ -394,8 +423,25 @@ sub text_fields ($me, $b, %o) {
     my $irt = $b->{in_reply_to}; $irt = undef unless defined $irt && $irt =~ /\S/;
     if (defined $irt) { $irt =~ s/^\s+|\s+$//g; $irt = "<$irt>" unless $irt =~ /^<.*>$/; fail(400, 'in_reply_to is one Message-ID like <id@host>') if $irt =~ /[\s<>]/ && $irt !~ /^<[^\s<>]+>$/ }
     $m{irt} = $irt;
+    $m{chosen} = from_chosen($b);
     return \%m;
 }
+# Was the From the person's choice? from_chosen when given (true/false, a JSON boolean or a form's word), else true when the
+# request names a from at all -- the apps send the From the picker shows, and a person who left it alone left it on what the
+# app chose; an app that only defaulted it sends from_chosen: false (or no from) and the suite's reply identity decides.
+sub from_chosen ($b) {
+    my $v = $b->{from_chosen};
+    return (defined $b->{from} && !ref $b->{from} && $b->{from} =~ /\S/) ? 1 : 0 unless defined $v;
+    return $v ? 1 : 0 if JSON::PP::is_bool($v);
+    fail(400, 'from_chosen is true or false') if ref $v;
+    return 1 if $v =~ /^\s*(?:1|true|yes|on)\s*$/i;
+    return 0 if $v =~ /^\s*(?:0|false|no|off|)\s*$/i;
+    fail(400, 'from_chosen is true or false');
+}
+# the marker goes on only where it changes something: a reply, From the account's own address (the one From the milter rewrites)
+sub wants_mark ($me, $from, $chosen, $reply) { return ($chosen && $reply && lc($from // '') eq lc($me->{email} // '')) ? 1 : 0 }
+# the message as submission gets it with the marker on top (the copy in Sent stays without it)
+sub mark_chosen ($raw) { my $nl = $raw =~ /\r\n/ ? "\r\n" : "\n"; return CHOSEN_HEADER . ": yes$nl$raw" }
 # the sender: one of the account's own addresses, by the rule Postfix enforces at the submission port (a blocked one is still the
 # account's) -- undef when it is, else the sentence of the refusal
 sub not_own_sender ($c, $me, $from) {
@@ -423,7 +469,8 @@ sub from_of ($c, $me, $from) { my $acct = eval { $c->app->identity->find($me->{e
 # a message out over submission as the person and its copy in Sent: { queued, saved_to }, or dies fail() with the status a refusal
 # earns. $client is signed in to IMAP already when signed_in => 1 (a draft was read through it), else signed in here for the copy.
 sub deliver ($client, $me, $tok, $from, $rcpts, $raw, %o) {
-    my $sent = eval { $client->send(email => $me->{email}, token => $tok, from => $from, to => $rcpts, message => $raw) };
+    my $out = $o{mark} ? mark_chosen($raw) : $raw;
+    my $sent = eval { $client->send(email => $me->{email}, token => $tok, from => $from, to => $rcpts, message => $out) };
     unless ($sent) {
         my $err = errmsg($@);
         fail(400, $err) if $err =~ /refused (?:a recipient|the sender)/;
@@ -473,13 +520,14 @@ sub mail_send ($c) {
     my ($tok, $drop) = eval { mint($app->identity, $me) };
     return $c->api_error(500, 'could not make a token for the mail server: ' . errmsg($@)) unless defined $tok;
     my $client = $app->mail_client->(%$s, timeout => TIMEOUT);
-    my $r = eval { deliver($client, $me, $tok, $from, [ @to, @cc, @bcc ], $raw_msg) };
+    my $mark = wants_mark($me, $from, $m->{chosen}, defined $m->{irt});
+    my $r = eval { deliver($client, $me, $tok, $from, [ @to, @cc, @bcc ], $raw_msg, mark => $mark) };
     my $err = $@;
     eval { $client->logout };
     $drop->();
     return mail_error($c, $err) unless $r;
     $c->audit('mail.sent', from => $from, recipients => scalar(@to) + scalar(@cc) + scalar(@bcc), message_id => $mid, (@att ? (attachments => scalar @att) : ()));
-    return $c->render(json => { message_id => $mid, from => $from, to => \@to, cc => \@cc, bcc => \@bcc, queued => $r->{queued}, saved_to => $r->{saved_to},
+    return $c->render(json => { message_id => $mid, from => $from, from_chosen => jbool($m->{chosen}), to => \@to, cc => \@cc, bcc => \@bcc, queued => $r->{queued}, saved_to => $r->{saved_to},
                                 attachments => [ map { { name => $_->{name}, type => $_->{type}, size => length($_->{body}), (defined $_->{drive_id} ? (drive_id => $_->{drive_id}) : ()) } } @att ], size => length $raw_msg }, status => 202);
 }
 
@@ -527,13 +575,13 @@ sub mail_draft_save ($c) {
     if (exists $b->{uid}) { $old = draft_uid_of($b->{uid}) // return $c->api_error(400, 'uid is the whole number of a draft to replace (from mail-drafts)') }
     if (defined(my $no = not_own_sender($c, $me, $m->{from}))) { return $c->api_error(400, $no) }
     my ($raw, $mid) = Hearth::Mail::Client::compose(from => from_of($c, $me, $m->{from}), to => $m->{to}, cc => $m->{cc}, bcc => $m->{bcc}, subject => $m->{subject}, text => $m->{text},
-                                                    in_reply_to => $m->{irt}, references => $m->{irt});
+                                                    in_reply_to => $m->{irt}, references => $m->{irt}, ($m->{chosen} ? (headers => [ CHOSEN_HEADER, 'yes' ]) : ()));
     return with_mailbox($c, sub ($imap) {
         my $folder = drafts_of($imap);
         if (defined $old) { $imap->select($folder); fail(404, "no draft with the uid $old") unless $imap->flags($old) }
         my $uid = appended_uid($imap, $folder, $imap->append($folder, $raw, '\\Draft', '\\Seen'), $mid);
         if (defined $old) { $imap->select($folder); $imap->destroy($old) }
-        return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), replaced => (defined $old ? $old : undef), message_id => $mid, size => length $raw } };
+        return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), replaced => (defined $old ? $old : undef), message_id => $mid, from_chosen => jbool($m->{chosen}), size => length $raw } };
     });
 }
 
@@ -571,8 +619,12 @@ sub send_draft ($c, $in) {
         fail(400, 'the draft has no recipients: save it with to first') unless @{ $msg->{rcpts} };
         fail(400, 'at most ' . MAX_RECIPIENTS . ' recipients in all') if @{ $msg->{rcpts} } > MAX_RECIPIENTS;
         my $host = ($from =~ /@(.+)$/)[0];
+        # chosen: from_chosen beside draft_uid, else what the draft was saved with (its X-Hearth-From-Chosen line)
+        my $chosen = exists $b->{from_chosen} ? from_chosen($b) : Hearth::Mail::Client::chosen_line(scalar $msg->{mime}->header_raw(CHOSEN_HEADER));
+        my $reply = (grep { defined && /\S/ } map { scalar $msg->{mime}->header_raw($_) } qw(In-Reply-To References)) ? 1 : 0;
         my ($raw, $mid) = restamp($msg->{mime}, from => from_of($c, $me, $from), host => $host);
-        my $d = deliver($imap, $me, $tok, $from, $msg->{rcpts}, $raw, signed_in => 1);
+        my $d = deliver($imap, $me, $tok, $from, $msg->{rcpts}, $raw, signed_in => 1, mark => wants_mark($me, $from, $chosen, $reply));
+        $d->{chosen} = $chosen;
         # the draft goes once the message is on its way; a draft that cannot be deleted stays, and the answer says so
         my $gone = eval { $imap->select($folder); $imap->destroy($uid); 1 } ? 1 : 0;
         +{ %$d, from => $from, mid => $mid, raw => $raw, to => $msg->{to}, cc => $msg->{cc}, bcc => $msg->{bcc}, gone => $gone };
@@ -581,7 +633,7 @@ sub send_draft ($c, $in) {
     $done->();
     return mail_error($c, $err) unless $r;
     $c->audit('mail.sent', from => $r->{from}, recipients => scalar(@{ $r->{to} }) + scalar(@{ $r->{cc} }) + scalar(@{ $r->{bcc} }), message_id => $r->{mid}, draft => 1);
-    return $c->render(json => { message_id => $r->{mid}, from => $r->{from}, to => $r->{to}, cc => $r->{cc}, bcc => $r->{bcc}, queued => $r->{queued}, saved_to => $r->{saved_to}, attachments => [],
+    return $c->render(json => { message_id => $r->{mid}, from => $r->{from}, from_chosen => jbool($r->{chosen}), to => $r->{to}, cc => $r->{cc}, bcc => $r->{bcc}, queued => $r->{queued}, saved_to => $r->{saved_to}, attachments => [],
                                 size => length $r->{raw}, draft_uid => $uid, draft_deleted => jbool($r->{gone}) }, status => 202);
 }
 # a stored draft read for sending: { mime (Email::MIME), from (the address), to, cc, bcc (address lists), rcpts (every one, once) }
@@ -598,6 +650,7 @@ sub restamp ($mime, %o) {
     require Email::MessageID; require Email::Date::Format;
     my $mid = Email::MessageID->new(host => $o{host} // 'localhost')->in_brackets;
     $mime->header_raw_set('Bcc');
+    $mime->header_raw_set(CHOSEN_HEADER);        # the draft's marker: deliver puts it back on for submission where it counts, never in Sent
     $mime->header_raw_set('Date' => Email::Date::Format::email_date($o{now} // time));
     $mime->header_raw_set('Message-ID' => $mid);
     $mime->header_str_set('From' => Hearth::Mail::Client::address_line([ $o{from} ]));

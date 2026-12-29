@@ -422,6 +422,38 @@ needs no alias row -- the rule names the address. Proven on a sandbox: a reply o
 its `DKIM-Signature` `d=example.com` verifying over the rewritten `From`; the same reply with an unknown `In-Reply-To`
 kept its `From`.
 
+#### A From the person chose
+The rewrite is a **default**, not an override: a person who picks their own address in a From menu on purpose keeps it.
+A submission that carries the header **`X-Hearth-From-Chosen: yes`** is left as written -- the milter reads it on an
+authenticated submission only (`{auth_authen}` set) and then changes neither the `From` nor the envelope (one journal
+line: "the sender chose its From"). The API sets it (`docs/api.md`, mail-send): a request that names `from` counts as
+chosen unless it says `from_chosen: false`, and the header goes on only where it changes something -- a reply, From the
+account's own address -- on the copy handed to submission, never on the copy in Sent. A draft saved with a chosen From
+carries the header in the Drafts folder and keeps the choice when it is sent (by the API or by a mail client).
+
+Who may set it, and why that is safe: only a client signed in as the account reaches the rewrite at all, so the header
+can only keep the account's own choice among its own addresses -- Postfix's sender maps still decide what it may send
+from, and the most it can do is reveal the own address the account itself picked. A mail client of the account's that
+writes the header is honoured the same way (an authenticated submission is the account). On port 25 it means nothing:
+the rewrite never runs there. **The milter deletes every copy of the header from every message it sees** -- submitted
+or inbound, honoured or not -- so it never reaches a mailbox or the other side, and one a stranger writes into mail
+arriving from outside is gone before delivery. (With the milter off -- `block_link: off`, `calendar_links` off -- nothing
+reads or strips it; the API's header then travels on a reply From the own address, saying nothing but "yes".)
+
+Webmail: Roundcube's From menu is not marked. Its identities hold the own address and each alias; a reply to mail that
+came to an alias it knows defaults to that alias (left alone), and one that came to an own-domain address defaults to the
+own address, which the rewrite fixes -- so a person who picks the own address on purpose in webmail still gets the
+masked one. Telling "picked" from "defaulted" needs the compose page's state; not built.
+
+For the apps' default, `mail-read` answers `reply_from`: the address the rewrite would pick for a reply to that message
+(the recorded one, while it is still the account's and not blocked), else null -- so a message that reached an alias only
+by Bcc defaults right too. It also lists `delivered_to` and `original_to` (the Delivered-To / X-Original-To lines).
+Proven on a sandbox with Postfix and the milter: a spoofed marker in mail on port 25 was gone on delivery; replies
+From the own address went out as the masked address without the marker (the API with no `from` or `from_chosen: false`,
+587 plainly) and as the own address with it (the API with `from`, a draft saved with `from`, 587 with the header), no
+delivered copy and no copy in Sent carrying the header. Dovecot's LMTP writes the final recipient into Delivered-To (the
+own address, not the masked one) -- so `reply_from`, not `delivered_to`, is the field to default by.
+
 Why **GET never blocks**: mail-security link prescanners fetch every URL in a message before anyone reads
 it; if opening the link blocked, every alias would block itself on arrival. Opening the link only shows a
 page; the block is a POST from that page, by a signed-in visitor, from a page of ours (`Origin`). Why
