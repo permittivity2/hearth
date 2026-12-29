@@ -71,7 +71,9 @@ my $runner = sub (@cmd) {
     sub new { bless { domains => {}, records => [], next => 1, tx => 0 }, shift }
     sub do ($self, $sql, $attr = undef, @b) {
         if ($sql =~ /^SET /) { return 1 }
+        if ($sql =~ /^SELECT pg_advisory_xact_lock\(hashtext\(\?\)\)$/) { die "the zone lock outside a transaction\n" unless $self->{tx}; push @{ $self->{locks} }, $b[0]; return 1 }
         if ($sql =~ /^DELETE FROM records WHERE domain_id/) { $self->{records} = [ grep { $_->{domain_id} != $b[0] } @{ $self->{records} } ]; return 1 }
+        if ($sql =~ /^DELETE FROM records WHERE id = ANY/) { my %x = map { $_ => 1 } @{ $b[0] }; $self->{records} = [ grep { !$x{ $_->{id} } } @{ $self->{records} } ]; return 1 }
         if ($sql =~ /^INSERT INTO records/) { push @{ $self->{records} }, { id => $self->{next}++, domain_id => $b[0], name => $b[1], type => $b[2], content => $b[3], ttl => $b[4], prio => $b[5] }; return 1 }
         die "unexpected do: $sql";
     }
@@ -84,9 +86,18 @@ my $runner = sub (@cmd) {
         if ($sql =~ /FROM records WHERE domain_id = \?$/) { return [ map { { %$_ } } grep { $_->{domain_id} == $b[0] } @{ $self->{records} } ] }
         if ($sql =~ /FROM domains d LEFT JOIN records/) { return [ map { my $z = $_; my @r = grep { $_->{domain_id} == $z->{id} } @{ $self->{records} }; my ($soa) = grep { $_->{type} eq 'SOA' } @r;
                                                                    { name => $z->{name}, type => $z->{type}, records => scalar @r, serial => $soa ? (split ' ', $soa->{content})[2] : undef } } sort { $a->{name} cmp $b->{name} } values %{ $self->{domains} } ] }
+        if ($sql =~ /HAVING count\(\*\) > 1/) { my %g; $g{ $self->dupkey($_) }++ for @{ $self->{records} }; my %z;
+                                                 for my $k (grep { $g{$_} > 1 } keys %g) { my ($did) = split /\|/, $k; $z{$did}{groups}++; $z{$did}{extra} += $g{$k} - 1 }
+                                                 return [ map { { zone => $self->{domains}{$_}{name}, %{ $z{$_} } } } sort { $self->{domains}{$a}{name} cmp $self->{domains}{$b}{name} } keys %z ] }
         if ($sql =~ /FROM records r JOIN domains d/) { my ($z) = grep { $_->{name} eq $b[0] } values %{ $self->{domains} }; return [] unless $z;
                                                        return [ sort { "$a->{name}$a->{type}$a->{content}" cmp "$b->{name}$b->{type}$b->{content}" } map { { name => $_->{name}, type => $_->{type}, ttl => $_->{ttl}, content => $_->{content}, prio => $_->{prio} } } grep { $_->{domain_id} == $z->{id} } @{ $self->{records} } ] }
         die "unexpected selectall_arrayref: $sql";
+    }
+    sub dupkey ($self, $r) { return join '|', $r->{domain_id}, lc $r->{name}, $r->{type}, $r->{prio} // 0, ($r->{type} eq 'SOA' ? '' : $r->{content}) }
+    sub selectcol_arrayref ($self, $sql, $attr = undef, @b) {
+        if ($sql =~ /^SELECT name FROM domains/) { return [ sort map { $_->{name} } values %{ $self->{domains} } ] }
+        if ($sql =~ /row_number\(\)/) { my (%seen, @ids); for my $r (sort { $a->{id} <=> $b->{id} } grep { $_->{domain_id} == $b[0] } @{ $self->{records} }) { push @ids, $r->{id} if $seen{ $self->dupkey($r) }++ } return \@ids }
+        die "unexpected selectcol_arrayref: $sql";
     }
     sub begin_work ($self) { $self->{tx}++ } sub commit ($self) { $self->{tx}-- } sub rollback ($self) { $self->{tx}-- }
 }

@@ -199,6 +199,40 @@ has no `dns` schema yet, keeps the proofs in `/var/lib/hearth/dns-challenges.yml
 stays 60 seconds. This is what makes `scope: suite` of the certificates feature (docs/certificates.md, "Bundles for the whole
 realm") safe with three dns nodes.
 
+## Several dns nodes writing one zone
+
+Every dns node of a pool writes the same zones into the one shared `pdns` schema -- at `hearth apply`, every minute from
+the refresh timer, and from the certbot hook's `hearth dns challenge`. A zone is rewritten as DELETE + INSERT in one
+transaction, and at PostgreSQL's READ COMMITTED two such transactions on one zone do not see each other: the second
+one's DELETE waits for the first one's rows, finds them gone when the first commits, cannot see the rows the first
+inserted, and inserts its own beside them. On 2026-12-28 two production dns nodes rewrote `mailmasker.org` in the same
+second and every record of it was stored twice (`superchump.com` and `thedude.vip` the same way); PowerDNS answers a
+duplicate once, but `pdnsutil check-all-zones` calls the zones broken ("Duplicate record found in rrset").
+
+- **The zone lock.** Each zone is read, compared and written in one transaction that first takes
+  `pg_advisory_xact_lock(hashtext('hearth.dns.zone:<zone>'))` (dropping a zone too). A second node waits at most
+  **`features.db.lock_wait_seconds`** (60 by default; then `dns: waited 60 s for the lock on zone example.com, another
+  dns node is writing it -- run it again, or raise features.db.lock_wait_seconds`), then reads what the first wrote and
+  writes only when its own view still differs -- usually nothing. COMMIT releases the lock; a killed hearth's connection
+  drops it. A new zone's `domains` row is made under the same lock.
+- **A zone holding a duplicate is rewritten whole** at the next sync, once (`updated zone example.com (37 records, serial
+  ...); 37 duplicate records dropped`), so a refresh heals what an older hearthd or a hand left behind.
+- **The doctor** says it as a problem, on every dns node (the database is the pool's): `66 duplicate records in 3 zones
+  (mailmasker.org 37, superchump.com 14, thedude.vip 15): the same record stored twice -- sudo hearth dns dedupe
+  --dry-run, then sudo hearth dns dedupe`. Two rows are the same record when the zone, name, type, priority and
+  content agree (a ttl apart counts as the same, as for pdnsutil); a zone's SOA rows are one record whatever their
+  serials; the rows `pdnsutil rectify-zone` writes for empty non-terminals (no type) are never counted.
+- **`sudo hearth dns dedupe [<zone>...] [--dry-run]`** removes the duplicate rows -- the lowest id of each record stays --
+  in one transaction per zone under the zone lock, purges pdns's caches, writes one line per zone into the journal
+  (`journalctl -t hearth`: `dns dedupe: mailmasker.org: removed 37 duplicate rows (37 records held more than once)`) and
+  says the total. `--dry-run` counts and changes nothing; a second run says `no record is held twice in any zone`.
+  The SOA serial is left alone: PowerDNS was already answering each record once.
+- **`hearth_dns_duplicate_records{zone}`** in `dns.prom` (node exporter's textfile collector) after every zone sync and
+  every dedupe: the extra rows per zone in the database, 0 for a clean one; the alert `DNSDuplicateRecords`.
+
+No unique index is added to PowerDNS's `records` table: the schema is the package's own `schema.pgsql.sql`, applied as
+shipped, and an index would make the first apply after an upgrade fail on a zone that already holds duplicates.
+
 ## Caches and a pool of dns nodes
 
 PowerDNS keeps two caches: the answers it has built (the packet cache, `cache-ttl`) and the database lookups it has made
@@ -238,6 +272,9 @@ sudo hearth dns zones                 zones in the database, serial, record coun
 sudo hearth dns records [<zone>]      what is in the database for a zone, and which node or feature each record came from (FROM)
 sudo hearth dns refresh [--quiet]     ask every node in fleet.nodes for its records now and rewrite the zones if anything
                                       changed (--quiet: the timer's form, silent unless a zone was rewritten)
+sudo hearth dns dedupe [<zone>...] [--dry-run]
+                                      remove records stored twice (the lowest id stays), one transaction per zone under
+                                      the zone lock, journaled; --dry-run counts ("Several dns nodes writing one zone")
 hearth dns test [<name> [<type>]]     ask this node's pdns (default: SOA of base_domain); exit 1 if it fails
 sudo hearth dns challenge set <name> <value> | clear <name>
                                       publish or remove a DNS-01 proof: the TXT record _acme-challenge.<name> (ttl 60,
@@ -263,3 +300,7 @@ to the listen address that is in `fleet.nodes` (else the first listen address; o
 login service may hold 8081 on the loopback), allowed from `fleet.metrics`, the loopback (the doctor's probe) and
 itself. No API, no key: the metrics path needs none. Written into `pdns.d/hearth.conf` while metrics are wanted
 here; pdns restarts on the change.
+
+**`dns.prom`** (the node exporter's textfile collector, written after every zone sync -- the refresh timer, every minute --
+and every `hearth dns dedupe`): `hearth_dns_duplicate_records{zone}`, the rows of each zone in the database that
+duplicate another row (0 for a clean zone). The alert `DNSDuplicateRecords` fires when any stays above 0 for 30 minutes.

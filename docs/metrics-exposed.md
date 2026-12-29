@@ -92,6 +92,10 @@ reads half:
   (`features.db.max_connections`; a difference is a restart waiting), `hearth_db_connections_used` (the client backends
   open) and `hearth_db_connections{role,client}` (by database role and the client's address; `local` is the socket).
   The `DatabaseConnectionsNearLimit` alert reads the first and third. A Patroni member writes its own copy's numbers.
+- **`dns.prom`** -- the dns feature, on every dns node, after every zone sync (`hearth-dns-refresh.timer`, every minute)
+  and every `hearth dns dedupe` (`dns.md`, "Several dns nodes writing one zone"): `hearth_dns_duplicate_records{zone}`,
+  the rows of each zone that duplicate another (0 when clean). Every dns node of a pool reads the same database, so the
+  alert `DNSDuplicateRecords` takes the max by zone.
 - **`domains.prom`** -- the domains feature, on every node that has it, after each check run (`hearth-domains-check.timer`,
   every 5 minutes; `domains.md`): `hearth_domain_glue_ok{domain,state}` (both public resolvers send the domain to the
   realm's nameservers), `hearth_domain_registrar_ok{domain}`, `hearth_domain_expiry_days{domain}`,

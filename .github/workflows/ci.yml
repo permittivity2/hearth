@@ -200,6 +200,7 @@ jobs:
           sudo doveadm quota get -u mailbox@example.com | grep "STORAGE" | grep " 102400 " >/dev/null
           sudo hearth mail quota mailbox@example.com default >/dev/null
           sudo hearth dns records | grep " MX " >/dev/null
+          sudo hearth dns dedupe --dry-run | grep "no record is held twice in any zone" >/dev/null                  # the zone lock: nothing stored twice
           hearth status
           # backups for real: borg repository on the runner, a run, the archive listed
           sudo hearth enable backup

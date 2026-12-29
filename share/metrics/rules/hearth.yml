@@ -168,6 +168,16 @@ groups:
       # docs/domains.md). The same series come from each such node, so the alerts take the max (or min) by domain. A live domain
       # whose delegation is not the realm's at the public resolvers is mail and web gone for it; a registration that runs out
       # within two weeks, or that the registrar says is not in good standing, will be.
+      # a record stored twice in a zone (two dns nodes writing it at once before the zone lock, or by hand): PowerDNS
+      # answers it once, pdnsutil check-all-zones calls the zone broken
+      - alert: DNSDuplicateRecords
+        expr: max by (zone) (hearth_dns_duplicate_records) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.zone }}: {{ $value }} DNS records stored twice"
+          description: "On a dns node: sudo hearth dns dedupe --dry-run, then sudo hearth dns dedupe (docs/dns.md, \"Several dns nodes writing one zone\")."
       - alert: DomainDelegationWrong
         expr: min by (domain) (hearth_domain_glue_ok{state="active"}) == 0
         for: 30m
