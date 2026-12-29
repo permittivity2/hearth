@@ -1,3 +1,11 @@
+hearthd (0.116.1) unstable; urgency=medium
+
+  * webmail: no cap on the identities Hearth makes: an account with a
+    thousand aliases gets a thousand identities, the masked-address
+    differentiator in the From list. The sync function is version 2 and
+    is replaced by the next `hearth apply`.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 28 Dec 2026 18:53:06 -0600
 hearthd (0.116.0) unstable; urgency=medium
 
   * webmail: Roundcube's identities are filled in by Hearth at sign-in --

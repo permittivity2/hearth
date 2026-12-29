@@ -192,7 +192,7 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     # the identities (docs/webmail.md "Identities"): the sync in the roundcube database, the two functions granted, the suite's database for the plugin
     like "@ch", qr/made hearth_sync_identities\(\) in database roundcube.*let the roundcube role call identity\.from_addresses\(\) and identity\.may_send_from\(\)/s, 'the sync made, the functions granted' or diag explain \@ch;
     my ($ddl) = grep { $_->[1] =~ /hearth_sync_identities/ } @{ $fakedb->{sql} };
-    is $ddl->[0], 'roundcube', 'the sync in the roundcube database'; like $ddl->[1], qr/^SET ROLE roundcube;\n-- Managed by hearth.*CREATE TABLE IF NOT EXISTS hearth_identities.*-- hearth-identities v1\n/s, 'as the roundcube role, versioned';
+    is $ddl->[0], 'roundcube', 'the sync in the roundcube database'; like $ddl->[1], qr/^SET ROLE roundcube;\n-- Managed by hearth.*CREATE TABLE IF NOT EXISTS hearth_identities.*-- hearth-identities v2\n/s, 'as the roundcube role, versioned';
     my ($gr) = grep { $_->[1] =~ /identity\.from_addresses/ } @{ $fakedb->{sql} };
     is $gr->[1], "GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.from_addresses(text, text[]) TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.may_send_from(text, text, text[]) TO roundcube;\n", 'EXECUTE on the two functions and nothing else';
     my $rpw = slurp("$d/secrets/webmail.password") =~ s/\s+$//r;

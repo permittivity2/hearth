@@ -178,13 +178,12 @@ SQL
     my ($bu) = $rc->selectrow_array("INSERT INTO users (username, mail_host) VALUES ('bob\@example.com', 'tls://203.0.113.41') RETURNING user_id");
     is $wm->sync_identities('Bob@Example.com'), 3, 'bob: his own and his two aliases';
     is_deeply $rc->selectall_arrayref('SELECT email, standard FROM identities WHERE user_id = ? ORDER BY email', undef, $bu), [ [ 'ann@example.edu', 0 ], [ 'bob@example.com', 1 ], [ 'team@example.net', 0 ] ], 'his own address is the default when he has none';
-    # many aliases: at most IDENTITIES_CAP made by Hearth (the rest typed by hand, or picked through the API)
+    # many aliases: every one gets its identity (no cap)
     my $dan = $store->create(email => 'dan@example.com', roles => ['user']);
     $store->add_alias($dan, sprintf('a%02d@example.net', $_)) for 1 .. 60;
     my ($du) = $rc->selectrow_array("INSERT INTO users (username, mail_host) VALUES ('dan\@example.com', 'tls://203.0.113.41') RETURNING user_id");
-    is Hearth::Webmail::IDENTITIES_CAP(), 50, 'the cap is 50';
-    is $wm->sync_identities('dan@example.com'), 50, 'sixty aliases: fifty identities made';
-    is +($rc->selectrow_array('SELECT count(*) FROM identities WHERE user_id = ? AND del = 0', undef, $du))[0], 50, '...and no more';
+    is $wm->sync_identities('dan@example.com'), 61, 'sixty aliases: sixty-one identities made (his own and every alias)';
+    is +($rc->selectrow_array('SELECT count(*) FROM identities WHERE user_id = ? AND del = 0', undef, $du))[0], 61, '...all of them in Roundcube';
     is $wm->sync_identities('dan@example.com'), 0, 'again: nothing';
     is scalar(Hearth::Identity::Account::from_addresses($store, { account_id => $dan, email => 'dan@example.com' }, $domains)), 62, 'the list (the API\'s) still has every one';
     is $wm->sync_identities('nobody@example.com'), 0, 'no such account: nothing';
