@@ -482,7 +482,7 @@ my %served;      # what the dns nodes hold, as the issuer above made them
     is $rc, 0, 'pull ok' or diag "$x $err";
     like $out, qr/installed bundle suite from 10\.0\.0\.1 \(2 names, expires \d{4}-\d\d-\d\d\)\n/, 'the suite bundle installed' or diag $out;
     unlike $out, qr/domains-1/, 'a node with no web, mail or dns feature wants no customer bundle';
-    like $out, qr/the node certificate is the suite bundle now/, 'and the node files linked'; is_deeply \@told, ['shop'], 'the consumers told once';
+    like $out, qr/the node certificate is the realm bundle \(suite\) now/, 'and the node files linked'; is_deeply \@told, ['shop'], 'the consumers told once';
     is_deeply [ sort grep { /^(?:node|ca)/ } map { s{.*/}{}r } glob("$d/tls/*") ], [ qw(node-fullchain.crt node.crt node.key) ], 'the three files'; ok -l "$d/tls/node.crt", 'links';
     is_deeply $fleet->{asked}, [ 'list 10.0.0.1', 'get 10.0.0.1 suite' ], 'asked the first dns node: its list, then the bundle';
     ($rc, $out) = run_verb($c, 'pull');
@@ -518,7 +518,7 @@ my %served;      # what the dns nodes hold, as the issuer above made them
     system 'rm', '-rf', "$d/tls/bundles"; unlink glob("$d/tls/node*");
     my @ach = certs(node_ips => ['10.0.0.77'])->prepare;
     like "@ach", qr/installed bundle suite from 10\.0\.0\.1/, 'hearth apply (prepare) on a puller: the bundle is pulled' or diag explain \@ach;
-    like "@ach", qr/the node certificate is the suite bundle now/, '... and the node files linked'; ok -l "$d/tls/node.crt", 'a link';
+    like "@ach", qr/the node certificate is the realm bundle \(suite\) now/, '... and the node files linked'; ok -l "$d/tls/node.crt", 'a link';
     # the first dns node is down: the second serves
     $fleet->{nodes}{'10.0.0.1'}{down} = 1; $fleet->{nodes}{'10.0.0.9'} = { bundles => { suite => $mk->('suite', [ 'home.test', '*.home.test' ], $NOW + 50) } };
     @{ $fleet->{asked} } = ();

@@ -324,7 +324,7 @@ certificate as bundle `node`. The alerts: `HearthCertBundleExpiring` (under 14 d
 
 ### Rolling it out
 
-0. **Every node of the realm first runs a hearthd that knows `scope: suite`** (`hearth fleet upgrade`). The suite
+0. **Every node of the realm first runs a hearthd that knows `scope: suite`** (`hearth fleet upgrade`). The `suite`
    bundle has no name of the node in it, only `*.<base_domain>`: a hearthd from before reads a node's own name off its
    certificate to pin it, and **refuses a listener that shows a wildcard** ("the certificate carries no name of this
    node") -- the dns node that switches first would be unreachable to every master that was not upgraded yet. It is also

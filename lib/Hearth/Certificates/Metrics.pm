@@ -79,7 +79,7 @@ sub text ($certs) {
 
     if ($st) {
         my @dom = eval { $st->domains };
-        unshift @dom, { domain => $certs->base_domain, bundle => 'suite' } if $sb{suite};     # the base domain is the suite bundle's own: no row in bundle_domains
+        unshift @dom, { domain => $certs->base_domain, bundle => 'suite' } if $sb{suite};     # the base domain is the realm bundle's own (suite): no row in bundle_domains
         my (%members, %pending, $aside);
         push @{ $members{ $_->{bundle} } }, $_ for @dom;
         for my $d (@dom) {

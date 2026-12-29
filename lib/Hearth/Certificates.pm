@@ -606,7 +606,7 @@ sub suite_check ($self, $problems, $notes) {
 }
 sub _ago_h ($s) { return $s >= 7200 ? sprintf('%d h', $s / 3600) : sprintf('%d min', $s / 60) }
 
-# hearth cert status under scope suite: the role, the node certificate (the suite bundle), every bundle, the domains set aside
+# hearth cert status under scope suite: the role, the node certificate (the realm bundle, suite), every bundle, the domains set aside
 sub suite_status ($self, @args) {
     my $suite = $self->suite;
     my @rows = $self->bundle_rows;

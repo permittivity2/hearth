@@ -112,7 +112,7 @@ sub bundle_for ($x, $d) {
     my $dbh = $x->{store}->dbh;
     my ($ok) = eval { $dbh->selectrow_array("SELECT to_regclass('certificates.bundle_domains') IS NOT NULL") };
     return undef unless $ok;
-    # the realm's certificates are in bundles (scope suite) once an issuer made the suite bundle: none, no bundle to name
+    # the realm's certificates are in bundles (scope suite) once an issuer made the realm bundle (suite): none, no bundle to name
     my ($n) = eval { $dbh->selectrow_array('SELECT count(*) FROM certificates.bundles') };
     return undef unless $n;
     my $rows = eval { $dbh->selectall_arrayref('SELECT domain, bundle FROM certificates.bundle_domains', { Slice => {} }) } // [];

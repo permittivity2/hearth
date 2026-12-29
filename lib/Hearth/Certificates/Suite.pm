@@ -471,7 +471,7 @@ sub install ($self, $name, %b) {
     return 1;
 }
 
-# node.crt, node-fullchain.crt and node.key as symlinks to the suite bundle (relative, so a copy of the tree still works);
+# node.crt, node-fullchain.crt and node.key as symlinks to the realm bundle, suite (relative, so a copy of the tree still works);
 # 1 when something was re-pointed
 sub link_node_files ($self) {
     my $dir = $self->tls_dir;
@@ -496,7 +496,7 @@ sub renew ($self, %o) {
     my $c = $self->certs;
     die "certificates: this node does not issue (the dns feature is not enabled here): hearth cert pull fetches the realm's certificates\n" unless $self->issuer;
     my $st = $c->dry_run ? $self->store : $self->need_store;
-    return ('would migrate the certificates schema, then order the suite bundle and the customer bundles (nothing is ordered before the schema is there)') unless $st;
+    return ('would migrate the certificates schema, then order the realm bundle (suite) and the customer bundles (nothing is ordered before the schema is there)') unless $st;
     die "certificates: no bundle '$o{bundle}' (suite, domains-1, ...)\n" if defined $o{bundle} && !$self->bundle_names_ok($o{bundle});
     my $dry = $c->dry_run;
     my @c;
@@ -665,7 +665,7 @@ sub sync ($self, %o) {
     if ($@) { my $e = errmsg($@); push @c, "pull: $e"; push @{ $self->{errors} }, $e unless $self->issuer }
     unless ($c->dry_run) {
         my $linked = $self->link_node_files;       # idempotent: a node switching scope has the files linked at its first round
-        push @c, 'the node certificate is the suite bundle now (' . $self->tls_dir . '/node.crt -> bundles/suite)' if $linked;
+        push @c, 'the node certificate is the realm bundle (suite) now (' . $self->tls_dir . '/node.crt -> bundles/suite)' if $linked;
         push @c, $c->notify if $self->{dirty} || $linked;
         push @c, $self->push_refresh if $self->{ordered};
         $c->write_metrics;
