@@ -13,7 +13,9 @@ use Mojo::Util ();
 #   GET  /healthz           {"ok":true,"hearthd":"0.40.0","db":"ok","sources":["notes","files","calendar","contacts","mail"]}
 #   GET  /?q=words[&in=notes&in=files...][&from=YYYY-MM-DD][&to=YYYY-MM-DD]  the page; from/to: a date range
 #                                          (a bad date is ignored, from after to is swapped; contacts have no date)
-#   GET  /api/search?q=words[&in=...][&from=..&to=..]  the same as JSON, with the range echoed (cookie or Authorization: Bearer)
+#   GET  /api/search?q=words[&in=...][&from=..&to=..]  the same as JSON, with the range echoed (cookie or Authorization: Bearer);
+#                                          &ai=1 is Ask mode: `answer` { state, answer, cited, queries, sources } beside the results --
+#                                          409 { consent_required, use: search, notice, sha } before the agreement, 503 with Ask off
 #   GET  /?q=words&ask=1                   Ask mode (features.search.ai.enabled): the question goes to the AI
 #                                          service -- after the person agreed to the notice -- which names the
 #                                          sources and the words to search for; the sources are asked live as
@@ -143,14 +145,32 @@ sub ai_consent ($c) {
     return $c->redirect_to($go->(0));
 }
 sub api ($c) {
-    my ($q, $avail, $kinds, $results, $src, $range) = $c->ask;
+    my $want_ai = ($c->param('ai') // '') =~ /^(?:1|true|yes|on)$/i ? 1 : 0;
+    my ($q, $avail, $kinds, $results, $src, $range) = $c->ask(search => !$want_ai);
     return $c->render(json => { error => 'q is required' }, status => 400) unless length $q;
+    # ai=1: Ask mode, as the page's box (docs/search.md "Ask over the API"): only with the account's agreement to the notice,
+    # refused in a sentence that names it otherwise; the answer rides beside the results it relied on
+    my $answer;
+    if ($want_ai) {
+        my $ai = $c->app->ai;
+        my $me = $c->current;
+        my $st = $ai->status($me->{account_id});
+        return $c->render(json => { error => 'Ask (the search\'s AI) is off in this suite: features.search.ai.enabled is not set on the search nodes', ai => \0 }, status => 503) unless $st->{enabled};
+        return $c->render(json => { error => 'Ask has no AI service to ask in this suite (the ai feature, or fleet.ai)', ai => \0 }, status => 503) unless $st->{configured};
+        return $c->render(json => { error => 'Ask needs your agreement to the search\'s AI notice first: read it with ai-consents and agree with ai-consent-agree (use "search"), or on the search page', consent_required => \1, use => 'search',
+                                    notice => Hearth::Search::AI::notice_text(), sha => Hearth::Search::AI::notice_sha256() }, status => 409) unless $st->{consented};
+        $answer = $ai->ask($me, $q, $src, @$kinds);
+        $c->app->log->warn("ask: $answer->{state}: " . ($answer->{error} // '')) if ($answer->{state} // '') eq 'error';
+        $results = $answer->{results} ? $answer->{results} : $src->all($me, $q, @$kinds);
+        $answer = { state => $answer->{state}, answer => $answer->{answer}, error => ($answer->{state} eq 'error' ? 'the AI did not answer' : undef),
+                    cited => [ map { my %h = %$_; delete $h{snippet_html}; \%h } @{ $answer->{cited} // [] } ], queries => $answer->{queries}, sources => $answer->{kinds} };
+    }
     # the flags as JSON booleans (the sources carry 0/1, which the pages test; a typed client wants true/false)
     for my $r (grep { ref $_ eq 'HASH' } values %{ $results // {} }) {
         $r->{$_} = $r->{$_} ? \1 : \0 for grep { exists $r->{$_} } qw(more truncated indexed needs_index);
         $_->{snippet_html} = $_->{snippet_html} ? \1 : \0 for grep { ref $_ eq 'HASH' && exists $_->{snippet_html} } @{ $r->{hits} // [] };
     }
-    return $c->render(json => { q => $q, sources => $kinds, range => $range, results => $results });
+    return $c->render(json => { q => $q, sources => $kinds, range => $range, results => $results, ($answer ? (answer => $answer) : ()) });
 }
 
 1;

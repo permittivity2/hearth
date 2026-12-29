@@ -93,17 +93,20 @@ is $dav[0]{method}, 'PROPFIND'; is $dav[0]{url}, 'http://radicale.test/ann%40hom
 @dav = ();
 $r = $src->calendar($ann, 'dinner & more');
 is $r->{total}, 1, 'one event (three reports, one href)'; ok !$r->{error};
-is_deeply $r->{hits}[0], { kind => 'event', title => 'Christmas dinner, with everyone', snippet => "Mom's - Bring the pie", calendar => 'Home', when => '2026-12-24 18:00', url => 'https://calendar.home.test/ann%40home.test/home/e1.ics' }, 'the event, unfolded and unescaped';
+is_deeply $r->{hits}[0], { kind => 'event', title => 'Christmas dinner, with everyone', snippet => "Mom's - Bring the pie", calendar => 'Home', when => '2026-12-24 18:00', url => 'https://calendar.home.test/ann%40home.test/home/e1.ics',
+                          id => 'e1', uid => 'e1', calendar_id => 'home', file => 'e1.ics' }, 'the event, unfolded and unescaped, with the handles calendar-event takes (calendar_id, file) and its uid';
 is scalar(grep { $_->{method} eq 'REPORT' } @dav), 3, 'summary, description, location'; like $dav[1]{body}, qr/<C:prop-filter name="SUMMARY"><C:text-match collation="i;unicode-casemap">dinner &amp; more<\/C:text-match>/, 'the words, escaped for XML';
 @dav = ();
 $r = $src->contacts($ann, 'mom');
-is $r->{total}, 1; is_deeply $r->{hits}[0], { kind => 'contact', title => 'Mom', snippet => 'mom@example.org - mom2@example.org - +1 555 0100 - Family', book => 'People', when => '', url => 'https://calendar.home.test/ann%40home.test/book/c1.vcf' }, 'the contact with every email and phone';
+is $r->{total}, 1; is_deeply $r->{hits}[0], { kind => 'contact', title => 'Mom', snippet => 'mom@example.org - mom2@example.org - +1 555 0100 - Family', book => 'People', when => '', url => 'https://calendar.home.test/ann%40home.test/book/c1.vcf',
+                                             id => undef, uid => undef, book_id => 'book' }, 'the contact with every email and phone (no UID on the card: no id)';
 is scalar(grep { $_->{method} eq 'REPORT' } @dav), 5, 'name, email, org, tel, nickname';
 # with the contacts app on, a card that has a UID is linked to its page there; one without (this card) stays the calendar site's
 my $with = Hearth::Search::Sources->new(radicale => 'http://radicale.test', http => $http, urls => { calendar => 'https://calendar.home.test', contacts => 'https://contacts.home.test' });
 is $with->contacts($ann, 'mom')->{hits}[0]{url}, 'https://calendar.home.test/ann%40home.test/book/c1.vcf', 'no UID: the card itself';
 $answer{'REPORT http://radicale.test/ann%40home.test/book/'} = $ms->("<D:response><D:href>/ann%40home.test/book/c1.vcf</D:href><D:propstat><D:prop><CR:address-data>" . ($card =~ s/FN:Mom/UID:c 1\r\nFN:Mom/r) . "</CR:address-data></D:prop></D:propstat></D:response>");
 is $with->contacts($ann, 'mom')->{hits}[0]{url}, 'https://contacts.home.test/c/c%201', 'with a UID: the contacts app\'s card, the UID escaped';
+is $with->contacts($ann, 'mom')->{hits}[0]{id}, 'c 1', 'the id is the UID contacts-get takes'; is $with->contacts($ann, 'mom')->{hits}[0]{book_id}, 'book', 'and the address book\'s slug';
 is $src->contacts($ann, 'mom')->{hits}[0]{url}, 'https://calendar.home.test/ann%40home.test/book/c1.vcf', 'without the contacts app: as before';
 $answer{PROPFIND} = { status => 500, content => 'boom' };
 $r = $src->all($ann, 'x');

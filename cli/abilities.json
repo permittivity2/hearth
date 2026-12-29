@@ -566,7 +566,14 @@
     {
       "id" : "blocked-list",
       "method" : "GET",
-      "params" : [],
+      "params" : [
+        {
+          "about" : "Part of an address.",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        }
+      ],
       "path" : "/api/v1/blocks",
       "scope" : "read",
       "summary" : "The addresses of yours that refuse mail, newest block first.",
@@ -632,6 +639,56 @@
       "scope" : "write",
       "summary" : "Turn the footer in your incoming mail on or off.",
       "title" : "Set the footer switch",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "ai-consents",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/ai/consents",
+      "scope" : "read",
+      "summary" : "Every use of the suite's AI that needs your agreement, with the words you agree to and whether you did.",
+      "title" : "Show my AI approvals",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "ai-consent-agree",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "search, calendar, calendar-auto or contacts.",
+          "in" : "path",
+          "name" : "use",
+          "required" : true
+        },
+        {
+          "about" : "The notice's sha256, from ai-consents.",
+          "in" : "body",
+          "name" : "sha",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/ai/consents/{use}",
+      "scope" : "write",
+      "summary" : "Record the agreement to one use's notice, by the sha of the words read.",
+      "title" : "Agree to a use of the AI",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "ai-consent-withdraw",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "search, calendar, calendar-auto or contacts.",
+          "in" : "path",
+          "name" : "use",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/ai/consents/{use}",
+      "scope" : "write",
+      "summary" : "The agreement goes: nothing more is sent to the AI for that use (what was sent is not recalled).",
+      "title" : "Withdraw from a use of the AI",
       "who" : "signed-in"
     },
     {
@@ -847,6 +904,193 @@
       "scope" : "read",
       "summary" : "Every address you may write from: your own (the default), any address at your own domain, your aliases, and any address at a domain whose catch-all is yours.",
       "title" : "List the addresses I may send from",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-identity-list",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "Part of an address or a name.",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        },
+        {
+          "about" : "How many, 100 by default, 500 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "Skip this many (the previous answer's `next`).",
+          "in" : "query",
+          "name" : "offset",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/identities/list",
+      "scope" : "read",
+      "summary" : "Your identities -- each From line with its name, organization, reply-to, Bcc and signature -- as the webmail keeps them, the default first.",
+      "title" : "List my identities",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-identity",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The identity's id, from mail-identity-list.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/mail/identities/{id}",
+      "scope" : "read",
+      "summary" : "One identity, every field.",
+      "title" : "Show an identity",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-identity-create",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The address.",
+          "in" : "body",
+          "name" : "email",
+          "required" : true
+        },
+        {
+          "about" : "The name on the From line, 128 characters at most.",
+          "in" : "body",
+          "name" : "name",
+          "required" : false
+        },
+        {
+          "about" : "The organization.",
+          "in" : "body",
+          "name" : "organization",
+          "required" : false
+        },
+        {
+          "about" : "Where replies go: an address (several with commas), or empty.",
+          "in" : "body",
+          "name" : "reply_to",
+          "required" : false
+        },
+        {
+          "about" : "An address every message from this identity is copied to (several with commas), or empty.",
+          "in" : "body",
+          "name" : "bcc",
+          "required" : false
+        },
+        {
+          "about" : "The signature, 20000 characters at most.",
+          "in" : "body",
+          "name" : "signature",
+          "required" : false
+        },
+        {
+          "about" : "true: the signature is HTML.",
+          "in" : "body",
+          "name" : "html_signature",
+          "required" : false
+        },
+        {
+          "about" : "true: make it the default.",
+          "in" : "body",
+          "name" : "default",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/identities",
+      "scope" : "write",
+      "summary" : "A new From line: an address you may write from, with its name, reply-to, Bcc and signature.",
+      "title" : "Add an identity",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-identity-update",
+      "method" : "PATCH",
+      "params" : [
+        {
+          "about" : "The identity's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The name on the From line.",
+          "in" : "body",
+          "name" : "name",
+          "required" : false
+        },
+        {
+          "about" : "The organization.",
+          "in" : "body",
+          "name" : "organization",
+          "required" : false
+        },
+        {
+          "about" : "Where replies go, or empty.",
+          "in" : "body",
+          "name" : "reply_to",
+          "required" : false
+        },
+        {
+          "about" : "A copy of every message to this address, or empty.",
+          "in" : "body",
+          "name" : "bcc",
+          "required" : false
+        },
+        {
+          "about" : "The signature.",
+          "in" : "body",
+          "name" : "signature",
+          "required" : false
+        },
+        {
+          "about" : "true: the signature is HTML.",
+          "in" : "body",
+          "name" : "html_signature",
+          "required" : false
+        },
+        {
+          "about" : "Another address you may write from.",
+          "in" : "body",
+          "name" : "email",
+          "required" : false
+        },
+        {
+          "about" : "true: make it the default.",
+          "in" : "body",
+          "name" : "default",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/identities/{id}",
+      "scope" : "write",
+      "summary" : "Change what is given of an identity -- name, organization, reply-to, Bcc, signature, the address -- or make it the default.",
+      "title" : "Change an identity",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-identity-delete",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The identity's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/mail/identities/{id}",
+      "scope" : "write",
+      "summary" : "The identity goes from the From menu -- and stays gone: the suite does not fill it in again.",
+      "title" : "Remove an identity",
       "who" : "signed-in"
     },
     {
@@ -2554,6 +2798,12 @@
           "in" : "body",
           "name" : "starred",
           "required" : false
+        },
+        {
+          "about" : "The photo: the image as base64 or a data: URI (JPEG, PNG, GIF or WebP, 2 MB at most); null takes it off. contacts-set-photo sends the file itself.",
+          "in" : "body",
+          "name" : "photo",
+          "required" : false
         }
       ],
       "path" : "/api/v1/contacts",
@@ -2570,6 +2820,46 @@
       "scope" : "read",
       "summary" : "The contacts in the trash, newest deletion first, with when each was deleted.",
       "title" : "List the trash",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-empty-trash",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "true: yes, delete every card in the trash for good.",
+          "in" : "body",
+          "name" : "confirm",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/trash/empty",
+      "scope" : "write",
+      "summary" : "Every card in the trash is deleted for good, at once; asks for confirm=true.",
+      "title" : "Empty the contacts' trash",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-destroy",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The contact's uid, from contacts-trash.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "true: yes, delete it for good.",
+          "in" : "query",
+          "name" : "confirm",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/trash/{uid}",
+      "scope" : "write",
+      "summary" : "One card of the trash is deleted for good; asks for confirm=true.",
+      "title" : "Delete a contact for good",
       "who" : "signed-in"
     },
     {
@@ -2881,6 +3171,12 @@
           "required" : false
         },
         {
+          "about" : "The photo: the image as base64 or a data: URI (JPEG, PNG, GIF or WebP, 2 MB at most); null takes it off. contacts-set-photo sends the file itself.",
+          "in" : "body",
+          "name" : "photo",
+          "required" : false
+        },
+        {
           "about" : "The etag you read; a stale one answers 409.",
           "in" : "body",
           "name" : "etag",
@@ -3025,6 +3321,70 @@
       "who" : "signed-in"
     },
     {
+      "id" : "contacts-photo",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The contact's uid.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}/photo",
+      "scope" : "read",
+      "summary" : "The photo stored on the card: the image's bytes, with its own Content-Type.",
+      "title" : "Get a contact's photo",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-set-photo",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The contact's uid.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The image (a multipart part), or send it as the body itself.",
+          "in" : "body",
+          "name" : "file",
+          "required" : false,
+          "type" : "file"
+        },
+        {
+          "about" : "Or: the image as base64 or a data: URI, in a JSON body.",
+          "in" : "body",
+          "name" : "data",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}/photo",
+      "scope" : "write",
+      "summary" : "A new photo on the card: the image as the body, as a multipart part `file`, or as base64 in JSON.",
+      "title" : "Set a contact's photo",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-remove-photo",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The contact's uid.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}/photo",
+      "scope" : "write",
+      "summary" : "The card loses its photo (the initials show instead).",
+      "title" : "Take a contact's photo off",
+      "who" : "signed-in"
+    },
+    {
       "id" : "search",
       "method" : "GET",
       "params" : [
@@ -3050,6 +3410,12 @@
           "about" : "Until this date.",
           "in" : "query",
           "name" : "to",
+          "required" : false
+        },
+        {
+          "about" : "1: Ask -- the AI answers the question from what the search finds (needs the agreement: ai-consents, use search).",
+          "in" : "query",
+          "name" : "ai",
           "required" : false
         }
       ],

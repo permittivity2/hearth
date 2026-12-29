@@ -86,6 +86,13 @@ NAMES = {
     "contacts-merge-suggestion": ("contacts", "merge-suggest"),
     "contacts-merge-all": None, "contacts-ai-consent": None, "contacts-ai-agree": None, "contacts-ai-withdraw": None,
     # ---- end contacts-merge ----
+    # BEGIN pim-contacts-identities: the trash for good, the photo; the identities (the webmail's From lines); the AI approvals
+    "contacts-empty-trash": ("contacts", "empty-trash"), "contacts-destroy": ("contacts", "destroy"),
+    "contacts-photo": ("contacts", "photo"), "contacts-set-photo": ("contacts", "set-photo"), "contacts-remove-photo": ("contacts", "rm-photo"),
+    "mail-identity-list": ("identities", "ls"), "mail-identity": ("identities", "show"), "mail-identity-create": ("identities", "new"),
+    "mail-identity-update": ("identities", "edit"), "mail-identity-delete": ("identities", "rm"),
+    "ai-consents": ("ai", "consents"), "ai-consent-agree": None, "ai-consent-withdraw": None,
+    # END pim-contacts-identities
     # the search: one command at the top of the tree
     "search": ("search",),
     # mail, as the person: IMAP and SMTP behind the API
@@ -130,6 +137,8 @@ GROUP_HELP = {
     ("mail",): "your mail, as you: mailboxes, messages, what came since (a poll), one message and its attachments, send, move, flag, trash, usage, drafts",
     ("cal",): "your calendar: the calendars, the events of a range of days, one event, new, edit, rm (a series or one occurrence), the settings, the AI's suggestions, an import of an .ics or a zip of them",
     ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import; Merge & fix (dups, merge, merge-all, not-dups, merge-suggest, ai-consent)",
+    ("identities",): "your identities, the webmail's From lines: list, show, new, edit (name, reply-to, Bcc, signature, the default), rm",
+    ("ai",): "your AI approvals: what each use of the suite's AI sends, whether you agreed; ai consent <use> --agree or --withdraw",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
     ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete, standing (limit, ban, reinstate) and its history, invites (how many it has left)",
     ("admin", "fleet"): "the fleet: the overview, one node, problems, features, certificates, backups, mail, versions",
@@ -159,6 +168,9 @@ ARGUMENTS = {
     # ---- contacts-merge ----
     "contacts-merge": [("keep", "1"), ("drop", "1")], "contacts-not-duplicates": [("a", "1"), ("b", "1")], "contacts-merge-suggestion": [("a", "1"), ("b", "1")],
     # ---- end contacts-merge ----
+    # BEGIN pim-contacts-identities
+    "contacts-empty-trash": [], "contacts-set-photo": [("file", "1")], "mail-identity-create": [("email", "1")], "mail-identity-update": [],
+    # END pim-contacts-identities
 }
 # fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
 LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "ids"), ("drive-zip", "ids"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc"),
@@ -168,13 +180,14 @@ LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
 TEXT_FIELDS = ("text", "body", "content")
 # abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
-BYTES = {"drive-download", "drive-zip", "mail-attachment", "notes-export", "contacts-vcard"}
+BYTES = {"drive-download", "drive-zip", "mail-attachment", "notes-export", "contacts-vcard", "contacts-photo"}
 # abilities that take files: the positionals are local paths, streamed as multipart; the other fields are form fields
-MULTIPART = {"drive-upload", "calendar-import"}
+MULTIPART = {"drive-upload", "calendar-import", "contacts-set-photo"}
 # BEGIN calendar import
 # a body field that is a switch on the command line: `--replace` with no value sends true; left out, nothing is sent
 FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default"), ("set-second-factor-lifetime", "default"),
-         ("set-send-limit-settings", "default"), ("set-send-limit", "default"), ("set-send-limit", "unlimited")}
+         ("set-send-limit-settings", "default"), ("set-send-limit", "default"), ("set-send-limit", "unlimited"),
+         ("search", "ai"), ("contacts-empty-trash", "confirm"), ("contacts-destroy", "confirm"), ("mail-identity-create", "default"), ("mail-identity-update", "default")}
 # options of hearth-cli's own on a command, no field of the record's: (name, help) for a switch, (name, help, metavar) for one that
 # takes a value; `--wait` polls calendar-import-status until done, `--resume <upload_id>` goes on with an upload in parts that stopped
 EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],
@@ -185,7 +198,7 @@ REQUIRED_UNLESS = {"mail-send": [("to", "draft_uid")]}
 # an option whose name on the command line is not the field's: (ability, field) -> the option's word (mail send --draft <uid>)
 OPTION_NAMES = {("mail-send", "draft_uid"): "draft"}
 # a multipart command that takes ONE local file as the part `file` (drive-upload takes many, and folders): the abilities named here
-ONE_FILE = {"calendar-import"}
+ONE_FILE = {"calendar-import", "contacts-set-photo"}
 # END calendar import
 # the columns of a list's table, where the whole record would be too wide for a terminal (-j has every field)
 TABLE_COLUMNS = {
@@ -197,6 +210,7 @@ TABLE_COLUMNS = {
     "calendar-imports": ("import_id", "state", "file", "added", "skipped", "failed", "asked_at"),
     "contacts-list": ("uid", "name", "email", "tel", "org", "starred", "labels"), "contacts-trash": ("uid", "name", "email", "tel", "trashed"),
     "contacts-labels": ("name", "count"),
+    "mail-identity-list": ("id", "email", "name", "default", "made_by"), "ai-consents": ("use", "name", "agreed", "available"),
     # ---- contacts-merge ----
     "contacts-duplicates": ("keep", "keep_name", "drop", "drop_name", "tier", "why"),
     # ---- end contacts-merge ----

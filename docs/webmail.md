@@ -177,6 +177,37 @@ the function) and grants the roundcube role EXECUTE on `identity.from_addresses`
 `features.mail.domains`, so the account's own domain is taken as served (as the plugin always did). A failure is
 written to Roundcube's errors log and never stands in the way of the sign-in.
 
+### Your identities, over the API and on the account page
+
+The rows above are the person's to see and change from outside the webmail too: the API's mail-identity-list,
+mail-identity, mail-identity-create, mail-identity-update and mail-identity-delete (`docs/api.md`, "Mail") and the
+account page's **Your identities** (`account.<base_domain>/account/identities`, `docs/login.md`) run the same code,
+`Hearth::Webmail::Identities`, on Roundcube's own `identities` table -- what the phone apps' Settings show. Each row:
+the address, the name, organization, reply-to, Bcc, signature (and whether it is HTML), whether it is the default,
+`made_by` (`hearth`: filled in by the sync; `you`), when last changed.
+
+- **The list** runs the sign-in's sync first (`hearth_sync_identities`, above), so every address the account may write
+  from has its row even if the webmail was never opened; a search box (`q`) over address and name, a page at a time --
+  an account with a thousand aliases has a thousand identities.
+- **An account that never opened the webmail** has no Roundcube user yet: one is made for it with the mail server
+  every other user of the suite's webmail has -- the row Roundcube finds at that account's first sign-in. With no
+  user in the webmail yet, or users on more than one mail server, it is refused in words (409: open the webmail once).
+- **Adding** takes an address the account may write from (the rule the submission port enforces:
+  `Hearth::Identity::Store::address_kind`; refused naming what is allowed) and not one it has a live identity for.
+- **Changing** writes only the fields given; `default` moves the default (one at a time). The sync never writes over
+  any of it.
+- **Removing** is Roundcube's own delete (`del = 1`); the row is tagged in `hearth_identities` (tagged now if the
+  person had made it), so the sync never makes it again. The default is not removed -- another is made the default
+  first. The address stays the account's to write from.
+- **The reach.** The API and the login daemon connect to the database `roundcube` of the suite's cluster as the
+  suite's own role (`db.password`, on every node) -- no webmail secret travels. `hearth apply` on a webmail node that
+  reaches the superuser grants that role what this needs there (`Hearth::Webmail::identities_grant`: CONNECT;
+  SELECT, INSERT, UPDATE on `users` and `identities`; SELECT, INSERT, DELETE on `hearth_identities`; the two
+  sequences; never a DELETE of Roundcube's rows) and says so once. Until then the abilities answer 503 naming that
+  fix; a suite without the webmail answers 404.
+
+Every change is audited (`identity.created`, `identity.changed`, `identity.removed`, with `via` api or page).
+
 ## The suite's look
 
 Roundcube wears the same look as the other apps, through supported Roundcube options and a plugin of

@@ -464,6 +464,13 @@ sub mail_identities ($c) {
     my @items = map { { address => $_->{address}, kind => $_->{kind}, name => $_->{name}, default => ($_->{default} ? JSON::PP::true : JSON::PP::false), note => $_->{note}, identity => $_->{identity} } } @rows;
     return $c->render(json => { default => lc $me->{email}, own_domain => $pattern, items => \@items, total => scalar @items, rule => 'you may send from ' . Hearth::Identity::Account::from_words(@rows) });
 }
+# BEGIN pim-contacts-identities: the person's identities as the webmail keeps them (Hearth::API::Identities)
+sub mail_identity_list ($c)   { require Hearth::API::Identities; return Hearth::API::Identities::list($c) }
+sub mail_identity ($c)        { require Hearth::API::Identities; return Hearth::API::Identities::get($c) }
+sub mail_identity_create ($c) { require Hearth::API::Identities; return Hearth::API::Identities::create($c) }
+sub mail_identity_update ($c) { require Hearth::API::Identities; return Hearth::API::Identities::update($c) }
+sub mail_identity_delete ($c) { require Hearth::API::Identities; return Hearth::API::Identities::remove($c) }
+# END pim-contacts-identities
 # the From of a message: the address, with the account's display name
 sub from_of ($c, $me, $from) { my $acct = eval { $c->app->identity->find($me->{email}) } // {}; return { address => $from, name => ($acct->{display_name} // $me->{display_name}) } }
 # a message out over submission as the person and its copy in Sent: { queued, saved_to }, or dies fail() with the status a refusal

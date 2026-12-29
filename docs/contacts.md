@@ -180,9 +180,29 @@ with 409 and the stored card in `current`); `DELETE /api/contacts/<uid>` (to the
 CSV as a multipart `file`, as JSON `{text, book, name}`, or as the raw body); Merge & fix: `GET
 /api/duplicates?tier=sure|likely|ai|all` (sure and likely when left out; `ai` asks the model: 409 with the notice and
 its `sha` before the account agreed, 503 without an AI), `POST /api/merge {keep, drop}`, `POST /api/merge/all {tier}`,
-`POST /api/not-duplicates {a, b}`, `POST /api/merge/suggest {a, b}`, `GET|POST|DELETE /api/ai/consent`. Every error
+`POST /api/not-duplicates {a, b}`, `POST /api/merge/suggest {a, b}`, `GET|POST|DELETE /api/ai/consent`; for good: `POST
+/api/trash/empty {confirm: true}` (every card in the trash deleted from the server: `{ok, deleted, failed}`) and `DELETE
+/api/trash/<uid>?confirm=true` (one card of the trash; a live card is 404 -- the trash first), each 400 without `confirm`;
+the photo: `GET /api/contacts/<uid>/photo`, `PUT` and `DELETE` the same ("The photo" below). Every error
 is `{"error": "..."}`: 400 with the form's own sentence, 404, 409, 503 when Radicale did not answer. The full list is in the header of
 `lib/Hearth/Contacts/App.pm` and on the API's reference pages.
+
+## The photo
+
+A card's photo is the vCard's `PHOTO`, stored on the card as a phone stores it (3.0: `ENCODING=b;TYPE=JPEG`, 4.0: a
+`data:` URI), so a synced phone shows the same picture. Over the JSON routes (and the API's contacts-photo,
+contacts-set-photo, contacts-remove-photo, `docs/api.md` "Contacts"): `GET /api/contacts/<uid>/photo` answers the
+image's bytes with its own Content-Type (`image/jpeg`, `image/png`, `image/gif` or `image/webp`; `Cache-Control:
+private, no-store`), 404 `{"error": "This contact has no photo."}` without one, and 404 with `uri` when the card's photo
+is a link (some phones write one: the app may fetch it itself; Hearth never does). `PUT /api/contacts/<uid>/photo`
+takes the image three ways -- the bytes as the body with their type, a multipart part named `file` (the page's form
+sends `photo`, taken too), or JSON `{"data": "<base64, or a data: URI>"}` -- and answers `{uid, photo: {mime, bytes},
+etag}`; `DELETE /api/contacts/<uid>/photo` takes it off (`photo: null`). `POST /api/contacts` and `PATCH
+/api/contacts/<uid>` take `photo` in the body the same way as base64 or a data: URI (`{"data": ...}` too); `null` on a
+PATCH takes the photo off, no `photo` keeps it. **The rules**, the page's: JPEG, PNG, GIF or WebP, told by the image's
+first bytes (whatever the Content-Type claims), **2 MB at most** -- anything else is 400 with the sentence ("The photo
+must be a JPEG, PNG, GIF or WebP image.", "The photo is too big (2 MB at most)."). The write goes with If-Match, as
+every other.
 
 ## How it writes
 

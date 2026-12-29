@@ -57,8 +57,11 @@ sub validate ($db) {
     return @p;
 }
 
+# %o: attr (DBI attributes), dbname (another database of the same cluster as the same role: the webmail's
+# `roundcube`, where `hearth apply` on a webmail node grants the suite's role Roundcube's identities -- Hearth::Webmail::Identities)
 sub connect ($class, $cfg, %o) {
     my $s = settings($cfg);
+    $s->{name} = $o{dbname} if defined $o{dbname} && $o{dbname} =~ /^[a-z_][a-z0-9_]*$/;
     my $pw = defined $s->{password_file} ? read_secret($s->{password_file}) : undef;
     my $dbh = eval {
         # AutoInactiveDestroy: hearth forks for every command it runs (Hearth::Util::run_cmd) and a child that

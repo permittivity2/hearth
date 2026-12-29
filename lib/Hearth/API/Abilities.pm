@@ -335,8 +335,9 @@ my @ACCOUNT = (
     {
         id => 'blocked-list', title => 'List my blocked addresses', method => 'GET', path => '/blocks', who => 'signed-in', scope => 'read',
         summary => 'The addresses of yours that refuse mail, newest block first.',
-        description => 'The block list every page shares: a blocked masked address is refused at the mail server\'s door. Each says when and through what it was blocked (page, block_link, cli, api).',
-        response => '{"items": [{"address": "deals@you.example.com", "kind": "domain", "blocked": true, "blocked_at": "2026-12-10T09:30:00Z", "blocked_via": "api", "last_seen": null, "messages": null}], "total": 1}',
+        description => 'The block list every page shares: a blocked masked address is refused at the mail server\'s door. Each says when and through what it was blocked (`blocked_via`: page, block_link, cli, api) and the same in words (`why`, what a Settings screen shows: "blocked 2026-12-10 09:30 from a message\'s link"). `q` filters by part of the address. block-address adds one, unblock-address lets one through again.',
+        params => [ { name => 'q', in => 'query', about => 'Part of an address.', example => 'deals' } ],
+        response => '{"items": [{"address": "deals@you.example.com", "kind": "domain", "blocked": true, "blocked_at": "2026-12-10T09:30:00Z", "blocked_via": "api", "last_seen": null, "messages": null, "why": "blocked 2026-12-10 09:30 through the API"}], "total": 1}',
     },
     {
         id => 'block-address', title => 'Block an address', method => 'POST', path => '/blocks', who => 'signed-in', scope => 'write', status => 201,
@@ -366,6 +367,30 @@ my @ACCOUNT = (
         params => [ { name => 'enabled', in => 'body', required => 1, about => 'true or false.', example => 'false' } ],
         response => '{"enabled": false}',
     },
+    # BEGIN pim-contacts-identities: AI approvals in one place (docs/ai.md "Your AI approvals")
+    {
+        id => 'ai-consents', title => 'Show my AI approvals', method => 'GET', path => '/ai/consents', who => 'signed-in', scope => 'read',
+        summary => 'Every use of the suite\'s AI that needs your agreement, with the words you agree to and whether you did.',
+        description => 'One item per use: `search` (Ask in the search box), `calendar` (Propose from text, Find out more), `calendar-auto` (events proposed from incoming mail as it arrives), `contacts` (Merge & fix\'s AI tier and the merged card). Each carries `name` and `what` in plain words for a Settings screen, `notice` -- the full text that says what is sent and to whom -- and its `sha` (what ai-consent-agree takes, so nobody agrees to words they did not read), `agreed`, `agreed_at`, `stale` (agreed to words that have changed since: asked again) and `available` (the suite runs an AI service and the feature is set up). Nothing is sent to the AI for a use before its agreement.',
+        response => '{"items": [{"use": "search", "name": "Ask, in the search", "what": "Ask a question in the search box: your question and what the search finds for it go to the AI, which writes the answer.", "where": "search", "notice": "Ask sends your data to an AI service, Anthropic, a third party. ...", "sha": "...", "agreed": false, "stale": false, "agreed_at": null, "available": true}], "total": 4, "ai": true}',
+    },
+    {
+        id => 'ai-consent-agree', title => 'Agree to a use of the AI', method => 'POST', path => '/ai/consents/:use', who => 'signed-in', scope => 'write',
+        summary => 'Record the agreement to one use\'s notice, by the sha of the words read.',
+        description => 'The same Agree as the feature\'s own page (the search page, the calendar\'s settings, Merge & fix): the record keeps the sha256 of the notice, so a stale copy cannot agree to words it never showed (400: read it again with ai-consents). Agreeing to `calendar-auto` turns the calendar\'s mail links on too, as its settings page does. hearth-cli prints the notice and asks before sending the sha.',
+        params => [ { name => 'use', in => 'path', required => 1, about => 'search, calendar, calendar-auto or contacts.', example => 'search' },
+                    { name => 'sha', in => 'body', required => 1, about => 'The notice\'s sha256, from ai-consents.', example => '...' } ],
+        response => '{"use": "search", "name": "Ask, in the search", "what": "Ask a question in the search box: your question and what the search finds for it go to the AI, which writes the answer.", "where": "search", "notice": "Ask sends your data to an AI service, Anthropic, a third party. ...", "sha": "...", "agreed": true, "stale": false, "agreed_at": "2026-12-28T10:00:00Z", "available": true}',
+        notes => [ '503 on a suite without an AI service; 404 for a use the suite does not set up (no calendar, say).' ],
+    },
+    {
+        id => 'ai-consent-withdraw', title => 'Withdraw from a use of the AI', method => 'DELETE', path => '/ai/consents/:use', who => 'signed-in', scope => 'write',
+        summary => 'The agreement goes: nothing more is sent to the AI for that use (what was sent is not recalled).',
+        params => [ { name => 'use', in => 'path', required => 1, about => 'search, calendar, calendar-auto or contacts.', example => 'search' } ],
+        response => '{"use": "search", "name": "Ask, in the search", "what": "Ask a question in the search box: your question and what the search finds for it go to the AI, which writes the answer.", "where": "search", "notice": "Ask sends your data to an AI service, Anthropic, a third party. ...", "sha": "...", "agreed": false, "stale": false, "agreed_at": null, "available": true}',
+        notes => [ 'Withdrawing `calendar-auto` stops the proposals from incoming mail; the mail links themselves stay as they were.' ],
+    },
+    # END pim-contacts-identities
     # ---- invites and standing (docs/invites.md) ----
     {
         id => 'invites', title => 'List my invites', method => 'GET', path => '/invites', who => 'signed-in', scope => 'read',
@@ -471,6 +496,64 @@ my @MAIL = (
         notes => [ 'The same list fills the webmail\'s identities (Settings > Identities) at each sign-in; the mail server enforces the rule at the submission port whatever a client sends.',
                    'Read from the suite\'s accounts, not the mailbox: it answers without a mail server.' ],
     },
+    # BEGIN pim-contacts-identities: the person's identities as the webmail keeps them (docs/webmail.md "Your identities, over the API and on the account page")
+    {
+        id => 'mail-identity-list', title => 'List my identities', method => 'GET', path => '/mail/identities/list', who => 'signed-in', scope => 'read',
+        summary => 'Your identities -- each From line with its name, organization, reply-to, Bcc and signature -- as the webmail keeps them, the default first.',
+        description => 'The rows of the webmail\'s Settings > Identities, the same ones the account page\'s "Your identities" shows and changes. Before answering, the list is filled in as a sign-in to the webmail fills it (one identity for every address mail-identities gives an identity address for; never one you removed, never over your names and signatures), so an app sees every address even before the webmail was opened. Each item: `id` (what the other mail-identity abilities take), `email`, `name`, `organization`, `reply_to`, `bcc`, `signature` (text; `html_signature` true when it is HTML), `default` (the one a new message starts from), `made_by` (`hearth` -- filled in by the suite -- or `you`), `changed`. `q` filters by address or name (an account with a thousand aliases has a thousand identities); `limit` and `offset` page.',
+        params => [ { name => 'q', in => 'query', about => 'Part of an address or a name.', example => 'shop' },
+                    { name => 'limit', in => 'query', about => 'How many, 100 by default, 500 at most.', example => '100' },
+                    { name => 'offset', in => 'query', about => 'Skip this many (the previous answer\'s `next`).', example => '0' } ],
+        response => '{"items": [{"id": 40, "email": "you@example.com", "name": "You", "organization": "", "reply_to": "", "bcc": "", "signature": "", "html_signature": false, "default": true, "made_by": "you", "changed": "2026-12-20T09:00:00Z"}, {"id": 41, "email": "shop@you.example.com", "name": "You", "organization": "", "reply_to": "", "bcc": "", "signature": "-- \\nYou", "html_signature": false, "default": false, "made_by": "you", "changed": "2026-12-28T10:00:00Z"}], "total": 2, "offset": 0, "limit": 100, "next": null, "default": "you@example.com", "synced": 0}',
+        notes => [ 'A suite without the webmail answers 404; a node that cannot reach the webmail\'s identities 503 with the fix (sudo hearth apply on a webmail node).',
+                   'An account that never opened the webmail gets its webmail user here, as its first sign-in there would make it (409 in words when the suite\'s webmail has no user yet to copy the mail server from).' ],
+    },
+    {
+        id => 'mail-identity', title => 'Show an identity', method => 'GET', path => '/mail/identities/:id', who => 'signed-in', scope => 'read',
+        summary => 'One identity, every field.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The identity\'s id, from mail-identity-list.', example => '41' } ],
+        response => '{"id": 41, "email": "shop@you.example.com", "name": "You", "organization": "", "reply_to": "", "bcc": "", "signature": "-- \\nYou", "html_signature": false, "default": false, "made_by": "you", "changed": "2026-12-28T10:00:00Z"}',
+        notes => [ 'An id that is not one of your identities answers 404.' ],
+    },
+    {
+        id => 'mail-identity-create', title => 'Add an identity', method => 'POST', path => '/mail/identities', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'A new From line: an address you may write from, with its name, reply-to, Bcc and signature.',
+        description => 'The address must be one you may write from (mail-identities: your own, any address at your own domain, your aliases, any address at a domain whose catch-all is yours) -- the rule the mail server enforces when you send -- and not one you have an identity for already. A field left out is empty; `name` is your display name when left out. `default: true` makes it the identity new messages start from.',
+        params => [ { name => 'email', in => 'body', required => 1, about => 'The address.', example => 'shop@you.example.com' },
+                    { name => 'name', in => 'body', about => 'The name on the From line, 128 characters at most.', example => 'You' },
+                    { name => 'organization', in => 'body', about => 'The organization.', example => '' },
+                    { name => 'reply_to', in => 'body', about => 'Where replies go: an address (several with commas), or empty.', example => '' },
+                    { name => 'bcc', in => 'body', about => 'An address every message from this identity is copied to (several with commas), or empty.', example => '' },
+                    { name => 'signature', in => 'body', about => 'The signature, 20000 characters at most.', example => "-- \nYou" },
+                    { name => 'html_signature', in => 'body', about => 'true: the signature is HTML.', example => 'false' },
+                    { name => 'default', in => 'body', about => 'true: make it the default.', example => 'false' } ],
+        response => '{"id": 41, "email": "shop@you.example.com", "name": "You", "organization": "", "reply_to": "", "bcc": "", "signature": "-- \\nYou", "html_signature": false, "default": false, "made_by": "you", "changed": "2026-12-28T10:00:00Z"}',
+        notes => [ 'An address that is not yours answers 400 with what you may write from; one you have an identity for 409.' ],
+    },
+    {
+        id => 'mail-identity-update', title => 'Change an identity', method => 'PATCH', path => '/mail/identities/:id', who => 'signed-in', scope => 'write',
+        summary => 'Change what is given of an identity -- name, organization, reply-to, Bcc, signature, the address -- or make it the default.',
+        description => 'A key given is set, one left out is kept; an empty string clears a field. `default: true` makes it the default (the old default stops being one); `default: false` on the default answers 400 -- make another one the default instead. A new `email` is held to the rule of mail-identity-create. The suite never writes over what you set here.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The identity\'s id.', example => '41' },
+                    { name => 'name', in => 'body', about => 'The name on the From line.', example => 'You at the shop' },
+                    { name => 'organization', in => 'body', about => 'The organization.', example => '' },
+                    { name => 'reply_to', in => 'body', about => 'Where replies go, or empty.', example => '' },
+                    { name => 'bcc', in => 'body', about => 'A copy of every message to this address, or empty.', example => '' },
+                    { name => 'signature', in => 'body', about => 'The signature.', example => "-- \nYou" },
+                    { name => 'html_signature', in => 'body', about => 'true: the signature is HTML.', example => 'false' },
+                    { name => 'email', in => 'body', about => 'Another address you may write from.', example => 'shop@you.example.com' },
+                    { name => 'default', in => 'body', about => 'true: make it the default.', example => 'true' } ],
+        response => '{"id": 41, "email": "shop@you.example.com", "name": "You at the shop", "organization": "", "reply_to": "", "bcc": "", "signature": "-- \\nYou", "html_signature": false, "default": false, "made_by": "you", "changed": "2026-12-28T10:00:00Z"}',
+    },
+    {
+        id => 'mail-identity-delete', title => 'Remove an identity', method => 'DELETE', path => '/mail/identities/:id', who => 'signed-in', scope => 'write',
+        summary => 'The identity goes from the From menu -- and stays gone: the suite does not fill it in again.',
+        description => 'Removed the way the webmail removes one. The address stays yours to write from (any mail client may still use it); only the From line with its name and signature goes. The default identity cannot be removed: make another one the default first.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The identity\'s id.', example => '41' } ],
+        response => '{"id": 41, "removed": true}',
+        notes => [ 'The default answers 409; an id that is not yours 404.' ],
+    },
+    # END pim-contacts-identities
     {
         id => 'mail-send', title => 'Send a message', method => 'POST', path => '/mail/send', who => 'signed-in', scope => 'write', status => 202,
         summary => 'Send plain text from one of your own addresses, with files attached or not; a copy lands in Sent.',
@@ -1038,6 +1121,9 @@ my @CONTACT_FIELDS = (
     { name => 'addresses', in => 'body', about => 'A list of {street, city, region, code, country, type: home|work|other}.', example => [{ street => 'Main St 3', city => 'Springfield', code => '12345', type => 'home' }] },
     { name => 'labels', in => 'body', about => 'A list of labels (the vCard\'s categories; a phone shows them as groups).', example => ['Friends'] },
     { name => 'starred', in => 'body', about => 'true: a favorite.', example => 'false' },
+    # BEGIN pim-contacts-identities: the photo in the body (docs/contacts.md "The photo")
+    { name => 'photo', in => 'body', about => 'The photo: the image as base64 or a data: URI (JPEG, PNG, GIF or WebP, 2 MB at most); null takes it off. contacts-set-photo sends the file itself.', example => 'data:image/png;base64,iVBORw0KGgo...' },
+    # END pim-contacts-identities
 );
 my @CONTACTS = (
     {
@@ -1070,6 +1156,25 @@ my @CONTACTS = (
         description => 'A contact in the trash goes for good after features.contacts.trash_days (30); contacts-restore brings it back before then. Phones that sync every address book see the trash as a list called "Trash".',
         response => '{"items": [{"uid": "8d2e1f", "name": "Ann Other", "email": "ann@example.com", "tel": "", "emails": [{"value": "ann@example.com", "type": "home", "pref": true}], "tels": [], "org": "", "title": "", "nickname": "", "starred": false, "labels": [], "birthday": "", "has_photo": false, "book": "trash", "updated": "2026-12-22T10:00:00Z", "etag": "\"e40\"", "trashed": "2026-12-22T10:00:00Z"}], "total": 1, "days": 30}',
     },
+    # BEGIN pim-contacts-identities: the trash for good (registered before contacts-get: /contacts/trash/... is never a uid)
+    {
+        id => 'contacts-empty-trash', title => 'Empty the contacts\' trash', method => 'POST', path => '/contacts/trash/empty', who => 'signed-in', scope => 'write',
+        summary => 'Every card in the trash is deleted for good, at once; asks for confirm=true.',
+        description => 'What the trash page\'s "Empty the trash" does: each card of the Trash address book is deleted from the server (a phone sees them go at its next sync). Nothing comes back afterwards. Without `confirm` (true) nothing happens: 400 with the sentence.',
+        params => [ { name => 'confirm', in => 'body', required => 1, about => 'true: yes, delete every card in the trash for good.', example => 'true' } ],
+        response => '{"ok": true, "deleted": 3, "failed": 0}',
+        notes => [ '`failed` counts the cards the server would not delete (changed meanwhile); `ok` is false when there were any -- ask again.' ],
+    },
+    {
+        id => 'contacts-destroy', title => 'Delete a contact for good', method => 'DELETE', path => '/contacts/trash/#uid', who => 'signed-in', scope => 'write',
+        summary => 'One card of the trash is deleted for good; asks for confirm=true.',
+        description => 'A card goes to the trash first (contacts-delete); this deletes it from there, from the server and every synced phone, for good. Without `confirm=true` nothing happens (400).',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid, from contacts-trash.', example => '8d2e1f' },
+                    { name => 'confirm', in => 'query', required => 1, about => 'true: yes, delete it for good.', example => 'true' } ],
+        response => '{"ok": true, "uid": "8d2e1f", "deleted": true}',
+        notes => [ 'A card that is not in the trash answers 404 (delete it with contacts-delete first); one changed meanwhile 409.' ],
+    },
+    # END pim-contacts-identities
     {
         id => 'contacts-labels', title => 'List my labels', method => 'GET', path => '/contacts/labels', who => 'signed-in', scope => 'read',
         summary => 'Every label in use with how many contacts carry it.',
@@ -1160,7 +1265,7 @@ my @CONTACTS = (
     {
         id => 'contacts-update', title => 'Change a contact', method => 'PATCH', path => '/contacts/#uid', who => 'signed-in', scope => 'write',
         summary => 'Change what is given of a card; the rest stays, a phone\'s own fields too.',
-        description => 'A key given is set, one left out is kept: a list given replaces that list whole (`emails: []` takes every address off). Send the `etag` you read to refuse the change when the card changed meanwhile -- on a phone, say -- (409, the stored card in `current`); without it the change goes over what is there. The photo is not changed here.',
+        description => 'A key given is set, one left out is kept: a list given replaces that list whole (`emails: []` takes every address off). Send the `etag` you read to refuse the change when the card changed meanwhile -- on a phone, say -- (409, the stored card in `current`); without it the change goes over what is there. `photo` replaces the photo (base64 or a data: URI), `photo: null` takes it off, no `photo` keeps it.',
         params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' }, @CONTACT_FIELDS, { name => 'etag', in => 'body', about => 'The etag you read; a stale one answers 409.', example => '"e12"' } ],
         response => $CARD,
     },
@@ -1213,17 +1318,55 @@ my @CONTACTS = (
         curl => "curl -s -OJ '\$b/api/v1/contacts/8d2e1f/vcard' \\\n  -H \"Authorization: Bearer \$TOKEN\"       # -OJ: saved under the name the app gives (ann-other.vcf)",
         perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->get('\$b/api/v1/contacts/8d2e1f/vcard' => {Authorization => \"Bearer \$ENV{TOKEN}\"})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\n\$res->save_to('ann-other.vcf');",
     },
+    # BEGIN pim-contacts-identities: the photo (docs/contacts.md "The photo")
+    {
+        id => 'contacts-photo', title => 'Get a contact\'s photo', method => 'GET', path => '/contacts/#uid/photo', who => 'signed-in', scope => 'read',
+        mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
+        summary => 'The photo stored on the card: the image\'s bytes, with its own Content-Type.',
+        description => 'Not JSON: the answer is the image (image/jpeg, image/png, image/gif or image/webp, as stored), ready for an <img> or a file. contacts-list says `has_photo`, contacts-get the photo\'s type and size. A card whose photo is a link (some phones write one) answers 404 with that link as `uri`: the app may fetch it itself.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' } ],
+        response => '{"note": "the answer is the image itself (bytes), not JSON"}',
+        notes => [ 'No photo answers 404 `{"error": "This contact has no photo."}`; a card in the trash is answered too.' ],
+        curl => "curl -s -o ann.jpg '\$b/api/v1/contacts/8d2e1f/photo' \\\n  -H \"Authorization: Bearer \$TOKEN\"",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->get('\$b/api/v1/contacts/8d2e1f/photo' => {Authorization => \"Bearer \$ENV{TOKEN}\"})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\n\$res->save_to('ann.jpg');   # Content-Type says image/jpeg, png, gif or webp",
+    },
+    {
+        id => 'contacts-set-photo', title => 'Set a contact\'s photo', method => 'PUT', path => '/contacts/#uid/photo', who => 'signed-in', scope => 'write',
+        mcp => 0,                 # bytes in or out: not an MCP tool
+        summary => 'A new photo on the card: the image as the body, as a multipart part `file`, or as base64 in JSON.',
+        description => 'The image -- JPEG, PNG, GIF or WebP, told by its first bytes, 2 MB at most -- goes onto the card as a phone stores it (vCard PHOTO), over what was there. Three ways to send it: the bytes as the body with their Content-Type (image/jpeg ...); multipart/form-data with the part `file` (hearth-cli: `contacts set-photo <uid> ann.jpg`); or JSON `{"data": "<base64 or a data: URI>"}`. contacts-create and contacts-update take the same as `photo`.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' },
+                    { name => 'file', in => 'body', type => 'file', about => 'The image (a multipart part), or send it as the body itself.', example => '\@ann.jpg' },
+                    { name => 'data', in => 'body', about => 'Or: the image as base64 or a data: URI, in a JSON body.', example => 'data:image/png;base64,iVBORw0KGgo...' } ],
+        body_type => 'multipart/form-data', body => "file=\@ann.jpg",
+        response => '{"uid": "8d2e1f", "photo": {"mime": "image/jpeg", "bytes": 48213}, "etag": "\"e17\""}',
+        notes => [ 'Not an image of those four kinds, or over 2 MB: 400 with the sentence.' ],
+        curl => "curl -s -X PUT '\$b/api/v1/contacts/8d2e1f/photo' \\\n  -H \"Authorization: Bearer \$TOKEN\" -H 'Content-Type: image/jpeg' --data-binary \@ann.jpg",
+        perl => "use Mojo::UserAgent;\nuse Mojo::File qw(path);\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->put('\$b/api/v1/contacts/8d2e1f/photo' => {Authorization => \"Bearer \$ENV{TOKEN}\", 'Content-Type' => 'image/jpeg'} => path('ann.jpg')->slurp)->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->json->{photo}{bytes}, \" bytes on the card\\n\";",
+    },
+    {
+        id => 'contacts-remove-photo', title => 'Take a contact\'s photo off', method => 'DELETE', path => '/contacts/#uid/photo', who => 'signed-in', scope => 'write',
+        summary => 'The card loses its photo (the initials show instead).',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' } ],
+        response => '{"uid": "8d2e1f", "photo": null, "etag": "\"e18\""}',
+    },
+    # END pim-contacts-identities
 );
 
 my @SEARCH = (
     {
         id => 'search', title => 'Search everything', method => 'GET', path => '/search', who => 'signed-in', scope => 'read',
         summary => 'One search over your notes, files, calendar, contacts and mail -- whatever the suite runs -- asked live.',
-        description => 'The search app\'s own answer (search.<base_domain>/api/search), relayed: the sources it has here, the date range as read, and per source the total, whether there is more, the hits (title, snippet, a link into the app, when) and an error line when a source could not be asked. `in` picks sources (repeat it: in=notes&in=files); `from` and `to` are dates (contacts have no date). Nothing is indexed or copied: every app is asked when you search.',
+        description => 'The search app\'s own answer (search.<base_domain>/api/search), relayed: the sources it has here, the date range as read, and per source the total, whether there is more, the hits (title, snippet, a link into the app, when) and an error line when a source could not be asked. `in` picks sources (repeat it: in=notes&in=files); `from` and `to` are dates (contacts have no date). Nothing is indexed or copied: every app is asked when you search. '
+                     . 'Every hit carries the handle its own abilities take, so an app opens it without reading the link: a note `id` (notes-get), a file or folder `id` (drive-item), a mail `uid` and `mailbox` (mail-read), a contact `id` = `uid` (contacts-get) and `book_id`, an event `calendar_id` and `file` (calendar-event) with its `uid` (`id` is the uid too). '
+                     . '`ai=1` is Ask: the question goes to the suite\'s AI with what the search finds, and `answer` -- `state` (answered, off_topic, capped, busy, error), `answer` in words, `cited` (the hits it relied on), `queries`, `sources` -- comes beside the results. Ask needs the account\'s agreement to the search\'s AI notice (ai-consents, use `search`).',
         params => [ { name => 'q', in => 'query', required => 1, about => 'The words.', example => 'butter' }, { name => 'in', in => 'query', about => 'notes, files, calendar, contacts or mail; may repeat.', example => 'notes' },
-                    { name => 'from', in => 'query', about => 'From this date (YYYY-MM-DD).', example => '2026-01-01' }, { name => 'to', in => 'query', about => 'Until this date.', example => '2026-12-31' } ],
+                    { name => 'from', in => 'query', about => 'From this date (YYYY-MM-DD).', example => '2026-01-01' }, { name => 'to', in => 'query', about => 'Until this date.', example => '2026-12-31' },
+                    { name => 'ai', in => 'query', about => '1: Ask -- the AI answers the question from what the search finds (needs the agreement: ai-consents, use search).', example => '1' } ],
         response => '{"q": "butter", "sources": ["notes", "files"], "range": {"from": "2026-01-01", "to": "2026-12-31"}, "results": {"notes": {"total": 1, "more": false, "hits": [{"kind": "note", "title": "Butter", "snippet": "the <b>butter</b> recipe", "snippet_html": true, "url": "https://notes.example.com/n/12", "when": "2026-12-01 09:00"}], "error": null}, "files": {"total": 0, "more": false, "hits": [], "error": null}}}',
-        notes => [ 'Without `q`: 400 `{"error": "q is required"}`. 503 `{"error": "no node runs search in this suite"}` when the suite has no search node, 502 when none can be reached.' ],
+        notes => [ 'Without `q`: 400 `{"error": "q is required"}`. 503 `{"error": "no node runs search in this suite"}` when the suite has no search node, 502 when none can be reached.',
+                   'With `ai=1`: 409 `{"error": "Ask needs your agreement to the search\'s AI notice first: ...", "consent_required": true, "use": "search", "notice": "...", "sha": "..."}` before the agreement (ai-consent-agree takes the sha), 503 when Ask is off or the suite has no AI service.',
+                   'A contact hit: `{"kind": "contact", "id": "8d2e1f", "uid": "8d2e1f", "book_id": "contacts", "book": "Contacts", ...}`; an event hit: `{"kind": "event", "id": "7f3a9c", "uid": "7f3a9c", "calendar_id": "family", "calendar": "Family", "file": "7f3a9c.ics", ...}`.' ],
     },
 );
 
