@@ -427,7 +427,13 @@ event in `current`), `DELETE ...[?recurrence_id=&etag=]` (the file, or an EXDATE
 series or occurrence), `GET/PUT /calendar/settings` (the suite's zone and week start -- the calendar keeps none per
 account -- and the account's mail-links switches; the PUT sets `mail_links`; automatic proposals are agreed to on the
 page), `GET /calendar/suggestions`, `POST /calendar/suggestions/{token}/save|dismiss` (the AI's proposals from
-incoming mail, for an account that turned them on; 404 on a suite whose calendar AI is off). **Calendars changed**:
+incoming mail, for an account that turned them on; 404 on a suite whose calendar AI is off; each item carries the mail it
+came from: `message_id` from the app (the Message-ID the mail-links milter recorded, null when none), and `mailbox` and
+`uid` added by the API, which searches the person's INBOX, else the Archive folder, for that Message-ID over the same
+IMAP session the mail abilities use -- null when the mail is in neither any more or the mailbox would not open: the list
+never fails for it; save takes an optional body of `title`, `start`, `end`, `location`, `all_day`, `description` -- the
+fields an app's "Edit calendar entry" changed, read as calendar-add reads them, a start alone moving the end -- and an
+undated proposal needs `start`; any other key is refused with a sentence; saved either way, it leaves the pending list). **Calendars changed**:
 `PATCH /calendar/calendars/{calendar} {name, color}` (calendar-change: what a phone's "Edit calendar" sets; the slug stays),
 `DELETE /calendar/calendars/{calendar}?confirm=true` (calendar-remove: the calendar and every event in it, for good -- the
 server keeps no trash -- never the account's only one, 409; the guests of its own invitations in it get a cancellation);
@@ -577,7 +583,8 @@ What a client sees:
 - `GET /mail/messages?mailbox=INBOX&limit=50&before=<uid>&q=<words>` -- the headers of a folder, newest
   first by UID, fifty at a time (`next` is the UID to pass as `before` for the older page); `q` runs the
   server's own search (every word in the headers or the text, through Dovecot's full-text index when the mail
-  feature has it). Never a body. `has_attachments` says the message is `multipart/mixed`.
+  feature has it); `unseen=1` lists only the unread ones (IMAP `UNSEEN`; `total` is then their number, paging as
+  usual; hearth-cli `mail ls --unseen`). Never a body. `has_attachments` says the message is `multipart/mixed`.
 - `GET /mail/changes?since=<cursor>&mailboxes=INBOX,Archive` -- **one call for a poll** (the phone app asks every few
   minutes): every subscribed mailbox (or the ones named) with `total`, `unseen`, `uidvalidity` and `uidnext` from STATUS
   (nothing listed, nothing opened), and -- with `since`, the `cursor` of an earlier answer -- in `changed` the messages
@@ -589,8 +596,14 @@ What a client sees:
   here -- the counts move. The first call, without `since`, establishes the cursor and reports no messages. One IMAP
   session per call, as the person. hearth-cli: `mail changes [--since <cursor>] [--mailboxes a,b]`.
 - `GET /mail/messages/{uid}?mailbox=` -- one message: the headers, `text` (the text/plain part, else the
-  text/html one with its tags stripped; `text_from` says which), and the attachments listed with an index,
-  name, type and size. Reading does not mark the message read unless `seen=1` says so (one call instead of a read and
+  text/html one with its tags stripped and its links kept as `label (url)`, mailto: included; `text_from` says which),
+  `html` (string or null: the first text/html part decoded to UTF-8 as it came -- never another part, nothing cleaned
+  beyond that, so an app shows it sandboxed: no scripts, no remote loads until the person asks; past 1 MiB of characters
+  cut there, a tag left half open dropped, and `html_truncated` (boolean) true), and the attachments listed with an index,
+  name, type and size, plus `content_id` (string or null: the Content-ID without its angle brackets, what a `cid:` in the
+  HTML names) and `inline` (boolean: a part marked inline or one inside multipart/related -- an image the HTML shows).
+  mail-attachment serves an inline part by its index like any other, so an app swaps `cid:<content_id>` for the bytes of
+  that index. Every field earlier releases answered is there with its type unchanged. Reading does not mark the message read unless `seen=1` says so (one call instead of a read and
   a `mail-flag`; a write token, since marking is a write). For a reply's From menu: `reply_from`, the masked address a
   reply goes out from by default (the reply identity's record of the address the message came to -- first on To, else
   Cc, else the envelope, so a Bcc to an alias counts -- while it is still the account's and not blocked; null: the own

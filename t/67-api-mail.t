@@ -126,7 +126,7 @@ like $lines, qr/^Content-Type: text\/plain; charset=UTF-8$/mi, 'plain text in UT
                                              attachments => [ { name => 'a.pdf', type => 'application/pdf', body => "%PDF-1.4\n\x00\xff" }, { name => "r\x{e9}sum\x{e9}.txt", type => 'text/plain', body => 'cv' }, { name => undef, type => 'nonsense', body => 'z' } ]);
     my $m = Hearth::Mail::Client::parse_message($r2);
     is $m->{text}, "Two files.\n", 'the text part first'; is $m->{text_from}, 'plain';
-    is_deeply $m->{attachments}, [ { index => 1, name => 'a.pdf', type => 'application/pdf', size => 11 }, { index => 2, name => "r\x{e9}sum\x{e9}.txt", type => 'text/plain', size => 2 }, { index => 3, name => 'attachment', type => 'application/octet-stream', size => 1 } ], 'three attachments: names decoded, a bad type is octet-stream, no name is "attachment"';
+    is_deeply $m->{attachments}, [ { index => 1, name => 'a.pdf', type => 'application/pdf', size => 11, content_id => undef, inline => 0 }, { index => 2, name => "r\x{e9}sum\x{e9}.txt", type => 'text/plain', size => 2, content_id => undef, inline => 0 }, { index => 3, name => 'attachment', type => 'application/octet-stream', size => 1, content_id => undef, inline => 0 } ], 'three attachments: names decoded, a bad type is octet-stream, no name is "attachment"';
     is $m->{parts}[0]->body, "%PDF-1.4\n\x00\xff", 'the bytes survive base64';
     (my $flat = $r2) =~ s/\r?\n[ \t]+/ /g;     # the headers unfolded (Email::MIME folds a long one at the semicolon)
     like $flat, qr/^Content-Disposition: attachment; filename="r_sum_\.txt"; filename\*=UTF-8''r%C3%A9sum%C3%A9\.txt\r?$/m, 'RFC 2231 beside an ASCII filename';
@@ -142,7 +142,8 @@ my $mixed = join "\r\n",
 {
     my $m = Hearth::Mail::Client::parse_message($mixed);
     is $m->{text}, 'See the menu.', 'the plain alternative is the text (the line end before the boundary is the boundary\'s)'; is $m->{text_from}, 'plain';
-    is_deeply $m->{attachments}, [ { index => 1, name => 'menu.pdf', type => 'application/pdf', size => 9 }, { index => 2, name => 'logo.png', type => 'image/png', size => 8 } ], 'the attachments, indexed, with name, type and size';
+    is_deeply $m->{attachments}, [ { index => 1, name => 'menu.pdf', type => 'application/pdf', size => 9, content_id => undef, inline => 0 }, { index => 2, name => 'logo.png', type => 'image/png', size => 8, content_id => undef, inline => 1 } ], 'the attachments, indexed, with name, type and size (and inline for the one marked so)';
+    is $m->{html}, '<p>See the <b>menu</b>.</p>', 'the html alternative beside the text';
     is $m->{parts}[0]->body, "%PDF-1.4\n", 'the bytes behind an attachment';
     my $html_only = "From: a\@example.com\r\nTo: b\@example.com\r\nSubject: x\r\nContent-Type: text/html\r\n\r\n<div>Only <i>HTML</i> here</div>\r\n";
     my $h = Hearth::Mail::Client::parse_message($html_only);
@@ -196,6 +197,7 @@ my $mixed = join "\r\n",
         my $m = $s->{folders}{ $s->{cur} }{messages};
         my @u = reverse sort { $a <=> $b } keys %$m;
         @u = grep { $_ < $o{before} } @u if defined $o{before};
+        @u = grep { !grep { lc eq '\\seen' } @{ $m->{$_}{flags} // [] } } @u if $o{unseen};
         @u = grep { my $r = $m->{$_}{raw}; my $q = $o{q}; (grep { index(lc $r, lc $_) >= 0 } split ' ', $q) == split(' ', $q) } @u if defined $o{q};
         return \@u;
     }
@@ -421,7 +423,7 @@ ok !exists $t->tx->res->json->{attachments}[0]{drive_id}, 'a file part carries n
 {
     my $m = Hearth::Mail::Client::parse_message($mail->{sent}[-1]{message});
     is $m->{text}, "See the files.\n", 'the text is the first part'; is $m->{text_from}, 'plain';
-    is_deeply $m->{attachments}, [ { index => 1, name => 'menu.pdf', type => 'application/pdf', size => 10 }, { index => 2, name => "caf\x{e9}.csv", type => 'text/csv', size => 3 } ], 'the attachments, read back as mail-read lists them';
+    is_deeply $m->{attachments}, [ { index => 1, name => 'menu.pdf', type => 'application/pdf', size => 10, content_id => undef, inline => 0 }, { index => 2, name => "caf\x{e9}.csv", type => 'text/csv', size => 3, content_id => undef, inline => 0 } ], 'the attachments, read back as mail-read lists them';
     is $m->{parts}[0]->body, "%PDF-1.4\nx", 'the bytes'; is $m->{parts}[1]->body, 'a,b';
     like $mail->{sent}[-1]{message}, qr/^Content-Type: multipart\/mixed; boundary=/m, 'multipart/mixed'; like $mail->{sent}[-1]{message}, qr/^Content-Transfer-Encoding: base64/m, 'base64';
     (my $flat = $mail->{sent}[-1]{message}) =~ s/\r?\n[ \t]+/ /g;

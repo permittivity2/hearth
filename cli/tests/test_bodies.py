@@ -46,7 +46,7 @@ def test_the_arguments_read_as_a_command_line():
     assert cmds["mail-draft-delete"].usage_words() == "mail draft-rm <uid>" and "drive-upload-status" not in cmds
     assert cmds["mail-send"].file_fields and cmds["mail-send"].file_fields[0]["name"] == "file" and not cmds["drive-upload"].file_fields, "an upload's file parts stay its positionals"
     assert cmds["notes-create"].usage_words() == "notes new <title> [--body <value>] [--format <value>] [--notebook <value>] [--folder <value>] [--pinned <value>]"
-    assert cmds["mail-list"].usage_words() == "mail ls [<mailbox>] [--limit <value>] [--before <value>] [--q <value>]"
+    assert cmds["mail-list"].usage_words() == "mail ls [<mailbox>] [--limit <value>] [--before <value>] [--q <value>] [--unseen]"   # --unseen: only the unread
     assert not cmds["notes-create"].raw_body_option and cmds["notes-create"].takes_body, "the note's body is --body; the raw JSON is --body-file alone"
     assert cmds["drive-move"].raw_body_option and not cmds["drive-upload"].takes_body
 
@@ -318,6 +318,9 @@ def test_mail_ls_is_a_table_of_uid_date_from_subject(signed_in, run):
     code, out, err = run("mail", "ls", "Archive", "--limit", "5", "--q", "plan")
     assert signed_in.log[-1][4] == {"mailbox": "Archive", "limit": "5", "q": "plan"}
     assert len(out.splitlines()) == 3 and "The plan" in out
+    code, out, err = run("mail", "ls", "--unseen")
+    assert code == 0, err
+    assert signed_in.log[-1][4] == {"unseen": "1"}, "--unseen: only the unread, a switch sent as unseen=1"
     code, out, err = run("-j", "mail", "ls")
     assert json.loads(out)["items"][0]["has_attachments"] is False, "-j has every field"
     code, out, err = run("mail", "boxes")

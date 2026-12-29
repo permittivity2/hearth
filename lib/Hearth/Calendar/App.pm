@@ -1055,7 +1055,8 @@ sub _suggestion_items ($c, $list) {
     for my $r (@{ $list // [] }) {
         my $f = Hearth::Calendar::AI::to_form($r->{proposal}, $c->tz);
         push @items, { token => $r->{token}, subject => $r->{subject} // '', sender => $r->{sender} // '', title => $f->{title}, kind => $r->{proposal}{kind}, why => $r->{proposal}{why},
-                       confidence => $r->{proposal}{confidence}, when => length $f->{start_date} ? $f->{start_date} . ($f->{allday} ? '' : " $f->{start_time}") : '', where => $f->{location}, dated => (length $f->{start_date} ? 1 : 0) };
+                       confidence => $r->{proposal}{confidence}, when => length $f->{start_date} ? $f->{start_date} . ($f->{allday} ? '' : " $f->{start_time}") : '', where => $f->{location}, dated => (length $f->{start_date} ? 1 : 0),
+                       message_id => ((defined $r->{message_id} && $r->{message_id} =~ /\S/) ? ($r->{message_id} =~ s/^\s+|\s+$//gr) : undef) };
     }
     return \@items;
 }
@@ -1073,16 +1074,36 @@ sub suggestions ($c) {
 }
 # Save: the event as proposed, in the first calendar (the account can still change everything by opening the link); 409 once this account made one
 # a suggestion saved as an event in the first calendar: ({ cal, uid, title }, undef) or (undef, 'why', $status)
-sub _save_suggestion ($c, $id, $token) {
+# $edits (the JSON route's body): title, start, end, location, all_day, description over the proposal's own -- read as
+# calendar-add reads them (_json_fields), a start given alone moving the end with it; a proposal without a date needs a start.
+my %SAVE_EDITS = map { $_ => 1 } qw(title start end location all_day description);
+sub _save_suggestion ($c, $id, $token, $edits = undef) {
     my $row = defined $id ? eval { $c->mail_links->link_for($token, $id) } : undef;
     return (undef, $NOT_VALID, 404) unless $row && ref $row->{proposal} eq 'HASH';
     my $made = eval { $c->mail_links->events_for($token, $id) } // [];
     return (undef, 'You already made an event from that mail.', 409) if @$made;
     my $form = Hearth::Calendar::AI::to_form($row->{proposal}, $c->tz);
     my $cal = $c->cals->[0];
-    my %f = $c->_validate(cal => $cal->{slug}, title => $form->{title}, start_date => $form->{start_date}, start_time => $form->{start_time}, end_date => $form->{end_date}, end_time => $form->{end_time},
-                          location => $form->{location}, notes => $form->{notes}, repeat => 'none', back => '', allday => $form->{allday});
-    return (undef, "The proposal cannot be saved as it is ($f{error}) Open it to fix it.", 400) if $f{error};
+    my %f;
+    if ($edits && %$edits) {
+        my @other = sort grep { !$SAVE_EDITS{$_} } keys %$edits;
+        return (undef, 'A suggestion is saved with title, start, end, location, all_day and description; ' . join(', ', @other) . (@other > 1 ? ' are' : ' is') . ' not among them.', 400) if @other;
+        if (length $form->{start_date}) {
+            %f = $c->_json_fields($edits, title => $form->{title}, location => $form->{location}, notes => $form->{notes}, repeat => 'none',
+                                  start_date => $form->{start_date}, start_time => $form->{start_time}, end_date => $form->{end_date}, end_time => $form->{end_time}, allday => $form->{allday});
+        }
+        else {
+            return (undef, 'The proposal has no date: send start (a date, or a date-time) to save it.', 400) unless defined $edits->{start} && length $edits->{start};
+            %f = $c->_json_fields({ title => $form->{title}, location => $form->{location}, description => $form->{notes}, %$edits });
+        }
+        return (undef, $f{error}, 400) if $f{error};
+        $f{cal} = $cal->{slug};
+    }
+    else {
+        %f = $c->_validate(cal => $cal->{slug}, title => $form->{title}, start_date => $form->{start_date}, start_time => $form->{start_time}, end_date => $form->{end_date}, end_time => $form->{end_time},
+                           location => $form->{location}, notes => $form->{notes}, repeat => 'none', back => '', allday => $form->{allday});
+        return (undef, "The proposal cannot be saved as it is ($f{error}) Open it to fix it.", 400) if $f{error};
+    }
     my ($r, $uid, $err) = $c->_put_new($cal, %f);
     return (undef, $err, 503) if $err;
     $c->_mail_event($token, $cal->{slug}, "$uid.ics", $uid);
@@ -1572,7 +1593,9 @@ sub api_suggestions ($c) {
 sub api_suggestion_save ($c) {
     return $c->_api_page(sub {
         return $c->_jerr(404, 'No calendar yet: make one first (POST /app/api/calendars).') unless @{ $c->cals };
-        my ($made, $err, $status) = $c->_save_suggestion($c->my_id, $c->param('token'));
+        my $b = $c->_jbody;
+        return $b unless ref $b eq 'HASH';
+        my ($made, $err, $status) = $c->_save_suggestion($c->my_id, $c->param('token'), $b);
         return $c->_jerr($status, $err) if $err;
         my ($it) = $c->_item($made->{cal}{slug}, "$made->{uid}.ics");
         return $c->render(json => ($it ? $c->_event_json($it) : { calendar => $made->{cal}{slug}, file => "$made->{uid}.ics", uid => $made->{uid}, title => $made->{title} }), status => 201);

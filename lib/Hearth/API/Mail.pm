@@ -126,17 +126,35 @@ sub mint ($store, $me) {
 }
 # a signed-in IMAP connection, or nothing with the error rendered: ($imap, $done, $token) -- $done logs out and drops the token
 sub session ($c) {
+    my ($imap, $done, $raw, $status, $words) = open_session($c);
+    return $c->api_error($status, $words) unless $imap;
+    return ($imap, $done, $raw);     # the token too: the send of a draft signs in to submission with it
+}
+# the same, rendering nothing: ($imap, $done, $token), or (undef, undef, undef, $status, $words) -- for a handler to which
+# the mailbox is a bonus (calendar-suggestions finding the mail a suggestion came from)
+sub open_session ($c) {
     my $me = $c->api_current;
     my $app = $c->app;
-    my $s = settings_of($app) or return $c->api_error(503, NO_MAIL_SERVER);
+    my $s = settings_of($app) or return (undef, undef, undef, 503, NO_MAIL_SERVER);
     my ($raw, $drop) = eval { mint($app->identity, $me) };
-    return $c->api_error(500, 'could not make a token for the mailbox: ' . errmsg($@)) unless defined $raw;
+    return (undef, undef, undef, 500, 'could not make a token for the mailbox: ' . errmsg($@)) unless defined $raw;
     my $imap = $app->mail_client->(%$s, timeout => TIMEOUT);
     unless (eval { $imap->login($me->{email}, $raw); 1 }) {
         my $e = errmsg($@); $drop->(); eval { $imap->logout };
-        return $c->api_error(502, "could not open your mailbox: $e");
+        return (undef, undef, undef, 502, "could not open your mailbox: $e");
     }
-    return ($imap, sub { eval { $imap->logout }; $drop->() }, $raw);     # the token too: the send of a draft signs in to submission with it
+    return ($imap, sub { eval { $imap->logout }; $drop->() }, $raw);
+}
+# where the message with this Message-ID is: { mailbox, uid } in INBOX, else the Archive folder (the newest copy), or undef.
+# $imap is a signed-in client; nothing dies out of here.
+sub locate ($imap, $message_id, $folders = undef) {
+    return undef unless defined $message_id && $message_id =~ /\S/ && $message_id !~ /[\x00-\x1f\x7f]/ && length $message_id <= 500;
+    my @folders = $folders ? @$folders : ('INBOX', grep { defined && uc ne 'INBOX' } eval { $imap->special('\\archive') });
+    for my $f (@folders) {
+        my $uids = eval { $imap->open($f) ? $imap->find('HEADER Message-ID ' . Hearth::Mail::Client::imap_word($message_id)) : [] } // [];
+        return { mailbox => Hearth::Mail::Client::utf7_decode($f), uid => $uids->[0] + 0 } if @$uids;
+    }
+    return undef;
 }
 # a failure inside a handler: die fail($status, $words) for one the client caused; a plain die is the server's (502)
 sub fail ($status, $words) { die { status => $status, error => $words } }
@@ -221,11 +239,12 @@ sub mail_list ($c) {
     my $limit = Hearth::API::Account::limit_param($c, 50, 200);
     my $before = ($c->param('before') // '') =~ /^\d+$/ ? $c->param('before') + 0 : undef;
     my $q = $c->param('q'); $q = undef unless defined $q && $q =~ /\S/;
+    my $unseen = bool($c->param('unseen') // 0);       # only the unread ones (IMAP UNSEEN), paged the same way
     return with_mailbox($c, sub ($imap) {
         my $folder = folder_param($c);
         my $count = $imap->open($folder);
-        my $uids = $count ? $imap->uids((defined $before ? (before => $before) : ()), (defined $q ? (q => $q) : ())) : [];
-        my $total = defined $q ? scalar(@$uids) : $count;
+        my $uids = $count ? $imap->uids((defined $before ? (before => $before) : ()), (defined $q ? (q => $q) : ()), ($unseen ? (unseen => 1) : ())) : [];
+        my $total = (defined $q || $unseen) ? scalar(@$uids) : $count;
         my @page = @$uids > $limit ? @{$uids}[0 .. $limit - 1] : @$uids;
         my @items = map { list_item($_) } $imap->summaries(@page);
         return { json => { mailbox => Hearth::Mail::Client::utf7_decode($folder), items => \@items, total => $total + 0, next => (@$uids > $limit ? $page[-1] + 0 : undef) } };
@@ -306,15 +325,33 @@ sub mail_read ($c) {
         $mark ? $imap->select($folder) : $imap->open($folder);
         my $raw = $imap->message($uid);
         my $m = Hearth::Mail::Client::parse_message($raw);
+        my ($html, $cut) = html_capped($m->{html});
         my ($from_addr) = Hearth::Mail::Client::addresses_of($m->{from});
         my $reply_from = reply_from($c, $m->{message_id});
         my $flags = $imap->flags($uid);
         if ($mark && !grep { lc($_) eq '\\seen' } @{ $flags // [] }) { $imap->set_flags($uid, add => ['\\Seen']); $flags = $imap->flags($uid) }
         return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), from => $m->{from}, from_address => $from_addr, to => $m->{to}, cc => $m->{cc}, reply_to => $m->{reply_to},
                            subject => $m->{subject}, date => iso($m->{date_epoch}), message_id => $m->{message_id}, in_reply_to => $m->{in_reply_to}, flags => flag_set($flags),
-                           size => $m->{size}, text => $m->{text}, text_from => $m->{text_from}, attachments => $m->{attachments},
+                           size => $m->{size}, text => $m->{text}, text_from => $m->{text_from}, attachments => attachments_json($m->{attachments}),
+                           html => $html, html_truncated => jbool($cut),
                            delivered_to => _addr_line($m->{delivered_to}), original_to => _addr_line($m->{original_to}), reply_from => $reply_from } };
     });
+}
+
+# the message's HTML as mail-read gives it: (undef, 0) when it has none; past HTML_MAX characters cut there (a tag left half
+# open at the cut dropped) and the second value 1. Only ever the text/html leaf parse_message found -- no other part.
+use constant HTML_MAX => 1_048_576;
+sub html_capped ($h, $max = HTML_MAX) {
+    return (undef, 0) unless defined $h;
+    $h =~ s/\r\n/\n/g;
+    return ($h, 0) if length $h <= $max;
+    my $cut = substr($h, 0, $max);
+    $cut =~ s/<[^>]*\z//;
+    return ($cut, 1);
+}
+# the attachments' rows as mail-read answers them: index, name, type, size, content_id (null when none), inline (a boolean)
+sub attachments_json ($list) {
+    return [ map { +{ index => $_->{index} + 0, name => $_->{name}, type => $_->{type}, size => $_->{size} + 0, content_id => $_->{content_id}, inline => jbool($_->{inline}) } } @{ $list // [] } ];
 }
 
 # The address a reply to this message goes out from by default: the masked address it came to, as the reply identity

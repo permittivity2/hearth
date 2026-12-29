@@ -132,7 +132,8 @@ my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-pho
 # FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)
 my %FLAGS = map { $_ => 1 } ('calendar-import replace', 'set-invite-allowance default', 'set-second-factor-lifetime default',
     'set-send-limit-settings default', 'set-send-limit default', 'set-send-limit unlimited',
-    'search ai', 'domain-status fresh', 'contacts-empty-trash confirm', 'contacts-destroy confirm', 'mail-identity-create default', 'mail-identity-update default');
+    'search ai', 'domain-status fresh', 'contacts-empty-trash confirm', 'contacts-destroy confirm', 'mail-identity-create default', 'mail-identity-update default',
+    'mail-list unseen');
 # EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
 my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],
              'drive-upload' => [ [ chunked => 'send every file in parts of part_size (drive-upload-start, -part, -finish); a file over 60 MB goes that way by itself' ],

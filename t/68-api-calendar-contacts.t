@@ -105,7 +105,7 @@ require JSON::PP;
     sub settings ($self, $id) { my $s = $self->{settings}{$id} // {}; return { mail_links_enabled => ($s->{links} ? 1 : 0), auto_propose => ($s->{auto} ? 1 : 0), auto_consent => $s->{sha}, auto_consent_at => undef } }
     sub set_links ($self, $id, $on) { $self->{settings}{$id}{links} = $on ? 1 : 0; 1 }
     sub set_auto ($self, $id, $sha) { if (defined $sha) { $self->{settings}{$id}{auto} = 1; $self->{settings}{$id}{sha} = $sha } else { delete $self->{settings}{$id}{auto}; delete $self->{settings}{$id}{sha} } push @{ $self->{auto_calls} }, [ $id, $sha ]; 1 }
-    sub suggestions ($self, $id) { return [ grep { !$self->{events}{ $_->{token} } && !grep { $_ eq $_->{token} } @{ $self->{dismissed} } } @{ $self->{suggestions} } ] }
+    sub suggestions ($self, $id) { return [ grep { my $s = $_; !$self->{events}{ $s->{token} } && !grep { $_ eq $s->{token} } @{ $self->{dismissed} } } @{ $self->{suggestions} } ] }
     sub suggestion_count ($self, $id) { return scalar @{ $self->suggestions($id) } }
     sub link_for ($self, $token, $id) { my ($r) = grep { $_->{token} eq ($token // '') } @{ $self->{suggestions} }; return $r }
     sub events_for ($self, $token, $id) { return $self->{events}{$token} // [] }
@@ -285,6 +285,23 @@ $ann2->post_ok('/app/api/suggestions/' . ('b' x 64) . '/dismiss' => \%bearer)->s
 push @{ $links->{suggestions} }, { token => 'c' x 64, subject => 'Sale', sender => 'shop@home.test', proposal => { event => 1, title => 'Sale', start => '2026-02-01', all_day => 1 } };
 $ann2->post_ok('/app/api/suggestions/' . ('c' x 64) . '/dismiss' => \%bearer)->status_is(200)->json_is('/ok' => Mojo::JSON->true);
 is $links->{dismissed}[-1], 'c' x 64, 'dismissed';
+# the list says the mail's Message-ID (null when none was recorded); save with edited fields (an app's "Edit calendar entry")
+my $tok_e = 'd' x 64;
+push @{ $links->{suggestions} }, { token => $tok_e, subject => 'Dinner', sender => 'Bob <bob@home.test>', message_id => ' <dn1@home.test> ', proposal => { event => 1, title => 'Dinner', start => '2026-01-24T19:00', end => '2026-01-24T21:00', all_day => 0, location => 'Main St 3', timezone => 'Europe/Berlin' } };
+push @{ $links->{suggestions} }, { token => 'e' x 64, subject => 'Someday', sender => 'Bob <bob@home.test>', proposal => { event => 1, title => 'Someday', all_day => 0 } };
+$ann2->get_ok('/app/api/suggestions')->status_is(200)->json_is('/items/0/message_id' => '<dn1@home.test>', 'the Message-ID, trimmed')->json_is('/items/1/message_id' => undef)->json_is('/items/1/dated' => 0);
+$ann2->post_ok("/app/api/suggestions/$tok_e/save" => \%bearer => json => { calendar => 'work' })->status_is(400)->json_is('/error' => 'A suggestion is saved with title, start, end, location, all_day and description; calendar is not among them.');
+$ann2->post_ok("/app/api/suggestions/$tok_e/save" => \%bearer => json => { start => 'soon' })->status_is(400)->json_like('/error' => qr/^start is not a date/);
+$ann2->post_ok("/app/api/suggestions/$tok_e/save" => \%bearer => json => { end => '2026-01-24T18:00:00+01:00' })->status_is(400)->json_is('/error' => 'The end is not after the start.');
+$ann2->post_ok("/app/api/suggestions/$tok_e/save" => \%bearer => json => [1])->status_is(400)->json_is('/error' => 'the body must be a JSON object');
+is scalar @{ $links->{events}{$tok_e} // [] }, 0, 'nothing saved by a refusal';
+$ann2->post_ok("/app/api/suggestions/$tok_e/save" => \%bearer => json => { title => 'Dinner with Bob', start => '2026-01-24T19:30:00+01:00', location => 'Bob\'s', description => 'Bring wine.' })->status_is(201)
+  ->json_is('/title' => 'Dinner with Bob')->json_is('/start' => '2026-01-24T19:30:00+01:00')->json_is('/end' => '2026-01-24T21:30:00+01:00', 'a start alone moves the end, the length kept')
+  ->json_is('/location' => "Bob's")->json_is('/description' => 'Bring wine.')->json_is('/calendar' => 'family');
+is scalar @{ $links->{events}{$tok_e} }, 1, 'the link remembers the event made from the edited suggestion';
+$ann2->get_ok('/app/api/suggestions')->status_is(200)->json_is('/total' => 1, 'the saved one left the pending list')->json_is('/items/0/token' => 'e' x 64);
+$ann2->post_ok('/app/api/suggestions/' . ('e' x 64) . '/save' => \%bearer => json => { title => 'Someday' })->status_is(400)->json_is('/error' => 'The proposal has no date: send start (a date, or a date-time) to save it.');
+$ann2->post_ok('/app/api/suggestions/' . ('e' x 64) . '/save' => \%bearer => json => { start => '2026-02-03', all_day => Mojo::JSON->true })->status_is(201)->json_is('/title' => 'Someday')->json_is('/all_day' => Mojo::JSON->true)->json_is('/start' => '2026-02-03')->json_is('/end' => '2026-02-04', 'an undated proposal saved with the start given');
 
 # ================================================================================================================
 # (2) the contacts app's JSON family
@@ -472,6 +489,7 @@ $t->get_ok('/api/v1/calendar/settings' => \%read)->status_is(200)->json_is('/see
 $t->put_ok('/api/v1/calendar/settings' => \%write => json => { mail_links => Mojo::JSON->true })->status_is(200)->json_is('/seen/method' => 'PUT')->json_is('/seen/path' => '/app/api/settings'); is_deeply Mojo::JSON::decode_json(last_seen()->{body}), { mail_links => Mojo::JSON->true };
 $t->get_ok('/api/v1/calendar/suggestions' => \%read)->status_is(200)->json_is('/seen/path' => '/app/api/suggestions');
 $t->post_ok('/api/v1/calendar/suggestions/' . ('f' x 64) . '/save' => \%write)->status_is(200)->json_is('/seen/path' => '/app/api/suggestions/' . ('f' x 64) . '/save')->json_is('/seen/method' => 'POST');
+$t->post_ok('/api/v1/calendar/suggestions/' . ('f' x 64) . '/save' => \%write => json => { title => 'Edited' })->status_is(200)->json_is('/seen/method' => 'POST'); is_deeply Mojo::JSON::decode_json(last_seen()->{body}), { title => 'Edited' }, 'save-suggestion: the edited fields go through as they came';
 $t->post_ok('/api/v1/calendar/suggestions/' . ('f' x 64) . '/dismiss' => \%write)->status_is(200)->json_is('/seen/path' => '/app/api/suggestions/' . ('f' x 64) . '/dismiss');
 $n = seen_count(); $t->post_ok('/api/v1/calendar/suggestions/short/save' => \%write)->status_is(404)->json_like('/error' => qr/not valid/); is seen_count(), $n, 'a token that is not one: nothing relayed';
 

@@ -1,6 +1,8 @@
 package Hearth::API::Calendar;
 use v5.36;
 use Mojo::Util ();
+use Mojo::JSON ();
+use Hearth::Util ();
 use Hearth::API::Abilities ();
 
 # The calendar through the API (docs/api.md, "Calendar"): the account's calendars and events, relayed (Hearth::API::Relay)
@@ -86,8 +88,42 @@ sub calendar_invitation_answer ($c) {
 }
 sub calendar_settings ($c) { return relay($c, path => '/app/api/settings') }
 sub set_calendar_settings ($c) { return relay($c, path => '/app/api/settings', method => 'PUT', body => 1) }
-sub calendar_suggestions ($c) { return relay($c, path => '/app/api/suggestions') }
-sub save_suggestion ($c) { my $t = token($c) // return; return relay($c, path => "/app/api/suggestions/$t/save", method => 'POST') }
+# The suggestions with the mail each came from: the app answers `message_id` (the Message-ID the mail-links milter recorded);
+# the API, which reads the mailbox as the person, adds `mailbox` and `uid` -- the message found by that Message-ID in INBOX,
+# else the Archive folder -- so an app opens it with mail-read. A mailbox that cannot be opened, or a message no longer
+# there, leaves both null: the list itself never fails for the mail's sake.
+sub calendar_suggestions ($c) {
+    $c->render_later;
+    $c->app->relay->fetch_p($c, feature => 'calendar', path => '/app/api/suggestions', max_bytes => 8 * 1048576)->then(sub ($r) {
+        my $j = ($r->{code} // 0) == 200 ? eval { Mojo::JSON::decode_json($r->{body}) } : undef;
+        unless (ref $j eq 'HASH' && ref $j->{items} eq 'ARRAY') {
+            $c->res->headers->content_type($r->{headers}->content_type // 'application/json');
+            return $c->render(data => $r->{body} // '', status => $r->{code} // 502);
+        }
+        with_mail_places($c, $j->{items});
+        $c->res->headers->cache_control('no-store');
+        return $c->render(json => $j);
+    })->catch(sub ($e) { $c->api_error(502, Hearth::Util::errmsg($e)) });
+    return;
+}
+# each item's mailbox and uid by its message_id, through one mailbox session as the person; null when not found or no session
+sub with_mail_places ($c, $items) {
+    my @want = grep { ref $_ eq 'HASH' && defined $_->{message_id} && length $_->{message_id} } @$items;
+    for my $it (@$items) { next unless ref $it eq 'HASH'; $it->{message_id} //= undef; $it->{mailbox} = undef; $it->{uid} = undef }
+    return unless @want;
+    require Hearth::API::Mail;
+    my ($imap, $done) = Hearth::API::Mail::open_session($c);
+    return unless $imap;
+    my %seen;
+    for my $it (@want) {
+        my $at = $seen{ $it->{message_id} } //= Hearth::API::Mail::locate($imap, $it->{message_id}) // 0;
+        @$it{qw(mailbox uid)} = @$at{qw(mailbox uid)} if $at;
+    }
+    $done->();
+    return;
+}
+# the body (the edited fields, all optional) goes through: the app saves the proposal with them over its own
+sub save_suggestion ($c) { my $t = token($c) // return; return relay($c, path => "/app/api/suggestions/$t/save", method => 'POST', body => 1) }
 sub dismiss_suggestion ($c) { my $t = token($c) // return; return relay($c, path => "/app/api/suggestions/$t/dismiss", method => 'POST') }
 # ---- BEGIN calendar import (docs/calendar.md "Importing a calendar") ----
 # the file as it came -- a multipart part `file` with the fields, or the raw body with ?name=&calendar=&replace= -- to the app's import route

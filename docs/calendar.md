@@ -168,7 +168,11 @@ replaced by the mail's reading) and the form again for **Add another**.
 **Suggestions.** `/app/suggestions` (the side link, with a count) lists the proposals the runner made for the account:
 **Save** (the event as proposed, in the first calendar) or **Dismiss**, or **Open** the link's page to edit first.
 A dismissal is remembered with the sender: three from one sender in 60 days and the gate stops sending that sender's
-mail to the AI.
+mail to the AI. The JSON route (`GET /app/api/suggestions`) gives each item the `message_id` the milter recorded for its
+mail (the API's calendar-suggestions adds where that mail is: `mailbox` and `uid`), and `POST
+/app/api/suggestions/<token>/save` takes the edited fields -- `title`, `start`, `end`, `location`, `all_day`,
+`description`, read as `POST /app/api/events` reads them -- over the proposal's own before it saves (an undated proposal
+needs `start`).
 
 **The arrival runner.** `hearth-calendar-propose.timer` runs `hearth calendar propose-links` every minute on every
 calendar node (it exits at once while the AI is off or no account turned the switch on; the claim is `FOR UPDATE SKIP

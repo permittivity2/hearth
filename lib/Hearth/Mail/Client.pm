@@ -170,6 +170,7 @@ sub uids ($self, %o) {
     my @words = grep { length } split /\s+/, $o{q} // '';
     splice @words, 8 if @words > 8;
     push @k, map { 'TEXT ' . imap_word($_) } @words;
+    push @k, 'UNSEEN' if $o{unseen};
     push @k, 'ALL' unless @k;
     my @uids = $c->search((@words ? 'CHARSET UTF-8 ' : '') . join(' ', @k));
     $self->_fail('the mail server did not answer') if !@uids && defined $c->LastError && $c->LastError =~ /\b(?:NO|BAD)\b/;
@@ -366,6 +367,7 @@ sub parse_date ($d) {
 sub strip_html ($h) {
     $h //= '';
     $h =~ s{<(script|style|head)\b.*?</\1\s*>}{ }gis;
+    $h =~ s{<a\b([^>]*)>(.*?)</a\s*>}{anchor_text($1, $2)}gise;
     $h =~ s{<br\s*/?>|</(p|div|li|tr|h[1-6]|blockquote|pre)\s*>}{\n}gi;
     $h =~ s/<[^>]+>/ /g;
     for ($h) { s/&nbsp;/ /g; s/&lt;/</g; s/&gt;/>/g; s/&quot;/"/g; s/&#39;|&apos;/'/g; s/&#(\d+);/chr($1)/ge; s/&#x([0-9a-f]+);/chr(hex $1)/gie; s/&amp;/&/g }
@@ -373,10 +375,37 @@ sub strip_html ($h) {
     return $h;
 }
 
+# bytes of an unknown character set as characters: UTF-8 when they are, else Latin-1 (every byte a character)
+sub to_chars ($b) {
+    $b //= '';
+    my $copy = $b;
+    my $d = eval { Encode::decode('UTF-8', $copy, Encode::FB_CROAK()) };
+    return $d // Encode::decode('ISO-8859-1', $b);
+}
+
+# a link as plain text: "label (url)" -- the label alone when it is the address itself (or there is no usable address: none,
+# a fragment, a script), the address alone in brackets for a label with no words (an image); mailto: is kept so a client can
+# tell a mail address from a page. The entities of both are left for strip_html to decode with the rest.
+sub anchor_text ($attrs, $inner) {
+    my $url = '';
+    $url = $1 // $2 // $3 if $attrs =~ /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i;
+    $url =~ s/^\s+|\s+$//g; $url =~ s/[\r\n\t]//g;
+    return $inner if !length $url || $url =~ /^#/ || $url =~ /^(?:javascript|data|vbscript):/i || $url =~ /[<>]/;
+    (my $label = $inner) =~ s/<[^>]+>/ /g;
+    $label =~ s/&nbsp;|\s+/ /g; $label =~ s/^\s+|\s+$//g;
+    my $same = sub ($a, $b) { $a =~ s{/+$}{}; $b =~ s{/+$}{}; return lc $a eq lc $b };
+    my $bare = $url =~ s/^mailto://ir =~ s/\?.*$//r;
+    for my $l ($label, $label =~ s/&amp;/&/gr) { return $inner if $same->($l, $url) || $same->($l, $bare) || $same->($l =~ s{^https?://}{}ir, $url =~ s{^https?://}{}ir) }
+    return length $label ? "$inner ($url)" : "($url)";
+}
+
 # the whole message, read for a person or a script: the headers decoded, the text (the first text/plain leaf, else
 # the first text/html one with its tags stripped), and the attachments -- every leaf that is not that text: a part with a
 # file name or marked attachment, or of another type -- each with its index (what mail-attachment takes), name, type and
-# size; `parts` holds the Email::MIME parts behind the attachments, in the same order, for the caller that wants the bytes.
+# size, `content_id` (its Content-ID without the angle brackets, undef when none: what a cid: link in the HTML names) and
+# `inline` (1 for a part marked inline or one inside a multipart/related -- an image the HTML shows -- else 0); `parts`
+# holds the Email::MIME parts behind the attachments, in the same order, for the caller that wants the bytes. `html` is
+# the first text/html leaf decoded to characters (undef when there is none): the message's own HTML, nothing cleaned.
 # Needs Email::MIME (the mail feature's package libemail-mime-perl; the API's too).
 sub parse_message ($raw) {
     require Email::MIME;
@@ -389,8 +418,18 @@ sub parse_message ($raw) {
     my %dest = map { my $n = $_->[1]; ($_->[0] => do { my %s; [ grep { !$s{$_}++ } map { addresses_of($_) } $msg->header_raw($n) ] }) } ([ delivered_to => 'Delivered-To' ], [ original_to => 'X-Original-To' ]);
     my ($plain, $html, @att, @parts);
     my $n = 0;
-    $msg->walk_parts(sub ($p) {
-        return if $p->subparts;
+    # the leaves in walk_parts' order (a part, then its subparts), each with whether a multipart/related holds it
+    my @leaves;
+    my $walk; $walk = sub ($p, $related) {
+        my @sub = $p->subparts;
+        return push @leaves, [ $p, $related ] unless @sub;
+        my $rel = $related || (lc($p->content_type // '') =~ m{^\s*multipart/related\b} ? 1 : 0);
+        $walk->($_, $rel) for @sub;
+    };
+    $walk->($msg, 0);
+    undef $walk;
+    for my $leaf (@leaves) {
+        my ($p, $related) = @$leaf;
         $n++;
         my $ct = lc($p->content_type // 'text/plain');
         my ($type) = $ct =~ /^\s*([^;\s]+)/;
@@ -400,16 +439,20 @@ sub parse_message ($raw) {
         $name = undef if defined $name && !length $name;
         my $is_text = $type =~ m{^text/(?:plain|html)$} && $disp !~ /^\s*attachment/i && !defined $name;
         if ($is_text && $type eq 'text/plain' && !defined $plain) { $plain = eval { $p->body_str } // $p->body }
-        elsif ($is_text && $type eq 'text/html' && !defined $html) { $html = eval { $p->body_str } // $p->body }
+        elsif ($is_text && $type eq 'text/html' && !defined $html) { $html = eval { $p->body_str } // to_chars($p->body) }
         else {
             my $body = $p->body // '';
             push @parts, $p;
-            push @att, { index => scalar(@att) + 1, name => (defined $name ? decode_header($name) : "part-$n"), type => $type, size => length $body };
+            my $cid = $p->header_raw('Content-ID');
+            $cid =~ s/^\s*<?\s*|\s*>?\s*$//g if defined $cid;
+            $cid = undef if defined $cid && !length $cid;
+            my $inline = ($disp =~ /^\s*inline\b/i || ($related && $disp !~ /^\s*attachment\b/i)) ? 1 : 0;
+            push @att, { index => scalar(@att) + 1, name => (defined $name ? decode_header($name) : "part-$n"), type => $type, size => length $body, content_id => $cid, inline => $inline };
         }
-    });
+    }
     my $text = defined $plain ? $plain : defined $html ? strip_html($html) : '';
     $text =~ s/\r\n/\n/g;
-    return { %h, %raw, %dest, date_epoch => parse_date($raw{date}), text => $text, text_from => (defined $plain ? 'plain' : defined $html ? 'html' : 'none'), attachments => \@att, parts => \@parts, size => length $raw };
+    return { %h, %raw, %dest, date_epoch => parse_date($raw{date}), text => $text, text_from => (defined $plain ? 'plain' : defined $html ? 'html' : 'none'), html => $html, attachments => \@att, parts => \@parts, size => length $raw };
 }
 
 # a message to send: text/plain in UTF-8, the headers encoded, Date and Message-ID set; returns ($raw, $message_id).

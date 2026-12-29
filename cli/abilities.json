@@ -817,6 +817,12 @@
           "in" : "query",
           "name" : "q",
           "required" : false
+        },
+        {
+          "about" : "1: only the unread messages.",
+          "in" : "query",
+          "name" : "unseen",
+          "required" : false
         }
       ],
       "path" : "/api/v1/mail/messages",
@@ -2779,11 +2785,47 @@
           "in" : "path",
           "name" : "token",
           "required" : true
+        },
+        {
+          "about" : "The title instead of the proposal's.",
+          "in" : "body",
+          "name" : "title",
+          "required" : false
+        },
+        {
+          "about" : "When it starts: a date-time, or a date for a whole day; required for a proposal without a date.",
+          "in" : "body",
+          "name" : "start",
+          "required" : false
+        },
+        {
+          "about" : "When it ends (exclusive for a whole day).",
+          "in" : "body",
+          "name" : "end",
+          "required" : false
+        },
+        {
+          "about" : "Where.",
+          "in" : "body",
+          "name" : "location",
+          "required" : false
+        },
+        {
+          "about" : "true for a whole-day event.",
+          "in" : "body",
+          "name" : "all_day",
+          "required" : false
+        },
+        {
+          "about" : "The notes of the event.",
+          "in" : "body",
+          "name" : "description",
+          "required" : false
         }
       ],
       "path" : "/api/v1/calendar/suggestions/{token}/save",
       "scope" : "write",
-      "summary" : "The suggested event goes into your first calendar as proposed.",
+      "summary" : "The suggested event goes into your first calendar: as proposed, or with the fields you changed.",
       "title" : "Save a suggestion",
       "who" : "signed-in"
     },

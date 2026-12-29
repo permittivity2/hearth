@@ -168,6 +168,36 @@ sub fetch ($self, $c, %o) {
     die "$feature is not reachable: $why\n";
 }
 
+# fetch without holding the worker: a promise of { code, headers, body } (a GET of the app's route, the nodes in turn as
+# fetch takes them), rejected with the relay's words when no node answers -- for a handler that reworks a JSON answer
+# before it goes out (calendar-suggestions adding where each mail is). max_bytes as fetch.
+sub fetch_p ($self, $c, %o) {
+    require Mojo::Promise;
+    my $feature = $o{feature} // die "fetch_p: feature is required\n";
+    my @nodes = $self->order($feature);
+    return Mojo::Promise->reject("no node runs $feature in this suite\n") unless @nodes;
+    my $t0 = [ Time::HiRes::gettimeofday ];
+    my $p = Mojo::Promise->new;
+    my $why = 'no answer';
+    my $next; $next = sub {
+        my $node = shift @nodes;
+        unless ($node) { undef $next; $why =~ s/\s+$//; $self->_log($c, { %o, method => 'GET' }, { address => '-' }, 502, $t0, $why); return $p->reject("$feature is not reachable: $why\n") }
+        my $ua = eval { $self->ua_for($node, 0) } or do { $why = errmsg($@); return $next->() };
+        $ua->max_response_size($o{max_bytes}) if $o{max_bytes};
+        my $tx = $self->build_tx($ua, $c, { %o, method => 'GET', body => 0, form => undef });
+        $c->stash('relay.ua' => $ua);
+        $ua->start($tx => sub ($ua, $tx) {
+            my $res = $tx->res;
+            if (my $err = $tx->error) { unless (defined $res->code) { $why = $err->{message} // 'no answer'; return $next->() } }
+            $self->_log($c, { %o, method => 'GET' }, $node, $res->code // 502, $t0);
+            undef $next;
+            $p->resolve({ code => $res->code, headers => $res->headers, body => $res->body });
+        });
+    };
+    $next->();
+    return $p;
+}
+
 # ---- the relay ---------------------------------------------------------------------------------------------------------
 
 # what the client never sees of the app's answer: the connection's own headers, the app's cookie (Mojolicious' flash), and the

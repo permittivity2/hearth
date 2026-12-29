@@ -449,14 +449,15 @@ my @MAIL = (
     {
         id => 'mail-list', title => 'List messages', method => 'GET', path => '/mail/messages', who => 'signed-in', scope => 'read',
         summary => 'The messages of one folder, newest first: the headers, never the bodies.',
-        description => 'Fifty at a time by UID, newest first; `before` pages (the `next` of the previous answer). `q` searches the folder with the server\'s own search (every word in the headers or the text, through the full-text index when the mail server has one). Each item: `uid` (the handle every other mail ability takes, together with the folder), `from`, `to`, `cc`, `subject` as the headers spell them, `date` (the Date header, ISO 8601 UTC; the arrival time when there is none), `flags` (seen, flagged, answered, draft), `size` in bytes and `has_attachments`.',
+        description => 'Fifty at a time by UID, newest first; `before` pages (the `next` of the previous answer). `q` searches the folder with the server\'s own search (every word in the headers or the text, through the full-text index when the mail server has one); `unseen=1` answers only the unread messages (IMAP UNSEEN), paged the same way and combinable with `q`. Each item: `uid` (the handle every other mail ability takes, together with the folder), `from`, `to`, `cc`, `subject` as the headers spell them, `date` (the Date header, ISO 8601 UTC; the arrival time when there is none), `flags` (seen, flagged, answered, draft), `size` in bytes and `has_attachments`.',
         params => [ { name => 'mailbox', in => 'query', about => 'The folder; INBOX when left out.', example => 'INBOX' },
                     { name => 'limit', in => 'query', about => 'How many, 50 by default, 200 at most.', example => '50' },
                     { name => 'before', in => 'query', about => 'Only messages with a UID below this one (the previous page\'s `next`).', example => '4021' },
-                    { name => 'q', in => 'query', about => 'Words to search the folder for.', example => 'invoice december' } ],
+                    { name => 'q', in => 'query', about => 'Words to search the folder for.', example => 'invoice december' },
+                    { name => 'unseen', in => 'query', about => '1: only the unread messages.', example => '1' } ],
         response => '{"mailbox": "INBOX", "items": [{"uid": 4120, "from": "Ann <ann@example.com>", "to": "you@example.com", "cc": null, "subject": "Lunch on Friday?", "date": "2026-12-24T10:40:12Z", "flags": {"seen": false, "flagged": false, "answered": false, "draft": false}, "size": 4812, "has_attachments": false}], "total": 120, "next": 4120}',
         notes => [ '`has_attachments` reads the message\'s type (multipart/mixed carries attachments); the exact list is in mail-read.',
-                   '`total` is the folder\'s count, or the number of matches with `q`; `next` is the last UID of the page when there are older ones, null at the end.',
+                   '`total` is the folder\'s count, or the number of matches with `q` or `unseen`; `next` is the last UID of the page when there are older ones, null at the end.',
                    'A folder that does not exist answers 404.' ],
     },
     {
@@ -474,12 +475,14 @@ my @MAIL = (
     {
         id => 'mail-read', title => 'Read a message', method => 'GET', path => '/mail/messages/:uid', who => 'signed-in', scope => 'read',
         summary => 'One message: the headers, its text, and the list of its attachments.',
-        description => 'The text is the message\'s text/plain part; a message with only HTML is given with the tags stripped (`text_from` says which: plain, html or none). Attachments are listed with an index, name, type and size -- the bytes come from mail-attachment. Reading leaves the message as it was: it is not marked read unless `seen=1` says so (what opening it in a mail client does; mail-flag does it on its own too), and the flags answered are the ones afterwards. '
+        description => 'The text is the message\'s text/plain part; a message with only HTML is given with the tags stripped (`text_from` says which: plain, html or none), its links kept as `label (address)`. '
+                     . '`html` is the message\'s text/html part decoded to UTF-8 as it came -- nothing cleaned, so show it sandboxed (no scripts, no remote loads unless the person asks) -- or null when the message has none; past 1 MiB of characters it is cut there and `html_truncated` is true. '
+                     . 'Attachments are listed with an index, name, type and size, `content_id` (the part\'s Content-ID without the angle brackets, what a `cid:` link in the HTML names; null when none) and `inline` (true for a part marked inline or one inside multipart/related: an image the HTML shows) -- the bytes come from mail-attachment by the index, inline parts too. Reading leaves the message as it was: it is not marked read unless `seen=1` says so (what opening it in a mail client does; mail-flag does it on its own too), and the flags answered are the ones afterwards. '
                      . 'For a reply: `reply_from` is the address a reply goes out from by default -- the masked address of yours the message came to (first on To, else Cc, else the envelope, so a Bcc to an alias counts), as the suite recorded it on arrival -- or null for your own address (nothing recorded, or that address blocked or no longer yours); put it in the From menu as the choice made for the person. `delivered_to` and `original_to` list the addresses of the message\'s Delivered-To and X-Original-To lines, top first (empty lists when it has none).',
         params => [ { name => 'uid', in => 'path', required => 1, about => 'The message\'s UID in the folder.', example => '4120' },
                     { name => 'mailbox', in => 'query', about => 'The folder; INBOX when left out.', example => 'INBOX' },
                     { name => 'seen', in => 'query', about => '1: mark the message read in the same call (a write token).', example => '1' } ],
-        response => '{"uid": 4120, "mailbox": "INBOX", "from": "Ann <ann@example.com>", "from_address": "ann@example.com", "to": "you@example.com", "cc": null, "reply_to": null, "subject": "Lunch on Friday?", "date": "2026-12-24T10:40:12Z", "message_id": "<a1b2c3@example.com>", "in_reply_to": null, "flags": {"seen": true, "flagged": false, "answered": false, "draft": false}, "size": 4812, "text": "Are you free at noon?\n", "text_from": "plain", "attachments": [{"index": 1, "name": "menu.pdf", "type": "application/pdf", "size": 20480}], "delivered_to": "you@example.com", "original_to": null, "reply_from": "lunch@you.example.com"}',
+        response => '{"uid": 4120, "mailbox": "INBOX", "from": "Ann <ann@example.com>", "from_address": "ann@example.com", "to": "you@example.com", "cc": null, "reply_to": null, "subject": "Lunch on Friday?", "date": "2026-12-24T10:40:12Z", "message_id": "<a1b2c3@example.com>", "in_reply_to": null, "flags": {"seen": true, "flagged": false, "answered": false, "draft": false}, "size": 4812, "text": "Are you free at noon?\n", "text_from": "plain", "html": "<p>Are you free at noon?</p><img src=\\"cid:logo1@example.com\\">", "html_truncated": false, "attachments": [{"index": 1, "name": "menu.pdf", "type": "application/pdf", "size": 20480, "content_id": null, "inline": false}, {"index": 2, "name": "logo.png", "type": "image/png", "size": 2048, "content_id": "logo1@example.com", "inline": true}], "delivered_to": "you@example.com", "original_to": null, "reply_from": "lunch@you.example.com"}',
         notes => [ 'A message that is not in the folder answers 404.', '`seen=1` with a read token answers 403: marking is a write.' ],
     },
     {
@@ -1132,15 +1135,24 @@ my @CALENDAR = (
     {
         id => 'calendar-suggestions', title => 'List the suggestions', method => 'GET', path => '/calendar/suggestions', who => 'signed-in', scope => 'read',
         summary => 'The events the AI found in your incoming mail, waiting for you to save or dismiss them.',
-        description => 'For an account that turned "Propose automatically" on (set on the calendar\'s settings page): each proposal with the mail it came from, what the AI read -- title, when, where, why -- and `dated`, false when no date was found (then it can only be opened on the page). On a suite whose calendar AI is off this answers 404.',
-        response => '{"items": [{"token": "...", "title": "Dinner at Ann\'s", "when": "2026-01-24 19:00", "where": "Main St 3", "kind": "meal", "why": "the mail names a day and a time", "confidence": "high", "sender": "ann@example.com", "subject": "Dinner on Saturday?", "dated": true}], "total": 1}',
+        description => 'For an account that turned "Propose automatically" on (set on the calendar\'s settings page): each proposal with the mail it came from, what the AI read -- title, when, where, why -- and `dated`, false when no date was found (then save-suggestion needs a `start`). On a suite whose calendar AI is off this answers 404. '
+                     . 'The mail it came from: `message_id` (its Message-ID header, angle brackets included, as mail-read answers it; null when none was recorded), and `mailbox` and `uid` -- the message found by that Message-ID in INBOX, else the Archive folder, ready for mail-read -- or null when it is in neither any more (or the mailbox could not be opened: the list never fails for it).',
+        response => '{"items": [{"token": "...", "title": "Dinner at Ann\'s", "when": "2026-01-24 19:00", "where": "Main St 3", "kind": "meal", "why": "the mail names a day and a time", "confidence": "high", "sender": "ann@example.com", "subject": "Dinner on Saturday?", "dated": true, "message_id": "<a1b2c3@example.com>", "mailbox": "INBOX", "uid": 4120}], "total": 1}',
     },
     {
         id => 'save-suggestion', title => 'Save a suggestion', method => 'POST', path => '/calendar/suggestions/:token/save', who => 'signed-in', scope => 'write', status => 201,
-        summary => 'The suggested event goes into your first calendar as proposed.',
-        params => [ { name => 'token', in => 'path', required => 1, about => 'The suggestion\'s token from calendar-suggestions.', example => '...' } ],
+        summary => 'The suggested event goes into your first calendar: as proposed, or with the fields you changed.',
+        description => 'With no body the proposal is saved as it is. Any of `title`, `start`, `end`, `location`, `all_day` and `description` in the body take the place of the proposal\'s own before it is saved (an app\'s "Edit calendar entry"), read as calendar-add reads them: a start given alone moves the end with it, the length kept. Either way the suggestion leaves the pending list.',
+        params => [ { name => 'token', in => 'path', required => 1, about => 'The suggestion\'s token from calendar-suggestions.', example => '...' },
+                    { name => 'title', in => 'body', about => 'The title instead of the proposal\'s.', example => 'Dinner at Ann\'s' },
+                    { name => 'start', in => 'body', about => 'When it starts: a date-time, or a date for a whole day; required for a proposal without a date.', example => '2026-01-24T19:30:00+01:00' },
+                    { name => 'end', in => 'body', about => 'When it ends (exclusive for a whole day).', example => '2026-01-24T22:00:00+01:00' },
+                    { name => 'location', in => 'body', about => 'Where.', example => 'Main St 3' },
+                    { name => 'all_day', in => 'body', about => 'true for a whole-day event.', example => 'false' },
+                    { name => 'description', in => 'body', about => 'The notes of the event.', example => 'Bring wine.' } ],
         response => $EVENT,
-        notes => [ 'A suggestion already saved answers 409; one that is not valid any more (expired, or not yours) 404; a proposal without a date 400 (open it on the page).' ],
+        notes => [ 'A suggestion already saved answers 409; one that is not valid any more (expired, or not yours) 404; a proposal without a date and no `start` 400.',
+                   'What will not do answers 400 with a sentence: a field the save does not take (`{"error": "A suggestion is saved with title, start, end, location, all_day and description; calendar is not among them."}`), a start that is not a date, an end not after the start.' ],
     },
     {
         id => 'dismiss-suggestion', title => 'Dismiss a suggestion', method => 'POST', path => '/calendar/suggestions/:token/dismiss', who => 'signed-in', scope => 'write',
