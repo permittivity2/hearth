@@ -184,14 +184,22 @@ mail-identity, mail-identity-create, mail-identity-update and mail-identity-dele
 account page's **Your identities** (`account.<base_domain>/account/identities`, `docs/login.md`) run the same code,
 `Hearth::Webmail::Identities`, on Roundcube's own `identities` table -- what the phone apps' Settings show. Each row:
 the address, the name, organization, reply-to, Bcc, signature (and whether it is HTML), whether it is the default,
-`made_by` (`hearth`: filled in by the sync; `you`), when last changed.
+`made_by` (`hearth`: a row nobody typed -- filled in by the sync, or the account's own address, which Roundcube makes by itself
+at the first sign-in; `you`: a row the person added), when last changed. The sync names a row with an empty name that nobody
+changed since its user was made -- the one Roundcube makes at the first sign-in, `name: ""` -- with the account's display name,
+once (the row is tagged then, so a name the person clears later stays cleared); a name anyone typed, or a row edited since,
+is never written over.
 
 - **The list** runs the sign-in's sync first (`hearth_sync_identities`, above), so every address the account may write
   from has its row even if the webmail was never opened; a search box (`q`) over address and name, a page at a time --
   an account with a thousand aliases has a thousand identities.
-- **An account that never opened the webmail** has no Roundcube user yet: one is made for it with the mail server
-  every other user of the suite's webmail has -- the row Roundcube finds at that account's first sign-in. With no
-  user in the webmail yet, or users on more than one mail server, it is refused in words (409: open the webmail once).
+- **An account that never opened the webmail** has no Roundcube user yet: one is made for it under the mail server
+  Roundcube files it by at that account's first sign-in (`users.mail_host`, the bare host of `imap_host`) -- so it is the
+  row Roundcube finds then: `features.webmail.mail_host` where the config names it, else (the webmail on the node with the
+  mail feature) the mail vip or `localhost`, else the server the webmail's users signed in to last, else the mail server
+  the API opens (`docs/api.md`, "Mail"). Only a suite that knows none of these answers 409, in words (open the webmail
+  once). Users on several mail servers (a suite whose webmail moved from the mail nodes to the web pool) are no reason to
+  refuse any more: the configured one wins.
 - **Adding** takes an address the account may write from (the rule the submission port enforces:
   `Hearth::Identity::Store::address_kind`; refused naming what is allowed) and not one it has a live identity for.
 - **Changing** writes only the fields given; `default` moves the default (one at a time). The sync never writes over

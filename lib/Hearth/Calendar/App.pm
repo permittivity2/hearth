@@ -838,6 +838,26 @@ sub remove ($c) {
         return $c->redirect_to($back);
     });
 }
+# a calendar of the account's: MKCALENDAR as the account, the slug made from the name (a free one): { slug, href, exists }; dies when
+# the calendar server does not answer. The page's form, POST /app/api/calendars and an invitation's first calendar use it.
+sub _new_calendar ($c, $name) {
+    my $slug = lc($name) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
+    $slug = substr($slug, 0, 60) || 'calendar';
+    my %taken = map { $_->{slug} => 1 } @{ $c->cals };
+    my $try = $slug; my $i = 1;
+    $try = $slug . '-' . ++$i while $taken{$try};
+    my $href = Hearth::Calendar::DAV::user_path($c->me) . Hearth::Calendar::DAV::esc($try) . '/';
+    my $r = $c->app->dav->mkcalendar($c->me, $href, $name);
+    delete $c->stash->{cals};
+    return { slug => $try, href => $href, exists => ($r->{exists} ? 1 : 0) };
+}
+# an account with no calendar yet answering yes or maybe to an invitation (a phone that never opened the calendar): its first
+# calendar, named "Calendar" as the page's "No calendar yet" form suggests; ($cal, undef) or (undef, 'why', $status)
+sub _first_calendar ($c) {
+    my $made = eval { $c->_new_calendar('Calendar') } or return (undef, 'The calendar server did not answer: ' . _clean($@), 503);
+    my $cal = (eval { $c->_cal($made->{slug}) } // eval { $c->cals->[0] }) or return (undef, 'The calendar server made no calendar.', 503);
+    return ($cal, undef);
+}
 # the first calendar: MKCALENDAR as the account, named after what was typed
 sub mkcalendar ($c) {
     my $cals = eval { $c->cals };
@@ -845,12 +865,7 @@ sub mkcalendar ($c) {
     my $name = _trim($c->param('name'));
     $name =~ s/\s+/ /g;
     return $c->render(text => "A name of 1 to 100 characters is needed.\n", status => 400) unless length $name && length $name <= 100;
-    my $slug = lc($name) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
-    $slug = substr($slug, 0, 60) || 'calendar';
-    my %taken = map { $_->{slug} => 1 } @$cals;
-    my $try = $slug; my $i = 1;
-    $try = $slug . '-' . ++$i while $taken{$try};
-    my $r = eval { $c->app->dav->mkcalendar($c->me, Hearth::Calendar::DAV::user_path($c->me) . Hearth::Calendar::DAV::esc($try) . '/', $name) };
+    my $r = eval { $c->_new_calendar($name) };
     return $c->_fail($@) unless $r;
     return $c->render(text => "A calendar by that name is there already.\n", status => 409) if $r->{exists};
     $c->flash(notice => "Made the calendar \"$name\". Your phone will see it too.");
@@ -1413,15 +1428,10 @@ sub api_mkcalendar ($c) {
         return $c->_jerr(400, 'A name of 1 to 100 characters is needed.') unless length $name && length $name <= 100;
         my %color = defined $b->{color} ? $c->_calendar_props({ color => $b->{color} }) : ();
         return $c->_jerr(400, $color{error}) if $color{error};
-        my $slug = lc($name) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
-        $slug = substr($slug, 0, 60) || 'calendar';
-        my %taken = map { $_->{slug} => 1 } @{ $c->cals };
-        my $try = $slug; my $i = 1;
-        $try = $slug . '-' . ++$i while $taken{$try};
-        my $r = eval { $c->app->dav->mkcalendar($c->me, Hearth::Calendar::DAV::user_path($c->me) . Hearth::Calendar::DAV::esc($try) . '/', $name) };
+        my $r = eval { $c->_new_calendar($name) };
         return $c->_jerr(503, 'The calendar server did not answer: ' . _clean($@)) unless $r;
         return $c->_jerr(409, 'A calendar by that name is there already.') if $r->{exists};
-        my $href = Hearth::Calendar::DAV::user_path($c->me) . Hearth::Calendar::DAV::esc($try) . '/';
+        my ($try, $href) = @$r{qw(slug href)};
         my $set = %color ? eval { $c->app->dav->proppatch($c->me, $href, %color) } : undef;
         return $c->render(json => { slug => $try, name => $name, ($set ? (color => $color{color}) : ()) }, status => 201);
     });
@@ -1638,7 +1648,7 @@ sub _deliver_local ($c, $method, $text, $it, @emails) {
         my $dav = $c->app->dav;
         if ($method eq 'CANCEL') { eval { $dav->delete($acct->{email}, $href) }; eval { $store->answered($acct->{account_id}, $row->{invite_id}, 'cancelled', cal_slug => undef, file => undef) }; next }
         my $have = eval { $dav->get($acct->{email}, $href) } or next;
-        eval { $dav->put($acct->{email}, $href, Hearth::Calendar::Invite::guest_copy($text, $e, $row->{state}), etag => $have->{etag}) };
+        eval { $dav->put($acct->{email}, $href, Hearth::Calendar::Invite::guest_copy($text, $e, $row->{state}, alarms_from => $have->{ics}, email => $acct->{email}), etag => $have->{etag}) };
     }
     return;
 }
@@ -1867,6 +1877,16 @@ sub _attendee_status ($c, $it, $email, $status, %o) {
     }
     return ({ event => $fresh, %told }, undef);
 }
+# the organizer's own stored event of an invitation (a suite organizer: calendar.invites says where it is), for its reminders; undef
+# when it cannot be read
+sub _organizer_ics ($c, $row) {
+    my $store = $c->_invites or return undef;
+    return undef unless defined $row->{organizer_id} && defined $row->{organizer};
+    my $ev = eval { $store->event($row->{organizer_id}, $row->{uid}) } or return undef;
+    my $href = Hearth::Calendar::DAV::user_path($row->{organizer}) . Hearth::Calendar::DAV::esc($ev->{cal_slug}) . '/' . Hearth::Calendar::DAV::esc($ev->{file});
+    my $have = eval { $c->app->dav->get($row->{organizer}, $href) } or return undef;
+    return $have->{ics};
+}
 # a suite organizer's event: that guest's answer set over CalDAV as the organizer (calendar.invites says where the event is)
 sub _tell_organizer ($c, $oacct, $ev, $address, $status) {
     my $href = Hearth::Calendar::DAV::user_path($oacct->{email}) . Hearth::Calendar::DAV::esc($ev->{cal_slug}) . '/' . Hearth::Calendar::DAV::esc($ev->{file});
@@ -1928,18 +1948,27 @@ sub _answer_invitation ($c, $iid, $answer, $slug = undef) {
     return (undef, 'The organizer cancelled this event.', 409) if $row->{state} eq 'cancelled';
     my $dav = $c->app->dav;
     my ($cal_slug, $file) = @$row{qw(cal_slug file)};
+    my $made;               # the slug of a first calendar made for this answer
     if ($answer eq 'declined') {
         if (defined $cal_slug && defined $file && (my $cal = $c->_cal($cal_slug))) { eval { $dav->delete($c->me, $cal->{href} . Hearth::Calendar::DAV::esc($file)) } }
         ($cal_slug, $file) = (undef, undef);
     }
     else {
         my $cal = (defined $slug && length $slug) ? ($c->_cal($slug) // return (undef, 'No such calendar.', 404)) : ((defined $cal_slug ? $c->_cal($cal_slug) : undef) // $c->cals->[0]);
-        return (undef, 'No calendar yet: make one first.', 404) unless $cal;
+        unless ($cal) {         # no calendar yet (a phone that never opened the calendar): its first one is made for the answer
+            ($cal, my ($why, $st)) = $c->_first_calendar;
+            return (undef, $why, $st) unless $cal;
+            $made = $cal->{slug};
+        }
+        my $old;                # the guest's own copy where it was: its reminders stay the guest's
+        if (defined $cal_slug && defined $file && (my $was = $c->_cal($cal_slug))) { $old = eval { $dav->get($c->me, $was->{href} . Hearth::Calendar::DAV::esc($file)) } }
         if (defined $cal_slug && $cal_slug ne $cal->{slug} && (my $was = $c->_cal($cal_slug))) { eval { $dav->delete($c->me, $was->{href} . Hearth::Calendar::DAV::esc($file)) } }
         $file //= Digest::SHA::sha1_hex($row->{uid}) . '.ics';
         my $href = $cal->{href} . Hearth::Calendar::DAV::esc($file);
-        my $text = Hearth::Calendar::Invite::guest_copy($row->{ics}, $row->{address}, $answer);
         my $have = eval { $dav->get($c->me, $href) };
+        # the reminders: the guest's own when the event is in their calendar already, else the organizer's (a suite organizer's event)
+        my $alarms_from = ($have // $old) ? ($have // $old)->{ics} : $c->_organizer_ics($row);
+        my $text = Hearth::Calendar::Invite::guest_copy($row->{ics}, $row->{address}, $answer, alarms_from => $alarms_from, email => lc $c->me);
         my $r = eval { $dav->put($c->me, $href, $text, ($have ? (etag => $have->{etag}) : (create => 1))) };
         return (undef, 'The calendar server refused: ' . _clean($@), 503) unless $r && !$r->{stale};
         ($cal_slug, $file) = ($cal->{slug}, $file);
@@ -1951,7 +1980,7 @@ sub _answer_invitation ($c, $iid, $answer, $slug = undef) {
         $told = $c->_tell_organizer({ account_id => $row->{organizer_id}, email => $row->{organizer} }, $ev, $row->{address}, $answer) if $ev;
     }
     my $now = eval { $store->inbox_item($c->my_id, $iid) } // { %$row, state => $answer, cal_slug => $cal_slug, file => $file };
-    return ({ %{ $c->_invitation_json($now) }, organizer_told => _b($told) }, undef);
+    return ({ %{ $c->_invitation_json($now) }, organizer_told => _b($told), (defined $made ? (calendar_made => $made) : ()) }, undef);
 }
 sub api_invitation_answer ($c) {
     return $c->_api_page(sub {

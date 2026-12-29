@@ -308,6 +308,37 @@ sub object_modules ($self) {
     return @m;
 }
 
+# the suite's features that keep an account's things outside the database (Hearth::Identity::Admin::store_features: the
+# fleet overview's columns, else the quota tables, else all of mail, drive, calendar and webmail)
+sub store_features ($self) {
+    my $dbh = eval { my $s = $self->store; $s->can('dbh') ? $s->dbh : undef };
+    my $ov = $dbh ? eval { require Hearth::Fleet::Overview; require Hearth::Fleet::Store;
+                           scalar Hearth::Fleet::Overview::load(store => Hearth::Fleet::Store->new(dbh => $dbh), path => Hearth::Fleet::Overview::file()) } : undef;
+    my $quotas = $dbh ? eval { require Hearth::Quotas; Hearth::Quotas->new(dbh => $dbh) } : undef;
+    return Hearth::Identity::Admin::store_features($ov, $quotas);
+}
+# the suite's request queue (fleet.requests), or undef when it is not there; a test sets $self->{requests}
+sub requests ($self) {
+    return $self->{requests} if exists $self->{requests};
+    my $dbh = eval { my $s = $self->store; $s->can('dbh') ? $s->dbh : undef };
+    my $rq = $dbh ? eval { require Hearth::Fleet::Requests; Hearth::Fleet::Requests->new(dbh => $dbh) } : undef;
+    return $self->{requests} = ($rq && eval { $rq->table_ok }) ? $rq : undef;
+}
+# one <feature>.purge-account request per feature not served here, as the admin page's Delete queues them
+sub queue_purges ($self, $a, @features) {
+    my $rq = $self->requests;
+    unless ($rq) {
+        $self->say("$_: the account's things stay on the nodes that run $_ (the request queue is not in the suite's database): run this command there too") for @features;
+        return;
+    }
+    for my $f (@features) {
+        my $id = eval { $rq->add(kind => "$f.purge-account", args => { email => lc $a->{email}, account_id => $a->{account_id} + 0 }, target => undef, asked_by => 'hearth account deprovision') };
+        $self->say(defined $id ? "$f: queued request #$id ($f.purge-account): a node that runs $f removes it within a minute (hearth fleet requests list)"
+                               : "$f: could not queue $f.purge-account: " . errmsg($@));
+    }
+    return;
+}
+
 sub cmd_deprovision ($self, @args) {
     my $o = $self->getopts(\@args, 'purge');
     my $email = shift @args;
@@ -320,20 +351,27 @@ sub cmd_deprovision ($self, @args) {
     # the hooks take the id too: a store names its things by it (the drive), and the admin page's purge runs them
     # once the account row is gone
     my @objects = map { my $m = $_; map { { %$_, feature => $m->name } } eval { $m->account_objects($email, account_id => $a->{account_id}) } } $self->object_modules;
+    # the store features of the suite that do not run here: their nodes remove the account's things by request, as after
+    # the admin page's Delete (<feature>.purge-account { email, account_id }, docs/fleet.md "Admin requests")
+    my %here = map { $_->name => 1 } $self->object_modules;
+    my @remote = $o->{purge} ? grep { !$here{$_} } $self->store_features : ();
     my $what = $o->{purge} ? "purge $email: delete the account and the $del row" . ($del == 1 ? '' : 's') . " it owns"
                              . ($kept ? " ($kept audit row" . ($kept == 1 ? '' : 's') . ' kept, unlinked)' : '')
                              . (@objects ? ', and ' . join(', ', map { "its $_->{what} ($_->{feature})" } @objects) : '')
                            : "deprovision $email: status deleted, sessions and credentials removed (--purge deletes the rest)";
     $self->say(($self->dry_run ? 'would ' : 'will ') . $what, (map { sprintf('    %-32s %-9s %s', "$_->{schema}.$_->{table}", $_->{on_delete}, $_->{rows}) } @$owned),
-               (map { sprintf('    %-32s %-9s %s', "$_->{feature}: $_->{what}", ($o->{purge} ? 'DELETE' : 'kept'), $_->{detail}) } @objects));
+               (map { sprintf('    %-32s %-9s %s', "$_->{feature}: $_->{what}", ($o->{purge} ? 'DELETE' : 'kept'), $_->{detail}) } @objects),
+               (map { sprintf('    %-32s %-9s %s', "$_.purge-account", 'REQUEST', 'not here: a node with ' . $_ . ' removes it') } @remote));
     return 0 if $self->dry_run;
     if ($o->{purge}) {
         # the features first: they find the account by email to know what is theirs (drive's folder is
         # named by the account id), so the row must still be there
         for my $m ($self->object_modules) {
             my @c = eval { $m->account_purge($email, account_id => $a->{account_id}) };
-            $self->say($@ ? $m->name . ': ' . errmsg($@) : (map { $m->name . ": $_" } @c));
+            if ($@) { $self->say($m->name . ': ' . errmsg($@)); push @remote, $m->name if grep { $_ eq $m->name } $self->store_features; next }
+            $self->say(map { $m->name . ": $_" } @c);
         }
+        $self->queue_purges($a, @remote) if @remote;
         $self->store->purge($a->{account_id});
         $self->say("identity: $email purged");
     }

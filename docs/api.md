@@ -453,8 +453,9 @@ the organizer is told: at once on their event when they are an account here, els
 `organizer_told` says which). **Invitations received** from accounts of the suite: `GET /calendar/invitations[?all=true]`
 (calendar-invitations: `state` new | accepted | tentative | declined | cancelled, the event as sent, where it went in the account's
 calendars) and `POST /calendar/invitations/{invitation_id}/answer {answer, calendar?}` (calendar-invitation-answer: yes or maybe
-puts the event in a calendar of the account's with the answer on it, no takes it out; the organizer's event shows the answer at
-once). An answer that comes back **by mail** (Accept in Gmail, Outlook, Apple Mail) to an organizer of this suite is set on the
+puts the event in a calendar of the account's with the answer on it and the organizer's reminders -- an account with no calendar
+yet, a phone that never opened the calendar, gets its first one, "Calendar", made for the answer and named in `calendar_made` --
+no takes it out; the organizer's event shows the answer at once). An answer that comes back **by mail** (Accept in Gmail, Outlook, Apple Mail) to an organizer of this suite is set on the
 event within a minute or two by the reply runner (`hearth calendar invite-replies`). <!-- BEGIN calendar import -->
 **Importing a calendar file** (`docs/calendar.md`, "Importing a calendar"): `POST /calendar/imports` (calendar-import: a
 multipart part `file` -- an .ics, .ical or a .zip of them, Google's export -- with the fields `calendar` (a slug; left out, new
@@ -615,13 +616,17 @@ What a client sees:
   the same rows the webmail's Settings > Identities and the account page's "Your identities" show:
   `GET /mail/identities/list?q=&limit=&offset=` (mail-identity-list: the default first, 100 at a time, `q` by address
   or name -- an account with a thousand aliases has a thousand; the list is filled in first as a sign-in to the webmail
-  fills it, so an app sees every address before the webmail was ever opened), `GET /mail/identities/{id}`
+  fills it, so an app sees every address before the webmail was ever opened: an account with no Roundcube user yet gets one made
+  under the suite's mail server -- `features.webmail.mail_host`, else the webmail's mail vip, else the server the webmail's users
+  signed in to last, else the one the API opens -- and only a suite that knows none of these answers 409 naming it), `GET /mail/identities/{id}`
   (mail-identity), `POST /mail/identities {email, name, organization, reply_to, bcc, signature, html_signature,
   default}` (mail-identity-create, 201: the address must be one mail-identities allows -- 400 naming what is -- and not
   one with an identity already, 409), `PATCH /mail/identities/{id}` (mail-identity-update: a key given is set, `""`
   clears; `default: true` makes it the default), `DELETE /mail/identities/{id}` (mail-identity-delete: removed the way
   the webmail removes, and never made again by the suite; the default answers 409). A row: `{id, email, name,
-  organization, reply_to, bcc, signature, html_signature, default, made_by: hearth|you, changed}`. A suite without the
+  organization, reply_to, bcc, signature, html_signature, default, made_by: hearth|you, changed}` -- `made_by` is `hearth` for
+  the rows nobody typed (the sync's, and the account's own address, which the webmail makes at the first sign-in), `you` for the
+  rest. A suite without the
   webmail answers 404; a node whose role was not granted Roundcube's tables 503 naming the fix (`sudo hearth apply`
   on a webmail node). Every write is audited (`identity.created`, `identity.changed`, `identity.removed`). hearth-cli:
   `identities ls|show|new|edit|rm`. `API: in (mail-identity-list, mail-identity, mail-identity-create,

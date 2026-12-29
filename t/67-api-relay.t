@@ -119,7 +119,7 @@ like $log[-1], qr{^info: relay drive -> 127\.0\.0\.1 GET /shared 200 in \d+ ms$}
 
 # ---- a download: the bytes streamed back with the app's headers, the app's cookie dropped
 $t->get_ok('/api/v1/drive/file?path=Photos%2Fbig.bin' => \%read)->status_is(200)->header_is('Content-Disposition' => 'attachment; filename="big.bin"')->header_is('Content-Type' => 'application/octet-stream')
-  ->header_is('X-Content-Type-Options' => 'nosniff')->header_is('Content-Length' => length $FakeApps::BIG)->header_isnt('Set-Cookie' => 'mojolicious=secret; Path=/');
+  ->header_is('X-Content-Type-Options' => undef, "the app site's safety header is not copied: the api site's nginx says it once")->header_is('Content-Length' => length $FakeApps::BIG)->header_isnt('Set-Cookie' => 'mojolicious=secret; Path=/');
 ok !defined $t->tx->res->headers->set_cookie, 'the app\'s cookie never reaches the client';
 ok $t->tx->res->body eq $FakeApps::BIG, 'the bytes come back equal (' . length($FakeApps::BIG) . ')';
 is last_seen()->{path}, '/d/Photos/big.bin', 'the path is the drive\'s /d/<path>';

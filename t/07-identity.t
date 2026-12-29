@@ -116,7 +116,7 @@ $Hearth::Module::Holder::store_at_purge = $store;
 {
     no warnings 'redefine';
     my $orig = \&Hearth::CLI::module;
-    *Hearth::CLI::module = sub ($self, $name) { my $m = $orig->($self, $name); if ($m->isa('Hearth::Identity')) { $m->{store} = $store; $m->{mailer} = $main::mailer; $m->{link_base} = 'https://login.example.test' } $m };
+    *Hearth::CLI::module = sub ($self, $name) { my $m = $orig->($self, $name); if ($m->isa('Hearth::Identity')) { $m->{store} = $store; $m->{mailer} = $main::mailer; $m->{link_base} = 'https://login.example.test'; $m->{requests} = $main::requests if $main::requests } $m };
 }
 sub run (@argv) {
     my ($out, $err) = ('', '');
@@ -219,6 +219,25 @@ ok exists $store->{accounts}{2}, 'still there';
 ($rc, $out, $err) = run('account', 'deprovision', 'bob@example.test', '--purge');
 like $out, qr/bob\@example\.test purged/, 'purged'; ok !exists $store->{accounts}{2}, 'gone';
 like $out, qr/^holder: removed \/m\/bob\@example\.test \(3 MB\)$/m, 'the other feature removed its object'; is_deeply \@Hearth::Module::Holder::purged, ['bob@example.test'], 'while the account row was still there (drive names its folder by the id)';
+like $out, qr/^mail: the account's things stay on the nodes that run mail \(the request queue is not in the suite's database\): run this command there too$/m, 'no request queue: what stays on the nodes, said';
+# with the suite's request queue: the store features not on this node get the requests the admin page's Delete queues
+{
+    package FakeRequests;
+    sub new { bless { rows => [] }, shift }
+    sub add ($self, %o) { push @{ $self->{rows} }, { %o }; return scalar @{ $self->{rows} } }
+}
+our $requests = FakeRequests->new;
+my $carol = $store->create(email => 'carol@example.test', display_name => 'Carol', roles => ['user']);
+($rc, $out, $err) = run('--dry-run', 'account', 'deprovision', 'carol@example.test', '--purge');
+like $out, qr/^    mail\.purge-account\s+REQUEST\s+not here: a node with mail removes it$/m, 'dry run: the requests listed';
+like $out, qr/^    webmail\.purge-account\s+REQUEST/m, '... the webmail\'s too'; is_deeply $requests->{rows}, [], 'and none queued';
+($rc, $out, $err) = run('account', 'deprovision', 'carol@example.test', '--purge');
+is $rc, 0, 'purged' or diag $err; ok !exists $store->{accounts}{$carol}, 'the row gone';
+is_deeply [ map { $_->{kind} } @{ $requests->{rows} } ], [qw(mail.purge-account drive.purge-account calendar.purge-account webmail.purge-account)], 'one request per store feature not on this node (no overview, no quota tables: all four)';
+is_deeply $requests->{rows}[0]{args}, { email => 'carol@example.test', account_id => $carol }, 'the address and the id, as the admin page queues them';
+is $requests->{rows}[0]{asked_by}, 'hearth account deprovision'; ok !defined $requests->{rows}[0]{target}, 'any node of the feature';
+like $out, qr/^webmail: queued request #4 \(webmail\.purge-account\): a node that runs webmail removes it within a minute/m, 'said, with the request\'s number';
+undef $requests;
 
 # aliases: extra addresses for an account, or forwards
 ($rc, $out, $err) = run('account', 'alias', 'list');

@@ -1101,17 +1101,17 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $ta->post_ok('/admin/accounts/delete' => \%origin => form => { email => 'Dave@Home.test', confirm => ' DAVE@home.test ' })->status_is(302)->header_is(Location => '/admin/accounts', 'typed in any case, spaces trimmed');
     ok !$store->{accounts}{$dave}, 'the account row is gone (purge)'; ok !$store->{sessions}{'d' x 48}, 'his session is gone';
     is $store->{audit}[-1], "account.purged:$dave"; is $store->{audit}[-2], "account.deleted:$dave", 'deleted, then purged';
-    $ta->get_ok('/admin/accounts')->status_is(200)->text_like('.notice' => qr/^dave\@home\.test is deleted: the account, its addresses, roles and sessions are gone now\. The mailbox, drive folder and calendars and contacts stay on the nodes \(the request queue is not set up on this suite yet\): run sudo hearth account deprovision dave\@home\.test --purge there\.$/);
+    $ta->get_ok('/admin/accounts')->status_is(200)->text_like('.notice' => qr/^dave\@home\.test is deleted: the account, its addresses, roles and sessions are gone now\. The mailbox, drive folder, calendars and contacts and webmail identities stay on the nodes \(the request queue is not set up on this suite yet\): run sudo hearth account deprovision dave\@home\.test --purge there\.$/);
     $ta->get_ok($page)->status_is(302)->header_is(Location => '/admin/accounts?q=dave%40home.test', 'its page is a search now');
     # ---- with a requests store: Delete queues one purge-account request per store feature, with email and account id
     my $rq = FakeRequests->new; $ta->app->requests($rq);
     my $erin = $store->create(email => 'erin@home.test', display_name => 'Erin', roles => ['user'], secret_hash => undef);
     $ta->post_ok('/admin/accounts/delete' => \%origin => form => { email => 'erin@home.test', confirm => 'erin@home.test' })->status_is(302);
-    my @rows = $rq->list; is scalar @rows, 3, 'three requests'; is_deeply [ sort map { $_->{kind} } @rows ], [qw(calendar.purge-account drive.purge-account mail.purge-account)], 'one per store feature (no overview, no quota tables: all three)';
+    my @rows = $rq->list; is scalar @rows, 4, 'four requests'; is_deeply [ sort map { $_->{kind} } @rows ], [qw(calendar.purge-account drive.purge-account mail.purge-account webmail.purge-account)], 'one per store feature (no overview, no quota tables: all four, the Roundcube rows among them)';
     is_deeply $rows[0]{args}, { email => 'erin@home.test', account_id => $erin }, 'the address and the account id'; is $rows[0]{asked_by}, 'ann@home.test', 'asked by the admin'; ok !defined $rows[0]{target}, 'any node of the feature';
     ok !$store->{accounts}{$erin}, 'purged';
-    $ta->get_ok('/admin/accounts')->text_like('.notice' => qr/^erin\@home\.test is deleted: the account, its addresses, roles and sessions are gone now\. The mailbox, drive folder and calendars and contacts are removed by the nodes within a minute: see Requests\.$/);
-    $ta->get_ok('/admin')->text_is('nav.sidenav--page a[href="/admin/requests"] .badge' => '3', 'the menu counts the requests in flight')->content_like(qr/<strong>3<\/strong> in flight \(queued or running\)/);
+    $ta->get_ok('/admin/accounts')->text_like('.notice' => qr/^erin\@home\.test is deleted: the account, its addresses, roles and sessions are gone now\. The mailbox, drive folder, calendars and contacts and webmail identities are removed by the nodes within a minute: see Requests\.$/);
+    $ta->get_ok('/admin')->text_is('nav.sidenav--page a[href="/admin/requests"] .badge' => '4', 'the menu counts the requests in flight')->content_like(qr/<strong>4<\/strong> in flight \(queued or running\)/);
     # ---- an overview and facts: the Features sub-items, the cards, the feature pages and their buttons
     my $dir = File::Temp::tempdir(CLEANUP => 1); my $file = "$dir/fleet-overview.json"; $ta->app->fleet_overview_file($file);
     my $T = JSON::PP::true; my $F = JSON::PP::false;

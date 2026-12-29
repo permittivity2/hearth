@@ -170,8 +170,10 @@ sub fetch ($self, $c, %o) {
 
 # ---- the relay ---------------------------------------------------------------------------------------------------------
 
-# what the client never sees of the app's answer: the connection's own headers, and the app's cookie (Mojolicious' flash)
-my %DROP = map { $_ => 1 } qw(connection transfer-encoding keep-alive server date set-cookie content-length upgrade trailer te);
+# what the client never sees of the app's answer: the connection's own headers, the app's cookie (Mojolicious' flash), and the
+# safety headers the app's site added (the api site's nginx adds its own: copied, a photo's GET said nosniff twice)
+my %DROP = map { $_ => 1 } qw(connection transfer-encoding keep-alive server date set-cookie content-length upgrade trailer te
+                               x-content-type-options x-frame-options referrer-policy strict-transport-security);
 
 sub relay ($self, $c, %o) {
     my $feature = $o{feature} // die "relay: feature is required\n";

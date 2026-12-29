@@ -1102,12 +1102,12 @@ my @CALENDAR = (
     {
         id => 'calendar-invitation-answer', title => 'Answer an invitation', method => 'POST', path => '/calendar/invitations/:invitation_id/answer', who => 'signed-in', scope => 'write',
         summary => 'Yes, maybe or no to an invitation from this suite: yes and maybe put the event in your calendar; the organizer\'s event shows your answer at once.',
-        description => 'accepted (yes) or tentative (maybe) writes the event into the calendar named (the one it is in already, else your first) with your answer on it; declined (no) takes it out again. The organizer\'s copy gets your answer straight away (`organizer_told`); a later change by the organizer updates the copy in your calendar, and a cancellation takes it out.',
+        description => 'accepted (yes) or tentative (maybe) writes the event into the calendar named (the one it is in already, else your first -- an account with no calendar yet gets its first one, "Calendar", made for the answer and named in `calendar_made`) with your answer on it and the organizer\'s reminders (your own once the event is in your calendar); declined (no) takes it out again. The organizer\'s copy gets your answer straight away (`organizer_told`); a later change by the organizer updates the copy in your calendar, and a cancellation takes it out.',
         params => [ { name => 'invitation_id', in => 'path', required => 1, about => 'The invitation\'s id, from calendar-invitations.', example => '7' },
                     { name => 'answer', in => 'body', required => 1, about => 'accepted, tentative or declined (yes, maybe, no).', example => 'accepted' },
                     { name => 'calendar', in => 'body', about => 'The calendar to put it in, by slug.', example => 'family' } ],
         response => '{"invitation_id": 7, "state": "accepted", "rsvp_status": "accepted", "title": "Dinner", "calendar": "family", "file": "5d41402abc4b2a76b9719d911017c592.ics", "...": "the rest as calendar-invitations", "organizer_told": true}',
-        notes => [ 'No such invitation 404; a cancelled one 409.' ],
+        notes => [ 'No such invitation 404; a cancelled one 409; a calendar named that is not yours 404.' ],
     },
     {
         id => 'calendar-settings', title => 'Show my calendar settings', method => 'GET', path => '/calendar/settings', who => 'signed-in', scope => 'read',
@@ -1645,7 +1645,7 @@ my @ADMIN = (
     {
         id => 'add-request', title => 'Ask the fleet for something', method => 'POST', path => '/admin/requests', who => 'admin', status => 201,
         summary => 'Queue a request: what every button of the admin page does.',
-        description => 'kind fleet.upgrade (a master runs hearth fleet upgrade), certificates.renew with bundle and force (a dns node reissues the bundle; without a bundle, every one that is due), backup.run with node (that node backs up now), or mail.purge-account, drive.purge-account, calendar.purge-account with account (the address of an account deleted already) and account_id -- the removal of what a deleted account left on the nodes, which delete-account queues by itself. A node that serves the kind takes it within a minute; a kind nobody serves fails after an hour.',
+        description => 'kind fleet.upgrade (a master runs hearth fleet upgrade), certificates.renew with bundle and force (a dns node reissues the bundle; without a bundle, every one that is due), backup.run with node (that node backs up now), or mail.purge-account, drive.purge-account, calendar.purge-account, webmail.purge-account (the Roundcube user and its identities) with account (the address of an account deleted already) and account_id -- the removal of what a deleted account left on the nodes, which delete-account queues by itself. A node that serves the kind takes it within a minute; a kind nobody serves fails after an hour.',
         params => [ { name => 'kind', in => 'body', required => 1, about => 'The request kind.', example => 'backup.run' }, { name => 'bundle', in => 'body', about => 'certificates.renew: the bundle name.', example => 'suite' },
                     { name => 'force', in => 'body', about => 'certificates.renew: reissue though it is not due.', example => 'true' }, { name => 'node', in => 'body', about => 'backup.run: the node (hostname).', example => 'node-a' },
                     { name => 'account', in => 'body', about => '*.purge-account: the deleted account\'s address.', example => 'gone@example.com' }, { name => 'account_id', in => 'body', about => '*.purge-account: its id, when known (the drive folder is named by it).', example => '12' } ],

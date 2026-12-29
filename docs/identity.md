@@ -103,7 +103,13 @@ implement `account_objects($email, %o)` (describe them) and `account_purge($emai
 feature does, for the mailbox (the maildir and its index, removed as vmail -- `docs/mail.md`, "Deleting an account"),
 the drive feature for the account's folder, the calendar feature for the calendars and address books. They are
 listed with the rows (`mail: mailbox   DELETE   /var/mail/vhosts/example.com/ann (12 MB)`) and `--purge` removes them
-before the database rows go. The hooks are handed `account_id` too: a store that names its things by the id (the
+before the database rows go. A store feature of the suite that does **not** run on the node where the command runs (the
+fleet overview's columns; mail, drive, calendar and webmail) gets the same request the admin page's Delete queues --
+`<feature>.purge-account { email, account_id }` in `fleet.requests`, taken by a node that runs it within a minute
+(`docs/fleet.md`, "Admin requests"; `--dry-run` lists them as `REQUEST`), so the maildir, the drive folder, the Radicale
+collections and the Roundcube user with its identities go wherever the command is run; a local hook that fails is queued
+the same way. Without the request queue in the suite's database it says what stays and where to run the command too. The
+hooks are handed `account_id` too: a store that names its things by the id (the
 drive) can still find them when the admin page's Delete has already removed the account row and the nodes remove the
 files afterwards by request (`docs/login.md`, "The admin page").
 `check-schema` queries the catalog for any table with an `account_id` column that breaks the rule and

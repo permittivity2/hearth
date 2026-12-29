@@ -79,6 +79,7 @@ my %KIND = (
     'mail.purge-account'     => { words => "remove a deleted account's mailbox" },
     'drive.purge-account'    => { words => "remove a deleted account's drive folder" },
     'calendar.purge-account' => { words => "remove a deleted account's calendars and contacts" },
+    'webmail.purge-account'  => { words => "remove a deleted account's webmail rows (identities, settings)" },
 );
 sub kinds () { return { map { $_ => { %{ $KIND{$_} } } } keys %KIND } }
 sub button_kinds () { return sort grep { $KIND{$_}{button} } keys %KIND }
@@ -90,7 +91,7 @@ sub request_words ($kind, $args = {}, $target = undef) {
     return 'back up ' . ($target // 'a node') . ' now' if $kind eq 'backup.run';
     return 'upgrade the fleet' . ($target ? " from $target" : '') if $kind eq 'fleet.upgrade';
     if ($kind =~ /^(\w+)\.purge-account$/) {
-        my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts');
+        my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts', webmail => 'webmail identities and settings');
         return 'remove the ' . ($what{$1} // "$1 data") . ' of ' . ($args->{email} // ('account ' . ($args->{account_id} // '?')));
     }
     my $k = $KIND{$kind};
@@ -214,9 +215,10 @@ sub set_limit ($quotas, $f, $id, $size) {
 }
 
 # the features that keep something of an account outside identity, as far as the suite has them: the overview's columns,
-# else (no overview yet) the features whose quota tables are in the database, else all three
+# else (no overview yet) the features whose quota tables are in the database, else all four -- the webmail's Roundcube
+# rows (the user, its identities) among them
 sub store_features ($ov, $quotas) {
-    my @all = qw(mail drive calendar);
+    my @all = qw(mail drive calendar webmail);
     if ($ov) { my %have = map { $_ => 1 } @{ $ov->{features} // [] }; return grep { $have{$_} } @all }
     if ($quotas) { my @t = grep { eval { $quotas->table_ok($_) } } Hearth::Quotas::features(); return @t if @t }
     return @all;
@@ -244,11 +246,11 @@ sub delete_account (%o) {
 }
 # the words after a delete, for a notice or an API answer: what went now, what the nodes remove, what stays
 sub delete_words ($a, $r, $features, $has_queue) {
-    my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts');
+    my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts', webmail => 'webmail identities');
     my $list = sub (@f) { my @w = map { $what{$_} } @f; @w > 1 ? join(', ', @w[0 .. $#w - 1]) . ' and ' . $w[-1] : $w[0] // '' };
     my @queued = @{ $r->{queued} }; my @failed = @{ $r->{failed} };
     my $notice = "$a->{email} is deleted: the account, its addresses, roles and sessions are gone now.";
-    if (@queued)  { $notice .= ' The ' . $list->(@queued) . ' ' . (@queued == 1 && $queued[0] ne 'calendar' ? 'is' : 'are') . ' removed by the nodes within a minute: see Requests.' }
+    if (@queued)  { $notice .= ' The ' . $list->(@queued) . ' ' . (@queued == 1 && $queued[0] !~ /^(?:calendar|webmail)$/ ? 'is' : 'are') . ' removed by the nodes within a minute: see Requests.' }
     if (@failed)  { $notice .= ' Could not queue the removal of: ' . join('; ', @failed) . '.' }
     if (!$has_queue && @$features) { $notice .= ' The ' . $list->(@$features) . ' stay on the nodes (the request queue is not set up on this suite yet): run sudo hearth account deprovision ' . lc($a->{email}) . ' --purge there.' }
     return $notice;

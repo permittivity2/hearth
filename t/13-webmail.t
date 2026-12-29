@@ -192,7 +192,7 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     # the identities (docs/webmail.md "Identities"): the sync in the roundcube database, the two functions granted, the suite's database for the plugin
     like "@ch", qr/made hearth_sync_identities\(\) in database roundcube.*let the roundcube role call identity\.from_addresses\(\) and identity\.may_send_from\(\)/s, 'the sync made, the functions granted' or diag explain \@ch;
     my ($ddl) = grep { $_->[1] =~ /hearth_sync_identities/ } @{ $fakedb->{sql} };
-    is $ddl->[0], 'roundcube', 'the sync in the roundcube database'; like $ddl->[1], qr/^SET ROLE roundcube;\n-- Managed by hearth.*CREATE TABLE IF NOT EXISTS hearth_identities.*-- hearth-identities v2\n/s, 'as the roundcube role, versioned';
+    is $ddl->[0], 'roundcube', 'the sync in the roundcube database'; like $ddl->[1], qr/^SET ROLE roundcube;\n-- Managed by hearth.*CREATE TABLE IF NOT EXISTS hearth_identities.*-- hearth-identities v3\n/s, 'as the roundcube role, versioned';
     my ($gr) = grep { $_->[1] =~ /identity\.from_addresses/ } @{ $fakedb->{sql} };
     is $gr->[1], "GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.from_addresses(text, text[]) TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.may_send_from(text, text, text[]) TO roundcube;\n", 'EXECUTE on the two functions and nothing else';
     my $rpw = slurp("$d/secrets/webmail.password") =~ s/\s+$//r;
@@ -363,6 +363,16 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     is_deeply $rcdb->{done}, [ [ 'DELETE FROM users WHERE lower(username) = ?', 'tester@home.test' ] ], 'one DELETE, the address bound';
     is_deeply [ $mdeprov->account_purge('tester@home.test') ], [], 'and then nothing';
     { local $ENV{HEARTH_SECRETS_DIR} = "$d/nosecrets"; is_deeply [ wm()->account_objects('tester@home.test') ], [], 'never prepared here: nothing to say, no connection tried' }
+    is_deeply [ $mdeprov->account_objects('x@home.test', account_id => 7) ], [], 'the hooks take account_id as hearth account deprovision hands it (a signature without it died there)';
+    # the request the admin page's Delete and deprovision --purge elsewhere queue: webmail.purge-account { email, account_id }
+    my %rk = $mdeprov->admin_requests;
+    is_deeply [ keys %rk ], ['webmail.purge-account'], 'one kind'; is $rk{'webmail.purge-account'}{code}, 'request_purge_account', 'its method';
+    $rcdb->{rows}{'gone@home.test'} = [ 9, 2 ];
+    is_deeply [ $mdeprov->request_purge_account({ email => 'Gone@home.test', account_id => 9 }) ], ["removed Roundcube's rows for Gone\@home.test from the roundcube database (the user, preferences, identities, its own address book, caches)"], 'the user row goes, its identities by cascade';
+    is_deeply [ $mdeprov->request_purge_account({ email => 'gone@home.test' }) ], ['no Roundcube rows for gone@home.test in the roundcube database'], 'again: nothing, said';
+    like((eval { $mdeprov->request_purge_account({}); 1 } ? '' : $@), qr/^webmail\.purge-account: no email given$/, 'no email: dies');
+    like((eval { $mdeprov->request_purge_account({ email => 'a b' }); 1 } ? '' : $@), qr/^webmail\.purge-account: 'a b' is not an email address$/, 'a bad address: dies');
+    { local $ENV{HEARTH_SECRETS_DIR} = "$d/nosecrets"; like((eval { wm()->request_purge_account({ email => 'gone@home.test' }); 1 } ? '' : $@), qr/^webmail\.purge-account: the roundcube database cannot be reached from this node/, 'a node never prepared: dies, so the request fails in words') }
     # the generated PHP parses (php -l), when php is here; the CI box has it
     if (grep { -x "$_/php" } split /:/, $ENV{PATH}) {
         for my $f (sort grep { /\.(?:php|inc)$/ } keys %{ Hearth::Webmail::sso_plugin_files() }) {

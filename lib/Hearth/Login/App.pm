@@ -3404,7 +3404,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 % my $stamp = $st eq 'disabled' ? $a->{disabled_at} : $st eq 'archived' ? $a->{archived_at} : $st eq 'deleted' ? $a->{deleted_at} : undef;
 % my $has_admin = grep { $_ eq 'admin' } @$roles;
 % my @lf = grep { $limits->{$_} } Hearth::Quotas::features();
-% my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts');
+% my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts', webmail => 'webmail identities');
 <div class="wide">
 <p class="crumbs"><a href="/admin/accounts">&lsaquo; Accounts</a></p>
 <h1><%= $a->{email} %><% if (defined $a->{display_name} && length $a->{display_name}) { %> <small><%= $a->{display_name} %></small><% } %></h1>

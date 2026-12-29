@@ -648,9 +648,10 @@ every account: that list grows for ever; it is searched.
     but may come back. Restore makes it active again. `hearth account archive|restore <email>` do the same.
   - *Delete* -- for good, after the address is typed to confirm: the identity rows go now (status deleted, every
     session ended, the credentials dropped, then the account row purged with everything hanging from it: aliases,
-    roles, tokens), and one request per store feature the suite has (the fleet overview says which of mail, drive
-    and calendar it runs) asks the nodes to remove the mailbox, the drive folder and the calendars
-    (`mail|drive|calendar.purge-account { email, account_id }`), which they do within a minute -- the notice says
+    roles, tokens), and one request per store feature the suite has (the fleet overview says which of mail, drive,
+    calendar and webmail it runs) asks the nodes to remove the mailbox, the drive folder, the calendars and the
+    webmail's Roundcube user with its identities
+    (`mail|drive|calendar|webmail.purge-account { email, account_id }`), which they do within a minute -- the notice says
     what went now and what follows, and Requests shows it. Without the request queue (below) the notice says the
     files stay and names `sudo hearth account deprovision <email> --purge` for the nodes.
   You cannot suspend, archive or delete your own account, or take its admin role, from here.

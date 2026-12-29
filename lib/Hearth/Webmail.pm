@@ -2487,17 +2487,31 @@ sub roundcube_dbh ($self) {
         or die "cannot connect to the roundcube database on $s->{host}:$s->{port}: " . errmsg($@ || $DBI::errstr // 'unknown error') . "\n";
     return $self->{roundcube_dbh} = $dbh;
 }
-sub account_objects ($self, $email) {
+sub account_objects ($self, $email, %o) {     # %o: account_id, as hearth account deprovision hands every hook (not needed: the user row is named by the address)
     my $dbh = eval { $self->roundcube_dbh } or return ();
     my ($id, $n) = $dbh->selectrow_array('SELECT u.user_id, (SELECT count(*) FROM identities i WHERE i.user_id = u.user_id) FROM users u WHERE lower(u.username) = ?', undef, lc $email);
     return () unless defined $id;
     return ({ what => 'Roundcube rows', path => "roundcube user #$id", detail => "user #$id of the roundcube database: preferences, $n identit" . ($n == 1 ? 'y' : 'ies') . ", its own address book, caches" });
 }
-sub account_purge ($self, $email) {
+sub account_purge ($self, $email, %o) {
     my $dbh = $self->roundcube_dbh or return ();
     my $n = $dbh->do('DELETE FROM users WHERE lower(username) = ?', undef, lc $email);
     return () unless $n && $n > 0;
     return ("removed Roundcube's rows for $email from the roundcube database (the user, preferences, identities, its own address book, caches)");
+}
+# the admin page's Delete and `hearth account deprovision --purge` on a node without the webmail (docs/fleet.md "Admin
+# requests"; the worker is hearth fleet requests): webmail.purge-account { email, account_id } -- the account's Roundcube
+# user row and, by cascade, its identities, preferences, address book and caches. Any webmail node takes it: the rows are
+# in the suite's one roundcube database.
+sub admin_requests ($self) {
+    return ('webmail.purge-account' => { summary => "remove a deleted account's Roundcube rows (its user, identities, preferences, address book, caches) from the roundcube database", code => 'request_purge_account' });
+}
+sub request_purge_account ($self, $args = {}) {
+    my $email = $args->{email} // die "webmail.purge-account: no email given\n";
+    die "webmail.purge-account: '$email' is not an email address\n" unless $email =~ /^[^\s@\/]+@[^\s@\/]+$/;
+    die "webmail.purge-account: the roundcube database cannot be reached from this node (no webmail password here yet: sudo hearth apply)\n" unless -f $self->password_file;
+    my @gone = $self->account_purge($email, account_id => $args->{account_id});
+    return @gone ? @gone : ("no Roundcube rows for $email in the roundcube database");
 }
 
 # ---- identities: Roundcube's identities filled in by Hearth (docs/webmail.md "Identities") ---------------------------
@@ -2507,8 +2521,10 @@ sub account_purge ($self, $email) {
 # sign-in hook and `hearth webmail sync-identities` do the same thing: hearth_sync_identities(username, rows) adds what is
 # missing (never a second row for an address the person has, live, made by anyone; never again one the person deleted),
 # tags what it made in hearth_identities, and drops (Roundcube's own soft delete) a tagged row whose address is no longer the
-# account's -- never the default, never a row the person made. Names, signatures and reply-tos are never written over.
-use constant IDENTITIES_VERSION => 2;
+# account's -- never the default, never a row the person made. Names, signatures and reply-tos are never written over,
+# but for an empty name on a row nobody changed since its user was made (Roundcube's own first identity): the display name,
+# once (the row is tagged then).
+use constant IDENTITIES_VERSION => 3;
 sub roundcube_identities_sql { return <<'EOT' =~ s/\@VERSION\@/IDENTITIES_VERSION/ger }
 -- Managed by hearth (webmail feature): the identities Hearth makes in Roundcube, and the sync that makes them.
 CREATE TABLE IF NOT EXISTS hearth_identities (
@@ -2538,6 +2554,17 @@ BEGIN
                         coalesce((x->>'default')::boolean, false) AS dflt
                    FROM jsonb_array_elements(p_rows) x WHERE coalesce(x->>'address', '') <> '' AND length(x->>'address') <= 128
                   ORDER BY lower(x->>'address') LOOP
+            -- a row with no name that nobody changed since its user was made (the one Roundcube makes at the first sign-in,
+            -- name ''): the account's display name, once -- the row is tagged then, so a name the person clears later stays
+            -- cleared; a name anyone typed, or a row edited since, is never written over
+            FOR v_id IN UPDATE identities i SET name = r.name, changed = now() FROM users u
+                         WHERE u.user_id = v_uid AND i.user_id = v_uid AND i.del = 0 AND lower(i.email) = r.address AND coalesce(i.name, '') = ''
+                           AND r.name <> '' AND coalesce(i.changed, u.created) <= u.created + interval '1 minute'
+                           AND NOT EXISTS (SELECT 1 FROM hearth_identities h WHERE h.identity_id = i.identity_id)
+                     RETURNING i.identity_id LOOP
+                INSERT INTO hearth_identities (identity_id, user_id, address) VALUES (v_id, v_uid, r.address) ON CONFLICT (identity_id) DO NOTHING;
+                v_n := v_n + 1;
+            END LOOP;
             CONTINUE WHEN EXISTS (SELECT 1 FROM identities i WHERE i.user_id = v_uid AND i.del = 0 AND lower(i.email) = r.address);
             CONTINUE WHEN EXISTS (SELECT 1 FROM hearth_identities h WHERE h.user_id = v_uid AND h.address = r.address);   -- made once, deleted by the person
             INSERT INTO identities (user_id, changed, del, standard, name, email)

@@ -34,15 +34,33 @@ use Hearth::Util ();
 #   * a name, a signature, a reply-to, a Bcc are the person's: the sync never writes them, this module only when asked;
 #   * a removed identity stays removed: its row is tagged in hearth_identities (made, if Hearth had not made it), so the
 #     sync never makes it again; the default identity is not removed (another is made the default first);
-#   * an account that never opened the webmail has no Roundcube user yet: one is made for it, with the mail server every
-#     other user of the suite's webmail has (refused, in words, when there is none or more than one to choose from).
+#   * an account that never opened the webmail has no Roundcube user yet: one is made for it, under the mail server
+#     Roundcube itself would file it under at the first sign-in (users.mail_host: the bare host of its imap_host) -- the
+#     suite's configured one (mail_host below), else the server the webmail's users signed in to last, else the mail
+#     server the API opens (hint below); refused with 409, in words, only when none of the three is known;
+#   * made_by: 'hearth' for the rows nobody typed -- the ones the sync made (tagged in hearth_identities) and the account's
+#     own address, which Roundcube makes by itself at the first sign-in; 'you' for the rows the person added.
 
 use constant MAX_TEXT      => 128;        # Roundcube's columns: varchar(128)
 use constant MAX_SIGNATURE => 20000;
 use constant MAX_LIMIT     => 500;
 my $ADDR = qr/^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
 
-sub new ($class, %o) { return bless { rc => $o{rc}, store => $o{store} }, $class }
+# mail_host => the host Roundcube files its users under (roundcube_host of the config), hint => a code ref giving the mail
+# server the API opens (the last resort for a suite whose webmail nobody opened yet)
+sub new ($class, %o) { return bless { rc => $o{rc}, store => $o{store}, mail_host => $o{mail_host}, hint => $o{hint} }, $class }
+
+# the host Roundcube files a user under (users.mail_host), as the webmail's config makes it: features.webmail.mail_host (the
+# bare host: Roundcube drops the scheme and the port of imap_host), else -- the webmail on this node with the mail feature
+# here -- the mail pool's vip or localhost; undef when the config here says nothing of it
+sub roundcube_host ($cfg) {
+    my ($w, $m) = map { ref($cfg->{features}{$_}) eq 'HASH' ? $cfg->{features}{$_} : {} } qw(webmail mail);
+    my $str = sub ($v) { return (defined $v && !ref $v && $v =~ /\S/) ? lc($v =~ s/^\s+|\s+$//gr) : undef };
+    if (defined(my $h = $str->($w->{mail_host}))) { $h =~ s{^[a-z]+://}{}; $h =~ s{:\d+/?$}{}; return $h }
+    return undef unless Hearth::Util::bool($w->{enabled}) && Hearth::Util::bool($m->{enabled});
+    my $vip = $str->($m->{vip});
+    return (defined $vip && Hearth::Util::valid_ipv4($vip)) ? $vip : 'localhost';
+}
 sub rc ($self) { return $self->{rc} }
 sub store ($self, @set) { if (@set) { $self->{store} = $set[0]; return $self } return $self->{store} }
 
@@ -64,7 +82,8 @@ sub for_app ($class, $app, @set) {
         return $w;
     }
     my $rc = eval { Hearth::DB::Client->connect($app->hearth, dbname => 'roundcube') } or connect_failure($@);
-    return $app->{webmail_identities} = $class->new(rc => $rc, store => ($app->can('identity') ? $app->identity : $app->store));
+    my $hint = $app->can('relay') ? sub { require Hearth::API::Mail; my $m = Hearth::API::Mail::settings_of($app); return $m ? $m->{host} : undef } : undef;
+    return $app->{webmail_identities} = $class->new(rc => $rc, store => ($app->can('identity') ? $app->identity : $app->store), mail_host => roundcube_host($app->hearth), hint => $hint);
 }
 
 # a failed connection to the roundcube database, in words: dies { status, error }
@@ -91,17 +110,22 @@ sub has_sync ($self) { my ($n) = $self->{rc}->selectrow_array("SELECT count(*) F
 sub user_row ($self, $email) {
     return $self->{rc}->selectrow_hashref('SELECT user_id, mail_host FROM users WHERE lower(username) = lower(?) ORDER BY last_login DESC NULLS LAST, user_id LIMIT 1', undef, $email);
 }
-# ...made when there is none: with the mail server every other user of the webmail has, as Roundcube would make it at the
-# first sign-in (it finds this row then: the same username and mail server)
+# ...made when there is none, under the mail server Roundcube will look it up by at the first sign-in (it finds this row then:
+# the same username and mail server): the suite's configured one, else the one the webmail's users signed in to last, else
+# the mail server the API opens
 sub ensure_user ($self, $email) {
     $self->ready;
     my $u = $self->user_row($email);
     return $u->{user_id} if $u;
-    my $hosts = $self->{rc}->selectcol_arrayref('SELECT DISTINCT mail_host FROM users ORDER BY 1');
-    fail(409, 'Nobody has opened this suite\'s webmail yet: the identities are the webmail\'s. Open the webmail once, then come back.') unless @$hosts;
-    fail(409, 'Open the webmail once first: it makes your identities at your first sign-in there.') if @$hosts > 1;
-    my ($id) = $self->{rc}->selectrow_array('INSERT INTO users (username, mail_host, created) VALUES (?, ?, now()) RETURNING user_id', undef, lc $email, $hosts->[0]);
-    return $id;
+    my $host = $self->{mail_host};
+    ($host) = $self->{rc}->selectrow_array("SELECT mail_host FROM users WHERE mail_host <> '' ORDER BY last_login DESC NULLS LAST, user_id DESC LIMIT 1") unless defined $host && length $host;
+    if (!(defined $host && length $host) && $self->{hint}) {
+        my $h = eval { $self->{hint}->() };
+        $host = (defined $h && $h =~ /^127\./) ? 'localhost' : $h;
+    }
+    fail(409, 'No mail server is known for the webmail here (features.webmail.mail_host is not set, nobody has opened the webmail, and the fleet names no mail node): open the webmail once, then come back.') unless defined $host && length $host;
+    my ($id) = $self->{rc}->selectrow_array('INSERT INTO users (username, mail_host, created) VALUES (?, ?, now()) ON CONFLICT (username, mail_host) DO NOTHING RETURNING user_id', undef, lc $email, lc $host);
+    return $id // $self->user_row($email)->{user_id};
 }
 
 # the rows the sign-in's sync takes for an account: [ { address, name, default } ] from identity.from_addresses in the suite's
@@ -124,12 +148,13 @@ sub sync ($self, $email) {
 sub _cols ($self) {
     return q{i.identity_id, i.email, i.name, i.organization, i."reply-to" AS reply_to, i.bcc, i.signature, i.html_signature, i.standard,
              to_char(i.changed AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS changed, }
-         . ($self->tags ? '(SELECT count(*) FROM hearth_identities h WHERE h.identity_id = i.identity_id) > 0' : 'false') . ' AS tagged';
+         . ($self->tags ? '(SELECT count(*) FROM hearth_identities h WHERE h.identity_id = i.identity_id) > 0' : 'false') . ' AS tagged'
+         . ', lower(i.email) = (SELECT lower(u.username) FROM users u WHERE u.user_id = i.user_id) AS own';
 }
 sub row_json ($r) {
     return { id => $r->{identity_id} + 0, email => $r->{email}, name => $r->{name} // '', organization => $r->{organization} // '', reply_to => $r->{reply_to} // '',
              bcc => $r->{bcc} // '', signature => $r->{signature} // '', html_signature => ($r->{html_signature} ? JSON::PP::true : JSON::PP::false),
-             default => ($r->{standard} ? JSON::PP::true : JSON::PP::false), made_by => ($r->{tagged} ? 'hearth' : 'you'), changed => $r->{changed} };
+             default => ($r->{standard} ? JSON::PP::true : JSON::PP::false), made_by => (($r->{tagged} || $r->{own}) ? 'hearth' : 'you'), changed => $r->{changed} };
 }
 sub _like ($q) { return '%' . (lc($q) =~ s/([\\%_])/\\$1/gr) . '%' }
 

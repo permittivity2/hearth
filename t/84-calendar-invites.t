@@ -276,6 +276,11 @@ $bob->post_ok("/app/api/invitations/$iid/answer" => json => { answer => 'yes' })
 my $bobfile = $bob->tx->res->json->{file};
 like unfold($dav->text('bob@home.test', 'bobcal', $bobfile)), qr/PARTSTAT=ACCEPTED:mailto:bob\@home\.test/, 'bob\'s copy, with his answer'; unlike unfold($dav->text('bob@home.test', 'bobcal', $bobfile)), qr/METHOD/;
 $ann->get_ok("/app/api/events/family/$file")->json_is('/attendees/0/rsvp_status' => 'accepted', 'ann sees bob\'s yes');
+# the organizer's reminder comes along into the accepted copy (the invitation itself leaves it out)
+like unfold($dav->text('bob@home.test', 'bobcal', $bobfile)), qr/BEGIN:VALARM\r\nACTION:DISPLAY\r\n[^\r]*\r\nTRIGGER:-PT30M\r\nEND:VALARM/, 'bob\'s copy carries ann\'s 30-minute reminder';
+$bob->get_ok("/app/api/events/bobcal/$bobfile")->status_is(200)->json_is('/alarms' => [ { minutes_before => 30, action => 'display' } ], 'his event shows it as his reminder');
+# bob changes his reminder (a phone would): from now on the copy keeps his, not ann's
+{ my $it = $dav->{acct}{'bob@home.test'}{bobcal}{items}{$bobfile}; $it->{ics} =~ s/TRIGGER:-PT30M/TRIGGER:-PT10M/; $it->{etag} = '"bob-own"' }
 # a guest added, one taken off: an invitation, an update, a cancel
 $before = @{ $post->{sent} };
 $ann->patch_ok("/app/api/events/family/$file" => json => { attendees => [ 'bob@home.test', 'dave@home.test' ], start => '2027-02-10T12:30:00+01:00' })->status_is(200)
@@ -287,6 +292,8 @@ is_deeply [ map { $_->[1] } @three ], [ 'dave@home.test', 'bob@home.test', 'caro
 like $three[2][0], qr/^Cancelled: /;
 like unfold($dav->text('bob@home.test', 'bobcal', $bobfile)), qr/DTSTART[^\r]*:20270210T(?:123000|113000Z)/, 'the copy in bob\'s calendar moved with the change';
 like unfold($dav->text('bob@home.test', 'bobcal', $bobfile)), qr/PARTSTAT=ACCEPTED:mailto:bob\@home\.test/, 'his answer kept';
+like unfold($dav->text('bob@home.test', 'bobcal', $bobfile)), qr/TRIGGER:-PT10M/, 'his own reminder kept through the organizer\'s update';
+unlike unfold($dav->text('bob@home.test', 'bobcal', $bobfile)), qr/TRIGGER:-PT30M/, '... and not ann\'s again';
 # the organizer records an answer by hand: no mail
 $before = @{ $post->{sent} };
 $ann->post_ok("/app/api/events/family/$file/attendee-status" => json => { email => 'dave@home.test', status => 'declined' })->status_is(200)->json_is('/attendees/1/rsvp_status' => 'declined');
@@ -419,5 +426,35 @@ $ann->get_ok('/app/calendars')->status_is(200)->element_exists('form[action="/ap
 $ann->post_ok('/app/calendars/sport/edit' => \%origin => form => { name => 'Sports', color => '#00ff00' })->status_is(302); is $dav->{acct}{'ann@home.test'}{sport}{name}, 'Sports'; is $dav->{acct}{'ann@home.test'}{sport}{color}, '#00FF00';
 $ann->post_ok('/app/calendars/sport/delete' => \%origin => form => {})->status_is(302); ok $dav->{acct}{'ann@home.test'}{sport}, 'not without the box ticked';
 $ann->post_ok('/app/calendars/sport/delete' => \%origin => form => { confirm => 1 })->status_is(302); ok !$dav->{acct}{'ann@home.test'}{sport}, 'deleted';
+
+# ---- an account with no calendar at all (a phone that never opened the calendar) says yes: its first calendar is made for it
+($id{'erin@home.test'}) = $dbh->selectrow_array("INSERT INTO identity.accounts (email, display_name) VALUES ('erin\@home.test', 'Erin') RETURNING account_id");
+my $erin = as('erin@home.test');
+$ann->post_ok('/app/api/events' => json => { calendar => 'family', title => 'Board game night', start => '2027-05-01T19:00:00+02:00', end => '2027-05-01T22:00:00+02:00',
+                                             attendees => [ 'erin@home.test' ], alarms => [ '1h', '1d email' ] })->status_is(201)->json_is('/invitations/sent' => [ 'erin@home.test' ]);
+my $board = $ann->tx->res->json->{file};
+$erin->get_ok('/app/api/calendars')->status_is(200)->json_is('/total' => 0, 'erin has no calendar');
+$erin->get_ok('/app/api/invitations')->status_is(200)->json_is('/items/0/title' => 'Board game night');
+my $eid = $erin->tx->res->json->{items}[0]{invitation_id};
+$erin->post_ok("/app/api/invitations/$eid/answer" => json => { answer => 'yes' })->status_is(200, 'accepted, not "No calendar yet"')->json_is('/state' => 'accepted')
+     ->json_is('/calendar' => 'calendar')->json_is('/calendar_made' => 'calendar', 'the answer says a calendar was made')->json_is('/organizer_told' => Mojo::JSON->true);
+is $dav->{acct}{'erin@home.test'}{calendar}{name}, 'Calendar', 'named "Calendar", as the page\'s "No calendar yet" form suggests';
+my $efile = $erin->tx->res->json->{file};
+my $ecopy = unfold($dav->text('erin@home.test', 'calendar', $efile));
+like $ecopy, qr/PARTSTAT=ACCEPTED[^\r]*:mailto:erin\@home\.test/, 'the event in it, with her answer';
+like $ecopy, qr/TRIGGER:-PT1H/, 'ann\'s one-hour reminder copied'; like $ecopy, qr/ACTION:EMAIL\r\n(?:[^\r]*\r\n)*?ATTENDEE:mailto:erin\@home\.test\r\n/, 'the email reminder mails erin, not ann';
+unlike $ecopy, qr/ATTENDEE:mailto:ann\@home\.test\r\n/, 'no reminder of ann\'s mails ann from erin\'s calendar';
+like unfold($dav->text('ann@home.test', 'family', $board)), qr/PARTSTAT=ACCEPTED[^\r]*:mailto:erin\@home\.test/, 'ann sees her yes';
+$erin->get_ok('/app/api/calendars')->json_is('/total' => 1);
+# a second answer finds the calendar there: none made again
+$erin->post_ok("/app/api/invitations/$eid/answer" => json => { answer => 'maybe' })->status_is(200)->json_is('/state' => 'tentative')->json_is('/calendar' => 'calendar')->json_hasnt('/calendar_made');
+like unfold($dav->text('erin@home.test', 'calendar', $efile)), qr/TRIGGER:-PT1H/, 'the reminder kept on a second answer';
+# no says no without a calendar: nothing made
+($id{'finn@home.test'}) = $dbh->selectrow_array("INSERT INTO identity.accounts (email, display_name) VALUES ('finn\@home.test', 'Finn') RETURNING account_id");
+my $finn = as('finn@home.test');
+$ann->post_ok('/app/api/events' => json => { calendar => 'family', title => 'Quiz', start => '2027-05-02T19:00:00+02:00', attendees => [ 'finn@home.test' ] })->status_is(201);
+$finn->get_ok('/app/api/invitations'); my $fid = $finn->tx->res->json->{items}[0]{invitation_id};
+$finn->post_ok("/app/api/invitations/$fid/answer" => json => { answer => 'no' })->status_is(200)->json_is('/state' => 'declined')->json_hasnt('/calendar_made');
+ok !$dav->{acct}{'finn@home.test'}, 'no calendar made for a no';
 
 done_testing;

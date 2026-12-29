@@ -252,6 +252,17 @@ $s->get_ok('/api/search?q=dinner&ai=true')->status_is(200)->json_is('/answer/sta
 is $sai->{asked}, 1, 'asked once';
 $s->get_ok('/api/search?ai=1')->status_is(400)->json_is('/error' => 'q is required');
 
+# the host Roundcube files a user under, from the config (Hearth::Webmail::Identities::roundcube_host)
+{
+    require Hearth::Webmail::Identities;
+    my $rh = \&Hearth::Webmail::Identities::roundcube_host;
+    is $rh->({ features => { webmail => { enabled => 1, mail_host => ' 10.0.0.41 ' } } }), '10.0.0.41', 'features.webmail.mail_host, trimmed';
+    is $rh->({ features => { webmail => { mail_host => 'ssl://Mail.Example.com:993' } } }), 'mail.example.com', 'the bare host, as Roundcube keeps it (scheme and port dropped), even where the webmail is not enabled';
+    is $rh->({ features => { webmail => { enabled => 1 }, mail => { enabled => 1, vip => '10.0.0.241' } } }), '10.0.0.241', 'the webmail with the mail pool here: its vip';
+    is $rh->({ features => { webmail => { enabled => 1 }, mail => { enabled => 1 } } }), 'localhost', 'the mail feature here without a vip: localhost';
+    is $rh->({ features => { api => {} } }), undef, 'nothing here says it';
+}
+
 # ================================================================================================================
 # (4) on PostgreSQL: the identities, the AI approvals, the blocks, the account page
 # ================================================================================================================
@@ -318,7 +329,7 @@ SQL
     my $w = Hearth::Webmail::Identities->new(rc => $rc, store => $store);
     my $f = sub (%b) { Hearth::Webmail::Identities::fields({ %b }, create => (delete $b{_create} ? 1 : 0)) };
     my $err = sub ($code) { eval { $code->(); 1 } and return 'no error'; my ($st, $m) = Hearth::Webmail::Identities::failure($@); return "$st $m" };
-    is $err->(sub { $w->list('ann@example.com') }), '409 Nobody has opened this suite\'s webmail yet: the identities are the webmail\'s. Open the webmail once, then come back.', 'no Roundcube user at all: said in words';
+    is $err->(sub { $w->list('ann@example.com') }), '409 No mail server is known for the webmail here (features.webmail.mail_host is not set, nobody has opened the webmail, and the fleet names no mail node): open the webmail once, then come back.', 'no Roundcube user, no mail server known: said in words';
     # Roundcube's first sign-in for bob: his user row and its own default identity
     my ($bu) = $su->selectrow_array("INSERT INTO users (username, mail_host, last_login) VALUES ('bob\@example.com', 'ssl://mail.example.com', now()) RETURNING user_id");
     $su->do("INSERT INTO identities (user_id, standard, name, email) VALUES (?, 1, 'Bob', 'bob\@example.com')", undef, $bu);
@@ -499,6 +510,43 @@ SQL
     $tl->post_ok('/account/ai/withdraw' => \%H => form => { use => 'contacts' })->status_is(302);
     ok !Hearth::Contacts::AI::Consent->new(dbh => $dbh)->state($ann)->{agreed}, 'withdrawn on the page';
     $tl->get_ok('/account/ai')->status_is(200)->text_like('.banner--ok' => qr/Merge & fix, in the contacts: off/);
+    # ---- 0.120.1: the default identity Roundcube made at a first sign-in gets the display name; the user's mail server from the config
+    my $cy = $store->create(email => 'cy@example.com', display_name => 'Cy', secret_hash => Hearth::Identity::Password::hash($pw), roles => ['user']);
+    my $dee = $store->create(email => 'dee@example.com', display_name => 'Dee', secret_hash => Hearth::Identity::Password::hash($pw), roles => ['user']);
+    # Roundcube's first sign-in for cy: its user and its own identity with no name, made the same moment
+    my ($cu) = $su->selectrow_array("INSERT INTO users (username, mail_host, created) VALUES ('cy\@example.com', 'ssl://mail.example.com', now()) RETURNING user_id");
+    $su->do("INSERT INTO identities (user_id, standard, name, email) VALUES (?, 1, '', 'cy\@example.com')", undef, $cu);
+    my ($cyrow) = grep { $_->{email} eq 'cy@example.com' } @{ $w->list('cy@example.com')->{items} };
+    is $cyrow->{name}, 'Cy', 'the identity Roundcube made with no name: the display name filled in';
+    is $cyrow->{made_by}, 'hearth', 'and made_by says nobody typed it (the account\'s own address, made at the first sign-in)';
+    $w->update('cy@example.com', $cyrow->{id}, $f->(name => ''));
+    is $w->get('cy@example.com', $cyrow->{id})->{name}, '', 'a name the person cleared stays cleared';
+    $w->list('cy@example.com');
+    is $w->get('cy@example.com', $cyrow->{id})->{name}, '', '... through the next sync (the row was changed after its user was made)';
+    # dee's own identity, named by nobody but changed long after her user was made (a phone cleared it): left alone
+    my ($du) = $su->selectrow_array("INSERT INTO users (username, mail_host, created) VALUES ('dee\@example.com', 'ssl://mail.example.com', now() - interval '1 day') RETURNING user_id");
+    $su->do("INSERT INTO identities (user_id, standard, name, email, changed) VALUES (?, 1, '', 'dee\@example.com', now())", undef, $du);
+    my ($deerow) = grep { $_->{email} eq 'dee@example.com' } @{ $w->list('dee@example.com')->{items} };
+    is $deerow->{name}, '', 'an empty name on a row edited since its user was made: never written over';
+    # users on several mail servers (the webmail moved from the mail nodes to the web pool): the configured one wins
+    $su->do("INSERT INTO users (username, mail_host, last_login) VALUES ('old\@example.com', 'localhost', now() - interval '1 day')");
+    for my $e (qw(eve fay gus)) { $store->create(email => "$e\@example.com", display_name => ucfirst $e, secret_hash => Hearth::Identity::Password::hash($pw), roles => ['user']) }
+    my $host_of = sub ($e) { ($su->selectrow_array('SELECT mail_host FROM users WHERE username = ?', undef, $e))[0] };
+    my $wc = Hearth::Webmail::Identities->new(rc => $rc, store => $store, mail_host => '10.0.0.41');
+    is $wc->list('eve@example.com')->{total}, 1, 'eve, who never opened the webmail, on a suite with users on two mail servers: her list, not 409';
+    is $host_of->('eve@example.com'), '10.0.0.41', '... her user filed under the configured mail server, where her first sign-in finds it';
+    my $wn = Hearth::Webmail::Identities->new(rc => $rc, store => $store);
+    $wn->list('fay@example.com');
+    is $host_of->('fay@example.com'), 'ssl://mail.example.com', 'nothing configured here: the server the webmail\'s users signed in to last';
+    # nobody in the webmail at all, nothing configured: the mail server the API opens (127.0.0.1 is Roundcube's localhost)
+    $su->do('DELETE FROM users');
+    my $wh = Hearth::Webmail::Identities->new(rc => $rc, store => $store, hint => sub { '127.0.0.1' });
+    is $wh->list('gus@example.com')->{default}, 'gus@example.com', 'no user anywhere: made from the API\'s mail server';
+    is $host_of->('gus@example.com'), 'localhost', '... 127.0.0.1 filed as localhost, as Roundcube names the loopback';
+    is $err->(sub { Hearth::Webmail::Identities->new(rc => $rc, store => $store, hint => sub { undef })->list('fay@example.com') }), 'no error', 'fay has her user already';
+    $su->do('DELETE FROM users');
+    like $err->(sub { $wn->list('gus@example.com') }), qr/^409 No mail server is known for the webmail here/, 'nothing known at all: 409, in words';
+
     $su->disconnect; $rc->disconnect;
 }
 

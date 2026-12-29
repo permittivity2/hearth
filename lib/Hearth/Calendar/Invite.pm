@@ -30,7 +30,8 @@ use Hearth::Calendar::ICal qw(parse_vobject parse_props parse_dt parse_duration 
 #   when_words(...)                               "Tuesday 20 January 2026, 16:00 to 17:00 (Europe/Berlin)"
 #   itip_reply($vobject, $address, $partstat)     METHOD:REPLY: a guest's answer to the organizer
 #   set_partstat($text, $address, $partstat, rid => $key)   the stored file with that guest's answer changed: ($text, $changed)
-#   guest_copy($itip_text, $address, $partstat)   an invitation as a VCALENDAR to keep in the guest's own calendar
+#   guest_copy($itip_text, $address, $partstat, alarms_from => $ics, email => $e)   an invitation as a VCALENDAR to keep in the
+#                                                 guest's own calendar, with the reminders of alarms_from
 #   itip_signature($itip_text)                    what a REQUEST says that a guest would notice (stamps, sequence, answers out)
 #   parse_itip($text)                             { method, uid, sequence, recurrence_id, organizer, attendees => [...] } of a
 #                                                 received iTIP object (a guest's REPLY)
@@ -356,10 +357,28 @@ sub _rebuild ($v, %o) {
     my @head = grep { $o{keep_method} || !/^METHOD:/i } @{ $v->{head} };
     return join '', map { fold($_) . "\r\n" } 'BEGIN:VCALENDAR', @head, (map { @{ $_->{lines} } } @{ $v->{timezones} }), (map { @{ $_->{lines} } } @{ $v->{items} }, @{ $v->{others} }), 'END:VCALENDAR';
 }
-# the invitation kept in the guest's calendar: the organizer's VEVENTs as sent, no METHOD, the guest's own answer on it
-sub guest_copy ($itip, $address, $partstat) {
+# the invitation kept in the guest's calendar: the organizer's VEVENTs as sent, no METHOD, the guest's own answer on it; with
+# alarms_from => the text of a VCALENDAR (the guest's copy as it was, else the organizer's own event) its reminders come along,
+# VEVENT by VEVENT (the series' for an occurrence it does not have), an email reminder addressed to email => the guest's account
+sub guest_copy ($itip, $address, $partstat, %o) {
     my ($t) = set_partstat($itip, $address, $partstat);
-    return _rebuild(parse_vobject($t), keep_method => 0);
+    my $v = parse_vobject($t);
+    if (defined $o{alarms_from} && length $o{alarms_from}) {
+        my $src = parse_vobject($o{alarms_from});
+        my %by;
+        for my $it (grep { $_->{tag} eq 'VEVENT' } @{ $src->{items} }) {
+            my $key = parse_props($it->{lines})->{'RECURRENCE-ID'}[0]{value} // '';
+            $by{$key} //= [ components_of($it->{lines}, 'VALARM') ];
+        }
+        for my $it (grep { $_->{tag} eq 'VEVENT' } @{ $v->{items} }) {
+            my $key = parse_props($it->{lines})->{'RECURRENCE-ID'}[0]{value} // '';
+            my @va = @{ $by{$key} // $by{''} // [] } or next;
+            my @l = map { my $l = $_; (defined $o{email} && $l =~ /^ATTENDEE[;:]/i) ? "ATTENDEE:mailto:$o{email}" : $l } map { @$_ } @va;
+            my @keep = drop_components([ @{ $it->{lines} }[1 .. $#{ $it->{lines} } - 1] ], 'VALARM');
+            $it->{lines} = [ $it->{lines}[0], @keep, @l, $it->{lines}[-1] ];
+        }
+    }
+    return _rebuild($v, keep_method => 0);
 }
 # what of a REQUEST a guest would notice: the text less the stamps, the sequence and the answers -- two sends with the same
 # signature differ only in what concerns the organizer alone (a reminder, a guest's answer recorded)

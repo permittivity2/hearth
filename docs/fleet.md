@@ -551,7 +551,10 @@ hearthd version and the one apt would install -- replaced every minute.
   starts `hearth fleet upgrade` as a transient unit `hearth-upgrade-<stamp>` with its output appended to
   `/var/log/hearth-fleet-upgrade-<stamp>.log`, so the roll-out outlives the worker's minute, and answers *started
   as <unit> on <host>*; a second one while it runs is refused). The backup, mail, drive and calendar features add
-  `backup.run` (target = the node) and `<feature>.purge-account { email, account_id }` (`docs/backup.md`, `docs/mail.md`).
+  `backup.run` (target = the node) and `<feature>.purge-account { email, account_id }` for mail, drive, calendar and
+  webmail (the last: the account's Roundcube user and, by cascade, its identities, preferences and caches, on any webmail
+  node) -- queued by the admin page's Delete, the API's delete-account and `hearth account deprovision --purge` for the
+  features not on the node it runs on (`docs/backup.md`, `docs/mail.md`, `docs/identity.md`).
   The calendar feature adds **`calendar.import { import_id, account_id }`** -- not a button of the admin page but a person's own
   import of a calendar file too big for its request (`docs/calendar.md`, "Importing a calendar"): the calendar page or the API
   queues the row with the file's bytes in `calendar.imports`, and any calendar node's worker writes the events over CalDAV as

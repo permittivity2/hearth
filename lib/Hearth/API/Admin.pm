@@ -41,7 +41,7 @@ use Hearth::API::Account ();
 #   GET    /api/v1/admin/fleet/upgrades               fleet-upgrades: every node's hearthd and the apt candidate
 #   GET    /api/v1/admin/requests                     list-requests: the queue, newest first (?state=, ?kind=, ?limit=)
 #   POST   /api/v1/admin/requests                     add-request: {kind, ...} -> 201 -- fleet.upgrade, certificates.renew {bundle, force},
-#                                                     backup.run {node}, mail|drive|calendar.purge-account {account, account_id}
+#                                                     backup.run {node}, mail|drive|calendar|webmail.purge-account {account, account_id}
 #   POST   /api/v1/admin/requests/<id>/cancel         cancel-request: a queued one
 #   GET    /api/v1/admin/activity                     admin-activity: the audit log in words (?q= one address, ?limit=, ?before=)
 #   GET    /api/v1/admin/domains[?check=1]            list-domains: the mail domains with their counts and DKIM keys (the facts); check=1 asks DNS
@@ -432,7 +432,7 @@ sub add_request ($c) {
     my $kind = ref $b->{kind} ? '' : $b->{kind} // '';
     my $rq = requests($app) or return $c->api_error(503, NO_QUEUE);
     my ($args, $target);
-    if ($kind =~ /^(mail|drive|calendar)\.purge-account$/) {
+    if ($kind =~ /^(mail|drive|calendar|webmail)\.purge-account$/) {
         my $email = lc(ref $b->{account} ? '' : $b->{account} // ''); $email =~ s/^\s+|\s+$//g;
         return $c->api_error(400, "$kind wants account: the deleted account's address") unless $email =~ $ADDRESS;
         return $c->api_error(400, "$email is still an account: delete it instead (delete-account queues the purges itself)") if Hearth::Identity::Admin::target($app->identity, $email);

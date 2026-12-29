@@ -400,7 +400,11 @@ kept or logged. The organizer can also record an answer by hand (`calendar-set-a
 **Guests of this suite.** An invitation to an address that reaches an account here (its own address, a masked address, its own
 domain) is mailed like any other, and also waits under **Invitations** (the side link, with the count; the top of the Suggestions
 page; `calendar-invitations` in the API; `calendar.inbox`): **Yes** or **Maybe** puts the event into one of the guest's calendars with
-the answer on it, **No** takes it out, and the organizer's event shows the answer at once -- no mail needed either way. A later
+the answer on it, **No** takes it out, and the organizer's event shows the answer at once -- no mail needed either way. The copy
+carries the organizer's reminders (the `VALARM`s the invitation itself leaves out; an email reminder addressed to the guest) and,
+once it is in the guest's calendar, the guest's own: a later update or a second answer keeps them. An account with no calendar
+yet (a phone app that never opened the calendar) answering Yes or Maybe over the API gets its first calendar, "Calendar", made
+for the answer (`calendar_made` in the answer). A later
 change by the organizer updates the copy in the guest's calendar (the answer kept); a cancellation takes it out and marks the
 invitation cancelled. The Suggestions machinery ("Mail links") is not used for this: an invitation is no guess, and it needs no AI.
 A guest answering an event that is in their calendar but organized elsewhere (a phone put a Gmail invitation there) answers with

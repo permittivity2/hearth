@@ -230,7 +230,8 @@ ok !eval { Hearth::Identity::Admin::set_limit(undef, 'mail', 1, '1G'); 1 }; like
 $q->{f}{mail}{broken} = 1; ok !eval { Hearth::Identity::Admin::set_limit($q, 'mail', 1, '1G'); 1 }; is $@, "Could not set the limit: boom\n"; delete $q->{f}{mail}{broken};
 # the store features
 is_deeply [ Hearth::Identity::Admin::store_features({ features => [qw(login drive mail)] }, $q) ], [qw(mail drive)], 'the overview says which';
-is_deeply [ Hearth::Identity::Admin::store_features(undef, $q) ], ['mail'], 'no overview: the quota tables'; is_deeply [ Hearth::Identity::Admin::store_features(undef, undef) ], [qw(mail drive calendar)], 'neither: all three';
+is_deeply [ Hearth::Identity::Admin::store_features(undef, $q) ], ['mail'], 'no overview: the quota tables'; is_deeply [ Hearth::Identity::Admin::store_features(undef, undef) ], [qw(mail drive calendar webmail)], 'neither: all four';
+is_deeply [ Hearth::Identity::Admin::store_features({ features => [qw(login webmail mail calendar)] }, $q) ], [qw(mail calendar webmail)], 'the webmail is one: its Roundcube rows';
 # the delete walk
 my $rq = FakeRequests->new;
 my $bob = $store->find('bob@example.com'); $store->create_session(session_id => 'b' x 48, account_id => 2, client => 'x');
@@ -241,6 +242,8 @@ is_deeply [ map { [ $_->{kind}, $_->{args}{email}, $_->{args}{account_id}, $_->{
 is $store->{audit}[-1], 'account.purged:2'; is $store->{audit}[-2], 'account.deleted:2', 'deleted, then purged';
 is Hearth::Identity::Admin::delete_words($bob, $r, [qw(mail drive)], 1), 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The mailbox and drive folder are removed by the nodes within a minute: see Requests.';
 is Hearth::Identity::Admin::delete_words($bob, { queued => ['calendar'], failed => [] }, ['calendar'], 1), 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The calendars and contacts are removed by the nodes within a minute: see Requests.';
+is Hearth::Identity::Admin::delete_words($bob, { queued => ['webmail'], failed => [] }, ['webmail'], 1), 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The webmail identities are removed by the nodes within a minute: see Requests.', 'the webmail\'s Roundcube rows, in words';
+is Hearth::Identity::Admin::request_words('webmail.purge-account', { email => 'x@example.com' }), 'remove the webmail identities and settings of x@example.com'; ok Hearth::Identity::Admin::kinds()->{'webmail.purge-account'}, 'a kind the page knows';
 is Hearth::Identity::Admin::delete_words($bob, { queued => [], failed => [] }, [qw(mail drive calendar)], 0), 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The mailbox, drive folder and calendars and contacts stay on the nodes (the request queue is not set up on this suite yet): run sudo hearth account deprovision bob@example.com --purge there.';
 is Hearth::Identity::Admin::delete_words($bob, { queued => ['mail'], failed => ['drive (the queue is full)'] }, [qw(mail drive)], 1), 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The mailbox is removed by the nodes within a minute: see Requests. Could not queue the removal of: drive (the queue is full).';
 my $cid = $store->create(email => 'carl@example.com', roles => ['user']);
@@ -540,6 +543,7 @@ SKIP: {
     $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'drive.purge-account', account => 'Gone@Example.com', account_id => 77 })->status_is(201)->json_is('/args' => { email => 'gone@example.com', account_id => 77 })->json_is('/words' => 'remove the drive folder of gone@example.com');
     $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'calendar.purge-account', account => 'gone@example.com', account_id => 'x' })->status_is(400)->json_is('/error' => 'account_id is a number');
     $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'calendar.purge-account', account => 'gone@example.com' })->status_is(201)->json_is('/args' => { email => 'gone@example.com' }, 'the id may be unknown');
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'webmail.purge-account', account => 'gone@example.com', account_id => 77 })->status_is(201)->json_is('/args' => { email => 'gone@example.com', account_id => 77 }, 'the webmail\'s purge by hand too');
     $t->get_ok('/api/v1/admin/requests?kind=backup.run' => $A)->status_is(200)->json_is('/total' => 1)->json_is('/items/0/request_id' => $rid);
     $t->post_ok("/api/v1/admin/requests/$rid/cancel" => $A)->status_is(200)->json_is('/request_id' => $rid)->json_is('/state' => 'cancelled'); is $RQ->get($rid)->{state}, 'cancelled'; is $last_event->()->{event}, 'request.cancelled';
     $t->post_ok("/api/v1/admin/requests/$rid/cancel" => $A)->status_is(409)->json_is('/error' => "request $rid is cancelled, not queued: nothing to cancel");
