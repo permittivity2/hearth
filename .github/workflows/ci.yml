@@ -207,7 +207,7 @@ jobs:
           sudo hearth billing catalog show | grep -E '^offsite-backup\s+offsite-100gb-year-v1\s+\$50/year\s+yes' >/dev/null
           echo "ci-password" | sudo hearth account add buyer@example.test --name Buyer
           echo "ci-password" | hearth-cli -p example.com login --api http://127.0.0.1:8087 buyer@example.test >/dev/null
-          hearth-cli -j billing show | grep '"enabled" : true' >/dev/null
+          hearth-cli -j billing show | grep -E '"enabled": ?true' >/dev/null
           hearth-cli billing buy storage-mail --blocks 2 | grep "https://checkout.stripe.com/c/pay/cs_test_" >/dev/null
           hearth-cli billing buy storage-drive --monthly | grep -E '^words\s+\$2/month' >/dev/null
           sudo hearth billing customers | grep "buyer@example.test" >/dev/null
