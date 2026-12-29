@@ -123,6 +123,9 @@ use Hearth::Login::Connect ();
 #   POST /admin/accounts/limit   email, feature=mail|drive, size: the account's mailbox or folder limit (500M, 2G, 1T, 0 =
 #                                unlimited, default = the suite's) -- written to mail.quotas / drive.quotas straight through
 #                                the login's handle (Hearth::Quotas; docs/login.md "Limits"): the mail and drive nodes read them
+#   GET  /admin/limits           the suite's limits: recipients a day for a LIMITED account (good standing has none) and
+#                                the invite numbers (Hearth::Login::App::Controller::Invites posts: /admin/limits/sends,
+#                                /admin/invites/settings); POST /admin/accounts/send-limit sets one account's own number
 #
 # The fleet screen (docs/fleet.md, "The fleet screen"), for the admin role like the rest of /admin:
 #   GET  /admin/fleet            every node of the fleet and every feature on it, ok/problem/down, from the overview
@@ -381,6 +384,7 @@ sub startup ($self) {
     $adm->get('/invite')->to('main#admin_invite_page');
     $adm->get('/features')->to('main#admin_features');
     $adm->get('/features/:name')->to('main#admin_feature');
+    $adm->get('/limits')->to('main#admin_limits_page');
     $adm->get('/settings')->to('main#admin_settings');
     $adm->get('/activity')->to('main#admin_activity');
     $adm->get('/requests')->to('main#admin_requests');
@@ -395,6 +399,8 @@ sub startup ($self) {
     $aact->post('/accounts/standing')->to('invites#admin_standing');
     $aact->post('/accounts/invites')->to('invites#admin_invites');
     $aact->post('/invites/settings')->to('invites#admin_invite_settings');
+    $aact->post('/limits/sends')->to('invites#admin_send_settings');
+    $aact->post('/accounts/send-limit')->to('invites#admin_send_limit');
     $aact->post('/accounts/delete')->to('main#admin_delete');
     $aact->post('/settings/second-factor')->to('main#admin_settings_second_factor');
     $aact->post('/requests')->to('main#admin_request_add');
@@ -1257,6 +1263,7 @@ sub admin_nav ($c, $active) {
         ($have->{backup}       ? { key => 'backups',      href => '/admin/features/backups',      label => 'Backups', sub => 1 } : ()),
         ($have->{mail}         ? { key => 'mail',         href => '/admin/features/mail',         label => 'Mail', sub => 1 } : ()),
         ($have->{fleet} || $have->{node} ? { key => 'upgrades', href => '/admin/features/fleet',  label => 'Fleet upgrades', sub => 1 } : ()),
+        { key => 'limits',   href => '/admin/limits',   label => 'Limits' },
         { key => 'settings', href => '/admin/settings', label => 'Settings' },
         { key => 'activity', href => '/admin/activity', label => 'Activity' },
         { key => 'requests', href => '/admin/requests', label => 'Requests', badge => ($inflight ? $inflight : undef) },
@@ -1396,6 +1403,17 @@ sub admin_settings_second_factor ($c) {
     $c->app->log->info('second-factor lifetime set to ' . $r->{minutes} . ' minutes by ' . Hearth::Util::one_line($s->{email}));
     $c->flash(notice => "The second factor now holds for $r->{minutes} minutes" . ($r->{custom} ? '' : ' (the default)') . ' after each step-up, here and for the API\'s admin token. Step-ups made before keep their own expiry.');
     return $c->redirect_to('/admin/settings');
+}
+
+# ---- Limits: the suite's limits in one place (docs/login.md "The admin page") ----------------------------------------
+
+# GET /admin/limits: mail out for a limited account (identity 020: good standing has no limit) and the invite numbers
+# (identity 018); each panel posts to its own route (/admin/limits/sends, /admin/invites/settings) and comes back here
+sub admin_limits_page ($c, %o) {
+    my $st = $c->app->standing;
+    my $ok = ($st && $st->table_ok) ? 1 : 0;
+    return $c->admin_render('admin_limits', active => 'limits', sends => ($ok ? scalar(eval { $st->send_settings }) : undef),
+                            invite_numbers => ($ok ? scalar(eval { $st->invite_settings }) : undef), %o);
 }
 
 # ---- the fleet screen: the overview the masters' timer keeps, read, never asked for here --------------------------
@@ -3123,6 +3141,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 
 %= include 'admin_standing' if stash('standing_view');
 %= include 'admin_invites' if stash('standing_view');
+%= include 'admin_sends' if stash('standing_view') && stash('standing_view')->{sends};
 
 % if (@lf && $st ne 'archived') {
 <section class="panel" id="limits"><div class="panel__head"><h2 class="panel__title">Limits</h2></div><div class="panel__body">
@@ -3266,9 +3285,40 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <div class="form-actions"><button type="submit" class="btn btn-primary">Add account</button></div>
 </form>
 </div></section>
-% my $ist = app->standing; my $is = ($ist && $ist->table_ok) ? scalar(eval { $ist->invite_settings }) : undef;
+<p class="form-hint" id="limits">How many invites every account may send is set under <a href="/admin/limits#invites">Limits</a>.</p>
+</div>
+
+@@ admin_limits.html.ep
+%# Limits: the suite's limits in one place -- mail out for a limited account (identity 020) and the invite numbers
+%# (identity 018). Good standing has no limit on mail out; an account's own numbers are on its page.
+% layout 'hearth', title => 'Limits', app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
+<h1>Limits</h1>
+%= include 'admin_banners'
+<p class="lead">An account in good standing has <strong>no limit on mail out</strong>. The numbers here are for limited accounts and for invites. An account's own numbers, set on its page, stay as they are.</p>
+<section class="panel" id="sends"><div class="panel__head"><h2 class="panel__title">Recipients a day for a limited account</h2></div><div class="panel__body">
+% if ($sends) {
+<p>A limited account still receives its mail; what it sends out is counted per recipient, per day, and refused past this number. <strong>0</strong> means a limited account sends nothing out (mail to the administrators' whathappened address always goes). An account set to "no limit even while limited" on its page is never counted.</p>
+<p>Now: <strong><%= $sends->{per_day} %> recipient<%= $sends->{per_day} == 1 ? '' : 's' %> a day</strong><%= $sends->{custom} ? '' : ' (the default)' %><% if ($sends->{custom} && $sends->{updated_by}) { %>, set by <%= $sends->{updated_by} %><%= $sends->{updated_at} ? ' on ' . when_text($sends->{updated_at}) : '' %><% } %>.</p>
+%   if ($sends->{editable}) {
+<form method="post" action="/admin/limits/sends" class="search-row">
+  <label class="form-label" for="sends-per-day">Recipients a day for a limited account <small>(<%= $sends->{min} %> to <%= $sends->{max} %>)</small></label>
+  <input class="form-input" id="sends-per-day" name="per_day" type="number" min="<%= $sends->{min} %>" max="<%= $sends->{max} %>" step="1" inputmode="numeric" value="<%= $sends->{per_day} %>" required>
+  <button type="submit" class="btn btn-primary">Save</button>
+</form>
+%     if ($sends->{custom}) {
+<form method="post" action="/admin/limits/sends"><input type="hidden" name="default" value="1"><button type="submit" class="btn btn-sm">Back to the default (<%= $sends->{default} %>)</button></form>
+%     }
+%   } else {
+<p class="form-hint">To change it here, the database needs identity 020: <code>sudo hearth apply</code> on an identity node.</p>
+%   }
+% } else {
+<p class="banner banner--info">The standing tables are not in the database yet (identity 015): run <code>sudo hearth apply</code> on an identity node.</p>
+% }
+</div></section>
+% my $is = stash('invite_numbers');
 % if ($is) {
-<section class="panel" id="limits"><div class="panel__head"><h2 class="panel__title">How many invites people may send</h2></div><div class="panel__body">
+<section class="panel" id="invites"><div class="panel__head"><h2 class="panel__title">How many invites people may send</h2></div><div class="panel__body">
 <p>Every account may send at most <strong><%= $is->{quota} %></strong> invite<%= $is->{quota} == 1 ? '' : 's' %> in any <strong><%= $is->{window_days} %></strong> days (plus what its score earns), from its <%= $is->{wait_days} %>th day. An invite that runs out unused or is withdrawn gives its place back. An account's own numbers, set on its page, stay as they are.</p>
 %   if ($is->{settings_ok}) {
 <form method="post" action="/admin/invites/settings" class="form-actions" style="flex-wrap:wrap;align-items:flex-end">
@@ -3277,7 +3327,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <button type="submit" class="btn btn-primary">Set for everyone</button>
 </form>
 %   } else {
-<p class="form-hint">To change them here, the database needs identity 019: <code>sudo hearth apply</code> on an identity node. Until then: features.login.invites.quota and window_days in the config.</p>
+<p class="form-hint">To change them here, the database needs identity 018: <code>sudo hearth apply</code> on an identity node. Until then: features.login.invites.quota and window_days in the config.</p>
 %   }
 </div></section>
 % }

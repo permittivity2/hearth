@@ -171,14 +171,39 @@ sub admin_invites ($c) {
 }
 
 # POST /admin/invites/settings: limit=N (the invites per window for everyone), days=D (the window) -- empty = the
-# config's (features.login.invites.quota / window_days); the admin page's Invite
+# config's (features.login.invites.quota / window_days); the admin page's Limits
 sub admin_invite_settings ($c) {
     my $s = $c->current;
-    my $st = $c->standing_store or do { $c->flash(error => 'The invite tables are not in the database yet (identity 015).'); return $c->redirect_to('/admin/invite#limits') };
+    my $st = $c->standing_store or do { $c->flash(error => 'The invite tables are not in the database yet (identity 015).'); return $c->redirect_to('/admin/limits#invites') };
     my $r = eval { $st->set_invite_settings(quota => ($c->param('limit') // ''), window_days => ($c->param('days') // ''), by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page') };
     if ($r) { $c->flash(notice => "Every account: at most $r->{quota} invite" . ($r->{quota} == 1 ? '' : 's') . " in any $r->{window_days} days (plus what a score earns; an account's own numbers stay).") }
     else { $c->flash(error => Hearth::Identity::Standing::error_text($@)) }
-    return $c->redirect_to('/admin/invite#limits');
+    return $c->redirect_to('/admin/limits#invites');
+}
+
+sub sends_said ($r) { return Hearth::Identity::Standing::sends_said($r) }
+# POST /admin/limits/sends: per_day=N (0..100000) or default=1 -- the suite's number of recipients a day for a limited
+# account (identity 020); the admin page's Limits
+sub admin_send_settings ($c) {
+    my $s = $c->current;
+    my $st = $c->standing_store or do { $c->flash(error => 'The standing tables are not in the database yet (identity 015).'); return $c->redirect_to('/admin/limits#sends') };
+    my $r = eval { $st->set_send_settings($c->param('default') ? undef : ($c->param('per_day') // ''), by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page') };
+    if ($r) { $c->flash(notice => sends_said($r)) }
+    else { $c->flash(error => Hearth::Identity::Standing::error_text($@)) }
+    return $c->redirect_to('/admin/limits#sends');
+}
+
+# POST /admin/accounts/send-limit: email, and per_day=N (0..100000; empty = the suite's), or unlimited=1 (no limit even
+# while limited), or default=1 -- the account page's "Mail out per day while limited"
+sub admin_send_limit ($c) {
+    my $s = $c->current;
+    my $a = Hearth::Login::App::Controller::Main::_admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
+    my $st = $c->standing_store or return $c->admin_account_page($a, error => 'The standing tables are not in the database yet (identity 015).');
+    my $by = { account_id => $s->{account_id}, email => $s->{email} };
+    my $r = eval { $st->set_send_limit($a->{account_id}, ($c->param('default') ? () : $c->param('unlimited') ? (unlimited => 1) : (per_day => ($c->param('per_day') // ''))), by => $by, via => 'page') }
+        or return $c->admin_account_page($a, error => Hearth::Identity::Standing::error_text($@));
+    $c->flash(notice => "$a->{email}: mail out " . Hearth::Identity::Standing::send_words($r->{state}) . '.');
+    return $c->redirect_to(Hearth::Login::App::Controller::Main::account_url($a) . '#sends');
 }
 
 1;
@@ -210,7 +235,7 @@ __DATA__
 %     my $label = { limited => 'Limit', banned => 'Ban', good => 'Reinstate' }->{$to};
 <form method="post" action="/admin/accounts/standing" class="panel" style="flex:1 1 18rem"><div class="panel__body">
   <input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="standing" value="<%= $to %>">
-  <p><strong><%= $label %></strong>: <%= $to eq 'limited' ? 'mail still comes in; at most ' . $v->{rules}{limited_daily_sends} . ' recipients a day go out, its shared links pause, no invites.' : $to eq 'banned' ? 'no mail in, none out but to ' . $v->{whathappened} . ', every link off; a sign-in shows why.' : 'good standing again; the points its limit or ban took from the accounts above it come back.' %></p>
+  <p><strong><%= $label %></strong>: <%= $to eq 'limited' ? 'mail still comes in; ' . $v->{out_words} . ', its shared links pause, no invites.' : $to eq 'banned' ? 'no mail in, none out but to ' . $v->{whathappened} . ', every link off; a sign-in shows why.' : 'good standing again; the points its limit or ban took from the accounts above it come back.' %></p>
   <div class="form-row"><label class="form-label" for="reason-<%= $to %>">Why <small>(kept, and told to the account)</small></label><input class="form-input" id="reason-<%= $to %>" name="reason" required maxlength="500"></div>
 %     if ($to ne 'good') {
   <label class="check"><input type="checkbox" name="abuse" value="1" checked> <span>For abuse: the accounts above it in the invite tree lose points</span></label>
@@ -232,7 +257,7 @@ __DATA__
 <dl class="kv">
   <dt>Used</dt><dd><%= $i->{used} %> sent in the last <%= $dw->($i->{window_days}) %>, out or accepted</dd>
   <dt>Left</dt><dd><%= $i->{unlimited} ? 'unlimited' : "$i->{left} of $i->{quota} per " . $dw->($i->{window_days}) %><%= defined $i->{next_free_in_days} ? ' -- the next frees up in ' . $dw->($i->{next_free_in_days}) : '' %><%= (defined $i->{own} || defined $i->{own_window_days}) ? ' -- set by an administrator' : ' -- by the suite\'s numbers' %></dd>
-  <dt>By default</dt><dd><%= $i->{default_quota} %> per <%= $dw->($i->{default_window_days}) %> (the suite's <%= $i->{suite_quota} %><%= $perk > 0 ? ", plus $perk for its score of " . (0 + sprintf('%.2f', $i->{score} // 0)) : '' %>; <a href="/admin/invite#limits">change it for everyone</a>)</dd>
+  <dt>By default</dt><dd><%= $i->{default_quota} %> per <%= $dw->($i->{default_window_days}) %> (the suite's <%= $i->{suite_quota} %><%= $perk > 0 ? ", plus $perk for its score of " . (0 + sprintf('%.2f', $i->{score} // 0)) : '' %>; <a href="/admin/limits#invites">change it for everyone</a>)</dd>
   <dt>The wait</dt><dd><%= $i->{admin} ? 'none: an administrator never waits' : $i->{wait_days_left} ? "$i->{wait_days_left} day" . ($i->{wait_days_left} == 1 ? '' : 's') . " to go (a new account waits $i->{wait_days} days)" : "over (a new account waits $i->{wait_days} days)" %></dd>
   <dt>Now</dt><dd><%= $i->{open} ? 'may invite' : ($i->{reason} // 'may not invite') %></dd>
 </dl>
@@ -248,6 +273,32 @@ __DATA__
 % }
 </form>
 <p class="form-hint">An account may send at most that many invites in any that many days: an invite counts from the day it was sent, and one that runs out unused or is withdrawn gives its place back.</p>
+</div></section>
+
+@@ admin_sends.html.ep
+%# the admin's view of one account's mail out (identity 020): no limit in good standing; while limited its own number,
+%# the suite's, or no limit even while limited -- each audited (send.limit)
+% my $v = stash('standing_view'); my $m = $v->{sends};
+<section class="panel" id="sends"><div class="panel__head"><h2 class="panel__title">Mail out per day while limited</h2></div><div class="panel__body">
+<p>In good standing this account sends as much mail as it likes: there is no limit. The number here applies only while it is <strong>limited</strong>.</p>
+<dl class="kv">
+  <dt>Now</dt><dd><%= $m->{standing} eq 'limited' ? ($m->{unlimited} ? 'limited, but no limit on mail out (set by an administrator)' : !$m->{per_day} ? 'limited: nothing goes out (but to ' . $v->{whathappened} . ')' : "limited: $m->{sent_today} of $m->{per_day} recipients today") : $m->{standing} eq 'banned' ? 'banned: nothing goes out but to ' . $v->{whathappened} : 'good standing: no limit' %></dd>
+  <dt>While limited</dt><dd><%= $m->{unlimited} ? 'no limit (set by an administrator)' : (!$m->{per_day} ? 'nothing goes out' : "at most $m->{per_day} recipient" . ($m->{per_day} == 1 ? '' : 's') . ' a day') . ($m->{custom} ? ' -- its own number' : ' -- the suite\'s number') %> (the suite's: <%= $m->{suite} %>; <a href="/admin/limits#sends">change it for everyone</a>)</dd>
+</dl>
+% if ($m->{editable}) {
+<form method="post" action="/admin/accounts/send-limit" class="form-actions" style="flex-wrap:wrap;align-items:flex-end;margin-top:var(--space-4)">
+  <input type="hidden" name="email" value="<%= $a->{email} %>">
+  <div class="form-row" style="margin:0"><label class="form-label" for="sends-n">Recipients a day <small>(empty = the suite's; 0 = nothing goes out)</small></label><input class="form-input" id="sends-n" name="per_day" type="number" min="0" max="100000" step="1" inputmode="numeric" value="<%= (defined $m->{own} && !$m->{unlimited}) ? $m->{own} : '' %>" placeholder="<%= $m->{suite} %>" style="max-width:8rem"></div>
+  <label class="check"><input type="checkbox" name="unlimited" value="1"<%== $m->{unlimited} ? ' checked' : '' %>> <span>No limit even while limited</span></label>
+  <button type="submit" class="btn btn-primary">Set</button>
+%   if (defined $m->{own}) {
+  <button type="submit" name="default" value="1" class="btn btn-ghost" formnovalidate>Back to the suite's number</button>
+%   }
+</form>
+<p class="form-hint">Counted per recipient, per day, when the mail is handed in. Mail to <%= $v->{whathappened} %> always goes.</p>
+% } else {
+<p class="form-hint">To change it here, the database needs identity 020: <code>sudo hearth apply</code> on an identity node.</p>
+% }
 </div></section>
 
 @@ invite_result.html.ep
@@ -313,7 +364,7 @@ __DATA__
 % if ($sum->{standing} eq 'banned') {
 <p>No mail reaches this account and none goes out, its shared links are off, and the apps do not open. Everything it holds is kept.</p>
 % } else {
-<p>Mail still comes in. At most <%= $r->{limited_daily_sends} %> recipients a day go out, the links you shared from the drive and the notes are paused, and you cannot invite anyone while it lasts (and for <%= $r->{invite_block_days} %> days after).</p>
+<p>Mail still comes in. <%= ucfirst($sum->{out_words}) %>, the links you shared from the drive and the notes are paused, and you cannot invite anyone while it lasts (and for <%= $r->{invite_block_days} %> days after).</p>
 <p>Your score: <strong><%= $sum->{score} %></strong>. <a href="/account#standing">Your account page</a> lists every change.</p>
 % }
 <p>If you think this is a mistake, or want to tell your side, write to the administrators here (or mail <%= $sum->{whathappened} %> from another address).</p>

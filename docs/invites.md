@@ -67,8 +67,8 @@ leaves the window) -- and the header box "Next invite in 3 days". N is the suite
 
 **The suite's numbers** come from the database first (`identity.invite_settings`, identity 018) and then the config
 (`features.login.invites.quota` and `window_days`, 5 and 30 by default). An administrator sets them on the admin
-page's **Invite** (`login.<base_domain>/admin/invite`, "How many invites people may send": an empty box = the
-config's), with `sudo hearth account invite-settings --limit N --days D` (`--default`: the config's again; without
+page's **Limits** (`login.<base_domain>/admin/limits`, "How many invites people may send": an empty box = the
+config's; the Invite page links there), with `sudo hearth account invite-settings --limit N --days D` (`--default`: the config's again; without
 options it prints them), or the API's `set-invite-settings` (read with `invite-settings`). N is 1 to 100000 and D 1 to
 3650 (to stop invites altogether: `features.login.invites.enabled: false`). Each change is audited
 (`invite.settings`). An account's own numbers stay as they are.
@@ -113,7 +113,7 @@ says how far the account is trusted:
 | | good | limited | banned |
 |---|---|---|---|
 | mail in | yes | yes | refused at RCPT (its address, every address at its own domain, its aliases) |
-| mail out | yes | at most `limited_daily_sends` (20) **recipients** a day, counted at RCPT | nothing (its sign-in to IMAP and SMTP is refused); its words go to whathappened from its page |
+| mail out | yes, **no limit** | at most N **recipients** a day, counted at RCPT (N: the account's own number, else the suite's, 20 by default; see "Mail out while limited") | nothing (its sign-in to IMAP and SMTP is refused); its words go to whathappened from its page |
 | share links (drive, notes) | open | paused: the link answers "This link is paused" (403) | paused |
 | invites | yes | no, and not for 14 days after | no, and not for 14 days after |
 | sign-in | as ever | as ever; the account page says it is limited and why | to one page, `login.<base_domain>/standing`: why, since when, what it means, a box to write to the administrators (three a day; the answer goes to its recovery address). Every app, `/whoami`, `/auth`, OAuth and the API turn it away; the API says so in a sentence (403, `how` naming the page) |
@@ -124,6 +124,35 @@ and "for abuse" ticked by default), with `hearth account limit|ban|reinstate <em
 or not): the admin page lists them and counts the limits, bans and reinstatements, and `hearth account standing
 <email>` prints the same. The account is told by mail (a banned account at its recovery address -- its mailbox refuses
 mail).
+
+## Mail out while limited
+
+**An account in good standing has no limit on mail out.** That is a rule of Hearth, not a default to tune: Postfix
+asks `identity.send_check` at RCPT and the function answers DUNNO for a good account before anything is counted, and
+Hearth's Postfix carries no sending rate limit at all (only AUTH attempts are throttled). `t/82-send-limit.t` fails if a
+good account is ever counted or refused. The clamp applies only while an account is **limited**; a banned account
+sends nothing (but to whathappened).
+
+A limited account may send to at most **N recipients a day** (identity 020), counted per recipient when the mail is
+handed in. N is, in this order:
+
+1. **the account's own number** (`identity.accounts.send_limit`): set on the admin page's account view (the block
+   **Mail out per day while limited**: a number box, empty = the suite's; a tick box **No limit even while limited**;
+   **Back to the suite's number**), with `sudo hearth account send-limit <email> --set N | --unlimited | --default`, or
+   the API's `set-send-limit` (`{"per_day": N}`, `{"unlimited": true}`, `{"default": true}`). With **no limit even
+   while limited** (stored as -1) the clamp never applies to that account: it is not counted at all;
+2. **the suite's number** (`identity.settings`, name `limited_daily_sends`): the admin page's **Limits**
+   (`login.<base_domain>/admin/limits`, "Recipients a day for a limited account": the field, Save, Back to the
+   default), `sudo hearth account send-settings --limit N | --default`, or the API's `set-send-limit-settings`
+   (`{"per_day": N}` or `{"default": true}`; read with `send-limit-settings`);
+3. **the rules' number**, `limited_daily_sends` in `identity.scs_rules` (20) -- the default the page goes back to.
+
+N is 0 to 100000. **0 means a limited account sends nothing out**: the first recipient is refused ("This account is
+limited: no mail goes out from it while the limit lasts"); mail to whathappened@<base_domain> still goes, the
+submission lets it through before it asks. A change applies to the next recipient. Every change is audited: the
+suite's number as `settings.changed` (from, to, by whom), an account's own as `send.limit` on the account; the account
+is not mailed. The account's own pages and mails (the limit notice, `/standing`, the score's bands, the API's
+`standing`: `rules.limited_daily_sends` and `sends`) say the number that holds for it.
 
 ## The score
 
@@ -173,6 +202,9 @@ sudo hearth account invites <email> --set N [--days D] | --days D | --default
                                                            its own numbers: N in any D days (N 0 = unlimited, D 0 = the suite's), or both the suite's again
 sudo hearth account invite-settings [--limit N] [--days D] | --default
                                                            the suite's numbers (5 in 30 by default), or set them for every account (audited)
+sudo hearth account send-settings [--limit N | --default]   recipients a day for a LIMITED account (20 by default; 0 = nothing goes out); good standing has no limit
+sudo hearth account send-limit <email> [--set N | --unlimited | --default]
+                                                           the account's own number while limited, no limit even while limited, or the suite's again (audited)
 sudo hearth account standing <email>                       standing, score, history, the tree, the changes (--json)
 sudo hearth account limit <email> --reason <words> [--not-abuse]
 sudo hearth account ban <email> --reason <words> [--not-abuse]
@@ -197,6 +229,13 @@ keep working: `limit` (N, null when unlimited), `window_days`, `custom_window`, 
 `next_free_in_days` and `next_free_at` (null unless none is left). hearth-cli: `invites list|send|revoke`,
 `invitation join`, `account standing`, `admin accounts standing|history|invites` (`hearth-cli admin accounts invites
 <id> 3 --days 30`, `... 0` for unlimited, `... --default`), `admin invites show|set` (`--limit 5 --days 30`).
+
+Mail out while limited (identity 020): `send-limit-settings` (GET /admin/send-limit: `per_day`, `default`, `min`, `max`,
+`custom`, `updated_at`, `updated_by`, `editable`), `set-send-limit-settings` (PUT /admin/send-limit: `{"per_day": N}`
+or `{"default": true}`), `send-limit` (GET /admin/accounts/{id}/send-limit: `standing`, `own` -- null, -1 or N --,
+`unlimited`, `per_day`, `suite`, `applies`, `sent_today`) and `set-send-limit` (POST /admin/accounts/{id}/send-limit:
+`{"per_day": N}`, `{"unlimited": true}` or `{"default": true}`). The person's `standing` carries `sends` (`per_day`,
+`unlimited`, `applies`, `sent_today`). hearth-cli: `admin send-limit show|set`, `admin accounts send-limit|set-send-limit`.
 
 ## Config
 

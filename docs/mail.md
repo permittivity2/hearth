@@ -315,9 +315,16 @@ until then the maps stay as they were, so no node ever renders a query its role 
   the main.cf parameter `hearth_submission_recipient_restrictions`: `check_recipient_access
   inline:{whathappened@<base_domain>=OK}` first (always allowed), then `check_sasl_access pgsql:hearth-standing.cf` --
   `SELECT identity.send_check('<login>')`: DUNNO for a good account, REJECT for a banned one, and for a **limited** one a
-  count per day in `identity.send_counts`, REJECT (`This account is limited to 20 recipients a day; try again
-  tomorrow`) past `limited_daily_sends` (identity.scs_rules, 20) recipients. The count is per recipient at RCPT: a
-  transaction abandoned after RCPT still counts. Asked without proxymap (it writes the count).
+  count per day in `identity.send_counts`, REJECT (`This account is limited to N recipients a day; try again
+  tomorrow`) past N recipients -- N the account's own number (`identity.accounts.send_limit`; -1 = no limit even
+  while limited, never counted), else the suite's (`identity.settings` `limited_daily_sends`, the admin page's Limits),
+  else `limited_daily_sends` in identity.scs_rules (20); N = 0 refuses the first recipient (identity 020,
+  `docs/invites.md` "Mail out while limited"). The count is per recipient at RCPT: a transaction abandoned after RCPT
+  still counts. Asked without proxymap (it writes the count).
+
+**An account in good standing has no limit on mail out**: send_check answers it DUNNO before counting anything, and
+Hearth sets no sending rate limit in Postfix (`smtpd_client_auth_rate_limit` throttles AUTH attempts only;
+Postfix's own per-message recipient cap stays its default). `t/82-send-limit.t` holds both.
 
 ## Aliases, catch-alls, paused aliases -- the administrator's tools
 The accounts' own domains cover the masked-address use. Exact aliases stay for what they are good at, and

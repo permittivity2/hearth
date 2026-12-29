@@ -190,7 +190,7 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | contacts | the account's address book, relayed to the contacts app's JSON family ("Contacts", below): the books, the paged list with its filters, one card (as JSON or as a .vcf), add, change, trash and restore, labels, favorites, an import; Merge & fix -- the pairs that may be one person in tiers, a merge, a tier merged whole, not duplicates, the AI's merged card and the consent it needs |
 | search | one search over everything the suite runs, relayed to the search app |
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use |
-| admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed, standing -- Limit, Ban, Reinstate -- and its history, its invite numbers (`set-invite-allowance`: `{left: N}` invites per window, 0 = unlimited, `{days: D}` its own window, or `{default: true}`) and the suite's (`invite-settings`, `set-invite-settings`: `{limit: N, days: D}`)), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below), the OAuth clients -- the registered apps, and removing one ("Apps and AI clients", below) |
+| admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed, standing -- Limit, Ban, Reinstate -- and its history, its invite numbers (`set-invite-allowance`: `{left: N}` invites per window, 0 = unlimited, `{days: D}` its own window, or `{default: true}`) and the suite's (`invite-settings`, `set-invite-settings`: `{limit: N, days: D}`), mail out while limited (`send-limit-settings`, `set-send-limit-settings`: `{per_day: N}`; an account's own `send-limit`, `set-send-limit`: `{per_day: N}`, `{unlimited: true}`, `{default: true}`)), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below), the OAuth clients -- the registered apps, and removing one ("Apps and AI clients", below) |
 
 **Your space.** The `account` ability's answer carries `space`, what the account page's *Your space* block shows
 (`docs/login.md`), ready for a phone to draw: for `mail` and `drive` each `used_bytes`, `used_mb`, `limit_mb` (the
@@ -266,6 +266,14 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   `PUT` the same path (`set-second-factor-lifetime`) with `{"minutes": 120}` or `{"default": true}` changes it for the
   step-ups after it -- the admin page's and the admin token's; the ones made before keep their expiry. The admin page's
   Settings is the same setting (`docs/login.md`, "The second factor").
+- **Mail out while limited.** An account in good standing has no limit on mail out. `GET /admin/send-limit`
+  (`send-limit-settings`) answers the suite's number of recipients a day for a LIMITED account (`per_day`, `default` 20,
+  `min` 0, `max` 100000, `custom`, `updated_at`, `updated_by`, `editable`); `PUT` the same path
+  (`set-send-limit-settings`) with `{"per_day": 50}` or `{"default": true}` changes it (0 = a limited account sends
+  nothing out). `GET|POST /admin/accounts/{id}/send-limit` (`send-limit`, `set-send-limit`: `{"per_day": N}`,
+  `{"unlimited": true}` = no limit even while limited, `{"default": true}`) read and set one account's own number. The
+  admin page's Limits and the account view's block are the same settings (`docs/invites.md`, "Mail out while limited");
+  `hearth-cli admin send-limit show|set`, `admin accounts send-limit|set-send-limit`.
 
 **The MCP server** (`Hearth::API::MCP`, `POST https://api.<bd>/mcp`): a Model Context Protocol server over the
 **Streamable HTTP** transport, part of the API daemon (no daemon of its own, no port, no session state, so the

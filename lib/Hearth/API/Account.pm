@@ -327,6 +327,7 @@ sub standing_json ($sum) {
         changes => [ map { +{ event_id => $_->{event_id} + 0, kind => $_->{kind}, day => $_->{day}, points => $_->{points} + 0, now => $_->{now} + 0, streak => $_->{streak}, depth => $_->{depth},
                               undone => jbool($_->{undone}), words => $_->{words} } } @{ $sum->{changes} } ],
         bands => $sum->{bands}, rules => $sum->{rules}, whathappened => $sum->{whathappened},
+        ($sum->{sends} ? (sends => { per_day => (defined $sum->{sends}{per_day} ? $sum->{sends}{per_day} + 0 : undef), unlimited => jbool($sum->{sends}{unlimited}), applies => jbool($sum->{sends}{applies}), sent_today => $sum->{sends}{sent_today} + 0 }) : ()),
         invites => invites_json($sum->{invites}),
     };
 }

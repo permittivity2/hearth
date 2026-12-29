@@ -123,7 +123,9 @@ sub words ($e) {
 # the bands the account page shows: what a score unlocks, from the perks table (min_score, extra_invites, storage_gb,
 # arrears) and the base quota; below 0 is the limited band
 sub bands ($perks, $quota, $r = rules()) {
-    my @b = ({ from => undef, to => 0, words => "Below 0: the account is limited -- mail in as usual, at most $r->{limited_daily_sends} recipients a day out, shared links paused, no invites." });
+    my $n = ($r->{limited_daily_sends} // 0) + 0;
+    my $out = $r->{sends_unlimited} ? q{mail out as usual (an administrator lifted the cap)} : $n > 0 ? "at most $n recipient" . ($n == 1 ? q{} : q{s}) . q{ a day out} : q{no mail out};
+    my @b = ({ from => undef, to => 0, words => "Below 0: the account is limited -- mail in as usual, $out, shared links paused, no invites." });
     my @p = sort { $a->{min_score} <=> $b->{min_score} } @{ $perks // [] };
     for my $i (0 .. $#p) {
         my $p = $p[$i];

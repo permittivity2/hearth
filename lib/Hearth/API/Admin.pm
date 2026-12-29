@@ -51,6 +51,10 @@ use Hearth::API::Account ();
 #   POST   /api/v1/admin/accounts/<id>/invites        set-invite-allowance: {left: N} invites per window (0 unlimited), {days: D}, {default: true}
 #   GET    /api/v1/admin/invite-settings              invite-settings: the suite's invite numbers (N in any D days), and the config's
 #   PUT    /api/v1/admin/invite-settings              set-invite-settings: {limit: N, days: D}, null = the config's
+#   GET    /api/v1/admin/send-limit                   send-limit-settings: recipients a day for a LIMITED account (good standing: none)
+#   PUT    /api/v1/admin/send-limit                   set-send-limit-settings: {per_day: 0..100000} or {default: true}
+#   GET    /api/v1/admin/accounts/<id>/send-limit     send-limit: the account's own number, the suite's, what holds
+#   POST   /api/v1/admin/accounts/<id>/send-limit     set-send-limit: {per_day: N}, {unlimited: true} (no limit even while limited), {default: true}
 #   DELETE /api/v1/admin/oauth-clients/<client_id>    delete-oauth-client: the app goes, with every consent and token of its (409 for a suite client)
 #   GET    /api/v1/admin/settings/second-factor-lifetime   second-factor-lifetime: how long a step-up holds, in minutes (identity 019)
 #   PUT    /api/v1/admin/settings/second-factor-lifetime   set-second-factor-lifetime: {minutes: 5..1440} or {default: true}; new step-ups only
@@ -268,6 +272,47 @@ sub set_invite_settings ($c) {
     return $c->api_error(400, 'give limit (the invites per window), days (the window), or both; null puts one back to the config\'s') unless %set;
     my $r = eval { $st->set_invite_settings(%set, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') } or return Hearth::API::Account::refused($c, $@);
     return $c->render(json => { %{ invite_settings_json($r) }, said => "Every account: at most $r->{quota} invite" . ($r->{quota} == 1 ? '' : 's') . " in any $r->{window_days} days (plus what a score earns)." });
+}
+# ---- mail out while limited (identity 020): good standing has no limit; these are the limited account's numbers ----
+sub send_settings_json ($s) {
+    return { per_day => $s->{per_day} + 0, default => $s->{default} + 0, min => $s->{min} + 0, max => $s->{max} + 0, custom => jbool($s->{custom}),
+             updated_at => $s->{updated_at}, updated_by => $s->{updated_by}, editable => jbool($s->{editable}) };
+}
+sub send_limit_settings ($c) {
+    my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
+    return $c->render(json => send_settings_json($st->send_settings));
+}
+sub set_send_limit_settings ($c) {
+    my $me = $c->api_current;
+    my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
+    my $b = body($c) // return;
+    my $default = Hearth::Util::bool($b->{default});
+    my $n = ref $b->{per_day} ? 'x' : $b->{per_day};
+    return $c->api_error(400, 'give per_day (recipients a day for a limited account, 0 to 100000) or default: true') unless $default || (defined $n && length $n);
+    my $r = eval { $st->set_send_settings($default ? undef : $n, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') } or return Hearth::API::Account::refused($c, $@);
+    return $c->render(json => { %{ send_settings_json($r) }, said => Hearth::Identity::Standing::sends_said($r) });
+}
+sub send_state_json ($a, $v) {
+    return { account_id => $a->{account_id} + 0, email => $a->{email}, standing => $v->{standing}, own => (defined $v->{own} ? $v->{own} + 0 : undef), unlimited => jbool($v->{unlimited}),
+             per_day => (defined $v->{per_day} ? $v->{per_day} + 0 : undef), suite => $v->{suite} + 0, custom => jbool($v->{custom}), applies => jbool($v->{applies}),
+             sent_today => $v->{sent_today} + 0, editable => jbool($v->{editable}), said => Hearth::Identity::Standing::send_words($v) };
+}
+sub send_limit ($c) {
+    my $a = target($c) or return;
+    my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
+    my $v = $st->send_state($a->{account_id}) or return $c->api_error(404, 'no such account');
+    return $c->render(json => send_state_json($a, $v));
+}
+sub set_send_limit ($c) {
+    my $me = $c->api_current; my $a = target($c) or return;
+    my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
+    my $b = body($c) // return;
+    my $default = Hearth::Util::bool($b->{default}); my $unl = Hearth::Util::bool($b->{unlimited});
+    my $n = ref $b->{per_day} ? 'x' : $b->{per_day};
+    return $c->api_error(400, 'give per_day (recipients a day while limited, 0 to 100000), unlimited: true, or default: true') unless $default || $unl || (defined $n && length $n);
+    my $r = eval { $st->set_send_limit($a->{account_id}, ($default ? () : $unl ? (unlimited => 1) : (per_day => $n)), by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') }
+        or return Hearth::API::Account::refused($c, $@);
+    return $c->render(json => send_state_json($a, $r->{state}));
 }
 sub set_password ($c) {
     my $me = $c->api_current; my $app = $c->app; my $store = $app->identity; my $a = target($c) or return;

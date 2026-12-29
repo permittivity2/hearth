@@ -78,9 +78,24 @@ sub account_by_email ($self, $email) {
     my ($id) = $self->{dbh}->selectrow_array('SELECT account_id FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email // '');
     return defined $id ? $self->account($id) : undef;
 }
+# the constants (identity.scs_rules over Credit's defaults), with limited_daily_sends the suite's number an administrator
+# set (identity 020, identity.settings) when there is one -- what the mails and pages say to everyone; rules_daily_sends
+# keeps the table's own number (the default "Back to the default" goes back to)
 sub rules ($self) {
     my %t = map { $_->[0] => $_->[1] } @{ $self->{dbh}->selectall_arrayref('SELECT name, value::float8 FROM identity.scs_rules') };
-    return Hearth::Identity::Credit::rules(\%t);
+    my $r = Hearth::Identity::Credit::rules(\%t);
+    $r->{rules_daily_sends} = $r->{limited_daily_sends};
+    my $site = $self->site_send_value;
+    $r->{limited_daily_sends} = $site if defined $site;
+    return $r;
+}
+# the same for one account: limited_daily_sends its own number when an administrator set one, sends_unlimited when its
+# clamp is lifted -- what its own page, its mails and the admin page's buttons say about it
+sub rules_for ($self, $id) {
+    my $r = $self->rules;
+    my $own = $self->send_override($id);
+    if (defined $own) { if ($own == UNLIMITED) { $r->{sends_unlimited} = 1 } else { $r->{limited_daily_sends} = $own } }
+    return $r;
 }
 sub perks ($self) { return $self->{dbh}->selectall_arrayref('SELECT min_score::float8 AS min_score, extra_invites, storage_gb, arrears, about FROM identity.perks ORDER BY min_score', { Slice => {} }) }
 sub events_of ($self, $id) {
@@ -165,6 +180,106 @@ sub invite_window_override ($self, $id) {
     return undef unless defined $id && $id =~ /^\d+$/ && $self->window_column_ok;
     my ($d) = $self->{dbh}->selectrow_array('SELECT invite_window_days FROM identity.accounts WHERE account_id = ?', undef, $id);
     return defined $d ? $d + 0 : undef;
+}
+
+# ---- mail out while limited (identity 020; docs/invites.md "Mail out while limited") ------------------------------
+# An account in good standing has no limit on mail out: none of this applies to it. A limited account may send to at
+# most N recipients a day: its own number (identity.accounts.send_limit: -1 = no limit even while limited), else the
+# suite's (identity.settings 'limited_daily_sends'), else the rules' (identity.scs_rules, 20). identity.send_check, which
+# Postfix asks at RCPT, reads the same three in the same order.
+use constant SENDS_MAX => 100000;
+sub send_column_ok ($self) { return $self->_has(send_col => "SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'send_limit'") }
+sub suite_settings_ok ($self) { return $self->_has(suite_settings => "SELECT to_regclass('identity.settings') IS NOT NULL") }
+# the suite's number as an administrator set it, or undef
+sub site_send_value ($self) {
+    return undef unless $self->suite_settings_ok;
+    my ($v) = eval { $self->{dbh}->selectrow_array("SELECT value FROM identity.settings WHERE name = 'limited_daily_sends'") };
+    return (defined $v && $v =~ /^\d{1,6}$/) ? $v + 0 : undef;
+}
+# the account's own number: undef = the suite's, -1 = no limit even while limited, N
+sub send_override ($self, $id) {
+    return undef unless defined $id && $id =~ /^\d+$/ && $self->send_column_ok;
+    my ($v) = eval { $self->{dbh}->selectrow_array('SELECT send_limit FROM identity.accounts WHERE account_id = ?', undef, $id) };
+    return defined $v ? $v + 0 : undef;
+}
+# the suite's number for the page, the API and the CLI: { per_day, default (the rules' number), min, max, custom,
+# updated_at, updated_by, editable }
+sub send_settings ($self) {
+    my $r = $self->rules;
+    my $custom = defined $self->site_send_value ? 1 : 0;
+    my $row = $custom ? eval { $self->{dbh}->selectrow_hashref(q{SELECT updated_by, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at FROM identity.settings WHERE name = 'limited_daily_sends'}) } : undef;
+    return { per_day => $r->{limited_daily_sends} + 0, default => $r->{rules_daily_sends} + 0, min => 0, max => SENDS_MAX, custom => $custom,
+             updated_at => ($row ? $row->{updated_at} : undef), updated_by => ($row && length($row->{updated_by} // '') ? $row->{updated_by} : undef),
+             editable => (($self->suite_settings_ok && $self->send_column_ok) ? 1 : 0) };
+}
+# a number of recipients as typed: 0 to 100000; undef, '' or 'default' = back to the default; dies { status, error }
+sub _send_number ($v) {
+    $v = '' unless defined $v; $v =~ s/^\s+|\s+$//g;
+    return undef if !length $v || lc $v eq 'default';
+    refuse(400, 'The number is a whole number of recipients a day, 0 to ' . SENDS_MAX . ' (0 = nothing goes out).') unless $v =~ /^\d{1,6}$/ && $v <= SENDS_MAX;
+    return $v + 0;
+}
+# Set the suite's number (undef, '' or 'default' = back to the rules' number). Audited settings.changed on the administrator.
+sub set_send_settings ($self, $per_day, %o) {
+    refuse(503, 'The mail-out number is not in the database yet (identity 020): sudo hearth apply on an identity node.') unless $self->suite_settings_ok && $self->send_column_ok;
+    my $to = _send_number($per_day);
+    my $before = $self->send_settings;
+    my $by = ref $o{by} eq 'HASH' ? $o{by} : {};
+    if (defined $to) { $self->{dbh}->do(q{INSERT INTO identity.settings (name, value, updated_at, updated_by) VALUES ('limited_daily_sends', ?, now(), ?) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = EXCLUDED.updated_by}, undef, $to, $by->{email} // $o{via} // '') }
+    else { $self->{dbh}->do(q{DELETE FROM identity.settings WHERE name = 'limited_daily_sends'}) }
+    my $after = $self->send_settings;
+    $self->_audit($by->{account_id}, 'settings.changed', { name => 'limited_daily_sends', from => $before->{per_day}, to => $after->{per_day}, (defined $to ? () : (default => JSON::PP::true)),
+                                                           (defined $by->{email} ? (by => $by->{email}) : ()), ($o{via} ? (via => $o{via}) : ()) });
+    return $after;
+}
+# one account's mail out: { standing, own (undef|-1|N), unlimited (no limit even while limited), per_day (what holds for
+# it while limited; undef when unlimited), suite (the suite's number), custom, applies (limited now and a number
+# holds), sent_today, editable }
+sub send_state ($self, $id, $a = undef) {
+    $a //= $self->account($id) or return undef;
+    my $s = $self->send_settings;
+    my $own = $self->send_override($id);
+    my $unl = (defined $own && $own == UNLIMITED) ? 1 : 0;
+    my $per = $unl ? undef : $own // $s->{per_day};
+    my ($sent) = eval { $self->{dbh}->selectrow_array('SELECT sent FROM identity.send_counts WHERE account_id = ? AND day = current_date', undef, $id) };
+    return { standing => $a->{standing}, own => $own, unlimited => $unl, per_day => $per, suite => $s->{per_day}, custom => (defined $own ? 1 : 0),
+             applies => (($a->{standing} // '') eq 'limited' && !$unl) ? 1 : 0, sent_today => ($sent // 0) + 0, editable => $s->{editable} };
+}
+# the account's mail out in a few words: "no limit now (good standing); at most 20 recipients a day while limited (the
+# suite's number)"
+sub send_words ($v) {
+    my $while = $v->{unlimited} ? 'no limit even while limited (set by an administrator)'
+              : ((!$v->{per_day} ? 'nothing goes out while limited' : "at most $v->{per_day} recipient" . ($v->{per_day} == 1 ? '' : 's') . ' a day while limited')
+                 . ($v->{custom} ? ' (its own number)' : " (the suite's number)"));
+    my $now = $v->{standing} eq 'limited' ? 'limited now' : $v->{standing} eq 'banned' ? 'banned now: nothing goes out' : 'no limit now (good standing)';
+    return "$now; $while";
+}
+# An administrator sets the account's own number: per_day => N (0..100000), unlimited => 1 (no limit even while
+# limited), or neither / per_day '' = the suite's again. Audited on the account (send.limit), not mailed. { from, to, state }
+sub set_send_limit ($self, $id, %o) {
+    my $a = $self->account($id) or refuse(404, 'No such account.');
+    refuse(503, 'The mail-out number is not in the database yet (identity 020): sudo hearth apply on an identity node.') unless $self->send_column_ok;
+    my $to = $o{unlimited} ? UNLIMITED : _send_number($o{per_day});
+    my $from = $self->send_override($id);
+    $self->{dbh}->do('UPDATE identity.accounts SET send_limit = ? WHERE account_id = ?', undef, $to, $id);
+    my $words = sub ($q) { !defined $q ? 'default' : $q == UNLIMITED ? 'unlimited' : $q + 0 };
+    my $by = ref $o{by} eq 'HASH' ? $o{by} : {};
+    $self->_audit($id, 'send.limit', { from => $words->($from), to => $words->($to), (defined $by->{email} ? (by => $by->{email}) : ()), ($o{via} ? (via => $o{via}) : ()) });
+    return { from => $from, to => $to, state => $self->send_state($id, $a) };
+}
+# the sentence after a change of the suite's number (the admin page, the API)
+sub sends_said ($r) {
+    my $n = $r->{per_day};
+    return 'A limited account now ' . ($n ? "may send to at most $n recipient" . ($n == 1 ? '' : 's') . ' a day' : 'sends nothing out (but to whathappened)')
+         . ($r->{custom} ? '' : ' (the default)') . '. Accounts in good standing have no limit; an account\'s own number stays.';
+}
+# what a limited account may send, in a sentence's words ($r from rules or rules_for): "at most 20 recipients a day go
+# out", "no mail goes out", "mail goes out as usual"
+sub out_words ($r) {
+    return 'mail goes out as usual' if $r->{sends_unlimited};
+    my $n = ($r->{limited_daily_sends} // 0) + 0;
+    return 'no mail goes out' unless $n > 0;
+    return $n == 1 ? 'at most 1 recipient a day goes out' : "at most $n recipients a day go out";
 }
 
 # the suite's invite numbers: features.login.invites with its defaults (Hearth::Identity::Invites::settings), the
@@ -513,6 +628,7 @@ sub in_grace ($self, $id, $r) {
 }
 
 sub notify_account ($self, $a, $action, $reason, $r) {
+    $r = $self->rules_for($a->{account_id}) if $a->{account_id};   # its own mail-out number
     my $to = $a->{email};
     if ($action eq 'ban') { $to = $a->{recovery_email}; return unless defined $to && length $to }
     $self->_send($to, notice_mail($self->bd, $a, $action, $reason, $r, $self->login_base, $self->account_url), $a->{account_id}, 'standing');
@@ -521,14 +637,14 @@ sub notify_account ($self, $a, $action, $reason, $r) {
 # what the account page and the API show: the score, its changes, the bands, the invites, the standing
 sub summary ($self, $id) {
     my $a = $self->account($id) or return undef;
-    my $r = $self->rules;
+    my $r = $self->rules_for($id);
     my $events = $self->events_of($id);
     my $now = $self->now;
     my $st = $self->invite_state($id, $a);
     my $changes = Hearth::Identity::Credit::changes($events, $now, $r);
     return { score => Hearth::Identity::Credit::score($events, $now, $r), standing => $a->{standing}, standing_reason => $a->{standing_reason}, standing_at => $a->{standing_at},
              changes => $changes, bands => Hearth::Identity::Credit::bands($self->perks, $self->settings->{quota}, $r), invites => $st,
-             rules => { map { $_ => $r->{$_} } qw(day_step streak_cap heal_days loss_cap loss_cap_days limited_daily_sends invite_block_days) },
+             rules => { map { $_ => $r->{$_} } qw(day_step streak_cap heal_days loss_cap loss_cap_days limited_daily_sends invite_block_days) }, sends => $self->send_state($id, $a), out_words => out_words($r),
              whathappened => Hearth::Identity::Invites::whathappened($self->bd) };
 }
 sub admin_view ($self, $id) {
@@ -655,7 +771,7 @@ sub invite_mail ($bd, $a, $link, $days, $login_base) {
                   . "If you do not know $a->{email}, ignore this mail: nothing happens, and nobody learns more than this address.\n");
 }
 sub below_zero_words ($r) {
-    return "If your score goes below 0 your account becomes limited: mail still comes in, but at most $r->{limited_daily_sends} recipients a day go out, "
+    return "If your score goes below 0 your account becomes limited: mail still comes in, but " . out_words($r) . ", "
          . "the links you shared from the drive and the notes are paused, and you cannot invite anyone. An administrator looks at an account that stays below 0. "
          . "Nothing changes while it stays at 0 or above.";
 }
@@ -684,7 +800,7 @@ sub notice_mail ($bd, $a, $action, $reason, $r, $login_base, $account_url) {
     if ($action eq 'limit' || $action eq 'auto-limit') {
         return (subject => "Your account at $bd is limited",
                 body => "Hello,\n\nYour account $a->{email} at $bd is limited.\n\nWhy: $reason\n\n"
-                      . "Mail still comes in. At most $r->{limited_daily_sends} recipients a day go out, the links you shared from the drive and the notes are paused, "
+                      . "Mail still comes in. " . ucfirst(out_words($r)) . ", the links you shared from the drive and the notes are paused, "
                       . "and you cannot invite anyone while it lasts (and for $r->{invite_block_days} days after).\n"
                       . ($action eq 'auto-limit' ? "Your score is below 0: it climbs back a little every day in good standing, and an administrator looks at accounts that stay low.\n" : '')
                       . "To ask about it, write to $wh.\n\nYour account: $account_url#standing\n");

@@ -100,6 +100,8 @@ NAMES = {
     "set-limits": ("admin", "accounts", "limits"), "delete-account": ("admin", "accounts", "delete"),
     "set-standing": ("admin", "accounts", "standing"), "standing-history": ("admin", "accounts", "history"), "set-invite-allowance": ("admin", "accounts", "invites"),
     "invite-settings": ("admin", "invites", "show"), "set-invite-settings": ("admin", "invites", "set"),
+    "send-limit-settings": ("admin", "send-limit", "show"), "set-send-limit-settings": ("admin", "send-limit", "set"),
+    "send-limit": ("admin", "accounts", "send-limit"), "set-send-limit": ("admin", "accounts", "set-send-limit"),
     "fleet": ("admin", "fleet", "show"), "fleet-node": ("admin", "fleet", "node"), "fleet-problems": ("admin", "fleet", "problems"),
     "fleet-features": ("admin", "fleet", "features"), "fleet-certificates": ("admin", "fleet", "certificates"),
     "fleet-backups": ("admin", "fleet", "backups"), "fleet-mail": ("admin", "fleet", "mail"), "fleet-upgrades": ("admin", "fleet", "upgrades"),
@@ -144,6 +146,7 @@ GROUP_HELP = {
 ARGUMENTS = {
     "search": [("q", "+")],
     "invite-send": [("address", "1")], "set-standing": [("standing", "1")], "set-invite-allowance": [("left", "?")], "set-second-factor-lifetime": [("minutes", "?")],
+    "set-send-limit-settings": [("per_day", "?")], "set-send-limit": [("per_day", "?")],
     "drive-list": [("path", "?")], "drive-tree": [("dir", "?")], "drive-find": [("q", "1")], "drive-item": [("path", "?")],
     "drive-download": [("path", "?")], "drive-upload": [("file", "+")], "drive-mkdir": [("name", "1")],
     "drive-move": [("paths", "*"), ("to", "1")], "drive-zip": [("paths", "*")], "drive-delete": [("path", "?")], "drive-restore": [("name", "?")],
@@ -170,7 +173,8 @@ BYTES = {"drive-download", "drive-zip", "mail-attachment", "notes-export", "cont
 MULTIPART = {"drive-upload", "calendar-import"}
 # BEGIN calendar import
 # a body field that is a switch on the command line: `--replace` with no value sends true; left out, nothing is sent
-FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default"), ("set-second-factor-lifetime", "default")}
+FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default"), ("set-second-factor-lifetime", "default"),
+         ("set-send-limit-settings", "default"), ("set-send-limit", "default"), ("set-send-limit", "unlimited")}
 # options of hearth-cli's own on a command, no field of the record's: (name, help) for a switch, (name, help, metavar) for one that
 # takes a value; `--wait` polls calendar-import-status until done, `--resume <upload_id>` goes on with an upload in parts that stopped
 EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],

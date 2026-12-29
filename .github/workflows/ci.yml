@@ -121,6 +121,8 @@ jobs:
           # the second factor's lifetime (identity 019): the admin page's Settings and the verb say the default
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin/settings | grep "60 minutes" >/dev/null
           sudo hearth account 2fa lifetime | grep "60 minutes (the default)" >/dev/null
+          # the suite's limits (identity 020): good standing has no limit on mail out; a limited account 20 recipients a day by default
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin/limits | grep "no limit on mail out" >/dev/null
           # hearth-cli's step-up: a recovery code answered on stdin buys a one-hour admin token (a TOTP code behind the one the
           # page just used would be refused: codes are only ever taken forward), the next admin call needs no code
           # (the fleet overview does not exist yet at this point of the job -- the fleet feature comes later -- so an identity ability)
@@ -138,6 +140,8 @@ jobs:
           sudo hearth account credit run | grep "good day" >/dev/null
           sudo hearth account invites ann@example.test | grep "may invite, 5 of 5 left in any 30 days" >/dev/null
           sudo hearth account invite-settings | grep "may send 5 invites in any 30 days" >/dev/null     # the suite's rolling window (identity 018)
+          sudo hearth account send-settings | grep "a limited account may send to at most 20 recipients a day (the default)" >/dev/null     # mail out while limited (identity 020)
+          sudo hearth account send-limit ann@example.test | grep "no limit now (good standing)" >/dev/null
           # dns for real: PowerDNS on the suite database, zone derived from base_domain and the sites
           sudo hearth enable dns
           sudo hearth dns zones

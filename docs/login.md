@@ -636,7 +636,15 @@ every account: that list grows for ever; it is searched.
   You cannot suspend, archive or delete your own account, or take its admin role, from here.
 - **Invite** (`/admin/invite`) -- invite someone (an account without a password: they set one through a link
   that works once, for `features.login.invite_days` days, mailed to them or shown to you) or add an account with a
-  password and, if wanted, the admin role. Both land on the new account's page.
+  password and, if wanted, the admin role. Both land on the new account's page. A line points to Limits for the invite
+  numbers.
+- **Limits** (`/admin/limits`) -- the suite's limits in one place. It says first that an account in good standing
+  has **no limit on mail out**; the numbers are for limited accounts and for invites: **Recipients a day for a limited
+  account** (identity 020; 0 to 100000, 20 by default, 0 = a limited account sends nothing out; Save and *Back to the
+  default*; who set it and when) and **How many invites people may send** (N in any D days; moved here from Invite,
+  it still posts to `/admin/invites/settings`). An account's own numbers are on its page (the blocks Invites and
+  **Mail out per day while limited**: a number, empty = the suite's, and *No limit even while limited*).
+  `docs/invites.md`, "Mail out while limited".
 - **Settings** (`/admin/settings`) -- the suite's settings an administrator changes (identity 019): the **second
   factor's lifetime** in minutes (5 to 1440, 60 by default) with Save and *Back to the default*; it says who set it
   and when, and how long your own step-up still holds (above, "The second factor").
@@ -686,6 +694,10 @@ POST /admin/accounts/link      email, how=mail|show   a reset link (an invitatio
 POST /admin/accounts/limit     email, feature=mail|drive, size   the account's mailbox or drive limit: a size, 0, or default
 POST /admin/accounts/delete    email, confirm (the address, typed)
 GET  /admin/invite             the invitation form and the add-account form
+GET  /admin/limits             recipients a day for a limited account, and the invite numbers
+POST /admin/limits/sends       per_day (0..100000) or default=1   the suite's number for a limited account
+POST /admin/invites/settings   limit, days (empty = the config's)  the suite's invite numbers
+POST /admin/accounts/send-limit  email, per_day | unlimited=1 | default=1   the account's own number while limited
 POST /admin/accounts           email, name, password, admin        a new account with a password
 POST /admin/accounts/invite    email, name, admin, how=mail|show   a new account without one, and its invitation link
 GET  /admin/features           the cards;  /admin/features/certificates | backups | mail | fleet  the pages

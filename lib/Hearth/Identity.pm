@@ -61,6 +61,11 @@ sub verbs ($self) {
         { name => 'invites', args => '<email> [--set <N>] [--days <D>] [--default]', mcp_words => 'set', summary => 'the account\'s own invite numbers: --set N lets it send N invites in any D days (0 = unlimited), --days D its own window (0 = the suite\'s), --default puts both back to the suite\'s (invite-settings, plus what its score earns); audited', code => 'cmd_invites', root => 1 },
         { name => 'invite-settings', summary => 'the suite\'s invite numbers: how many invites every account may send in any so many days (identity 018\'s, else features.login.invites: 5 in 30)', code => 'cmd_invite_settings', root => 1, read => 1 },
         { name => 'invite-settings', args => '[--limit <N>] [--days <D>] [--default]', mcp_words => 'set', summary => 'set the suite\'s invite numbers: --limit N invites in any --days D days, for every account without its own; --default = the config\'s again; audited', code => 'cmd_invite_settings', root => 1 },
+        # mail out while limited (identity 020): good standing has no limit at all
+        { name => 'send-settings', summary => 'the suite\'s mail-out number for a LIMITED account: recipients a day (identity 020\'s, else the rules\' 20); good standing has no limit', code => 'cmd_send_settings', root => 1, read => 1 },
+        { name => 'send-settings', args => '[--limit <N>] [--default]', mcp_words => 'set', summary => 'set it: --limit N recipients a day for every limited account without its own number (0 = nothing goes out but to whathappened), --default = the rules\' number again; audited', code => 'cmd_send_settings', root => 1 },
+        { name => 'send-limit', args => '<email>', summary => 'the account\'s mail out: no limit in good standing; while limited its own number, the suite\'s, or no limit even while limited; and today\'s count', code => 'cmd_send_limit', root => 1, read => 1 },
+        { name => 'send-limit', args => '<email> [--set <N>] [--unlimited] [--default]', mcp_words => 'set', summary => 'the account\'s own number while limited: --set N recipients a day (0 = nothing goes out), --unlimited = no limit even while limited, --default = the suite\'s; audited', code => 'cmd_send_limit', root => 1 },
         { name => 'standing', args => '<email>', summary => 'the account\'s standing (good, limited, banned), its score and changes, the history of limits, bans and reinstatements, who invited it and its tree', code => 'cmd_standing', root => 1, read => 1 },
         { name => 'limit', args => '<email> --reason <words> [--not-abuse]', summary => 'limit the account: mail out capped per day, shared links paused, no invites; for abuse (the default) the accounts above it in the invite tree lose points', code => 'cmd_limit', root => 1 },
         { name => 'ban', args => '<email> --reason <words> [--not-abuse]', summary => 'ban the account: no mail in, none out but to whathappened@<base_domain>, links off, sign-in shows why; the tree above loses points', code => 'cmd_ban', root => 1 },
@@ -598,6 +603,44 @@ sub cmd_invite_settings ($self, @args) {
     return 0;
 }
 
+# mail out while limited (identity 020; docs/invites.md "Mail out while limited"): the suite's number
+sub cmd_send_settings ($self, @args) {
+    my $o = $self->getopts(\@args, 'limit=s', 'default');
+    die "usage: hearth account send-settings [--limit <N> | --default]   (recipients a day for a limited account; 0 = nothing goes out)\n" if @args || ($o->{default} && defined $o->{limit});
+    my $st = $self->_standing_ready;
+    if (defined $o->{limit} || $o->{default}) {
+        if ($self->dry_run) { $self->say('identity: would set the mail-out number for a limited account to ' . ($o->{default} ? 'the default' : $o->{limit})); return 0 }
+        my $who = $ENV{SUDO_USER} // getpwuid($<) // 'root';
+        eval { $st->set_send_settings($o->{default} ? undef : $o->{limit}, by => { email => "$who (hearth account)" }, via => 'cli'); 1 } or die _refusal($@);
+    }
+    my $s = $st->send_settings;
+    if ($self->opt('json')) { $self->json({ %$s, custom => ($s->{custom} ? JSON::PP::true : JSON::PP::false), editable => ($s->{editable} ? JSON::PP::true : JSON::PP::false) }); return 0 }
+    $self->say('identity: a limited account may send to ' . ($s->{per_day} ? "at most $s->{per_day} recipient" . ($s->{per_day} == 1 ? '' : 's') . ' a day' : 'nobody (nothing goes out but to whathappened)')
+               . ($s->{custom} ? (defined $s->{updated_by} ? ", set by $s->{updated_by}" : ', set by an administrator') . (defined $s->{updated_at} ? " at $s->{updated_at}" : '') . " (the default: $s->{default})" : ' (the default)'));
+    $self->say('  accounts in good standing have no limit on mail out; an account\'s own number (send-limit) goes first');
+    $self->say('  to change it the database needs identity 020: sudo hearth apply on an identity node') unless $s->{editable};
+    return 0;
+}
+
+# one account's mail out while limited: its own number, the suite's, or no limit even while limited
+sub cmd_send_limit ($self, @args) {
+    my $o = $self->getopts(\@args, 'set=s', 'unlimited', 'default');
+    my $n = grep { $_ } (defined $o->{set}, $o->{unlimited}, $o->{default});
+    die "usage: hearth account send-limit <email> [--set <N> | --unlimited | --default]   (recipients a day while limited; 0 = nothing goes out)\n" unless @args == 1 && $n <= 1;
+    my $st = $self->_standing_ready;
+    my $a = $self->_account_or_die($args[0]);
+    if ($n) {
+        my $what = $o->{default} ? "the suite's number" : $o->{unlimited} ? 'no limit even while limited' : "$o->{set} recipients a day while limited";
+        if ($self->dry_run) { $self->say("identity: would set the mail out of $a->{email} to $what"); return 0 }
+        my $who = $ENV{SUDO_USER} // getpwuid($<) // 'root';
+        eval { $st->set_send_limit($a->{account_id}, ($o->{default} ? () : $o->{unlimited} ? (unlimited => 1) : (per_day => $o->{set})), by => { email => "$who (hearth account)" }, via => 'cli'); 1 } or die _refusal($@);
+    }
+    my $v = $st->send_state($a->{account_id});
+    if ($self->opt('json')) { $self->json({ %$v, map { $_ => ($v->{$_} ? JSON::PP::true : JSON::PP::false) } qw(unlimited custom applies editable) }); return 0 }
+    $self->say("$a->{email}: " . Hearth::Identity::Standing::send_words($v) . ($v->{applies} ? "; $v->{sent_today} counted today" : ''));
+    return 0;
+}
+
 sub cmd_standing ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth account standing <email>\n" unless @args == 1;
@@ -658,8 +701,12 @@ sub cmd_credit ($self, $action = '', @args) {
             return 0;
         }
         die "usage: hearth account credit rules [<name> <value>]\n" if @args;
-        my $r = $st->rules;
+        my $r = { %{ $st->rules } };
         my %about = map { $_->[0] => $_->[1] } @{ $self->dbh->selectall_arrayref('SELECT name, about FROM identity.scs_rules') };
+        # the table's own number; the suite's number over it (identity 020) is send-settings'
+        my $site = $r->{limited_daily_sends};
+        $r->{limited_daily_sends} = delete $r->{rules_daily_sends};
+        $about{limited_daily_sends} = ($about{limited_daily_sends} // '') . " -- the suite's number now: $site (hearth account send-settings)" if $site != $r->{limited_daily_sends} || defined $st->site_send_value;
         if ($self->opt('json')) { $self->json($r); return 0 }
         $self->say(table([ 'NAME', 'VALUE', 'WHAT' ], map { [ $_, $r->{$_}, $about{$_} // '' ] } sort keys %$r));
         return 0;

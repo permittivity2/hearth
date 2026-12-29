@@ -3284,6 +3284,91 @@
       "who" : "admin"
     },
     {
+      "id" : "send-limit-settings",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/send-limit",
+      "scope" : "admin",
+      "summary" : "How many recipients a day a limited account may send to, suite-wide. An account in good standing has no limit at all.",
+      "title" : "Show the mail-out number for limited accounts",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-send-limit-settings",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "Recipients a day for a limited account, 0 to 100000.",
+          "in" : "body",
+          "name" : "per_day",
+          "required" : false
+        },
+        {
+          "about" : "true: back to the default (per_day is then ignored).",
+          "in" : "body",
+          "name" : "default",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/send-limit",
+      "scope" : "admin",
+      "summary" : "Change how many recipients a day a limited account may send to (0 to 100000), or back to the default (20).",
+      "title" : "Set the mail-out number for limited accounts",
+      "who" : "admin"
+    },
+    {
+      "id" : "send-limit",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/send-limit",
+      "scope" : "admin",
+      "summary" : "What the admin page's \"Mail out per day while limited\" block shows: the account's own number, the suite's, and what holds now.",
+      "title" : "Show an account's mail out while limited",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-send-limit",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "Recipients a day while limited, 0 to 100000.",
+          "in" : "body",
+          "name" : "per_day",
+          "required" : false
+        },
+        {
+          "about" : "true: no limit even while limited.",
+          "in" : "body",
+          "name" : "unlimited",
+          "required" : false
+        },
+        {
+          "about" : "true: back to the suite's number.",
+          "in" : "body",
+          "name" : "default",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/send-limit",
+      "scope" : "admin",
+      "summary" : "The account's own number of recipients a day while it is limited, no limit even while limited, or back to the suite's number.",
+      "title" : "Set an account's mail out while limited",
+      "who" : "admin"
+    },
+    {
       "id" : "set-password",
       "method" : "POST",
       "params" : [

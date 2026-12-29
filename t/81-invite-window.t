@@ -165,12 +165,13 @@ $ta->get_ok('/admin/accounts/show?email=ann@example.com' => $H)->text_like('.ban
 all_like($ta, '#invites dl', qr/Used\s*2 sent in the last 7 days.*Left\s*0 of 2 per 7 days -- the next frees up in 2 days -- set by an administrator/s, 'the window in the block');
 $ta->post_ok('/admin/accounts/invites' => \%post => form => { email => 'ann@example.com', left => '', days => '' })->status_is(302);
 ok !defined $st->invite_override($ann) && !defined $st->invite_window_override($ann), 'both boxes empty: the suite\'s numbers';
-$ta->get_ok('/admin/invite' => $H)->status_is(200)->element_exists('section#limits form[action="/admin/invites/settings"] input[name=limit][placeholder=5]', 'the suite\'s numbers on Invite');
-all_like($ta, 'section#limits', qr/at most 5 invites in any 30 days/, 'in words');
-$ta->post_ok('/admin/invites/settings' => \%post => form => { limit => 4, days => 14 })->status_is(302)->header_like(Location => qr{/admin/invite#limits$});
-$ta->get_ok('/admin/invite' => $H)->text_like('.banner--ok' => qr/^Every account: at most 4 invites in any 14 days/)->element_exists('#limits input[name=limit][value=4]')->element_exists('#limits input[name=days][value=14]');
+$ta->get_ok('/admin/invite' => $H)->status_is(200)->element_exists('#limits a[href="/admin/limits#invites"]', 'Invite points to Limits');
+$ta->get_ok('/admin/limits' => $H)->status_is(200)->element_exists('section#invites form[action="/admin/invites/settings"] input[name=limit][placeholder=5]', 'the suite\'s numbers on Limits');
+all_like($ta, 'section#invites', qr/at most 5 invites in any 30 days/, 'in words');
+$ta->post_ok('/admin/invites/settings' => \%post => form => { limit => 4, days => 14 })->status_is(302)->header_like(Location => qr{/admin/limits#invites$});
+$ta->get_ok('/admin/limits' => $H)->text_like('.banner--ok' => qr/^Every account: at most 4 invites in any 14 days/)->element_exists('#invites input[name=limit][value=4]')->element_exists('#invites input[name=days][value=14]');
 $ta->post_ok('/admin/invites/settings' => \%post => form => { limit => 'many', days => 14 })->status_is(302);
-$ta->get_ok('/admin/invite' => $H)->text_like('.banner--error' => qr/whole number/);
+$ta->get_ok('/admin/limits' => $H)->text_like('.banner--error' => qr/whole number/);
 my $tu = $app->(); $sign_in->($tu, 'cat@example.com');
 $tu->post_ok('/admin/invites/settings' => \%post => form => { limit => 50 })->status_is(403, 'a plain account cannot');
 $tu->get_ok('/account' => $H)->status_is(200);

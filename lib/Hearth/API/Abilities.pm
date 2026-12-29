@@ -1261,7 +1261,7 @@ my @ADMIN = (
     {
         id => 'set-standing', title => 'Limit, ban or reinstate an account', method => 'POST', path => '/admin/accounts/#id/standing', who => 'admin',
         summary => 'What the admin page\'s Limit, Ban and Reinstate buttons do, with the reason kept in the account\'s history.',
-        description => 'limited: mail still comes in, at most limited_daily_sends (20) recipients a day go out, the account\'s shared links are paused and it cannot invite. banned: mail to it is refused, nothing goes out but to whathappened@<base_domain>, every link is off, and signing in shows a page that says why. good: reinstated -- and every point the limit or ban took from the accounts above it in the invite tree is given back. A limit or a ban for abuse (the default) costs the accounts above it points; abuse: false (an account limited for another reason) costs nothing. Everyone concerned gets a mail. The admin\'s Suspend (set-status) is apart: it stops sign-in altogether.',
+        description => 'limited: mail still comes in, at most the suite\'s number of recipients a day go out (send-limit-settings, 20 by default; an account\'s own number, set-send-limit, goes first), the account\'s shared links are paused and it cannot invite. banned: mail to it is refused, nothing goes out but to whathappened@<base_domain>, every link is off, and signing in shows a page that says why. good: reinstated -- and every point the limit or ban took from the accounts above it in the invite tree is given back. A limit or a ban for abuse (the default) costs the accounts above it points; abuse: false (an account limited for another reason) costs nothing. Everyone concerned gets a mail. The admin\'s Suspend (set-status) is apart: it stops sign-in altogether.',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' },
                     { name => 'standing', in => 'body', required => 1, about => 'limited, banned or good.', example => 'limited' },
                     { name => 'reason', in => 'body', required => 1, about => 'Why, in a sentence: kept in the history and told to the account.', example => 'Sent mail to people who never asked for it.' },
@@ -1301,6 +1301,45 @@ my @ADMIN = (
                     { name => 'days', in => 'body', required => 0, about => 'The window in days, 1 to 3650; null = the config\'s.', example => '30' } ],
         response => '{"limit": 5, "window_days": 30, "wait_days": 14, "link_days": 14, "enabled": true, "limit_set": true, "window_days_set": true, "config_limit": 5, "config_window_days": 30, "editable": true, "said": "Every account: at most 5 invites in any 30 days (plus what a score earns)."}',
         notes => [ 'Neither limit nor days: 400. Before schema identity 018 is in the database: 503 with the sentence.' ],
+    },
+# ---- mail out while limited (identity 020; docs/invites.md "Mail out while limited") -----------------------------------
+    {
+        id => 'send-limit-settings', title => 'Show the mail-out number for limited accounts', method => 'GET', path => '/admin/send-limit', who => 'admin',
+        summary => 'How many recipients a day a limited account may send to, suite-wide. An account in good standing has no limit at all.',
+        description => 'What the admin page\'s Limits shows: `per_day` (20 unless an administrator changed it; 0 = a limited account sends nothing out but to whathappened@<base_domain>), '
+                     . '`default` (the rules\' number, identity.scs_rules), the bounds `min` and `max`, `custom` (an administrator set it) with `updated_at` and `updated_by`, and `editable` (false before schema identity 020). '
+                     . 'An account\'s own number (send-limit) goes before it. Accounts in good standing are never counted.',
+        response => '{"per_day": 20, "default": 20, "min": 0, "max": 100000, "custom": false, "updated_at": null, "updated_by": null, "editable": true}',
+    },
+    {
+        id => 'set-send-limit-settings', title => 'Set the mail-out number for limited accounts', method => 'PUT', path => '/admin/send-limit', who => 'admin',
+        summary => 'Change how many recipients a day a limited account may send to (0 to 100000), or back to the default (20).',
+        description => 'What the Save button under Limits on the admin page does: per_day: N for every limited account without its own number; 0 means a limited account sends nothing out (mail to whathappened@<base_domain> still goes). '
+                     . 'default: true puts it back to the rules\' number. Accounts in good standing have no limit whatever this says. Audited on your account (`settings.changed`, from and to). The answer is the `send-limit-settings` answer with `said`.',
+        params => [ { name => 'per_day', in => 'body', required => 0, about => 'Recipients a day for a limited account, 0 to 100000.', example => '20' },
+                    { name => 'default', in => 'body', required => 0, about => 'true: back to the default (per_day is then ignored).', example => 'false' } ],
+        response => '{"per_day": 50, "default": 20, "min": 0, "max": 100000, "custom": true, "updated_at": "2026-12-28T10:00:00Z", "updated_by": "admin@example.com", "editable": true, "said": "A limited account now may send to at most 50 recipients a day. Accounts in good standing have no limit; an account\'s own number stays."}',
+        notes => [ 'Neither per_day nor default, or a number out of bounds: 400 with the sentence. Before schema identity 020 is in the database: 503.' ],
+    },
+    {
+        id => 'send-limit', title => 'Show an account\'s mail out while limited', method => 'GET', path => '/admin/accounts/#id/send-limit', who => 'admin',
+        summary => 'What the admin page\'s "Mail out per day while limited" block shows: the account\'s own number, the suite\'s, and what holds now.',
+        description => '`standing` (no limit in good standing), `own` (null = the suite\'s number, -1 = no limit even while limited, N), `unlimited`, `per_day` (what holds for it while limited; null when unlimited), '
+                     . '`suite` (the suite\'s number), `custom`, `applies` (it is limited now and a number holds), `sent_today` (the recipients counted today), `editable`.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' } ],
+        response => '{"account_id": 12, "email": "ann@example.com", "standing": "good", "own": null, "unlimited": false, "per_day": 20, "suite": 20, "custom": false, "applies": false, "sent_today": 0, "editable": true, "said": "no limit now (good standing); at most 20 recipients a day while limited (the suite\'s number)"}',
+    },
+    {
+        id => 'set-send-limit', title => 'Set an account\'s mail out while limited', method => 'POST', path => '/admin/accounts/#id/send-limit', who => 'admin',
+        summary => 'The account\'s own number of recipients a day while it is limited, no limit even while limited, or back to the suite\'s number.',
+        description => 'per_day: N (0 to 100000) the account\'s own number while limited (0 = nothing goes out); unlimited: true -- the clamp never applies to this account, even while limited; default: true (or per_day empty) -- the suite\'s number again (send-limit-settings). '
+                     . 'An account in good standing has no limit whatever is set here. Audited on the account (send.limit); the account is not mailed. The answer is the `send-limit` answer with `said`.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' },
+                    { name => 'per_day', in => 'body', required => 0, about => 'Recipients a day while limited, 0 to 100000.', example => '5' },
+                    { name => 'unlimited', in => 'body', required => 0, about => 'true: no limit even while limited.', example => 'false' },
+                    { name => 'default', in => 'body', required => 0, about => 'true: back to the suite\'s number.', example => 'false' } ],
+        response => '{"account_id": 12, "email": "ann@example.com", "standing": "limited", "own": 5, "unlimited": false, "per_day": 5, "suite": 20, "custom": true, "applies": true, "sent_today": 0, "editable": true, "said": "limited now; at most 5 recipients a day while limited (its own number)"}',
+        notes => [ 'None of per_day, unlimited or default, or a number out of bounds: 400. Before schema identity 020 is in the database: 503 with the sentence.' ],
     },
     {
         id => 'set-password', title => 'Set a password or make a reset link', method => 'POST', path => '/admin/accounts/#id/password', who => 'admin',
