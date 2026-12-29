@@ -201,6 +201,7 @@ jobs:
           perl t/fake-stripe-server.pl http://127.0.0.1:12111 > /tmp/fake-stripe.log 2>&1 &
           printf "features:\n  billing:\n    api_base: http://127.0.0.1:12111\n" | sudo tee /etc/hearth/config.d/billing-ci.yml >/dev/null
           sudo hearth enable billing
+          sudo hearth apply >/dev/null     # the running API daemon takes billing's settings at apply (it read them at its start)
           systemctl is-active hearth-billing.timer
           (sudo hearth billing status --offline || true) | grep "key: NOT here" >/dev/null
           echo "rk_test_ciFakeKeyForTheDouble0001" | sudo hearth billing key | grep "rk_test_\.\.\." >/dev/null
