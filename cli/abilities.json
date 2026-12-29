@@ -2270,12 +2270,70 @@
           "in" : "body",
           "name" : "name",
           "required" : true
+        },
+        {
+          "about" : "Its colour, #RRGGBB; one of the page's when left out.",
+          "in" : "body",
+          "name" : "color",
+          "required" : false
         }
       ],
       "path" : "/api/v1/calendar/calendars",
       "scope" : "write",
       "summary" : "A new calendar, named; a phone synced to the account sees it too.",
       "title" : "Make a calendar",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-change",
+      "method" : "PATCH",
+      "params" : [
+        {
+          "about" : "The calendar's slug.",
+          "in" : "path",
+          "name" : "calendar",
+          "required" : true
+        },
+        {
+          "about" : "The new name, 1 to 100 characters.",
+          "in" : "body",
+          "name" : "name",
+          "required" : false
+        },
+        {
+          "about" : "The new colour, #RRGGBB.",
+          "in" : "body",
+          "name" : "color",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/calendars/{calendar}",
+      "scope" : "write",
+      "summary" : "A calendar's name, its colour, or both -- what a phone's \"Edit calendar\" sets; phones synced to the account see it too.",
+      "title" : "Rename or recolour a calendar",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-remove",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The calendar's slug.",
+          "in" : "path",
+          "name" : "calendar",
+          "required" : true
+        },
+        {
+          "about" : "true: every event in the calendar goes too.",
+          "in" : "query",
+          "name" : "confirm",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/calendar/calendars/{calendar}",
+      "scope" : "write",
+      "summary" : "A calendar and every event in it, for good -- after `confirm=true`.",
+      "title" : "Delete a calendar",
       "who" : "signed-in"
     },
     {
@@ -2357,6 +2415,24 @@
           "about" : "none (the default), daily, weekly, monthly or yearly.",
           "in" : "body",
           "name" : "repeat",
+          "required" : false
+        },
+        {
+          "about" : "The guests: a list of addresses (\"ann@example.org\", \"Ann <ann@example.org>\"), or of objects {email, name, role}.",
+          "in" : "body",
+          "name" : "attendees",
+          "required" : false
+        },
+        {
+          "about" : "The reminders: a list of minutes before the start (15), strings (\"15 email\", \"1d\", \"2h\"), or objects {minutes_before, action}.",
+          "in" : "body",
+          "name" : "alarms",
+          "required" : false
+        },
+        {
+          "about" : "false: mail the guests nothing (they are on the event all the same); true when left out.",
+          "in" : "body",
+          "name" : "notify",
           "required" : false
         }
       ],
@@ -2464,6 +2540,30 @@
           "in" : "body",
           "name" : "etag",
           "required" : false
+        },
+        {
+          "about" : "Another calendar's slug: the event moves there.",
+          "in" : "body",
+          "name" : "to_calendar",
+          "required" : false
+        },
+        {
+          "about" : "The guests, the whole list: a list of addresses, or of objects {email, name, role}; [] takes every guest off.",
+          "in" : "body",
+          "name" : "attendees",
+          "required" : false
+        },
+        {
+          "about" : "The reminders, the whole set: a list of minutes before the start, strings (\"15 email\"), or objects {minutes_before, action}; [] removes them.",
+          "in" : "body",
+          "name" : "alarms",
+          "required" : false
+        },
+        {
+          "about" : "false: mail the guests nothing about this change.",
+          "in" : "body",
+          "name" : "notify",
+          "required" : false
         }
       ],
       "path" : "/api/v1/calendar/events/{calendar}/{file}",
@@ -2499,12 +2599,128 @@
           "in" : "query",
           "name" : "etag",
           "required" : false
+        },
+        {
+          "about" : "false: the guests are not told.",
+          "in" : "query",
+          "name" : "notify",
+          "required" : false
         }
       ],
       "path" : "/api/v1/calendar/events/{calendar}/{file}",
       "scope" : "write",
       "summary" : "Delete an event (a whole series), or take one occurrence out of a series.",
       "title" : "Delete an event",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-invite-resend",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The calendar's slug.",
+          "in" : "path",
+          "name" : "calendar",
+          "required" : true
+        },
+        {
+          "about" : "The event's file.",
+          "in" : "path",
+          "name" : "file",
+          "required" : true
+        },
+        {
+          "about" : "Only these guests: a list of their addresses; every guest when left out.",
+          "in" : "body",
+          "name" : "to",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/events/{calendar}/{file}/invite",
+      "scope" : "write",
+      "summary" : "The invitation of an event you organize, mailed again -- to every guest, or to the ones named.",
+      "title" : "Send an invitation again",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-set-attendee-status",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The calendar's slug.",
+          "in" : "path",
+          "name" : "calendar",
+          "required" : true
+        },
+        {
+          "about" : "The event's file.",
+          "in" : "path",
+          "name" : "file",
+          "required" : true
+        },
+        {
+          "about" : "The guest's address; your own when left out.",
+          "in" : "body",
+          "name" : "email",
+          "required" : false
+        },
+        {
+          "about" : "accepted, declined, tentative or needs-action.",
+          "in" : "body",
+          "name" : "status",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/calendar/events/{calendar}/{file}/attendee-status",
+      "scope" : "write",
+      "summary" : "A guest's yes, no or maybe on an event -- as its organizer for any guest (no mail), or as a guest for yourself (the organizer is told).",
+      "title" : "Set a guest's answer",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-invitations",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "true: the past and cancelled ones too.",
+          "in" : "query",
+          "name" : "all",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/invitations",
+      "scope" : "read",
+      "summary" : "Invitations to you from people of this suite: waiting for an answer, or answered.",
+      "title" : "List my invitations",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-invitation-answer",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The invitation's id, from calendar-invitations.",
+          "in" : "path",
+          "name" : "invitation_id",
+          "required" : true
+        },
+        {
+          "about" : "accepted, tentative or declined (yes, maybe, no).",
+          "in" : "body",
+          "name" : "answer",
+          "required" : true
+        },
+        {
+          "about" : "The calendar to put it in, by slug.",
+          "in" : "body",
+          "name" : "calendar",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/invitations/{invitation_id}/answer",
+      "scope" : "write",
+      "summary" : "Yes, maybe or no to an invitation from this suite: yes and maybe put the event in your calendar; the organizer's event shows your answer at once.",
+      "title" : "Answer an invitation",
       "who" : "signed-in"
     },
     {

@@ -1,10 +1,12 @@
 [Unit]
-Description=Hearth calendar -- the arrival runner: propose events from mail that came in
+Description=Hearth calendar -- the minute's runners: guests' answers by mail, and proposals from mail that came in
 Documentation=man:hearth(8)
 After=network-online.target
 
 [Service]
 Type=oneshot
+# the guests' answers by mail first (docs/calendar.md "Guests and invitations"); its failure must not stop the proposals ("-")
+ExecStart=-/usr/bin/hearth calendar invite-replies
 ExecStart=/usr/bin/hearth calendar propose-links
 # a stuck AI call must not pile runs up behind it
 TimeoutStartSec=300

@@ -40,6 +40,8 @@ features:
     week_start: monday                  # the month grid's first column: monday (default) or sunday
     storage: auto                       # local | shared | auto: are the collections on storage other nodes share ("Several calendar nodes")
     vip: 203.0.113.50                   # the pool's floating address: Radicale is one writer at a time, only the holder is reached
+    mail_host: 203.0.113.60             # where invitations go out and guests' answers are read, as the person ("Guests and invitations");
+                                        # left out: what the API would use (the fleet overview's mail vip, ...)
     ai:                                 # the calendar's AI ("AI", below); off unless enabled, and needs the suite's AI service (docs/ai.md)
       enabled: true
       model: claude-sonnet-5-5          # propose, search by meaning, the zone of a place
@@ -265,7 +267,10 @@ series carrying `recurrence_id`); `POST /app/api/events {calendar, title, start,
 repeat}`; `GET|PATCH|DELETE /app/api/events/<calendar>/<file>[?recurrence_id=]` (one event, or one occurrence: a PATCH
 with `recurrence_id` writes a RECURRENCE-ID override, a DELETE an EXDATE -- what "This event only" does on the page;
 `etag` refuses a change over someone else's with 409); `GET|PUT /app/api/settings` (the zone and the week start, the
-account's mail-links switch); `GET /app/api/suggestions`, `POST /app/api/suggestions/<token>/save|dismiss`; `POST /app/api/imports` (a file, see "Importing a
+account's mail-links switch); `PATCH|DELETE /app/api/calendars/<calendar>` (`{name, color}`; `?confirm=true`),
+`POST /app/api/events/<calendar>/<file>/invite` and `.../attendee-status`, `GET /app/api/invitations`, `POST
+/app/api/invitations/<id>/answer` ("Guests and invitations", above); every event carries `alarms`, `organizer`, `attendees`,
+`is_organizer` and `occurrence_key`, and POST/PATCH take `alarms`, `attendees`, `notify` and (PATCH) `to_calendar`; `GET /app/api/suggestions`, `POST /app/api/suggestions/<token>/save|dismiss`; `POST /app/api/imports` (a file, see "Importing a
 calendar"), `GET /app/api/imports[?limit=]`, `GET /app/api/imports/<id>`. Times are
 ISO 8601 with the offset of `features.calendar.timezone` (`2026-01-20T16:00:00+01:00`), a whole-day event dates with
 the end exclusive (one day on the 15th: start `2026-01-15`, end `2026-01-16`); times come in the same way, an offset
@@ -316,7 +321,7 @@ subdirectory per calendar or address book, one `.ics` or `.vcf` file per event o
 files. The **backup** feature archives the directory with the mailboxes (`docs/backup.md`), and
 `hearth account deprovision --purge` removes the account's directory with its mailbox.
 `hearth forget calendar` leaves the directory alone unless `--data`; the schema `calendar` (the AI's consent, the mail links,
-the import queue) is the suite's database's. The files are **on this node**, not
+the import queue, the invitations sent and received) is the suite's database's. The files are **on this node**, not
 in the suite's database: a second calendar node needs them on shared storage and a floating address ("Several
 calendar nodes", below); unlike `notes`, it would otherwise start empty.
 
@@ -349,6 +354,71 @@ To add a node: mount the collections there, at the same path; `hearth export | s
 (within five minutes, or `sudo hearth edge refresh` there), and a hand `routes.sites` entry for the name is no longer needed.
 One server with neither key set behaves exactly as before.
 
+## Guests and invitations
+
+An event may have **guests** -- any valid email address, an account of the suite or anyone outside it -- and **reminders**,
+and both are in the event's own `.ics` as RFC 5545 has them, so a phone syncing the calendar shows the same guests and rings
+the same reminders: a guest is an `ATTENDEE` (`CN` the name, `ROLE` required or optional, `PARTSTAT` the answer), the account
+that invites is the `ORGANIZER`, a reminder is a `VALARM` in the `VEVENT` (`TRIGGER:-PT15M`, `ACTION:DISPLAY` -- or `EMAIL`,
+addressed to the account itself). The form has **Reminder** (none, at the start, 5 minutes to a week before; on the phone and
+computer, or by mail) and **Guests** (each guest with the answer so far and a box to untick, and **Invite**: addresses separated
+by commas); the API has `alarms` and `attendees` on every event (`docs/api.md`, "Calendar"). Reminders a client wrote that the
+form has no word for (several, a fixed time, before the end) are kept as they are ("keep as it is") and go back as they came
+through the API. An email reminder is stored for the clients that act on one; **the server does not mail reminders itself**.
+
+**The invitation.** Saving an event with guests mails each new guest the invitation -- an iTIP `REQUEST` (RFC 5546) sent as iMIP
+(RFC 6047): `multipart/mixed` with the words for a person (who invites, the title, when in the suite's zone, where, how it
+repeats, the guests, the notes) and the calendar object both inline (`text/calendar; method=REQUEST`) and as `invite.ics`, which
+is what Gmail, Outlook, Apple Mail and Thunderbird look for to offer Yes / No / Maybe. It goes **from the account's own address
+over the suite's submission port as the account** (`Hearth::Calendar::Post`: STARTTLS, XOAUTH2 with a two-minute token of the
+calendar's own OAuth client `hearth-calendar`, made in `identity.oauth_clients` on first use and deleted after the call), so
+Postfix checks the sender and counts it against the account's mail-out limit like any message the person sends. What the guests
+get leaves out the organizer's reminders and its program's `X-` lines. A change the guests would see -- the time, the title, the
+place, the notes, the repeat, an occurrence changed or taken out, the guest list -- mails the guests who had it an update (the
+`SEQUENCE` the edit raised, "Updated invitation: ..."); a reminder changed or an answer recorded is the organizer's alone and mails
+nobody. A guest taken off the list gets a `CANCEL`, and so does every guest of a deleted event or of an event in a deleted
+calendar. `notify: false` (the API) sends nothing for that change. The event is saved whatever the mail server says; the page's
+notice and the API's `invitations: {sent, updated, cancelled, error}` say who was mailed and what went wrong. **Send the
+invitation again** (the page, `calendar-invite-resend`) mails it once more, to everyone or to the guests named. The guests of an
+event someone else organizes (it came from a phone, an import, another program) are theirs: the page shows them, the API refuses
+to change them (403); an event with guests and no `ORGANIZER` gets the account as its organizer the first time it is sent.
+
+Where the mail server is: `features.calendar.mail_host` (an address or a name the certificate carries; `mail_name`/`smtp_name`
+beside it, as for the API), else what the API would use (`docs/api.md`, "Mail": the search's, webmail's or API's `mail_host`, the
+mail feature on the node, else the fleet overview's mail vip) -- a production calendar trio needs no setting.
+
+**Answers.** A guest's answer comes back by mail as an iTIP `REPLY` to the organizer's address. **The reply runner** --
+`hearth calendar invite-replies`, the first step of `hearth-calendar-propose.service` every minute, one node of a pool at a time (a
+PostgreSQL advisory lock) -- reads, for each account with an event that has guests and has not ended a week ago
+(`calendar.invites`), the INBOX over IMAP as the account (read-only, nothing marked read), only the messages after where it stopped
+(`calendar.reply_cursor`; the last 200 the first time), and of those only the ones that are multipart or `text/calendar` and under
+1 MB. Each `REPLY` it finds is applied to the event with that UID -- only an event this suite sent invitations for -- and only for a
+guest whose address is the message's `From`: that guest's `PARTSTAT` is set over CalDAV as the organizer (If-Match; an answer for
+one occurrence goes to that occurrence when it has its own `VEVENT`). Nothing else of the event changes, nothing of a message is
+kept or logged. The organizer can also record an answer by hand (`calendar-set-attendee-status`, nobody mailed).
+
+**Guests of this suite.** An invitation to an address that reaches an account here (its own address, a masked address, its own
+domain) is mailed like any other, and also waits under **Invitations** (the side link, with the count; the top of the Suggestions
+page; `calendar-invitations` in the API; `calendar.inbox`): **Yes** or **Maybe** puts the event into one of the guest's calendars with
+the answer on it, **No** takes it out, and the organizer's event shows the answer at once -- no mail needed either way. A later
+change by the organizer updates the copy in the guest's calendar (the answer kept); a cancellation takes it out and marks the
+invitation cancelled. The Suggestions machinery ("Mail links") is not used for this: an invitation is no guess, and it needs no AI.
+A guest answering an event that is in their calendar but organized elsewhere (a phone put a Gmail invitation there) answers with
+`calendar-set-attendee-status` or the page's **Going? Yes / Maybe / No**: the copy changes and the organizer gets an iTIP `REPLY`
+by mail from the address the guest was invited at.
+
+**Calendars.** `calendar.<base_domain>/app/calendars` (and `calendar-change`, `calendar-remove`): rename and recolour a calendar
+(PROPPATCH `displayname` and `calendar-color`, as a phone's "Edit calendar"; the slug stays), or delete it with every event in it --
+for good: Radicale keeps no trash, so the page asks for a ticked box and the API for `confirm=true`. The account's only calendar is
+never deleted (a phone and the page need one to put new events in). An event moves to another calendar from its form (the
+Calendar select) or with `to_calendar` (the whole series; a PUT into the new calendar under the same file name, then the old one
+deleted with If-Match -- a stale event moves nothing).
+
+Not yet: an invitation from an organizer **outside** the suite is not put in the guest's calendar by the server (the mail
+program or phone does that, as before; answering it from the page works once it is there); the server does not mail `EMAIL`
+reminders; delegation (`DELEGATED-TO`) and counter-proposals (`COUNTER`) are read as plain answers or ignored; a guest list per
+occurrence (the guests are the series').
+
 ## The verbs
 
 ```
@@ -356,6 +426,8 @@ hearth calendar status [--json]    is Radicale answering, is the web view's daem
 hearth calendar url                the address to give a phone (the web view is <that>/app/)
 hearth calendar accounts [--json]  per account: calendars, address books, items, size -- never the content
 hearth calendar propose-links      the arrival runner, once (hearth-calendar-propose.timer, every minute; "Mail links")
+hearth calendar invite-replies     the reply runner, once: guests' answers by mail set on the organizers' events (the same timer, first;
+                                   "Guests and invitations"; one node of a pool at a time)
 hearth calendar purge              drop mail links past their days (hearth-calendar-purge.timer, daily)
 hearth calendar import <email> <file.ics|file.zip|file.vcf> [--name <display name>]   a calendar (or a zip of them) or an address book from another system (below)
 ```
@@ -484,7 +556,7 @@ view's service user `hearth-calendar` (group `hearth`) is made like the other da
 
 Contacts on the page are the `contacts` feature's (`docs/contacts.md`: the same address books, over CardDAV);
 sharing a calendar with another account (Radicale's `rights` file could, hearth does not write one yet);
-invitations by mail (iMIP); the rules listed above as not expanded.
+the parts of invitations listed at the end of "Guests and invitations"; the rules listed above as not expanded.
 
 ## Metrics it exposes
 The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status

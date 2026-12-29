@@ -407,6 +407,10 @@ jobs:
           curl -fsS -b /tmp/jar -H "Host: calendar.example.com" "http://127.0.0.1/app/?m=2026-12" | grep "Dentist appointment" >/dev/null
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: calendar.example.com" -H "Origin: http://calendar.example.com" --data "cal=home&title=From+the+page&start_date=2026-12-11&start_time=09:00&end_date=2026-12-11&end_time=09:30" http://127.0.0.1/app/new | grep 302 >/dev/null
           curl -fsS -b /tmp/jar -H "Host: calendar.example.com" "http://127.0.0.1/app/day/2026-12-11" | grep "From the page" >/dev/null
+          # reminders and the guests' machinery: an event with a reminder over the JSON family (a VALARM Radicale keeps); the reply runner has nobody to read for
+          curl -fsS -b /tmp/jar -H "Host: calendar.example.com" -H "Origin: http://calendar.example.com" -H "Content-Type: application/json" --data '{"calendar":"home","title":"With a reminder","start":"2026-12-12T10:00","alarms":[15]}' http://127.0.0.1/app/api/events | grep '"minutes_before":15' >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: calendar.example.com" "http://127.0.0.1/app/api/events?from=2026-12-12&to=2026-12-12" | grep '"occurrence_key":null' >/dev/null
+          sudo hearth calendar invite-replies
           curl -fsS -u ann@example.test:ci-password -X REPORT -H "Depth: 1" -H "Host: calendar.example.com" -H "Content-Type: application/xml" --data '<?xml version="1.0"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"/></C:comp-filter></C:filter></C:calendar-query>' http://127.0.0.1/ann@example.test/home/ | grep "SUMMARY:From the page" >/dev/null
           sudo hearth calendar status | grep "web view: hearth-calendar-web answering" >/dev/null
           # contacts: the address book on a page over CardDAV; a contact made by POST is there, searched, labelled; two cards imported by the verb; a star makes a favorite; the trash, back, and the export

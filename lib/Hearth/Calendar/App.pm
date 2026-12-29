@@ -8,6 +8,7 @@ use Hearth::Calendar::MailExtract ();
 use Hearth::Calendar::MailLinks ();
 use Hearth::Calendar::Import ();
 use Hearth::Calendar::Imports ();
+use Hearth::Calendar::Invites ();
 use Hearth::Fleet::Requests ();
 use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 
@@ -110,6 +111,20 @@ sub ai ($self, @set) {
         (map { defined $c->{$_} && $c->{$_} =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ ? ($_ => $c->{$_}) : () } qw(model research_model)));
 }
 sub consent ($self) { return $self->store_for('calendar_ai', 'Hearth::Calendar::AI::Consent') }
+# guests and invitations (docs/calendar.md "Guests and invitations"): the store, and the way to the mail server as the person
+sub invites ($self) { return $self->store_for('calendar_invites', 'Hearth::Calendar::Invites') }
+sub post ($self, @set) {
+    if (@set) { $self->{post} = $set[0]; $self->{post_pinned} = 1; return $self }
+    return $self->{post} if $self->{post} && ($self->{post_pinned} || ($self->{post_at} // 0) > time - 60);
+    require Hearth::Calendar::Post;
+    $self->{post_at} = time;
+    my $app = $self;
+    return $self->{post} = Hearth::Calendar::Post->new(cfg => $self->hearth, identity => $self->identity, overview => sub {
+        require Hearth::Fleet::Store; require Hearth::Fleet::Overview;
+        my $dbh = $app->identity->dbh;
+        return Hearth::Fleet::Overview::load(store => ($dbh ? Hearth::Fleet::Store->new(dbh => $dbh) : undef));
+    });
+}
 
 my @PALETTE = ('#2F6DB5', '#2E8B57', '#C0392B', '#8E44AD', '#D35400', '#16A085', '#7F8C8D', '#B7950B');
 my @MONTHS = qw(January February March April May June July August September October November December);
@@ -176,6 +191,20 @@ sub startup ($self) {
     $act->put('/api/settings')->to('main#api_settings_set');
     $act->post('/api/suggestions/:token/save' => $tok)->to('main#api_suggestion_save');
     $act->post('/api/suggestions/:token/dismiss' => $tok)->to('main#api_suggestion_dismiss');
+    # a calendar renamed, recoloured, deleted; guests and invitations (docs/calendar.md "Guests and invitations")
+    $act->patch('/api/calendars/#cal')->to('main#api_calendar_change');
+    $act->delete('/api/calendars/#cal')->to('main#api_calendar_remove');
+    $act->post('/api/events/#cal/#file/invite')->to('main#api_invite_resend');
+    $act->post('/api/events/#cal/#file/attendee-status')->to('main#api_attendee_status');
+    $me->get('/api/invitations')->to('main#api_invitations');
+    $act->post('/api/invitations/:id/answer' => [ id => qr/\d+/ ])->to('main#api_invitation_answer');
+    # the same on the pages
+    $me->get('/calendars')->to('main#calendars_page');
+    $act->post('/calendars/#cal/edit')->to('main#calendar_edit');
+    $act->post('/calendars/#cal/delete')->to('main#calendar_delete');
+    $act->post('/e/#cal/#file/answer')->to('main#event_answer');
+    $act->post('/e/#cal/#file/invite')->to('main#event_invite_resend');
+    $act->post('/invitations/:id/answer' => [ id => qr/\d+/ ])->to('main#invitation_answer');
     # the links by job state, with the daemon's own counters at /metrics (Hearth::App::Metrics appends this)
     $self->{hearth_metrics}{extra} = sub {
         my $store = eval { $self->store_for('calendar_links', 'Hearth::Calendar::MailLinks') } or return '';
@@ -193,6 +222,10 @@ use Hearth::Calendar::RRule;
 use Hearth::Calendar::ICal qw(parse_vobject parse_props escape unescape parse_dt fmt_dt dt_line parse_duration fold
                               days_from_ymd ymd_from_days weekday days_in_month local_epoch epoch_local valid_timezone wall_add wall_key);
 use Hearth::Util qw(random_token errmsg);
+use Hearth::Calendar::Invite qw(alarms_of alarm_lines parse_alarms attendees_of organizer_of parse_attendees attendee_line organizer_line
+                                itip_request itip_cancel components_of drop_components valid_email);
+use Digest::SHA ();
+use Scalar::Util ();
 use Time::Local ();
 
 sub healthz ($c) {
@@ -274,7 +307,7 @@ sub _rid_key ($ov, $master, $tz) {
 sub _rule_bounds ($m, $tz) {
     my @ex;
     for my $x (@{ $m->{props}{EXDATE} // [] }) { for my $val (split /,/, $x->{value}) { my $d = parse_dt($val, $x->{params}); push @ex, _in_domain($d, $m->{start}, $tz) if $d } }
-    my ($until) = ($m->{props}{RRULE}[0]{value} // '') =~ /UNTIL=(\d{8}T\d{6}Z)/ ? (parse_dt($1)) : ();
+    my ($until) = (_rrule($m) // '') =~ /UNTIL=(\d{8}T\d{6}Z)/ ? (parse_dt($1)) : ();
     return (exdates => \@ex, ($until ? (until => _in_domain($until, $m->{start}, $tz)) : ()));
 }
 # one stored item (a VCALENDAR: the event, or a series with the instances a client changed) -> its entries in the range
@@ -296,7 +329,7 @@ sub entries_of ($c, $cal, $item, $from_days, $to_days) {
         my $dur = _duration($m, $tz);
         my $first = wall_key(@{ _wall($m->{start}) });
         my (@occ, %flags);
-        if (my $rr = $m->{props}{RRULE}[0]{value}) {
+        if (my $rr = _rrule($m)) {
             $flags{recurring} = 1;
             my $r = Hearth::Calendar::RRule::expand(start => _wall($m->{start}), rrule => $rr, _rule_bounds($m, $tz), from => [ ymd_from_days($from_days - 1) ], to => [ ymd_from_days($to_days + 1) ]);
             $flags{partial} = $r->{partial};
@@ -304,9 +337,10 @@ sub entries_of ($c, $cal, $item, $from_days, $to_days) {
         }
         else { @occ = (_wall($m->{start})) }
         # every occurrence but the first links to itself (?r=<key>); the first is the series
-        push @out, $c->place(\%base, $m, $_, $dur, $from_days, $to_days, %flags, (wall_key(@$_) ne $first ? (rid => wall_key(@$_)) : ())) for @occ;
+        # okey: the occurrence's key whatever it is (the first one's too: what calendar-update and calendar-delete take for one occurrence)
+        push @out, $c->place(\%base, $m, $_, $dur, $from_days, $to_days, %flags, (wall_key(@$_) ne $first ? (rid => wall_key(@$_)) : ()), ($flags{recurring} ? (okey => wall_key(@$_)) : ())) for @occ;
     }
-    push @out, $c->place(\%base, $_, _wall($_->{start}), _duration($_, $tz), $from_days, $to_days, recurring => 1, instance => 1, (defined $_->{rid} ? (rid => $_->{rid}) : ())) for @overrides;
+    push @out, $c->place(\%base, $_, _wall($_->{start}), _duration($_, $tz), $from_days, $to_days, recurring => 1, instance => 1, (defined $_->{rid} ? (rid => $_->{rid}, okey => $_->{rid}) : ())) for @overrides;
     return @out;
 }
 # one occurrence -> an entry for each day it covers within the range, times in the account's zone
@@ -327,7 +361,9 @@ sub place ($c, $base, $ev, $wall, $dur, $from_days, $to_days, %flags) {
     my $p = $ev->{props};
     my $title = _trim(unescape($p->{SUMMARY}[0]{value}));
     my ($lo, $hi) = ($sd > $from_days ? $sd : $from_days, $last < $to_days ? $last : $to_days);
+    my %people = (alarms => alarms_of($ev->{lines}), guests => attendees_of($p), organizer => organizer_of($p));
     return map { {
+        %people,
         %$base, %flags, day => $_, allday => $allday, start => $s, end => $e, cont => ($_ > $sd ? 1 : 0), last => ($_ == $last ? 1 : 0), days => $last - $sd + 1, nth => $_ - $sd + 1,
         time => ($allday ? undef : sprintf('%02d:%02d', @$s[3, 4])), end_time => ($allday ? undef : sprintf('%02d:%02d', @$e[3, 4])), sort => ($allday ? '0' : sprintf('1%02d%02d', @$s[3, 4])),
         title => (length $title ? $title : '(no title)'), location => _trim(unescape($p->{LOCATION}[0]{value})), description => _trim(unescape($p->{DESCRIPTION}[0]{value})), uid => ($p->{UID}[0]{value} // ''),
@@ -339,7 +375,9 @@ sub _month_param ($c) {
     my ($y, $m) = ($c->param('m') // '') =~ /^(\d{4})-(\d\d)$/ && $2 >= 1 && $2 <= 12 ? ($1 + 0, $2 + 0) : @$t[0, 1];
     return ($y, $m);
 }
-sub _common ($c) { $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), tz => $c->tz, qs => $c->_qs, today => $c->today, ai_on => $c->app->ai_enabled, ai => undef, sugg_n => scalar($c->_sugg_count)) }
+sub _common ($c) { $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), tz => $c->tz, qs => $c->_qs, today => $c->today, ai_on => $c->app->ai_enabled, ai => undef, sugg_n => scalar($c->_sugg_count), inv_n => scalar($c->_inv_count)) }
+# the invitations waiting for an answer (the side link's count); undef when the table is not there
+sub _inv_count ($c) { my $s = $c->_invites or return undef; my $id = $c->my_id // return undef; return eval { $s->inbox_count($id) } }
 sub _no_calendar ($c) {
     $c->_common;
     $c->stash(suggest => 'Calendar');
@@ -417,7 +455,22 @@ sub day ($c) {
 # ---- the form --------------------------------------------------------------------------------------
 # the fields, cleaned and checked; dates as [y, m, d], times as [H, M]; error => why not
 sub fields ($c) {
-    return $c->_validate((map { $_ => _trim($c->param($_)) } qw(cal title start_date start_time end_date end_time location notes repeat back)), allday => ($c->param('allday') ? 1 : 0));
+    my %f = $c->_validate((map { $_ => _trim($c->param($_)) } qw(cal title start_date start_time end_date end_time location notes repeat back invite)), allday => ($c->param('allday') ? 1 : 0));
+    # the guests: the ones shown on the form and still ticked (guest=<address>), and the addresses typed into Invite -- only when the
+    # form had the guests block (guests_shown) or something was typed; otherwise the event's guests stay as they are
+    if ($c->param('guests_shown') || $f{invite} =~ /\S/) {
+        my ($new, $err) = parse_attendees($f{invite});
+        $f{error} //= $err if $err;
+        my @keep = map { { email => $_ } } grep { defined } map { valid_email($_) } @{ $c->every_param('guest') };
+        my %seen;
+        $f{attendees} = $c->_drop_me([ grep { !$seen{ $_->{email} }++ } @keep, @{ $new // [] } ]);
+    }
+    # the reminder: none, minutes before, on the device or by mail; 'keep' leaves the event's own (several, or of a kind the form has no word for)
+    my $rem = $c->param('reminder') // 'keep';
+    if ($rem eq '' || $rem eq 'none') { $f{alarms} = [] }
+    elsif ($rem =~ /^\d{1,5}$/) { my ($a, $err) = parse_alarms([ { minutes_before => $rem + 0, action => (($c->param('reminder_how') // '') eq 'email' ? 'email' : 'display') } ]); $f{error} //= $err if $err; $f{alarms} = $a }
+    $f{notify} = 1;
+    return %f;
 }
 # the same checks for fields from anywhere (a stored proposal's form as well as the posted one): all keys present, text trimmed
 sub _validate ($c, %f) {
@@ -448,7 +501,8 @@ sub _editor ($c, %s) {
     $c->_common;
     my $t = $c->today;
     $c->stash(is_new => 1, cal => undef, title => '', allday => 0, start_date => $c->ymd(@$t), start_time => '09:00', end_date => '', end_time => '10:00', location => '', notes => '',
-              mail_token => undef, mail_link => undef, repeat => 'none', custom_rule => undef, etag => undef, file => undef, recurring => 0, instance => 0, excluded => 0, occ => undef, choice => undef, back => '/app/', conflict => undef, cals => $c->cals, %s);
+              mail_token => undef, mail_link => undef, repeat => 'none', custom_rule => undef, etag => undef, file => undef, recurring => 0, instance => 0, excluded => 0, occ => undef, choice => undef, back => '/app/', conflict => undef, cals => $c->cals,
+              guests => [], organizer => undef, is_organizer => 1, invite => '', reminder => '', reminder_how => 'display', reminder_note => undef, my_status => undef, %s);
     $c->stash(ai => $c->_ai_panel) if $c->stash('is_new') && $c->app->ai_enabled;
 }
 sub new_form ($c) {
@@ -486,10 +540,35 @@ sub _prop_lines ($c, %f) {
 sub _put_new ($c, $cal, %f) {
     my $uid = random_token(32, 'hex');
     my $now = _stamp();
-    my $ics = _text([ 'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Hearth//calendar//EN', 'BEGIN:VEVENT', "UID:$uid", "DTSTAMP:$now", "CREATED:$now", "LAST-MODIFIED:$now", 'SEQUENCE:0', $c->_prop_lines(%f), 'END:VEVENT', 'END:VCALENDAR' ]);
+    my ($people, $alarms) = $c->_people(%f);
+    my $ics = _text([ 'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Hearth//calendar//EN', 'BEGIN:VEVENT', "UID:$uid", "DTSTAMP:$now", "CREATED:$now", "LAST-MODIFIED:$now", 'SEQUENCE:0', $c->_prop_lines(%f), @$people, @$alarms, 'END:VEVENT', 'END:VCALENDAR' ]);
     my $r = eval { $c->app->dav->put($c->me, "$cal->{href}$uid.ics", $ics, create => 1) };
     return (undef, undef, 'The calendar server refused the event: ' . ($r ? 'that name is taken; try again' : _clean($@))) if !$r || $r->{stale};
     return ($r, $uid, undef);
+}
+# the guests' and the reminders' lines of an event written here: (\@props, \@valarm_lines).
+#   attendees => [..] (undef: none written; the caller keeps what is there): the account as ORGANIZER and an ATTENDEE per guest -- a
+#   guest's answer and name kept from old_guests by address unless the input gives them; an empty list writes nothing (no guests,
+#   no organizer). alarms => [..] (undef: none written): the VALARMs, an alarm equal to one of old_alarms keeping its lines
+sub _people ($c, %f) {
+    my (@p, @a);
+    if (ref $f{attendees} eq 'ARRAY' && @{ $f{attendees} }) {
+        my %old = map { $_->{email} => $_ } @{ $f{old_guests} // [] };
+        push @p, organizer_line($c->me, $c->_my_name);
+        for my $g (@{ $f{attendees} }) {
+            my $o = $old{ $g->{email} } // {};
+            push @p, attendee_line({ email => $g->{email}, name => $g->{name} // $o->{name}, role => $g->{role} // $o->{role} // 'required', rsvp_status => $g->{rsvp_status} // $o->{rsvp_status} // 'needs-action' });
+        }
+    }
+    @a = alarm_lines($f{alarms}, title => $f{title}, email => $c->me, keep => $f{old_alarms}) if ref $f{alarms} eq 'ARRAY';
+    return (\@p, \@a);
+}
+# the account's display name, for the ORGANIZER line and the invitation's From (none: the address alone)
+sub _my_name ($c) {
+    return $c->stash->{my_name} if exists $c->stash->{my_name};
+    my $a = eval { $c->app->identity->find($c->me) };
+    my $n = ref $a eq 'HASH' ? $a->{display_name} : undef;
+    return $c->stash->{my_name} = (defined $n && $n =~ /\S/) ? $n : undef;
 }
 sub create ($c) {
     return $c->_page(sub {
@@ -501,7 +580,9 @@ sub create ($c) {
         my ($r, $uid, $err) = $c->_put_new($cal, %f);
         if ($err) { $c->_editor(%f, cal => $cal, error => $err, mail_token => $mail); return $c->render('edit', status => 503) }
         $c->_mail_event($mail, $cal->{slug}, "$uid.ics", $uid) if $mail;
-        $c->flash(notice => 'Added "' . $f{title} . '".');
+        my ($it) = $f{attendees} && @{ $f{attendees} } ? $c->_item($cal->{slug}, "$uid.ics") : ();
+        my $n = $it ? $c->_notify(old => undef, new => $it) : undef;
+        $c->flash(notice => 'Added "' . $f{title} . '".' . _notified_words($n));
         return $c->redirect_to(length $f{back} ? $f{back} : '/app/?m=' . sprintf('%04d-%02d', @{ $f{start} }[0, 1]));
     });
 }
@@ -534,7 +615,7 @@ sub _occurrence ($c, $it, $key = $c->param('r') // '') {
     return (undef, 'No such occurrence of that event.') unless $dt;
     my ($ov) = grep { ($_->{rid} // '') eq $key } @{ $it->{overrides} };
     unless ($ov) {
-        my $rr = $m->{props}{RRULE}[0]{value};
+        my $rr = _rrule($m);
         my $r = $rr ? Hearth::Calendar::RRule::expand(start => _wall($m->{start}), rrule => $rr, _rule_bounds($m, $tz), from => $dt->{date}, to => $dt->{date}) : { occurrences => [] };
         return (undef, 'No such occurrence of that event.') unless grep { wall_key(@$_) eq $key } @{ $r->{occurrences} };
     }
@@ -564,12 +645,26 @@ sub _fill ($c, $it, $occ = undef) {
     my ($s, $e);
     if ($start->{time}) { my $z = _zone_of($start, $tz); $s = epoch_local($tz, local_epoch($z, @$wall)); $e = epoch_local($tz, local_epoch($z, @{ wall_add($wall, $dur) })) }
     else { $s = [ @$wall ]; $e = [ ymd_from_days(days_from_ymd(@$s) + ($dur >= 86400 ? int($dur / 86400) - 1 : 0)) ] }   # whole days: the last day, inclusive, for the form
-    my $rr = $m->{props}{RRULE}[0]{value};
+    my $rr = _rrule($m);
     my ($repeat) = $rr ? (grep { $RULE{$_} eq ($rr =~ s/;INTERVAL=1$//r) } keys %RULE) : ('none');
     return (is_new => 0, cal => $it->{cal}, file => $it->{file}, etag => $it->{etag}, title => _trim(unescape($p->{SUMMARY}[0]{value})), allday => ($start->{time} ? 0 : 1),
             start_date => $c->ymd(@$s), end_date => $c->ymd(@$e), start_time => ($start->{time} ? sprintf('%02d:%02d', @$s[3, 4]) : '09:00'), end_time => ($start->{time} ? sprintf('%02d:%02d', @$e[3, 4]) : '10:00'),
             location => _trim(unescape($p->{LOCATION}[0]{value})), notes => _trim(unescape($p->{DESCRIPTION}[0]{value})),
-            repeat => ($repeat // 'keep'), custom_rule => ($rr && !$repeat ? $rr : undef), recurring => ($rr ? 1 : 0), instance => $it->{instances}, excluded => $it->{excluded}, back => '/app/?m=' . sprintf('%04d-%02d', @$s[0, 1]));
+            repeat => ($repeat // 'keep'), custom_rule => ($rr && !$repeat ? $rr : undef), recurring => ($rr ? 1 : 0), instance => $it->{instances}, excluded => $it->{excluded}, back => '/app/?m=' . sprintf('%04d-%02d', @$s[0, 1]),
+            $c->_people_fill($m, $ev));
+}
+# the guests block and the reminder select of the form, from the stored event
+my @REMINDERS = (0, 5, 10, 15, 30, 60, 120, 1440, 2880, 10080);
+sub _people_fill ($c, $m, $ev) {
+    my $guests = attendees_of($m->{props});
+    my $org = organizer_of($m->{props});
+    my $alarms = alarms_of($ev->{lines});
+    my %on = map { $_ => 1 } @REMINDERS;
+    my ($rem, $how, $note) = ('', 'display', undef);
+    if (@$alarms == 1 && defined $alarms->[0]{minutes_before} && $on{ $alarms->[0]{minutes_before} } && $alarms->[0]{action} =~ /^(?:display|email)$/) { ($rem, $how) = ($alarms->[0]{minutes_before}, $alarms->[0]{action}) }
+    elsif (@$alarms) { ($rem, $note) = ('keep', scalar(@$alarms) . ' reminder' . (@$alarms == 1 ? '' : 's') . ' set elsewhere') }
+    my ($mine) = grep { $_->{email} eq lc $c->me } @$guests;
+    return (guests => $guests, organizer => $org, is_organizer => $c->_mine($org, $guests), reminder => $rem, reminder_how => $how, reminder_note => $note, my_status => ($mine ? $mine->{rsvp_status} : undef));
 }
 sub edit ($c) {
     return $c->_page(sub {
@@ -620,15 +715,27 @@ sub _rewrite ($c, $it, %f) {
     my $start = $m->{start};
     $f{zone} = $c->_zone_for($start, $f{allday});
     my ($new) = $c->_dts(%f);
-    my $old_rule = ($m->{props}{RRULE}[0]{value} // '') =~ s/;INTERVAL=1$//r;
+    my $old_rule = (_rrule($m) // '') =~ s/;INTERVAL=1$//r;
     my $new_rule = $f{repeat} eq 'keep' ? $old_rule : ($RULE{ $f{repeat} } // '');
     my $whole = wall_key(@{ _wall($new) }) ne wall_key(@{ _wall($start) }) || $new_rule ne $old_rule;
-    my %drop = map { $_ => 1 } qw(SUMMARY DTSTART DTEND DURATION LOCATION DESCRIPTION DTSTAMP LAST-MODIFIED SEQUENCE), ($f{repeat} eq 'keep' ? () : 'RRULE'), ($whole ? 'EXDATE' : ());
+    my %drop = map { $_ => 1 } qw(SUMMARY DTSTART DTEND DURATION LOCATION DESCRIPTION DTSTAMP LAST-MODIFIED SEQUENCE), ($f{repeat} eq 'keep' ? () : 'RRULE'), ($whole ? 'EXDATE' : ()),
+                                (defined $f{attendees} ? qw(ATTENDEE ORGANIZER) : ());
     my ($props, $subs) = _kept_lines($m->{lines}, \%drop);
+    my @subs = defined $f{alarms} ? drop_components($subs, 'VALARM') : @$subs;
+    my ($people, $alarms) = $c->_people(%f, old_guests => attendees_of($m->{props}), old_alarms => [ components_of($m->{lines}, 'VALARM') ]);
     my $now = _stamp();
-    my @event = ('BEGIN:VEVENT', "DTSTAMP:$now", "LAST-MODIFIED:$now", 'SEQUENCE:' . _next_seq($m), $c->_prop_lines(%f), @$props, @$subs, 'END:VEVENT');
+    my @event = ('BEGIN:VEVENT', "DTSTAMP:$now", "LAST-MODIFIED:$now", 'SEQUENCE:' . _next_seq($m), $c->_prop_lines(%f), @$people, @$props, @$alarms, @subs, 'END:VEVENT');
     my %gone = map { ("$_->{lines}" => 1) } $m, ($whole ? @{ $it->{overrides} } : ());
-    return _calendar_text($it, \@event, map { $_->{lines} } grep { !$gone{"$_->{lines}"} } @{ $v->{items} }, @{ $v->{others} });
+    # the occurrences changed one by one carry the guest list too (RFC 5546): a new list is theirs as well, each keeping its own answers
+    my %ov = map { ("$_->{lines}" => $_) } @{ $it->{overrides} };
+    my $lines_of = sub ($item) {
+        my $o = $ov{"$item->{lines}"};
+        return $item->{lines} unless $o && defined $f{attendees};
+        my ($op, $os) = _kept_lines($o->{lines}, { ATTENDEE => 1, ORGANIZER => 1 });
+        my ($pp) = $c->_people(attendees => $f{attendees}, old_guests => attendees_of($o->{props}));
+        return [ 'BEGIN:VEVENT', @$op, @$pp, @$os, 'END:VEVENT' ];
+    };
+    return _calendar_text($it, \@event, map { $lines_of->($_) } grep { !$gone{"$_->{lines}"} } @{ $v->{items} }, @{ $v->{others} });
 }
 # the stored VCALENDAR with one occurrence changed: a VEVENT of the series' UID carrying RECURRENCE-ID (the
 # occurrence's original start, written as the master's DTSTART is) and the form's fields, in place of the override
@@ -639,10 +746,18 @@ sub _override ($c, $it, $occ, %f) {
     $f{zone} = $c->_zone_for($m->{start}, $f{allday});
     my %drop = map { $_ => 1 } qw(UID RECURRENCE-ID SUMMARY DTSTART DTEND DURATION LOCATION DESCRIPTION DTSTAMP LAST-MODIFIED SEQUENCE RRULE RDATE EXDATE);
     my ($props, $subs) = $old ? _kept_lines($old->{lines}, \%drop) : ([], []);
+    # a new override carries the series' organizer, guests and reminders, as a phone's does (an occurrence inherits nothing in RFC 5545)
+    unless ($old) {
+        my ($mp, $ms) = _kept_lines($m->{lines}, {});
+        $props = [ grep { /^(?:ORGANIZER|ATTENDEE)[;:]/i } @$mp ];
+        $subs = [ map { @$_ } components_of($m->{lines}, 'VALARM') ];
+    }
+    my @alarms;
+    if (defined $f{alarms}) { @alarms = alarm_lines($f{alarms}, title => $f{title}, email => $c->me, keep => [ components_of([ 'BEGIN:X', @$subs, 'END:X' ], 'VALARM') ]); $subs = [ drop_components($subs, 'VALARM') ] }
     my $now = _stamp();
     my $seq = $m->{props}{SEQUENCE}[0]{value} // 0;
     my @event = ('BEGIN:VEVENT', 'UID:' . ($m->{props}{UID}[0]{value} // $it->{file} =~ s/\.ics$//r), dt_line('RECURRENCE-ID', $occ->{rid}), "DTSTAMP:$now", ($old ? () : ("CREATED:$now")), "LAST-MODIFIED:$now",
-                 'SEQUENCE:' . ($old ? _next_seq($old) : ($seq =~ /^\d+$/ ? $seq : 0)), $c->_prop_lines(%f, repeat => 'none'), @$props, @$subs, 'END:VEVENT');
+                 'SEQUENCE:' . ($old ? _next_seq($old) : ($seq =~ /^\d+$/ ? $seq : 0)), $c->_prop_lines(%f, repeat => 'none'), @$props, @alarms, @$subs, 'END:VEVENT');
     my %gone = $old ? ("$old->{lines}" => 1) : ();
     return _calendar_text($it, (map { $_->{lines} } grep { !$gone{"$_->{lines}"} } @{ $v->{items} }), \@event, map { $_->{lines} } @{ $v->{others} });
 }
@@ -667,8 +782,19 @@ sub save ($c) {
         my %f = $c->fields;
         my $etag = $c->param('etag') // '';
         my %keep = (mail_token => $c->_mail_token, cal => $it->{cal}, file => $it->{file}, etag => $etag, is_new => 0, recurring => ($it->{master}{props}{RRULE} ? 1 : 0), instance => $it->{instances}, excluded => $it->{excluded},
-                    custom_rule => ($f{repeat} eq 'keep' ? $it->{master}{props}{RRULE}[0]{value} : undef), $c->_choice($it, $occ, $all, $f{back}));
+                    custom_rule => ($f{repeat} eq 'keep' ? _rrule($it->{master}) : undef), $c->_choice($it, $occ, $all, $f{back}));
+        $f{error} //= $c->_guest_refusal($it, %f) if !$one;
+        $f{attendees} = undef if $one;           # the guests are the series': an occurrence's form shows them, never changes them
         if ($f{error}) { $c->_editor(%f, %keep, error => $f{error}); return $c->render('edit', status => 400) }
+        my $to = (!$one && length $f{cal} && $f{cal} ne $it->{cal}{slug}) ? $c->_cal($f{cal}) : undef;
+        if ($to) {
+            # another calendar picked: the event moves there with its changes
+            my ($fresh, $err, $status) = length $etag && $etag eq $it->{etag} ? $c->_move($it, $to, $c->_rewrite($it, %f)) : (undef, 'This event was changed somewhere else after you opened it; open it again.', 409);
+            if ($err) { $c->_editor(%f, %keep, error => $err); return $c->render('edit', status => $status) }
+            my $n = $c->_notify(old => $it, new => $fresh, notify => $f{notify});
+            $c->flash(notice => 'Saved "' . $f{title} . "\" in $to->{name}." . _notified_words($n));
+            return $c->redirect_to(length $f{back} ? $f{back} : '/app/?m=' . sprintf('%04d-%02d', @{ $f{start} }[0, 1]));
+        }
         my $r = length $etag ? eval { $c->app->dav->put($c->me, $it->{href}, ($one ? $c->_override($it, $one, %f) : $c->_rewrite($it, %f)), etag => $etag) } : { stale => 1 };
         if (!$r) { $c->_editor(%f, %keep, error => 'The calendar server refused the change: ' . _clean($@)); return $c->render('edit', status => 503) }
         if ($r->{stale}) {
@@ -677,7 +803,9 @@ sub save ($c) {
             return $c->render('edit', status => 409);
         }
         if (my $mail = $c->_mail_token) { $c->_mail_event($mail, $it->{cal}{slug}, $it->{file}, $it->{master}{props}{UID}[0]{value} // $it->{file} =~ s/\.ics$//r) }
-        $c->flash(notice => 'Saved "' . $f{title} . '"' . ($one ? " for $keep{occ}{when} only" : '') . '.');
+        my ($fresh) = $c->_has_guests($it, %f) ? $c->_item($it->{cal}{slug}, $it->{file}) : ();
+        my $n = $fresh ? $c->_notify(old => $it, new => $fresh) : undef;
+        $c->flash(notice => 'Saved "' . $f{title} . '"' . ($one ? " for $keep{occ}{when} only" : '') . '.' . _notified_words($n));
         return $c->redirect_to(length $f{back} ? $f{back} : '/app/?m=' . sprintf('%04d-%02d', @{ $f{start} }[0, 1]));
     });
 }
@@ -697,13 +825,16 @@ sub remove ($c) {
             my $r = length $etag ? eval { $c->app->dav->put($c->me, $it->{href}, $c->_exclude($it, $occ), etag => $etag) } : { stale => 1 };
             return $c->render(text => 'The calendar server refused: ' . _clean($@) . "\n", status => 503) unless $r;
             if ($r->{stale}) { $c->flash(error => 'This event was changed somewhere else after you opened it; look at it again before deleting it.'); return $c->redirect_to($ch{choice}{one}) }
-            $c->flash(notice => 'Removed "' . $title->($occ->{override} // $it->{master}) . "\" on $ch{occ}{when} from the series; the others stay.");
+            my ($fresh) = $c->_has_guests($it) ? $c->_item($it->{cal}{slug}, $it->{file}) : ();
+            my $n = $fresh ? $c->_notify(old => $it, new => $fresh) : undef;
+            $c->flash(notice => 'Removed "' . $title->($occ->{override} // $it->{master}) . "\" on $ch{occ}{when} from the series; the others stay." . _notified_words($n));
             return $c->redirect_to($back);
         }
         my $r = eval { $c->app->dav->delete($c->me, $it->{href}, (length $etag ? (etag => $etag) : ())) };
         return $c->render(text => 'The calendar server refused: ' . _clean($@) . "\n", status => 503) unless $r;
         if ($r->{stale}) { $c->flash(error => 'This event was changed somewhere else after you opened it; look at it again before deleting it.'); return $c->redirect_to('/app/e/' . Mojo::Util::url_escape($it->{cal}{slug}) . '/' . Mojo::Util::url_escape($it->{file}) . '?back=' . Mojo::Util::url_escape($back)) }
-        $c->flash(notice => 'Deleted "' . $title->($it->{master}) . '"' . ($it->{master}{props}{RRULE} ? ', the whole series' : '') . '.');
+        my $n = $c->_notify(old => $it, new => undef, notify => ($c->param('notify') // 1) ? 1 : 0);
+        $c->flash(notice => 'Deleted "' . $title->($it->{master}) . '"' . ($it->{master}{props}{RRULE} ? ', the whole series' : '') . '.' . _notified_words($n));
         return $c->redirect_to($back);
     });
 }
@@ -918,8 +1049,10 @@ sub suggestions ($c) {
         my $id = $c->my_id;
         my $list = defined $id ? eval { $c->mail_links->suggestions($id) } : undef;
         my @items = @{ $c->_suggestion_items($list) };
+        my $store = $c->_invites;
+        my $inv = ($store && defined $id) ? eval { $store->inbox($id) } : undef;
         $c->_common;
-        $c->stash(items => \@items, unavailable => (defined $list ? 0 : 1), cals => $c->cals, view => 'suggestions');
+        $c->stash(items => \@items, unavailable => (defined $list ? 0 : 1), cals => $c->cals, view => 'suggestions', invitations => [ map { $c->_invitation_json($_) } @{ $inv // [] } ]);
         return $c->render('suggestions');
     });
 }
@@ -1174,8 +1307,15 @@ sub _row_json ($c, $e) {
     return { calendar => $e->{cal}{slug}, calendar_name => $e->{cal}{name}, color => $e->{cal}{color}, file => $e->{file}, uid => $e->{uid}, etag => $e->{etag},
              title => $e->{title}, location => $e->{location}, description => $e->{description} // '',
              start => _iso_dt($tz, @{ $e->{start} }), end => _iso_dt($tz, @{ $e->{end} }), all_day => _b($e->{allday}),
-             recurring => _b($e->{recurring}), recurrence_id => $e->{rid}, changed => _b($e->{instance}) };
+             recurring => _b($e->{recurring}), recurrence_id => $e->{rid}, occurrence_key => $e->{okey}, changed => _b($e->{instance}),
+             alarms => _alarms_json($e->{alarms}), organizer => $e->{organizer}, attendees => _guests_json($e->{guests}), is_organizer => _b($c->_mine($e->{organizer}, $e->{guests})) };
 }
+# the reminders and the guests as the API gives them: every key present, null where nothing is known
+sub _alarms_json ($l) { return [ map { { minutes_before => $_->{minutes_before}, action => $_->{action}, (defined $_->{minutes_before} ? () : (trigger => $_->{trigger}, related => $_->{related})) } } @{ $l // [] } ] }
+sub _guests_json ($l) { return [ map { { email => $_->{email}, name => $_->{name}, role => $_->{role}, rsvp_status => $_->{rsvp_status} } } @{ $l // [] } ] }
+# is the account the one who sends this event's invitations? (no guests: it is the account's own event; guests and no ORGANIZER:
+# the account's too -- the first save here writes it; an ORGANIZER of someone else: the account is a guest)
+sub _mine ($c, $org, $guests) { return 1 unless $org; return lc $org->{email} eq lc $c->me ? 1 : 0 }
 # one stored event (or one occurrence of a series) as the API shows it: the form's reading of it (_fill), in ISO 8601
 sub _event_json ($c, $it, $occ = undef) {
     my %f = $c->_fill($it, $occ);
@@ -1189,11 +1329,15 @@ sub _event_json ($c, $it, $occ = undef) {
     my $seq = $p->{SEQUENCE}[0]{value} // 0;
     return { calendar => $it->{cal}{slug}, calendar_name => $it->{cal}{name}, color => $it->{cal}{color}, file => $it->{file}, uid => ($m->{props}{UID}[0]{value} // ''), etag => $it->{etag},
              title => $f{title}, location => $f{location}, description => $f{notes}, start => $start, end => $end, all_day => _b($f{allday}),
-             recurring => _b($f{recurring}), repeat => ($f{repeat} eq 'keep' ? 'custom' : $f{repeat}), rrule => $m->{props}{RRULE}[0]{value},
+             recurring => _b($f{recurring}), repeat => ($f{repeat} eq 'keep' ? 'custom' : $f{repeat}), rrule => _rrule($m),
              changed_occurrences => ($it->{instances} // 0) + 0, excluded_occurrences => ($it->{excluded} // 0) + 0,
              recurrence_id => ($occ ? $occ->{key} : undef), changed => _b($occ && $occ->{override}),
              sequence => ($seq =~ /^\d+$/ ? $seq + 0 : 0),
-             created => _stamp_iso($p->{CREATED}[0]{value}), last_modified => _stamp_iso($p->{'LAST-MODIFIED'}[0]{value}) };
+             created => _stamp_iso($p->{CREATED}[0]{value}), last_modified => _stamp_iso($p->{'LAST-MODIFIED'}[0]{value}),
+             occurrence_key => ($occ ? $occ->{key} : defined _rrule($m) ? wall_key(@{ _wall($m->{start}) }) : undef),
+             alarms => _alarms_json(alarms_of(($occ && $occ->{override}) ? $occ->{override}{lines} : $m->{lines})),
+             organizer => organizer_of($m->{props}), attendees => _guests_json(attendees_of($p->{ATTENDEE} ? $p : $m->{props})),
+             is_organizer => _b($c->_mine(organizer_of($m->{props}), attendees_of($m->{props}))) };
 }
 # the form's fields from a JSON body -- title, location, description, repeat (none|daily|weekly|monthly|yearly|custom), all_day, start and
 # end as ISO 8601 -- over the stored event's fields (%have, from _fill: a key left out keeps its value; a start given alone moves the
@@ -1233,6 +1377,16 @@ sub _json_fields ($c, $b, %have) {
     else { $e = $allday ? [ ymd_from_days(days_from_ymd(@$s) + 1) ] : epoch_local($tz, local_epoch($tz, @$s) + 3600) }
     if ($allday) { @f{qw(start_date start_time end_date end_time)} = (_ymd(@$s), '', _ymd(ymd_from_days(days_from_ymd(@$e) - 1)), '') }
     else { @f{qw(start_date start_time end_date end_time)} = (_ymd(@$s), sprintf('%02d:%02d', @$s[3, 4]), _ymd(@$e), sprintf('%02d:%02d', @$e[3, 4])) }
+    # the guests and the reminders: a key left out keeps what is there (undef), an empty list removes them all
+    if (exists $b->{attendees}) { my ($g, $err) = parse_attendees($b->{attendees} // []); return (error => $err) if $err; $f{attendees} = $c->_drop_me($g) }
+    if (exists $b->{alarms}) { my ($a, $err) = parse_alarms($b->{alarms} // []); return (error => $err) if $err; $f{alarms} = $a }
+    $f{notify} = 1;
+    if (defined $b->{notify}) {
+        my $v = $b->{notify};
+        return (error => 'notify is true or false') if ref $v && !(Scalar::Util::blessed($v) && $v->isa('JSON::PP::Boolean'));
+        $f{notify} = ($v && "$v" !~ /^(?:false|no|off|0)$/i) ? 1 : 0;
+    }
+    if (defined $b->{to_calendar}) { return (error => 'to_calendar is a calendar\'s slug') if ref $b->{to_calendar}; $f{to_calendar} = "$b->{to_calendar}" }
     return $c->_validate(%f, allday => $allday);
 }
 # the event a JSON route names: _item on the path's calendar and file, with the occurrence ?recurrence_id= names; answers the
@@ -1257,6 +1411,8 @@ sub api_mkcalendar ($c) {
         my $b = $c->_jbody // return;
         my $name = _trim($b->{name}); $name =~ s/\s+/ /g;
         return $c->_jerr(400, 'A name of 1 to 100 characters is needed.') unless length $name && length $name <= 100;
+        my %color = defined $b->{color} ? $c->_calendar_props({ color => $b->{color} }) : ();
+        return $c->_jerr(400, $color{error}) if $color{error};
         my $slug = lc($name) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
         $slug = substr($slug, 0, 60) || 'calendar';
         my %taken = map { $_->{slug} => 1 } @{ $c->cals };
@@ -1265,7 +1421,9 @@ sub api_mkcalendar ($c) {
         my $r = eval { $c->app->dav->mkcalendar($c->me, Hearth::Calendar::DAV::user_path($c->me) . Hearth::Calendar::DAV::esc($try) . '/', $name) };
         return $c->_jerr(503, 'The calendar server did not answer: ' . _clean($@)) unless $r;
         return $c->_jerr(409, 'A calendar by that name is there already.') if $r->{exists};
-        return $c->render(json => { slug => $try, name => $name }, status => 201);
+        my $href = Hearth::Calendar::DAV::user_path($c->me) . Hearth::Calendar::DAV::esc($try) . '/';
+        my $set = %color ? eval { $c->app->dav->proppatch($c->me, $href, %color) } : undef;
+        return $c->render(json => { slug => $try, name => $name, ($set ? (color => $color{color}) : ()) }, status => 201);
     });
 }
 sub api_events ($c) {
@@ -1305,7 +1463,8 @@ sub api_create ($c) {
         my ($r, $uid, $err) = $c->_put_new($cal, %f);
         return $c->_jerr(503, $err) if $err;
         my ($it) = $c->_item($cal->{slug}, "$uid.ics");
-        return $c->render(json => ($it ? $c->_event_json($it) : { calendar => $cal->{slug}, file => "$uid.ics", uid => $uid }), status => 201);
+        my $n = $it ? $c->_notify(old => undef, new => $it, notify => $f{notify}) : undef;
+        return $c->render(json => { ($it ? %{ $c->_event_json($it) } : (calendar => $cal->{slug}, file => "$uid.ics", uid => $uid)), invitations => _notified_json($n) }, status => 201);
     });
 }
 sub api_update ($c) {
@@ -1315,15 +1474,33 @@ sub api_update ($c) {
         my %have = $c->_fill($it, $occ);
         my %f = $c->_json_fields($b, %have);
         return $c->_jerr(400, $f{error}) if $f{error};
+        return $c->_jerr(400, 'The guests are the series\'; change them without recurrence_id.') if $occ && defined $f{attendees};
+        if (my $no = $c->_guest_refusal($it, %f)) { return $c->_jerr(403, $no) }
         my $etag = defined $b->{etag} && length $b->{etag} ? "$b->{etag}" : $it->{etag};
-        my $r = eval { $c->app->dav->put($c->me, $it->{href}, ($occ ? $c->_override($it, $occ, %f) : $c->_rewrite($it, %f)), etag => $etag) };
-        return $c->_jerr(503, 'The calendar server refused the change: ' . _clean($@)) unless $r;
-        return $c->_jerr(409, 'This event was changed somewhere else after you read it; read it again before changing it.', current => $c->_event_json($it, $occ)) if $r->{stale};
-        my ($fresh) = $c->_item($it->{cal}{slug}, $it->{file});
+        my $text = $occ ? $c->_override($it, $occ, %f) : $c->_rewrite($it, %f);
+        my $fresh;
+        if (defined $f{to_calendar} && $f{to_calendar} ne $it->{cal}{slug}) {
+            # another calendar: the whole event moves (its changes with it); one occurrence cannot leave its series
+            return $c->_jerr(400, 'One occurrence cannot move to another calendar: move the series (no recurrence_id).') if $occ;
+            my $to = $c->_cal($f{to_calendar}) or return $c->_jerr(404, 'No such calendar (to_calendar).');
+            return $c->_jerr(409, 'This event was changed somewhere else after you read it; read it again before changing it.', current => $c->_event_json($it)) if $etag ne $it->{etag};
+            my ($err, $status);
+            ($fresh, $err, $status) = $c->_move($it, $to, $text);
+            return $c->_jerr($status, $err) if $err;
+        }
+        else {
+            my $r = eval { $c->app->dav->put($c->me, $it->{href}, $text, etag => $etag) };
+            return $c->_jerr(503, 'The calendar server refused the change: ' . _clean($@)) unless $r;
+            return $c->_jerr(409, 'This event was changed somewhere else after you read it; read it again before changing it.', current => $c->_event_json($it, $occ)) if $r->{stale};
+            ($fresh) = $c->_item($it->{cal}{slug}, $it->{file});
+        }
+        my $n = $fresh ? $c->_notify(old => $it, new => $fresh, notify => $f{notify}) : undef;
         my ($focc) = $fresh && $occ ? $c->_occurrence($fresh, $occ->{key}) : ();
-        return $c->render(json => $fresh ? $c->_event_json($fresh, $focc) : { ok => \1 });
+        return $c->render(json => $fresh ? { %{ $c->_event_json($fresh, $focc) }, invitations => _notified_json($n) } : { ok => \1 });
     });
 }
+# ?notify=false on a delete: the guests are not told (a cancel is sent otherwise)
+sub _notify_param ($c) { my $v = $c->param('notify'); return (defined $v && $v =~ /^(?:false|no|off|0)$/i) ? 0 : 1 }
 sub api_remove ($c) {
     return $c->_api_page(sub {
         my ($it, $err) = $c->_item;
@@ -1337,12 +1514,15 @@ sub api_remove ($c) {
             my $r = eval { $c->app->dav->put($c->me, $it->{href}, $c->_exclude($it, $occ), etag => (defined $etag && length $etag ? $etag : $it->{etag})) };
             return $c->_jerr(503, 'The calendar server refused: ' . _clean($@)) unless $r;
             return $c->_jerr(409, 'This event was changed somewhere else after you read it; read it again before deleting it.') if $r->{stale};
-            return $c->render(json => { ok => \1, deleted => 'occurrence', recurrence_id => $key });
+            my ($fresh) = $c->_has_guests($it) ? $c->_item($it->{cal}{slug}, $it->{file}) : ();
+            my $n = $fresh ? $c->_notify(old => $it, new => $fresh, notify => _notify_param($c)) : undef;
+            return $c->render(json => { ok => \1, deleted => 'occurrence', recurrence_id => $key, invitations => _notified_json($n) });
         }
         my $r = eval { $c->app->dav->delete($c->me, $it->{href}, (defined $etag && length $etag ? (etag => $etag) : ())) };
         return $c->_jerr(503, 'The calendar server refused: ' . _clean($@)) unless $r;
         return $c->_jerr(409, 'This event was changed somewhere else after you read it; read it again before deleting it.') if $r->{stale};
-        return $c->render(json => { ok => \1, deleted => ($it->{master}{props}{RRULE} ? 'series' : 'event') });
+        my $n = $c->_notify(old => $it, new => undef, notify => _notify_param($c));
+        return $c->render(json => { ok => \1, deleted => ($it->{master}{props}{RRULE} ? 'series' : 'event'), invitations => _notified_json($n) });
     });
 }
 # the settings: the suite's zone and week start (features.calendar), the account's mail-links switches (null when the table is not there)
@@ -1395,6 +1575,448 @@ sub api_suggestion_dismiss ($c) {
     return $c->_jerr(404, $NOT_VALID) unless $row;
     eval { $c->mail_links->dismiss($token, $id, Hearth::Calendar::MailExtract::sender_address($row->{sender})) };
     return $c->render(json => { ok => \1, token => $token });
+}
+
+# ---- guests and invitations (docs/calendar.md "Guests and invitations") ---------------------------------------------------------
+# An event's guests are ATTENDEEs in its own .ics, the account the ORGANIZER; saving one with guests mails them the invitation
+# (iTIP REQUEST, RFC 5546, as iMIP, RFC 6047) from the account's own address over the suite's submission port as the account
+# (Hearth::Calendar::Post: a two-minute token of the calendar's OAuth client; Postfix counts it against the account's mail-out
+# limit like any mail). A change the guests would notice sends an update (the SEQUENCE the edit raised), a guest taken off the
+# list and a deleted event a CANCEL. A guest who is an account of this suite gets the invitation in the calendar's Invitations
+# too (calendar.inbox): Yes or Maybe there puts the event in their calendar and sets their answer on the organizer's event at
+# once. An answer by mail from anyone (Accept in Gmail, Outlook, Apple Mail, Thunderbird) reaches the organizer's INBOX, where
+# the reply runner (`hearth calendar invite-replies`, Hearth::Calendar::Replies) reads it and sets that guest's answer.
+sub _invites ($c) { my $s = eval { $c->app->invites }; return ($s && eval { $s->tables_ok }) ? $s : undef }
+sub _account ($c) { return { account_id => $c->my_id, email => lc $c->me } }
+# a VEVENT's RRULE, read without bringing an empty one to life (a later `if ($props->{RRULE})` would take it for a series)
+sub _rrule ($ev) { my $r = $ev->{props}{RRULE}; return (ref $r eq 'ARRAY' && @$r && defined $r->[0]{value}) ? $r->[0]{value} : undef }
+# the event's words for the mail: title, when (in the suite's zone), where, notes, how it repeats, the guests
+sub _words ($c, $it) {
+    my %f = $c->_fill($it);
+    my $tz = $c->tz;
+    my @sd = split /-/, $f{start_date}; my @ed = split /-/, $f{end_date};
+    my ($s, $e) = $f{allday} ? ([@sd], [ ymd_from_days(days_from_ymd(@ed) + 1) ]) : ([ @sd, split(/:/, $f{start_time}) ], [ @ed, split(/:/, $f{end_time}) ]);
+    my %rep = (daily => 'every day', weekly => 'every week', monthly => 'every month', yearly => 'every year', keep => 'by its own rule');
+    return { title => $f{title}, when => Hearth::Calendar::Invite::when_words(start => $s, end => $e, tz => $tz), where => $f{location}, notes => $f{notes},
+             repeats => $rep{ $f{repeat} } // '', guests => [ map { $_->{email} } @{ attendees_of($it->{master}{props}) } ] };
+}
+# when the event (the series) is over, as an epoch, for the reply runner's list; undef for a series with no end it can see
+sub _ends_at ($c, $it) {
+    return undef if defined _rrule($it->{master});
+    my %f = $c->_fill($it);
+    my @ed = split /-/, $f{end_date};
+    return $f{allday} ? local_epoch($c->tz, ymd_from_days(days_from_ymd(@ed) + 1)) : local_epoch($c->tz, @ed, split(/:/, $f{end_time}), 0);
+}
+sub _starts_at ($c, $it) {
+    my %f = $c->_fill($it);
+    my @sd = split /-/, $f{start_date};
+    return $f{allday} ? local_epoch($c->tz, @sd) : local_epoch($c->tz, @sd, split(/:/, $f{start_time}), 0);
+}
+# one message of iTIP to some guests: ($ok, $error)
+sub _mail_itip ($c, $method, $text, $to, $words, %o) {
+    return (1, undef) unless @$to;
+    my $from = lc(delete $o{from} // $c->me);
+    my ($raw) = eval { Hearth::Calendar::Invite::message(method => $method, organizer => { email => $from, name => $c->_my_name }, to => $to, ics => $text, event => $words, %o) };
+    return (0, 'the invitation could not be written: ' . _clean($@)) unless $raw;
+    my $ok = eval { $c->app->post->send(account => $c->_account, from => $from, to => [ map { ref $_ ? $_->{address} : $_ } @$to ], message => $raw); 1 };
+    return $ok ? (1, undef) : (0, 'the invitation was not sent: ' . _clean($@));
+}
+# the guests of this suite among @emails: each gets the invitation (or the cancel) in the calendar's Invitations, and the copy in their
+# calendar (when they said yes or maybe) follows the change
+sub _deliver_local ($c, $method, $text, $it, @emails) {
+    my $store = $c->_invites or return;
+    my $m = $it->{master};
+    my $uid = $m->{props}{UID}[0]{value} // return;
+    my $seq = $m->{props}{SEQUENCE}[0]{value} // 0; $seq = 0 unless $seq =~ /^\d+$/;
+    for my $e (@emails) {
+        my $acct = eval { $store->resolve($e) } or next;
+        next if $acct->{email} eq lc $c->me;
+        my $row = eval { $store->deliver(account_id => $acct->{account_id}, address => $e, organizer_id => $c->my_id, organizer => lc $c->me, uid => $uid, sequence => $seq + ($method eq 'CANCEL' ? 1 : 0),
+                                         ics => $text, summary => _trim(unescape($m->{props}{SUMMARY}[0]{value})), starts_at => $c->_starts_at($it), method => $method) } or next;
+        next unless defined $row->{cal_slug} && defined $row->{file};
+        my $href = Hearth::Calendar::DAV::user_path($acct->{email}) . Hearth::Calendar::DAV::esc($row->{cal_slug}) . '/' . Hearth::Calendar::DAV::esc($row->{file});
+        my $dav = $c->app->dav;
+        if ($method eq 'CANCEL') { eval { $dav->delete($acct->{email}, $href) }; eval { $store->answered($acct->{account_id}, $row->{invite_id}, 'cancelled', cal_slug => undef, file => undef) }; next }
+        my $have = eval { $dav->get($acct->{email}, $href) } or next;
+        eval { $dav->put($acct->{email}, $href, Hearth::Calendar::Invite::guest_copy($text, $e, $row->{state}), etag => $have->{etag}) };
+    }
+    return;
+}
+# after a write: the mail the change calls for, and the records. old => the item before (undef: a new event), new => the item as written
+# (undef: deleted); notify => 0 sends nothing. Answers { sent => [..], updated => [..], cancelled => [..], error } or undef (no guests either side)
+sub _notify ($c, %o) {
+    my ($old, $new) = @o{qw(old new)};
+    my $orgs = [ grep { $_ } map { $_ ? organizer_of($_->{master}{props}) : undef } $old, $new ];
+    return undef unless grep { lc $_->{email} eq lc $c->me } @$orgs;
+    my @was = $old ? @{ attendees_of($old->{master}{props}) } : ();
+    my @now = $new ? @{ attendees_of($new->{master}{props}) } : ();
+    return undef unless @was || @now;
+    my %now = map { $_->{email} => 1 } @now;
+    my %was = map { $_->{email} => 1 } @was;
+    my @removed = grep { !$now{ $_->{email} } } @was;
+    my %r = (sent => [], updated => [], cancelled => [], error => undef);
+    my $store = $c->_invites;
+    my $uid = ($new // $old)->{master}{props}{UID}[0]{value};
+    my $addr = sub (@g) { return [ map { { address => $_->{email}, name => $_->{name} } } @g ] };
+    my @err;
+    if (($o{notify} // 1) && $new && @now) {
+        my $text = itip_request($new->{v});
+        my $words = $c->_words($new);
+        my @fresh = grep { !$was{ $_->{email} } } @now;
+        my @known = grep { $was{ $_->{email} } } @now;
+        # the guests who had it get an update only when something they would see changed (a reminder or an answer recorded is the organizer's)
+        @known = () if $old && Hearth::Calendar::Invite::itip_signature(itip_request($old->{v})) eq Hearth::Calendar::Invite::itip_signature($text) && !$o{force};
+        if ($o{only}) { my %on = map { $_ => 1 } @{ $o{only} }; @fresh = grep { $on{ $_->{email} } } @fresh; @known = grep { $on{ $_->{email} } } @known }
+        my ($ok1, $e1) = $c->_mail_itip('REQUEST', $text, $addr->(@fresh), $words);
+        push @{ $r{sent} }, map { $_->{email} } @fresh if $ok1; push @err, $e1 if $e1;
+        my ($ok2, $e2) = $c->_mail_itip('REQUEST', $text, $addr->(@known), $words, update => 1);
+        push @{ $r{updated} }, map { $_->{email} } @known if $ok2; push @err, $e2 if $e2;
+        $c->_deliver_local('REQUEST', $text, $new, map { $_->{email} } @fresh, @known);
+    }
+    if (($o{notify} // 1) && @removed && $old) {
+        my $text = itip_cancel($old->{v}, attendees => \@removed, ($new ? (sequence => (($new->{master}{props}{SEQUENCE}[0]{value} // 0) =~ /^(\d+)$/ ? $1 : 1)) : ()));
+        my ($ok, $e) = $c->_mail_itip('CANCEL', $text, $addr->(@removed), $c->_words($old));
+        push @{ $r{cancelled} }, map { $_->{email} } @removed if $ok; push @err, $e if $e;
+        $c->_deliver_local('CANCEL', $text, $old, map { $_->{email} } @removed);
+    }
+    if ($store && defined $uid) {
+        eval {
+            if ($new && @now) {
+                my $seq = $new->{master}{props}{SEQUENCE}[0]{value} // 0;
+                $store->sent($c->my_id, uid => $uid, cal_slug => $new->{cal}{slug}, file => $new->{file}, sequence => ($seq =~ /^\d+$/ ? $seq : 0),
+                             summary => _trim(unescape($new->{master}{props}{SUMMARY}[0]{value})), guests => scalar @now, ends_at => $c->_ends_at($new));
+            }
+            else { $store->gone($c->my_id, $uid) }
+            1;
+        };
+    }
+    $r{error} = join('; ', @err) if @err;
+    return \%r;
+}
+sub _notified_json ($n) { return undef unless $n; return { sent => $n->{sent}, updated => $n->{updated}, cancelled => $n->{cancelled}, error => $n->{error} } }
+# the words of a notification for the page's flash: " Invitations sent to 2 guests." and the like
+sub _notified_words ($n) {
+    return '' unless $n;
+    my @w;
+    push @w, 'invitation sent to ' . _people_n(scalar @{ $n->{sent} }) if @{ $n->{sent} };
+    push @w, 'update sent to ' . _people_n(scalar @{ $n->{updated} }) if @{ $n->{updated} };
+    push @w, 'cancellation sent to ' . _people_n(scalar @{ $n->{cancelled} }) if @{ $n->{cancelled} };
+    my $s = @w ? ' ' . ucfirst(join(', ', @w)) . '.' : '';
+    $s .= " But: $n->{error}." if $n->{error};
+    return $s;
+}
+sub _people_n ($n) { return $n == 1 ? '1 guest' : "$n guests" }
+# does a write touch guests? (the event had some, or the change names some): only then is the event read back and the mail weighed
+sub _has_guests ($c, $it, %f) { return ($it->{master}{props}{ATTENDEE} || (ref $f{attendees} eq 'ARRAY' && @{ $f{attendees} })) ? 1 : 0 }
+# the guests a change may touch: refused when the account is a guest of the event (only the organizer changes the list)
+sub _guest_refusal ($c, $it, %f) {
+    return undef unless $it && defined $f{attendees};
+    my $org = organizer_of($it->{master}{props});
+    return undef if !$org || lc $org->{email} eq lc $c->me;
+    return "You are a guest of this event; only its organizer ($org->{email}) changes the guests.";
+}
+# the guests the input names, less the account itself (an organizer is no guest of their own event)
+sub _drop_me ($c, $g) { return $g unless ref $g eq 'ARRAY'; my $me = lc $c->me; return [ grep { $_->{email} ne $me } @$g ] }
+
+# ---- moving an event to another calendar --------------------------------------------------------------------------------------------
+# the file as it is now ($text: already rewritten) into the other calendar under the same name, then the old one deleted (If-Match):
+# ($new_item, undef) or (undef, 'why', $status)
+sub _move ($c, $it, $to, $text) {
+    my $href = $to->{href} . Hearth::Calendar::DAV::esc($it->{file});
+    my $r = eval { $c->app->dav->put($c->me, $href, $text, create => 1) };
+    return (undef, 'The calendar server refused the move: ' . _clean($@), 503) unless $r;
+    return (undef, "$to->{name} has an event of that file name already; nothing was moved.", 409) if $r->{stale};
+    my $d = eval { $c->app->dav->delete($c->me, $it->{href}, etag => $it->{etag}) };
+    if (!$d || $d->{stale}) {
+        eval { $c->app->dav->delete($c->me, $href) };      # back as it was: the copy goes, the original stays
+        return (undef, 'This event was changed somewhere else after you read it; nothing was moved.', 409) if $d;
+        return (undef, 'The calendar server refused the move: ' . _clean($@), 503);
+    }
+    my $store = $c->_invites;
+    my $uid = $it->{master}{props}{UID}[0]{value};
+    eval { $store->moved($c->my_id, $uid, $to->{slug}, $it->{file}) } if $store && defined $uid;
+    my ($fresh) = $c->_item($to->{slug}, $it->{file});
+    return ($fresh, undef);
+}
+
+# ---- the JSON family: calendars, guests, invitations ------------------------------------------------------------------------------
+# PATCH /app/api/calendars/<slug> {name, color}: what a phone's "Edit calendar" does (PROPPATCH displayname, calendar-color)
+sub _calendar_props ($c, $b) {
+    my %p;
+    if (exists $b->{name}) { my $n = _trim($b->{name} // ''); $n =~ s/\s+/ /g; return (error => 'A name of 1 to 100 characters is needed.') unless !ref $b->{name} && length $n && length $n <= 100; $p{name} = $n }
+    if (exists $b->{color}) {
+        my $col = $b->{color} // '';
+        return (error => 'color is #RRGGBB') unless !ref $col && $col =~ /^#?([0-9A-Fa-f]{6})$/;
+        $p{color} = '#' . uc $1;
+    }
+    return (error => 'Say what to change: name, color or both.') unless %p;
+    return %p;
+}
+sub api_calendar_change ($c) {
+    return $c->_api_page(sub {
+        my $cal = $c->_cal($c->param('cal') // '') or return $c->_jerr(404, 'No such calendar.');
+        my $b = $c->_jbody // return;
+        my %p = $c->_calendar_props($b);
+        return $c->_jerr(400, $p{error}) if $p{error};
+        my $r = eval { $c->app->dav->proppatch($c->me, $cal->{href}, %p) };
+        return $c->_jerr(503, 'The calendar server refused: ' . _clean($@)) unless $r;
+        delete $c->stash->{cals};
+        my $now = $c->_cal($cal->{slug}) // { %$cal, %p };
+        return $c->render(json => { slug => $now->{slug}, name => $now->{name}, color => $now->{color} });
+    });
+}
+# DELETE /app/api/calendars/<slug>?confirm=true: the calendar and every event in it, for good (Radicale keeps no trash: a phone's
+# delete is final too); never the last one; the guests of the account's own invitations in it are told it is cancelled
+sub _remove_calendar ($c, $cal) {
+    my $cals = $c->cals;
+    return (undef, 'This is your only calendar; make another one before deleting it (a phone and the page need one to put new events in).', 409) if @$cals < 2;
+    my $items = eval { $c->app->dav->items($c->me, $cal->{href}) };
+    return (undef, 'The calendar server did not answer: ' . _clean($@), 503) unless $items;
+    my (@cancelled, @errors);
+    for my $item (@$items) {
+        my ($file) = $item->{href} =~ m{([^/]+)/?$};
+        my ($it) = $c->_item($cal->{slug}, Hearth::Calendar::DAV::unesc($file // ''));
+        next unless $it && $it->{master}{props}{ATTENDEE};
+        my $n = $c->_notify(old => $it, new => undef);
+        push @cancelled, @{ $n->{cancelled} } if $n; push @errors, $n->{error} if $n && $n->{error};
+    }
+    my $r = eval { $c->app->dav->delete($c->me, $cal->{href}) };
+    return (undef, 'The calendar server refused: ' . _clean($@), 503) unless $r;
+    delete $c->stash->{cals};
+    return ({ deleted => $cal->{slug}, name => $cal->{name}, events => scalar @$items, cancelled => \@cancelled, (@errors ? (error => join '; ', @errors) : ()) }, undef);
+}
+sub api_calendar_remove ($c) {
+    return $c->_api_page(sub {
+        my $cal = $c->_cal($c->param('cal') // '') or return $c->_jerr(404, 'No such calendar.');
+        return $c->_jerr(400, 'Deleting a calendar deletes every event in it, for good: send confirm=true to say so.') unless ($c->param('confirm') // '') =~ /^(?:true|1|yes)$/i;
+        my ($r, $err, $status) = $c->_remove_calendar($cal);
+        return $c->_jerr($status, $err) if $err;
+        return $c->render(json => { ok => \1, %$r });
+    });
+}
+# POST /app/api/events/<cal>/<file>/invite {to: [addresses]}: the invitation again -- to every guest, or to the ones named
+sub api_invite_resend ($c) {
+    return $c->_api_page(sub {
+        my ($it, $occ) = $c->_api_item; return unless $it;
+        my $b = $c->_jbody // return;
+        my $org = organizer_of($it->{master}{props});
+        my @g = @{ attendees_of($it->{master}{props}) };
+        return $c->_jerr(400, 'This event has no guests: add some with calendar-update (attendees).') unless @g;
+        return $c->_jerr(403, "You are a guest of this event; only its organizer ($org->{email}) sends its invitations.") if $org && lc $org->{email} ne lc $c->me;
+        my @only;
+        if (defined $b->{to}) {
+            my ($l, $e) = parse_attendees($b->{to}); return $c->_jerr(400, $e) if $e;
+            my %is = map { $_->{email} => 1 } @g;
+            my @not = grep { !$is{ $_->{email} } } @$l;
+            return $c->_jerr(400, "$not[0]{email} is not a guest of this event (add guests with calendar-update)") if @not;
+            @only = map { $_->{email} } @$l;
+        }
+        my $fresh = $it;
+        unless ($org) {      # guests from a phone or an import with no ORGANIZER: the account becomes it before anything is sent
+            my $text = $c->_rewrite($it, $c->_fill_fields($it), attendees => \@g);
+            my $r = eval { $c->app->dav->put($c->me, $it->{href}, $text, etag => $it->{etag}) };
+            return $c->_jerr(503, 'The calendar server refused: ' . _clean($@)) unless $r;
+            return $c->_jerr(409, 'This event was changed somewhere else after you read it; read it again first.') if $r->{stale};
+            ($fresh) = $c->_item($it->{cal}{slug}, $it->{file});
+        }
+        my $n = $c->_notify(old => undef, new => $fresh, (@only ? (only => \@only) : ()));
+        return $c->render(json => { ok => ($n && !$n->{error} ? \1 : \0), invitations => _notified_json($n) }, status => ($n && $n->{error} ? 502 : 200));
+    });
+}
+# the form's fields of a stored event, for a rewrite that changes nothing the form knows (repeat kept as it is)
+sub _fill_fields ($c, $it) {
+    my %f = $c->_fill($it);
+    return $c->_validate(%f, repeat => 'keep', back => '', cal => $it->{cal}{slug});
+}
+# POST /app/api/events/<cal>/<file>/attendee-status {email, status, recurrence_id?}: a guest's answer set by hand. As the organizer: that
+# guest's answer on the event (no mail). As a guest (the event's ORGANIZER is someone else, email your own address on it): your answer
+# on your copy, and the organizer told -- at once when they are an account here, else by mail (an iTIP REPLY from your address)
+my %PARTSTAT = map { $_ => 1 } qw(accepted declined tentative needs-action);
+sub _attendee_status ($c, $it, $email, $status, %o) {
+    $email = valid_email($email) // return (undef, 'email is the guest\'s address', 400);
+    $status = lc($status // '');
+    return (undef, 'status is accepted, declined, tentative or needs-action', 400) unless $PARTSTAT{$status};
+    my $org = organizer_of($it->{master}{props});
+    my $mine = !$org || lc $org->{email} eq lc $c->me;
+    if (!$mine) {
+        # a guest answers for themselves: the address must be the account's own (its address, or one of its masked addresses)
+        my $store = $c->_invites;
+        my $who = $store ? eval { $store->resolve($email) } : undef;
+        my $own = $email eq lc $c->me || ($who && defined $c->my_id && $who->{account_id} == $c->my_id);
+        return (undef, "Only the organizer ($org->{email}) sets another guest's answer; yours is the address you were invited at.", 403) unless $own;
+    }
+    my ($text, $n) = Hearth::Calendar::Invite::set_partstat($it->{ics}, $email, $status);
+    return (undef, "$email is not a guest of this event.", 404) unless $n;
+    my $r = eval { $c->app->dav->put($c->me, $it->{href}, $text, etag => $it->{etag}) };
+    return (undef, 'The calendar server refused: ' . _clean($@), 503) unless $r;
+    return (undef, 'This event was changed somewhere else after you read it; read it again first.', 409) if $r->{stale};
+    my ($fresh) = $c->_item($it->{cal}{slug}, $it->{file});
+    my %told;
+    if (!$mine && $status ne 'needs-action') {
+        # the organizer of this suite: their event at once; anyone else: a REPLY by mail from the guest's own address
+        my $store = $c->_invites;
+        my $uid = $it->{master}{props}{UID}[0]{value};
+        my $oacct = $store ? eval { $store->resolve($org->{email}) } : undef;
+        my $ev = $oacct && defined $uid ? eval { $store->event($oacct->{account_id}, $uid) } : undef;
+        if ($ev) { $told{organizer} = $c->_tell_organizer($oacct, $ev, $email, $status) ? 'updated' : 'not updated' }
+        else {
+            my $reply = Hearth::Calendar::Invite::itip_reply($it->{v}, $email, $status);
+            my ($ok, $e) = $reply ? $c->_mail_itip('REPLY', $reply, [ { address => $org->{email}, name => $org->{name} } ], $c->_words($it), answer => $status, from => $email) : (0, 'nothing to answer');
+            $told{organizer} = $ok ? 'mailed' : 'not mailed'; $told{error} = $e if $e;
+        }
+    }
+    return ({ event => $fresh, %told }, undef);
+}
+# a suite organizer's event: that guest's answer set over CalDAV as the organizer (calendar.invites says where the event is)
+sub _tell_organizer ($c, $oacct, $ev, $address, $status) {
+    my $href = Hearth::Calendar::DAV::user_path($oacct->{email}) . Hearth::Calendar::DAV::esc($ev->{cal_slug}) . '/' . Hearth::Calendar::DAV::esc($ev->{file});
+    my $dav = $c->app->dav;
+    for (1 .. 2) {      # once more when someone wrote in between
+        my $have = eval { $dav->get($oacct->{email}, $href) } or return 0;
+        my ($text, $n) = Hearth::Calendar::Invite::set_partstat($have->{ics}, $address, $status);
+        return 0 unless $n;
+        my $r = eval { $dav->put($oacct->{email}, $href, $text, etag => $have->{etag}) } or return 0;
+        return 1 unless $r->{stale};
+    }
+    return 0;
+}
+sub api_attendee_status ($c) {
+    return $c->_api_page(sub {
+        my ($it) = $c->_api_item; return unless $it;
+        my $b = $c->_jbody // return;
+        my ($r, $err, $status) = $c->_attendee_status($it, $b->{email} // $c->me, $b->{status});
+        return $c->_jerr($status, $err) if $err;
+        return $c->render(json => { ($r->{event} ? %{ $c->_event_json($r->{event}) } : ()), (defined $r->{organizer} ? (organizer_told => $r->{organizer}) : ()), (defined $r->{error} ? (error => $r->{error}) : ()) });
+    });
+}
+# the account's invitations from organizers of this suite
+sub _invitation_json ($c, $row) {
+    my $v = Hearth::Calendar::ICal::parse_vobject($row->{ics} // '');
+    my ($ev) = grep { $_->{tag} eq 'VEVENT' } @{ $v->{items} };
+    my $p = $ev ? parse_props($ev->{lines}) : {};
+    my $tz = $c->tz;
+    my ($start, $end, $allday);
+    if (my $s = $p->{DTSTART} && parse_dt($p->{DTSTART}[0]{value}, $p->{DTSTART}[0]{params})) {
+        $allday = $s->{time} ? 0 : 1;
+        my $e = $p->{DTEND} && parse_dt($p->{DTEND}[0]{value}, $p->{DTEND}[0]{params});
+        my $conv = sub ($d) { return [ @{ $d->{date} } ] unless $d->{time}; return epoch_local($tz, local_epoch(_zone_of($d, $tz), @{ $d->{date} }, @{ $d->{time} })) };
+        $start = _iso_dt($tz, @{ $conv->($s) });
+        $end = $e ? _iso_dt($tz, @{ $conv->($e) }) : undef;
+    }
+    my %st = (new => 'needs-action');
+    return { invitation_id => $row->{invite_id} + 0, state => $row->{state}, rsvp_status => $st{ $row->{state} } // $row->{state}, uid => $row->{uid}, address => $row->{address},
+             organizer => organizer_of($p) // { email => $row->{organizer}, name => undef }, title => _trim(unescape($p->{SUMMARY}[0]{value})) || $row->{summary},
+             location => _trim(unescape($p->{LOCATION}[0]{value})), description => _trim(unescape($p->{DESCRIPTION}[0]{value})), start => $start, end => $end, all_day => _b($allday),
+             recurring => _b($p->{RRULE}), attendees => _guests_json(attendees_of($p)), calendar => $row->{cal_slug}, file => $row->{file},
+             received_at => _iso($row->{received_at}), answered_at => _iso($row->{answered_at}) };
+}
+sub api_invitations ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $store = $c->_invites or return $c->_jerr(503, 'Invitations are not available right now (the database did not answer, or the schema is not migrated).');
+    my $rows = eval { $store->inbox($c->my_id, all => (($c->param('all') // '') =~ /^(?:1|true|yes)$/i ? 1 : 0)) } // return $c->_jerr(503, 'The database did not answer.');
+    my @items = map { $c->_invitation_json($_) } @$rows;
+    return $c->render(json => { items => \@items, total => scalar @items, waiting => scalar(grep { $_->{state} eq 'new' } @items) });
+}
+# an answer to an invitation of this suite: Yes/Maybe puts the event into a calendar of the account's (the one named, the one it is in
+# already, else the first) with the answer on it; No takes it out; the organizer's event gets the answer at once either way
+sub _answer_invitation ($c, $iid, $answer, $slug = undef) {
+    my $store = $c->_invites or return (undef, 'Invitations are not available right now.', 503);
+    my $row = eval { $store->inbox_item($c->my_id, $iid) } or return (undef, 'No such invitation.', 404);
+    $answer = lc($answer // '');
+    $answer = 'accepted' if $answer =~ /^(?:yes|accept)$/; $answer = 'declined' if $answer =~ /^(?:no|decline)$/; $answer = 'tentative' if $answer =~ /^(?:maybe)$/;
+    return (undef, 'answer is accepted, tentative or declined (yes, maybe, no)', 400) unless $answer =~ /^(?:accepted|tentative|declined)$/;
+    return (undef, 'The organizer cancelled this event.', 409) if $row->{state} eq 'cancelled';
+    my $dav = $c->app->dav;
+    my ($cal_slug, $file) = @$row{qw(cal_slug file)};
+    if ($answer eq 'declined') {
+        if (defined $cal_slug && defined $file && (my $cal = $c->_cal($cal_slug))) { eval { $dav->delete($c->me, $cal->{href} . Hearth::Calendar::DAV::esc($file)) } }
+        ($cal_slug, $file) = (undef, undef);
+    }
+    else {
+        my $cal = (defined $slug && length $slug) ? ($c->_cal($slug) // return (undef, 'No such calendar.', 404)) : ((defined $cal_slug ? $c->_cal($cal_slug) : undef) // $c->cals->[0]);
+        return (undef, 'No calendar yet: make one first.', 404) unless $cal;
+        if (defined $cal_slug && $cal_slug ne $cal->{slug} && (my $was = $c->_cal($cal_slug))) { eval { $dav->delete($c->me, $was->{href} . Hearth::Calendar::DAV::esc($file)) } }
+        $file //= Digest::SHA::sha1_hex($row->{uid}) . '.ics';
+        my $href = $cal->{href} . Hearth::Calendar::DAV::esc($file);
+        my $text = Hearth::Calendar::Invite::guest_copy($row->{ics}, $row->{address}, $answer);
+        my $have = eval { $dav->get($c->me, $href) };
+        my $r = eval { $dav->put($c->me, $href, $text, ($have ? (etag => $have->{etag}) : (create => 1))) };
+        return (undef, 'The calendar server refused: ' . _clean($@), 503) unless $r && !$r->{stale};
+        ($cal_slug, $file) = ($cal->{slug}, $file);
+    }
+    eval { $store->answered($c->my_id, $iid, $answer, cal_slug => $cal_slug, file => $file) };
+    my $told = 0;
+    if (defined $row->{organizer_id}) {
+        my $ev = eval { $store->event($row->{organizer_id}, $row->{uid}) };
+        $told = $c->_tell_organizer({ account_id => $row->{organizer_id}, email => $row->{organizer} }, $ev, $row->{address}, $answer) if $ev;
+    }
+    my $now = eval { $store->inbox_item($c->my_id, $iid) } // { %$row, state => $answer, cal_slug => $cal_slug, file => $file };
+    return ({ %{ $c->_invitation_json($now) }, organizer_told => _b($told) }, undef);
+}
+sub api_invitation_answer ($c) {
+    return $c->_api_page(sub {
+        my $b = $c->_jbody // return;
+        my ($r, $err, $status) = $c->_answer_invitation($c->param('id'), $b->{answer}, $b->{calendar});
+        return $c->_jerr($status, $err) if $err;
+        return $c->render(json => $r);
+    });
+}
+
+# ---- the same on the pages ------------------------------------------------------------------------------------------------------------
+sub calendars_page ($c) {
+    return $c->_page(sub {
+        $c->_common;
+        $c->stash(cals => $c->cals, view => 'calendars');
+        return $c->render('calendars');
+    });
+}
+sub calendar_edit ($c) {
+    return $c->_page(sub {
+        my $cal = $c->_cal($c->param('cal') // '') or return $c->render(text => "No such calendar.\n", status => 404);
+        my %p = $c->_calendar_props({ name => $c->param('name'), color => $c->param('color') });
+        if ($p{error}) { $c->flash(error => $p{error}); return $c->redirect_to('/app/calendars') }
+        my $r = eval { $c->app->dav->proppatch($c->me, $cal->{href}, %p) };
+        $c->flash($r ? (notice => "Saved \"$p{name}\".") : (error => 'The calendar server refused: ' . _clean($@)));
+        return $c->redirect_to('/app/calendars');
+    });
+}
+sub calendar_delete ($c) {
+    return $c->_page(sub {
+        my $cal = $c->_cal($c->param('cal') // '') or return $c->render(text => "No such calendar.\n", status => 404);
+        unless ($c->param('confirm')) { $c->flash(error => "Tick the box to say that every event in \"$cal->{name}\" goes too."); return $c->redirect_to('/app/calendars') }
+        my ($r, $err) = $c->_remove_calendar($cal);
+        $c->flash($err ? (error => $err) : (notice => "Deleted the calendar \"$cal->{name}\" and its $r->{events} event" . ($r->{events} == 1 ? '' : 's') . '.'
+                  . (@{ $r->{cancelled} } ? ' Cancellation sent to ' . _people_n(scalar @{ $r->{cancelled} }) . '.' : '')));
+        return $c->redirect_to('/app/calendars');
+    });
+}
+sub event_answer ($c) {
+    return $c->_page(sub {
+        my ($it, $err) = $c->_item;
+        return $c->render(text => "$err\n", status => ($err =~ /did not answer/ ? 503 : 404)) unless $it;
+        my $back = ($c->param('back') // '') =~ m{^/app/[^\s]*$} ? $c->param('back') : '/app/';
+        my ($r, $e) = $c->_attendee_status($it, $c->param('email') // $c->me, $c->param('status'));
+        my %w = (accepted => 'yes', declined => 'no', tentative => 'maybe', 'needs-action' => 'no answer yet');
+        $c->flash($e ? (error => $e) : (notice => 'Your answer: ' . ($w{ lc($c->param('status') // '') } // '') . '.' . (($r->{organizer} // '') eq 'mailed' ? ' The organizer was told by mail.' : ($r->{organizer} // '') eq 'updated' ? ' The organizer\'s calendar shows it.' : '') . ($r->{error} ? " But: $r->{error}." : '')));
+        return $c->redirect_to('/app/e/' . Mojo::Util::url_escape($it->{cal}{slug}) . '/' . Mojo::Util::url_escape($it->{file}) . '?back=' . Mojo::Util::url_escape($back));
+    });
+}
+sub event_invite_resend ($c) {
+    return $c->_page(sub {
+        my ($it, $err) = $c->_item;
+        return $c->render(text => "$err\n", status => ($err =~ /did not answer/ ? 503 : 404)) unless $it;
+        my $n = $c->_notify(old => undef, new => $it);
+        $c->flash($n && !$n->{error} ? (notice => 'Sent again.' . _notified_words($n)) : (error => 'Nothing was sent' . ($n && $n->{error} ? ": $n->{error}" : ': you are not the organizer, or the event has no guests') . '.'));
+        return $c->redirect_to('/app/e/' . Mojo::Util::url_escape($it->{cal}{slug}) . '/' . Mojo::Util::url_escape($it->{file}));
+    });
+}
+sub invitation_answer ($c) {
+    return $c->_page(sub {
+        my ($r, $err) = $c->_answer_invitation($c->param('id'), $c->param('answer'), $c->param('calendar'));
+        my %w = (accepted => 'Added to your calendar: yes.', tentative => 'Added to your calendar: maybe.', declined => 'Declined.');
+        $c->flash($err ? (error => $err) : (notice => ($w{ $r->{state} } // 'Saved.') . ($r->{organizer_told} ? ' The organizer\'s calendar shows your answer.' : '')));
+        return $c->redirect_to('/app/suggestions');
+    });
 }
 
 1;
@@ -1481,6 +2103,10 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 <p class="hint"><a href="/app/new#propose">Propose an event from text</a></p>
 <p class="hint"><a href="/app/suggestions">Suggestions<%= $sugg_n ? " ($sugg_n)" : '' %></a></p>
 % }
+% if (defined $inv_n) {
+<p class="hint"><a href="/app/suggestions#invitations">Invitations<%= $inv_n ? " ($inv_n)" : '' %></a></p>
+% }
+<p class="hint"><a href="/app/calendars">Rename, recolour or delete a calendar</a></p>
 <p class="hint"><a href="/app/settings">Mail links and settings</a></p>
 <p class="hint"><a href="/app/import">Import a calendar</a> (.ics, or a .zip of them)</p>
 <p class="hint">All times in <%= $tz %>. Phones: <code>https://<%= $c->req->url->to_abs->host %>/</code> with your email and password.</p>
@@ -1625,7 +2251,7 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 % }
 </div>
 <div class="form-row"><label class="form-label" for="cal">Calendar</label>
-% if ($is_new) {
+% if ($is_new || !$occ) {
 <select class="form-select" id="cal" name="cal">
 %   for my $cc (@$cals) {
 <option value="<%= $cc->{slug} %>"<%== $cal && $cal->{slug} eq $cc->{slug} ? ' selected' : '' %>><%= $cc->{name} %></option>
@@ -1637,6 +2263,28 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 </div></div>
 <div class="form-row"><label class="form-label" for="loc">Location</label><input class="form-input" type="text" id="loc" name="location" value="<%= $location %>" maxlength="200" autocomplete="off"></div>
 <div class="form-row"><label class="form-label" for="notes">Notes</label><textarea class="form-textarea" id="notes" name="notes" maxlength="20000"><%= $notes %></textarea></div>
+<div class="row"><div class="form-row"><label class="form-label" for="rem">Reminder</label><select class="form-select" id="rem" name="reminder">
+% for my $o ((defined $reminder_note ? [ keep => "keep as it is ($reminder_note)" ] : ()), [ '' => 'none' ], [ 0 => 'at the start' ], [ 5 => '5 minutes before' ], [ 10 => '10 minutes before' ], [ 15 => '15 minutes before' ], [ 30 => '30 minutes before' ], [ 60 => '1 hour before' ], [ 120 => '2 hours before' ], [ 1440 => '1 day before' ], [ 2880 => '2 days before' ], [ 10080 => '1 week before' ]) {
+<option value="<%= $o->[0] %>"<%== "$reminder" eq "$o->[0]" ? ' selected' : '' %>><%= $o->[1] %></option>
+% }
+</select></div><div class="form-row"><label class="form-label" for="remhow">how</label><select class="form-select" id="remhow" name="reminder_how"><option value="display"<%== $reminder_how eq 'email' ? '' : ' selected' %>>on my phone and computer</option><option value="email"<%== $reminder_how eq 'email' ? ' selected' : '' %>>by mail</option></select></div></div>
+% if ($is_organizer && !$occ) {
+<fieldset class="guests"><legend class="form-label">Guests</legend>
+<input type="hidden" name="guests_shown" value="1">
+%   for my $g (@$guests) {
+<label class="check"><input type="checkbox" name="guest" value="<%= $g->{email} %>" checked> <%= $g->{name} ? "$g->{name} <$g->{email}>" : $g->{email} %> <small class="st st-<%= $g->{rsvp_status} %>"><%= { 'needs-action' => 'no answer yet', accepted => 'yes', declined => 'no', tentative => 'maybe', delegated => 'delegated' }->{ $g->{rsvp_status} } // $g->{rsvp_status} %></small></label>
+%   }
+<div class="form-row"><label class="form-label" for="invite">Invite</label><input class="form-input" type="text" id="invite" name="invite" value="<%= $invite %>" placeholder="ann@example.com, bob@example.org" autocomplete="off"></div>
+<p class="hint">Any email address. Saving mails them the invitation from your address; a change mails them the update, and an unticked guest is told the event is off for them.</p>
+</fieldset>
+% } elsif (@$guests) {
+<fieldset class="guests"><legend class="form-label">Guests</legend>
+<p class="hint">Organized by <%= $organizer ? ($organizer->{name} ? "$organizer->{name} <$organizer->{email}>" : $organizer->{email}) : 'you' %>.</p>
+%   for my $g (@$guests) {
+<div><%= $g->{name} ? "$g->{name} <$g->{email}>" : $g->{email} %> <small><%= { 'needs-action' => 'no answer yet', accepted => 'yes', declined => 'no', tentative => 'maybe', delegated => 'delegated' }->{ $g->{rsvp_status} } // $g->{rsvp_status} %></small></div>
+%   }
+</fieldset>
+% }
 <div class="bar"><button type="submit" class="btn btn-primary"><%= $is_new ? 'Add' : 'Save' %></button><a class="btn btn-ghost" href="<%= $back %>">Cancel</a><span class="sp"></span><small>times in <%= $tz %></small></div>
 </form>
 % if (!$is_new) {
@@ -1645,6 +2293,15 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 <input type="hidden" name="r" value="<%= $occ->{key} %>">
 %   }
 <button type="submit" class="btn btn-danger"><%= $occ ? 'Delete this event' : $recurring ? 'Delete the series' : 'Delete' %></button></form></div>
+%   if (!$is_organizer && defined $my_status) {
+<div class="bar"><span>Going?</span>
+%     for my $a ([ accepted => 'Yes' ], [ tentative => 'Maybe' ], [ declined => 'No' ]) {
+<form method="post" action="/app/e/<%= Mojo::Util::url_escape($cal->{slug}) %>/<%= Mojo::Util::url_escape($file) %>/answer"><input type="hidden" name="status" value="<%= $a->[0] %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm<%= $my_status eq $a->[0] ? ' btn-primary' : '' %>"><%= $a->[1] %></button></form>
+%     }
+</div>
+%   } elsif ($is_organizer && @$guests) {
+<div class="bar"><form method="post" action="/app/e/<%= Mojo::Util::url_escape($cal->{slug}) %>/<%= Mojo::Util::url_escape($file) %>/invite"><button type="submit" class="btn btn-sm">Send the invitation again</button></form></div>
+%   }
 % }
 % if ($conflict) {
 <div class="conflict panel"><div class="panel__body"><h3>The saved version</h3>
@@ -1798,6 +2455,31 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 % if ($notice) {
 <p class="banner banner--ok notice"><%= $notice %></p>
 % }
+<h2 id="invitations">Invitations</h2>
+% if (!@$invitations) {
+<p class="hint">No invitations from people of this server waiting. Invitations from elsewhere come by mail: your mail program answers those.</p>
+% } else {
+<ul class="sugg">
+%   for my $i (@$invitations) {
+<li><strong><%= length $i->{title} ? $i->{title} : '(no title)' %></strong><br>
+<%= ($i->{start} // '') =~ s/T(\d\d:\d\d).*$/ $1/r %><%= ${ $i->{all_day} } ? ' (all day)' : '' %><%= length $i->{location} ? ' at ' . $i->{location} : '' %><br>
+<small>From <%= $i->{organizer}{name} ? "$i->{organizer}{name} <$i->{organizer}{email}>" : $i->{organizer}{email} %>, to <%= $i->{address} %>.
+<%= { new => 'Not answered yet.', accepted => 'You said yes.', tentative => 'You said maybe.', declined => 'You said no.', cancelled => 'Cancelled by the organizer.' }->{ $i->{state} } %></small>
+%     if ($i->{state} ne 'cancelled') {
+<div class="bar">
+%       for my $a ([ accepted => 'Yes' ], [ tentative => 'Maybe' ], [ declined => 'No' ]) {
+<form method="post" action="/app/invitations/<%= $i->{invitation_id} %>/answer"><input type="hidden" name="answer" value="<%= $a->[0] %>"><button type="submit" class="btn btn-sm<%= $i->{state} eq $a->[0] ? ' btn-primary' : '' %>"><%= $a->[1] %></button></form>
+%       }
+%       if ($i->{calendar} && $i->{file}) {
+<a class="btn btn-ghost btn-sm" href="/app/e/<%= Mojo::Util::url_escape($i->{calendar}) %>/<%= Mojo::Util::url_escape($i->{file}) %>">Open</a>
+%       }
+</div>
+%     }
+</li>
+%   }
+</ul>
+% }
+% if ($ai_on) {
 <h2>Suggestions</h2>
 <p class="hint">Events the AI found in mail that came in, for accounts that turned on "Propose automatically" in <a href="/app/settings">the settings</a>. Nothing is in your calendar until you press Save.</p>
 % if ($unavailable) {
@@ -1818,6 +2500,7 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 <form method="post" action="/app/suggestions/<%= $s->{token} %>/dismiss"><button type="submit" class="btn btn-ghost btn-sm">Dismiss</button></form></div></li>
 %   }
 </ul>
+% }
 % }
 <p><a class="btn btn-ghost" href="/app/">Back to the calendar</a></p>
 </main>
@@ -1852,6 +2535,31 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 <div class="bar"><button type="submit" class="btn btn-primary">Save</button><a class="btn btn-ghost" href="/app/">Back</a></div>
 </form>
 % }
+</main>
+
+@@ calendars.html.ep
+% layout 'calendar', title => 'Calendars';
+<main class="app__main">
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+<h2>Calendars</h2>
+<p class="hint">A new name or colour shows on phones synced to the account too. Deleting a calendar deletes every event in it, for good; the guests of your own invitations in it are told they are cancelled. Your only calendar cannot be deleted.</p>
+<ul class="sugg">
+% for my $cc (@$cals) {
+<li><form class="ev" method="post" action="/app/calendars/<%= Mojo::Util::url_escape($cc->{slug}) %>/edit"><div class="row"><div class="form-row"><label class="form-label" for="n-<%= $cc->{slug} %>">Name</label><input class="form-input" id="n-<%= $cc->{slug} %>" name="name" value="<%= $cc->{name} %>" maxlength="100" required></div>
+<div class="form-row tm"><label class="form-label" for="c-<%= $cc->{slug} %>">Colour</label><input class="form-input" type="color" id="c-<%= $cc->{slug} %>" name="color" value="<%= lc $cc->{color} %>"></div></div>
+<div class="bar"><button type="submit" class="btn btn-primary btn-sm">Save</button></div></form>
+%   if (@$cals > 1) {
+<form method="post" action="/app/calendars/<%= Mojo::Util::url_escape($cc->{slug}) %>/delete" class="bar" onsubmit="return confirm('Delete <%= $cc->{name} =~ s/[\x27"\\]//gr %> and every event in it?')"><label class="check"><input type="checkbox" name="confirm" value="1"> every event in it goes too</label><button type="submit" class="btn btn-danger btn-sm">Delete</button></form>
+%   }
+</li>
+% }
+</ul>
+<p><a class="btn btn-ghost" href="/app/">Back to the calendar</a></p>
 </main>
 
 @@ nocal.html.ep
