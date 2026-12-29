@@ -122,7 +122,7 @@ sub glue ($domain, $exp, %o) {
 # moves it to glue-pending when it has written); a domain whose DNS was handed back to the registrar (delegate
 # registrar) is not moved by what the resolvers say. Add, assign and remove are Hearth::Domains::Manage's.
 sub next_state ($state, $glue_ok, $row = {}) {
-    return $state if !defined $state || $state eq 'active' || $state eq 'removing';
+    return $state if !defined $state || $state eq 'active' || $state eq 'removing' || $state eq 'removed';
     return $state if ($row->{delegate} // 'suite') eq 'registrar';
     return $state if $state eq 'added' && ref $row->{pending} eq 'HASH' && !$glue_ok;
     return $glue_ok ? 'active' : 'glue-pending';
@@ -157,6 +157,11 @@ sub problems ($r, %o) {
         push @n, "$d: being removed since " . _ago($since, $now) . '; the registrar still sends the world to the realm\'s nameservers' if defined $since && $now - $since > PENDING_NOTE_HOURS * 3600;
         return (\@p, \@n);
     }
+    if (($r->{state} // '') eq 'removed') {
+        my @named = @{ $o{config_named}{$d} // [] };
+        push @n, "$d: removed, its time to be restored ran out " . _ago($r->{keep_epoch}, $now) . '; the row stays while ' . join(', ', @named) . ' still name' . (@named == 1 ? 's' : '') . " it in the config (take it out there: features.mail.domains / features.dns.zones)" if @named && defined $r->{keep_epoch} && $r->{keep_epoch} <= $now;
+        return (\@p, \@n);
+    }
     push @n, "$d: its DNS is handed back to the registrar (the realm still serves its zone and its mail)" if ($r->{delegate} // 'suite') eq 'registrar' && !$pend;
     push @n, "$d: waiting for the registrar write since " . _ago(_epoch($pend->{at}), $now) . ($pend->{waiting} ? " -- $pend->{waiting}" : '') if $pend && !$pend->{stopped} && defined _epoch($pend->{at}) && $now - _epoch($pend->{at}) > 3600;
     if (($r->{state} // '') eq 'active' && ($r->{delegate} // 'suite') eq 'suite' && defined $r->{glue_ok} && !$r->{glue_ok}) {
@@ -181,14 +186,18 @@ sub words ($r, %o) {
     my $d = $r->{domain};
     my $state = $r->{state} // 'added';
     push @l, ($r->{base} ? "$d is the realm's own domain" : "$d belongs to " . (defined $r->{owner} ? $r->{owner} : 'no user')) . '.';
-    push @l, length($r->{registrar} // '') ? "It is registered through the registrar account \"$r->{registrar}\"." : 'No registrar account is recorded for it: its registration is not checked.';
+    push @l, $r->{no_registrar} ? 'TEST: it was added with no registrar (--registrar none): no registrar account of the realm holds it, and Hearth never asks a registrar about it.'
+           : length($r->{registrar} // '') ? "It is registered through the registrar account \"$r->{registrar}\"." : 'No registrar account is recorded for it: its registration is not checked.';
     my $pend = ref $r->{pending} eq 'HASH' ? $r->{pending} : undef;
     my $rm = ref $r->{removal} eq 'HASH' ? $r->{removal} : {};
     my %sw = ('added' => ($pend ? 'It was added; the registrar is asked to point it at the realm once the realm\'s nameservers answer for it.' : 'It was just added; nothing has been checked yet.'),
               'glue-pending' => 'It is waiting for the public resolvers to see the realm\'s nameservers (checked every 5 minutes).',
               'active' => 'It is live' . (defined $r->{active_epoch} ? ' since ' . POSIX::strftime('%Y-%m-%d', gmtime $r->{active_epoch}) : '') . '.',
               'removing' => 'It is being removed' . (defined $rm->{by} ? " (by $rm->{by})" : '') . ': mail to it is refused, and '
-                          . ($rm->{force} ? 'its zone is dropped at the next check (forced).' : 'its zone is dropped once the public resolvers no longer send it to the realm\'s nameservers.'));
+                          . ($rm->{force} ? 'its zone is dropped at the next check (forced).' : 'its zone is dropped once the public resolvers no longer send it to the realm\'s nameservers.')
+                          . restore_words($r, $now),
+              'removed' => 'It was removed' . (defined $rm->{by} ? " by $rm->{by}" : '') . (defined $rm->{at} ? " on " . substr($rm->{at}, 0, 10) : '') . ': the realm serves no zone and takes no mail for it (a message to it is refused: "' . $d . ' was removed from this realm"), even where a node\'s config still names it.'
+                          . restore_words($r, $now));
     push @l, $sw{$state} // "Its state is $state.";
     push @l, 'Its DNS is handed back to the registrar\'s own nameservers: the realm still serves its zone and its mail, but the world asks the registrar.' if ($r->{delegate} // 'suite') eq 'registrar';
     if ($pend) {
@@ -224,11 +233,20 @@ sub words ($r, %o) {
         }
     }
     my ($p, $n) = problems($r, now => $now);
-    my $level = @$p ? 'problem' : ($state eq 'active' && ($r->{glue_ok} || ($r->{delegate} // 'suite') eq 'registrar')) ? (@$n ? 'note' : 'ok') : ($state eq 'added' || $state eq 'glue-pending' || $state eq 'removing') ? 'waiting' : 'unknown';
+    my $level = @$p ? 'problem' : ($state eq 'active' && ($r->{glue_ok} || ($r->{delegate} // 'suite') eq 'registrar')) ? (@$n ? 'note' : 'ok') : ($state eq 'added' || $state eq 'glue-pending' || $state eq 'removing') ? 'waiting' : $state eq 'removed' ? 'removed' : 'unknown';
     $level = 'unknown' if $state eq 'active' && !defined $r->{glue_ok} && ($r->{delegate} // 'suite') eq 'suite';
     my %head = (problem => (@$p ? $p->[0] =~ s/^\S+: //r : 'a problem'), ok => 'ok', note => ($n->[0] // '') =~ s/^\S+: //r,
-                waiting => ($state eq 'removing' ? 'being removed' : $state eq 'added' ? ($pend ? 'added, waiting for the registrar' : 'added, not checked yet') : 'waiting for the delegation'), unknown => 'not checked yet');
-    return { headline => $head{$level}, level => $level, lines => \@l, problems => $p, notes => $n };
+                waiting => ($state eq 'removing' ? 'being removed' : $state eq 'added' ? ($pend ? 'added, waiting for the registrar' : 'added, not checked yet') : 'waiting for the delegation'), unknown => 'not checked yet',
+                removed => 'removed' . (defined $r->{keep_epoch} && $r->{keep_epoch} > $now ? ', can be restored until ' . POSIX::strftime('%Y-%m-%d', gmtime $r->{keep_epoch}) : ''));
+    return { headline => $head{$level}, level => $level, lines => \@l, problems => $p, notes => $n, badge => badge($r) };
+}
+# TEST for a domain added with no registrar (identity 023's no_registrar): shown beside it in the lists and on its status
+sub badge ($r) { return $r->{no_registrar} ? 'TEST (no registrar)' : undef }
+# how long a removal can be undone, in a sentence (empty when the row carries no time: a removal before identity 023)
+sub restore_words ($r, $now = time) {
+    return '' unless defined $r->{keep_epoch};
+    return $r->{keep_epoch} > $now ? ' It can be restored (hearth domains restore, or Restore on the admin page) until ' . POSIX::strftime('%Y-%m-%d %H:%M UTC', gmtime $r->{keep_epoch}) . '; then the row goes.'
+                                   : ' Its time to be restored is over: the checker purges the row once no node\'s config names the domain.';
 }
 
 # One row as the API, `hearth domains --json` and the page's JSON give it: the row's fields grouped (glue, registration)
@@ -251,7 +269,10 @@ sub item ($r, %o) {
         serves => $r->{serves} // [], delegate => $r->{delegate} // 'suite',
         pending => (ref $r->{pending} eq 'HASH' ? { action => $r->{pending}{action}, to => $r->{pending}{to}, asked_by => $r->{pending}{by}, asked_at => $r->{pending}{at}, request_id => (defined $r->{pending}{request_id} ? $r->{pending}{request_id} + 0 : undef),
                                                     waiting => $r->{pending}{waiting}, error => $r->{pending}{error}, stopped => $tf->($r->{pending}{stopped} ? 1 : 0) } : undef),
-        removal => (ref $r->{removal} eq 'HASH' ? { by => $r->{removal}{by}, at => $r->{removal}{at}, force => $tf->($r->{removal}{force} ? 1 : 0), restore_registrar_dns => $tf->($r->{removal}{restore_registrar_dns} ? 1 : 0), aliases => $r->{removal}{aliases} // [] } : undef),
+        removal => (ref $r->{removal} eq 'HASH' ? { by => $r->{removal}{by}, at => $r->{removal}{at}, force => $tf->($r->{removal}{force} ? 1 : 0), restore_registrar_dns => $tf->($r->{removal}{restore_registrar_dns} ? 1 : 0), aliases => $r->{removal}{aliases} // [],
+                                                    state_before => $r->{removal}{prev_state}, restore_until => $iso->($r->{keep_epoch}), registration_expired => $tf->($r->{removal}{registration_expired} ? 1 : 0) } : undef),
+        # identity 023: a domain added with no registrar (a test domain): TEST beside it
+        no_registrar => $tf->($r->{no_registrar} ? 1 : 0), badge => badge($r), restore_until => $iso->($r->{keep_epoch}),
     };
 }
 

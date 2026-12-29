@@ -127,12 +127,15 @@ sub zones ($self) { my $c = $self->certs; return () unless $c->dns_here; my @z =
 sub mail_domains ($self) {
     my $f = $self->certs->config->load->{features};
     my $m = ref $f eq 'HASH' && ref $f->{mail} eq 'HASH' ? $f->{mail}{domains} : undef;
-    return ((map { lc } grep { defined && !ref && length } (ref $m eq 'ARRAY' ? @$m : ($m))), Hearth::Domains::Source::mail($self->table_rows));
+    my @l = ((map { lc } grep { defined && !ref && length } (ref $m eq 'ARRAY' ? @$m : ($m))), Hearth::Domains::Source::mail($self->table_rows));
+    return Hearth::Domains::Source::subtract(\@l, [ Hearth::Domains::Source::out_of_mail($self->table_rows) ], $self->bd);
 }
 sub table_rows ($self) { return @{ $self->{table_rows} //= [ Hearth::Domains::Source::for_module($self->certs) ] } }
-# the domains being removed (the domains table): served by the dns until the delegation has gone, but in no bundle -- a
-# removed domain leaves its certificate at the bundle's next renewal (docs/domains.md "Removing")
-sub leaving ($self) { return Hearth::Domains::Source::removing($self->table_rows) }
+# the domains of the table that go into no bundle (docs/domains.md "Certificates"): one being removed or removed (served by
+# the dns until the delegation has gone, but its name leaves the certificate at the bundle's next renewal), and one not
+# active yet or handed back to the registrar -- Let's Encrypt cannot validate a name whose delegation is not the realm's,
+# and one such name fails the whole bundle's order. A config domain with no row is the config's, as before.
+sub leaving ($self) { return Hearth::Domains::Source::not_in_bundle($self->table_rows) }
 # the wildcard of *.<base_domain> reaches one label deeper, no further
 sub _labels ($n) { return scalar(() = $n =~ /[^.]+/g) }
 sub under_bd ($self, $n) { my $bd = $self->bd; return $n =~ /\.\Q$bd\E$/ ? 1 : 0 }

@@ -166,10 +166,30 @@ jobs:
           sudo hearth dns refresh >/dev/null
           sudo hearth dns zones | grep "other.example" >/dev/null
           sudo hearth domains assign other.example --none | grep "belongs to no user now" >/dev/null
+          sudo hearth domains list | grep -E "^other\.example\s+no user\s+TEST \(no registrar\)" >/dev/null      # --registrar none: a TEST domain (identity 023)
+          sudo hearth domains status other.example | grep "^other.example: \[TEST (no registrar)\]" >/dev/null
+          sudo hearth domains remove other.example --dry-run | grep "removing other.example would:" >/dev/null
+          sudo hearth domains remove other.example --confirm other.example --force | grep "other.example is being removed" >/dev/null
+          sudo hearth domains check | grep "other.example: removed (forced)" >/dev/null
+          sudo hearth domains list | grep -E "^other\.example\s.*\sremoved\s" >/dev/null       # the tombstone stays (restorable)
+          sudo hearth dns refresh | grep "dropped zone other.example" >/dev/null
+          ! sudo hearth dns zones | grep -q "other.example"
+          sudo hearth domains import --no-check | grep "removed, not added again" >/dev/null || sudo hearth domains import --no-check | grep "already there" >/dev/null
+          sudo hearth domains restore other.example | grep "other.example is restored" >/dev/null
+          sudo hearth dns refresh >/dev/null
+          sudo hearth dns zones | grep "other.example" >/dev/null                                    # the zone written anew
           sudo hearth domains remove other.example --confirm other.example --force | grep "other.example is being removed" >/dev/null
           sudo hearth domains check | grep "other.example: removed (forced)" >/dev/null
           sudo hearth dns refresh | grep "dropped zone other.example" >/dev/null
-          ! sudo hearth dns zones | grep -q "other.example"
+          # a config domain removed through the domains API: its tombstone overrules the config (identity 023)
+          echo "features: { dns: { zones: [cfgzone.example] } }" | sudo tee /etc/hearth/config.d/ci-cfgzone.yml >/dev/null
+          sudo hearth dns refresh >/dev/null
+          sudo hearth dns zones | grep "cfgzone.example" >/dev/null
+          sudo hearth domains remove cfgzone.example --confirm cfgzone.example --force | grep "A config names it" >/dev/null
+          sudo hearth domains check | grep "cfgzone.example: removed (forced)" >/dev/null
+          sudo hearth dns refresh | grep "dropped zone cfgzone.example" >/dev/null
+          ! sudo hearth dns zones | grep -q "cfgzone.example"
+          sudo rm /etc/hearth/config.d/ci-cfgzone.yml
           # mail for real: postfix + dovecot on the identity schema; a message to an account lands in its mailbox
           echo "ci-password" | sudo hearth account add mailbox@example.com --name Mailbox
           sudo hearth enable mail

@@ -118,15 +118,17 @@ sub base_domain ($self) { return lc($self->hearth->{base_domain} // 'example.com
 sub zones ($self) {
     my $f = $self->hearth->{features};
     my $z = (ref $f eq 'HASH' && ref $f->{dns} eq 'HASH') ? $f->{dns}{zones} : undef;
-    return Hearth::DNS::Records::zones($self->base_domain, [ (ref $z eq 'ARRAY' ? @$z : defined $z ? ($z) : ()), $self->table_zones ]);
+    my @all = Hearth::DNS::Records::zones($self->base_domain, [ (ref $z eq 'ARRAY' ? @$z : defined $z ? ($z) : ()), $self->table_zones ]);
+    return Hearth::Domains::Source::subtract(\@all, $self->{table_zones_memo}{gone} // [], $self->base_domain);     # less the tombstones (identity 023)
 }
 sub table_zones ($self) {
     return @{ $self->{table_zones} } if ref $self->{table_zones} eq 'ARRAY' && $self->{table_zones_pinned};
     my $m = $self->{table_zones_memo};
     return @{ $m->{zones} } if $m && time - $m->{at} < 60;
     require Hearth::Domains::Source;
-    my @z = eval { Hearth::Domains::Source::dns(Hearth::Domains::Source::rows(cfg => $self->hearth)) };
-    $self->{table_zones_memo} = { at => time, zones => \@z };
+    my @rows = eval { Hearth::Domains::Source::rows(cfg => $self->hearth) };
+    my @z = Hearth::Domains::Source::dns(@rows);
+    $self->{table_zones_memo} = { at => time, zones => \@z, gone => [ Hearth::Domains::Source::out_of_dns(@rows) ] };
     return @z;
 }
 

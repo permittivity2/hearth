@@ -156,7 +156,7 @@ like join("\n", @{ $l->{records}{'new.example'} }), qr/^_dmarc\.new\.example TXT
 like join("\n", @{ $l->{records}{'new.example'} }), qr/^new\.example CAA 0 issue "letsencrypt\.org"$/m, 'CAA (Let\'s Encrypt signs)';
 like join("\n", @{ $l->{records}{'new.example'} }), qr/^mail\.new\.example A 203\.0\.113\.4\nmail\.new\.example A 203\.0\.113\.5$/m, 'mail.new.example at the public addresses';
 is_deeply $l->{records}{'alpha.example'}, $before->{records}{'alpha.example'}, 'the other zones untouched';
-ok((grep { $_ eq 'new.example' } @{ $l->{certs} }), 'and a domain of the certificate bundles');
+ok(!(grep { $_ eq 'new.example' } @{ $l->{certs} }), 'but in no certificate bundle while it is not active: Let\'s Encrypt could not validate it yet (identity 023)');
 # the glue check does not move it on before the registrar write
 my $m = $dm->();
 $m->check_glue($store->get('new.example'));
@@ -181,6 +181,7 @@ $dbh->do("UPDATE identity.domains SET glue_checked_at = now() - interval '6 minu
 $r = $m->run_check;
 is_deeply $r->{moved}, [ 'new.example: glue-pending -> active' ], 'the checker: active';
 is_deeply \@mailed, [ 'root@example.com: new.example is live in the realm' ], 'a mail to every administrator';
+ok((grep { $_ eq 'new.example' } @{ $lists->()->{certs} }), 'active: now a domain of the certificate bundles');
 # a domain the registrar names the realm for already: no write
 $r = Hearth::Domains::Manage::add($ctx, domain => 'both.example');
 $serve->('both.example');
@@ -243,7 +244,7 @@ is $dbh->selectrow_array("SELECT count(*) FROM identity.audit WHERE event = 'dom
 # ---- set glue: back to the registrar and to the realm again ----------------------------------------------------------------------
 like((eval { Hearth::Domains::Manage::set_glue($ctx, 'new.example', 'registrar', confirm => 'new.exampl') } // $@), qr/type the domain's name, new\.example, to confirm/, 'the name typed to confirm');
 like((eval { Hearth::Domains::Manage::set_glue($ctx, 'example.com', 'registrar', confirm => 'example.com') } // $@), qr/hearth registrar glue, by hand/, 'the base domain\'s glue is not this');
-like((eval { Hearth::Domains::Manage::set_glue($ctx, 'manual.example', 'suite', confirm => 'manual.example') } // $@), qr/no registrar account is recorded for manual\.example/, 'by hand: no call');
+like((eval { Hearth::Domains::Manage::set_glue($ctx, 'manual.example', 'suite', confirm => 'manual.example') } // $@), qr/manual\.example was added with no registrar \(TEST\): Hearth makes no registrar call for it/, 'by hand: no call');
 $r = Hearth::Domains::Manage::set_glue($ctx, 'new.example', 'registrar', confirm => 'new.example');
 like $r->{said}, qr/asked to use its own DNS again \(request \d+\)/, 'queued';
 is $store->get('new.example')->{delegate}, 'registrar', 'delegate registrar';
@@ -276,10 +277,10 @@ my $acc = $ids->create(email => 'carol@new.example', display_name => 'Carol', se
 like((eval { Hearth::Domains::Manage::remove($ctx, 'new.example', confirm => 'new.example') } // $@), qr/cannot be removed while an account has its own address at it: carol\@new\.example/, 'an account at it blocks the removal, named');
 $ids->purge($acc);
 like((eval { Hearth::Domains::Manage::remove($ctx, 'new.example', confirm => 'nope') } // $@), qr/type the domain's name, new\.example, to confirm the removal/, 'the name typed');
-like((eval { Hearth::Domains::Manage::remove($ctx, 'alpha.example', confirm => 'alpha.example') } // $@), qr/config domains stay with the config/, 'a config domain: the config\'s');
+like join(' ', @{ Hearth::Domains::Manage::plan_remove($ctx, 'alpha.example')->{words} }), qr/A config names it \(features\.mail\.domains and features\.dns\.zones\): the tombstone overrules the config/, 'a config domain may be removed now (identity 023): the words say the tombstone overrules the config (t/90 removes one)';
 like((eval { Hearth::Domains::Manage::remove($ctx, 'example.com', confirm => 'example.com') } // $@), qr/the realm's own domain: it cannot be removed/, 'the base domain: never');
 $r = Hearth::Domains::Manage::remove($ctx, 'new.example', confirm => 'New.Example');
-like $r->{said}, qr/^new\.example is being removed: mail to it is refused from the next minute on \(1 address at it removed: shop\@new\.example\); mailboxes stay.*The registrar is left alone: it still names the realm's nameservers/, 'said, the registrar left alone by default';
+like $r->{said}, qr/^new\.example is being removed: mail to it is refused from the next minute on \("new\.example was removed from this realm"\) \(1 address at it removed: shop\@new\.example\); mailboxes stay.*The registrar is left alone: it still names the realm's nameservers.*It can be restored until \d{4}-\d\d-\d\d \d\d:\d\d UTC/, 'said, the registrar left alone by default, restorable';
 is $store->get('new.example')->{state}, 'removing', 'removing';
 is_deeply $dbh->selectcol_arrayref(q{SELECT count(*) FROM identity.aliases WHERE address LIKE '%@new.example'}), [0], 'the addresses at it gone';
 $l = $lists->();
@@ -303,13 +304,13 @@ mkdir "$d/dkim"; mkdir "$d/dkim/new.example"; spew_atomic("$d/dkim/new.example/h
     spew_atomic("$d/followed", "example.com\nold.example\n", 0644);
     like join(' ', $mail->()->follow_domains), qr/the mail domains changed \(alpha\.example in, .*old\.example out\): rendered again/, 'what moved, in and out';
 }
-# the checker: the world still asks the realm -> stays; the world asks elsewhere -> the row goes
+# the checker: the world still asks the realm -> stays; the world asks elsewhere -> removed (the tombstone)
 $r = $m->run_check;
 is_deeply $r->{removed}, [], 'the resolvers still send it here: it stays';
 $world_theirs->('new.example');
 $r = $m->run_check;
 like "@{ $r->{removed} }", qr/new\.example: removed: the public resolvers no longer send it here/, 'the world asks elsewhere: removed';
-ok !$store->get('new.example'), 'the row is gone';
+is $store->get('new.example')->{state}, 'removed', 'the row stays as its tombstone: removed (identity 023)';
 is $dbh->selectrow_array("SELECT count(*) FROM identity.audit WHERE event = 'domain.removed' AND details->>'domain' = 'new.example'"), 1, 'an audit row keeps the record';
 # the dns node drops the zone it served from the table
 {

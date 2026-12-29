@@ -167,7 +167,14 @@ sub nameservers ($self) {
 # base_domain and features.dns.zones (Hearth::DNS::Records::zones: the list the fleet listener reads the same way)
 # ... plus the domains table's zones (Hearth::Domains::Source: a domain added through the domains API is served here
 # without a config edit, and stays served while it is being removed, until the registrar no longer sends the world here)
-sub zones ($self) { return Hearth::DNS::Records::zones($self->base_domain, [ $self->config_zones, $self->table_zones ]) }
+# ... less the tombstones: a domain removed through the domains API (identity 023) is no zone here, the config's own too --
+# the base domain never
+sub zones ($self) {
+    require Hearth::Domains::Source;
+    my @z = Hearth::DNS::Records::zones($self->base_domain, [ $self->config_zones, $self->table_zones ]);
+    return Hearth::Domains::Source::subtract(\@z, [ $self->tombstoned_zones ], $self->base_domain);
+}
+sub tombstoned_zones ($self) { return Hearth::Domains::Source::out_of_dns($self->table_rows) }
 sub config_zones ($self) { my $z = $self->fcfg->{zones}; return ref $z eq 'ARRAY' ? @$z : defined $z ? ($z) : () }
 sub table_rows ($self) { require Hearth::Domains::Source; return Hearth::Domains::Source::for_module($self) }
 sub table_zones ($self) { return Hearth::Domains::Source::dns($self->table_rows) }
@@ -175,7 +182,7 @@ sub table_zones ($self) { return Hearth::Domains::Source::dns($self->table_rows)
 # the facts the admin page and the domains checker read (docs/fleet.md "Admin requests and facts", docs/domains.md): the
 # nameserver names, the public addresses and the zones this node serves -- a login or API node has no dns block, and the
 # domains checker compares the delegation of every domain with these
-sub admin_facts ($self) { return { nameservers => [ $self->nameservers ], public_ip => [ $self->public_ips ], zones => [ $self->zones ] } }
+sub admin_facts ($self) { return { nameservers => [ $self->nameservers ], public_ip => [ $self->public_ips ], zones => [ $self->zones ], config_zones => [ map { lc(ref $_ eq 'HASH' ? $_->{name} // '' : $_) } $self->config_zones ] } }
 
 # the web feature's host names, when it is enabled (every host, whatever the zone; the zone gets the ones
 # under it through the web feature's dns_records, like every module's)
@@ -738,8 +745,14 @@ sub sync_zones ($self) {
     # or the administrator forced it): its records and the zone go from the database. Only a zone this node served FROM THE
     # TABLE is ever dropped -- a config zone left out of the config stays as it always did (docs/dns.md).
     my %table_now = map { $_ => 1 } $self->table_zones;
+    my %tomb = map { $_ => 1 } $self->tombstoned_zones;
+    delete $table_now{$_} for keys %tomb;
     my @dropped;
-    for my $zone (sort grep { !$want->{$_} && !$table_now{$_} } @{ $self->state->{table_zones} // [] }) {
+    # ... and a zone the domains table says is removed (its tombstone, identity 023), a config zone among them: the
+    # administrator removed the domain through the domains API, which is the config's word overruled on purpose
+    my %cand = map { $_ => 1 } (@{ $self->state->{table_zones} // [] }, keys %tomb);
+    delete $cand{ lc $self->base_domain };
+    for my $zone (sort grep { !$want->{$_} && !$table_now{$_} } keys %cand) {
         my ($id) = $dbh->selectrow_array('SELECT id FROM domains WHERE name = ?', undef, $zone);
         unless (defined $id) { push @dropped, $zone; next }
         unless ($self->dry_run) {

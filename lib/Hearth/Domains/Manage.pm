@@ -21,11 +21,18 @@ use Hearth::Domains::Store;
 #   add($x, same)                                          { domain, request_id, said, steps }      dies with words when refused
 #   assign($x, $domain, $owner | undef)                    { domain, from, to, said }
 #   set_glue($x, $domain, $to, confirm => $typed)          { domain, to, request_id, said }
-#   remove($x, $domain, confirm => , force => , restore_registrar_dns => )   { domain, aliases, request_id, said }
+#   remove($x, $domain, confirm => , force => , restore_registrar_dns => )   { domain, aliases, request_id, said, keep_until }
+#   restore($x, $domain)                                   { domain, state, aliases, said }   (a removal undone, within keep_days)
+#   plan_remove($x, $domain)                               { domain, row, accounts, aliases, config, expired, no_registrar, words => [ ... ] }  (no write)
 #   owner_of($x, $text)                                    the account for an address or an id (dies), undef for none/''
 #
-# Every change writes an audit row (identity.audit: domain.added, domain.assigned, domain.glue, domain.removing) with the
-# domain and who; the node that makes the registrar write records domain.glue-set, the checker domain.removed.
+# Every change writes an audit row (identity.audit: domain.added, domain.assigned, domain.glue, domain.removing,
+# domain.restored) with the domain and who; the node that makes the registrar write records domain.glue-set, the checker
+# domain.removed (the zone gone, the tombstone kept) and domain.purged (the tombstone's time over, the row deleted).
+#
+# A removal is a tombstone (identity 023; docs/domains.md "Removing"): the row stays in 'removing', then 'removed', and
+# subtracts the domain from every list the config makes -- so a domain a node's config names can be removed here too, and
+# put back with restore within keep_days (features.domains.keep_days, 14).
 
 use constant REQUEST_KIND => 'domains.set-glue';
 
@@ -53,6 +60,45 @@ sub config_domains ($x) {
     push @d, map { ref $_ eq 'HASH' ? $_->{name} : $_ } _list(ref $f->{dns} eq 'HASH' ? $f->{dns}{zones} : undef);
     my %s; return grep { length && !$s{$_}++ } map { lc } @d;
 }
+
+# the domains the realm's configs name, as far as this caller can see: its own config, and what the mail and dns nodes
+# report in their facts (config_domains, config_zones; hearthd with identity 023) -- { domain => [ 'mail', 'dns' ] }
+sub config_named ($x) {
+    my %n;
+    my $f = ref $x->{cfg}{features} eq 'HASH' ? $x->{cfg}{features} : {};
+    $n{ lc $_ }{mail} = 1 for grep { length } _list(ref $f->{mail} eq 'HASH' ? $f->{mail}{domains} : undef);
+    $n{ lc $_ }{dns} = 1 for grep { defined && length } map { ref $_ eq 'HASH' ? $_->{name} : $_ } _list(ref $f->{dns} eq 'HASH' ? $f->{dns}{zones} : undef);
+    for my $row (@{ $x->{facts} // [] }) {
+        my $fx = ref $row->{facts} eq 'HASH' ? $row->{facts} : {};
+        if (($row->{feature} // '') eq 'mail') { $n{ lc $_ }{mail} = 1 for grep { defined && !ref } @{ $fx->{config_domains} // [] } }
+        if (($row->{feature} // '') eq 'dns')  { $n{ lc $_ }{dns} = 1 for grep { defined && !ref } @{ $fx->{config_zones} // [] } }
+    }
+    delete $n{ _bd($x) };
+    return { map { my $d = $_; ($d => [ grep { $n{$d}{$_} } qw(mail dns) ]) } keys %n };
+}
+# the nodes whose config still names a domain (from their facts), for the words: [ 'hearth-pmail81 (mail)', ... ]
+sub config_nodes ($x, $d) {
+    my @n;
+    for my $row (@{ $x->{facts} // [] }) {
+        my $fx = ref $row->{facts} eq 'HASH' ? $row->{facts} : {};
+        my $k = ($row->{feature} // '') eq 'mail' ? 'config_domains' : ($row->{feature} // '') eq 'dns' ? 'config_zones' : next;
+        push @n, "$row->{node} ($row->{feature})" if grep { defined && !ref && lc($_) eq $d } @{ $fx->{$k} // [] };
+    }
+    return @n;
+}
+# how long a removal can be undone: features.domains.keep_days (14)
+sub keep_days ($x) {
+    my $f = ref $x->{cfg}{features} eq 'HASH' && ref $x->{cfg}{features}{domains} eq 'HASH' ? $x->{cfg}{features}{domains} : {};
+    my $v = $f->{keep_days};
+    return defined $v && !ref $v && $v =~ /^\d+$/ ? $v + 0 : 14;
+}
+# is the domain's registration out of good standing at its registrar's last word (expired, or a status that says so)
+sub registration_expired ($row) {
+    return 1 if defined $row->{reg_days_left} && $row->{reg_days_left} < 0;
+    return 1 if ($row->{reg_status} // '') =~ /expired|redemption|pending ?delete|hold|suspend/i;
+    return 0;
+}
+sub registration_bad ($row) { return registration_expired($row) || (defined $row->{reg_ok} && !$row->{reg_ok}) ? 1 : 0 }
 
 sub owner_of ($x, $text) {
     return undef if !defined $text || $text eq '' || lc $text eq 'none';
@@ -83,10 +129,12 @@ sub refusals ($x, $d) {
     return ("$d is under the realm's own domain $bd: a name there belongs to an account (its own domain) or to the realm") if $d =~ /\.\Q$bd\E$/;
     my @p;
     my $row = $x->{store}->get($d);
-    push @p, "$d is one of the realm's domains already (its state: $row->{state})" if $row;
+    # a removed one (its tombstone) may be added again: it comes back as a new domain (restore undoes the removal itself)
+    my $gone = $row && Hearth::Domains::Store::gone_state($row->{state});
+    push @p, "$d is one of the realm's domains already (its state: $row->{state})" if $row && !$gone;
     push @p, "$d is in the config already (features.mail.domains or features.dns.zones): sudo hearth domains import records it" if !$row && grep { $_ eq $d } config_domains($x);
     for my $o ($x->{store}->list) {
-        next if $o->{domain} eq $d;
+        next if $o->{domain} eq $d || Hearth::Domains::Store::gone_state($o->{state});
         push @p, "$d is under $o->{domain}, a domain of the realm: a name there belongs to an account's own domain" if $d =~ /\.\Q$o->{domain}\E$/;
         push @p, "$o->{domain}, a domain of the realm, is under $d: remove it first" if $o->{domain} =~ /\.\Q$d\E$/ && !$o->{base};
     }
@@ -132,12 +180,14 @@ sub plan_add ($x, %o) {
     }
     my @ns = nameservers($x);
     my $bundle = @p ? undef : bundle_for($x, $d);
+    my $old = $x->{store}->get($d);
     my @steps = (
-        "check the registrar: " . (!defined $reg ? '-' : length $reg ? "the account \"$reg\" holds $d, it has not expired and may be changed (a read, by the node that holds the account)" : 'none: no registrar call is made, the nameservers are moved at the registrar by hand'),
+        ($old && Hearth::Domains::Store::gone_state($old->{state}) ? ("take $d back: it was removed ($old->{state}); it comes back as a new domain (the addresses it had are not made again: restore does that, within its time)") : ()),
+        "check the registrar: " . (!defined $reg ? '-' : length $reg ? "the account \"$reg\" holds $d, it has not expired and may be changed (a read, by the node that holds the account)" : 'none: no registrar call is made at all (TEST: no registrar of the realm holds it); the nameservers are moved at the registrar by hand, if ever'),
         "make the row $d (state added), " . ($owner ? "owner $owner->{email} with the catch-all \@$d to that account" : 'no owner: mail to it is refused at RCPT until it is assigned'),
         "serve the zone $d on the realm's nameservers within a minute: SOA, NS " . join(' ', @ns) . ', MX, SPF, DMARC, CAA where Let\'s Encrypt signs, mail.' . $d,
         "take mail for $d on every mail node within a minute (Postfix's domains), with a DKIM key made once and shared by the mail nodes, its record published in the zone",
-        defined $bundle ? "put $d and *.$d in the certificate bundle $bundle (at its next order, within features.certificates.batch_minutes)" : "certificates: no realm bundles in this realm's database (the certificates feature's scope suite covers new domains by itself)",
+        defined $bundle ? "put $d and *.$d in the certificate bundle $bundle once it is active (the public resolvers send it to the realm: only then can Let's Encrypt validate it), at the bundle's next order" : "certificates: no realm bundles in this realm's database (the certificates feature's scope suite covers new domains by itself, once they are active)",
         "wait until the realm's nameservers answer for $d (SOA at each of " . join(', ', @ns) . ')',
         length($reg // '') ? "then the one registrar write: set the nameservers of $d to " . join(', ', @ns) . " at \"$reg\" (Namecheap: domains.dns.setCustom) -- skipped when they are already those; state glue-pending"
                            : "then state glue-pending: set the nameservers of $d to " . join(', ', @ns) . ' at the registrar by hand',
@@ -152,21 +202,26 @@ sub add ($x, %o) {
     die 'domains: ' . join('; ', @{ $plan->{problems} }) . "\n" if @{ $plan->{problems} };
     my $d = $plan->{domain};
     my $dbh = $x->{store}->dbh;
+    my $none = defined $o{registrar} && lc $o{registrar} eq 'none' ? 1 : 0;
+    $x->{store}->need_023 if $none;
     my $pending = { action => 'set-glue', to => 'suite', by => $x->{by}, at => _now_iso() };
+    my $old = $x->{store}->get($d);
     my $begun = $dbh->{AutoCommit} ? $dbh->begin_work : 0;
     my $ok = eval {
-        $x->{store}->add(domain => $d, registrar => $plan->{registrar}, account_id => $plan->{account_id}, state => 'added', added_by => $x->{by} // '', serves => [ Hearth::Domains::Store::SERVES_ALL ], pending => $pending, delegate => 'suite');
+        $x->{store}->delete($d) if $old && Hearth::Domains::Store::gone_state($old->{state});      # a tombstone: the domain comes back new
+        $x->{store}->add(domain => $d, registrar => $plan->{registrar}, account_id => $plan->{account_id}, state => 'added', added_by => $x->{by} // '', serves => [ Hearth::Domains::Store::SERVES_ALL ], pending => $pending, delegate => 'suite', no_registrar => $none);
         _catchall($x, $d, $plan->{account_id});
         $dbh->commit if $begun;
         1;
     };
     unless ($ok) { my $e = $@; eval { $dbh->rollback } if $begun; die $e }
-    _audit($x, 'domain.added', domain => $d, registrar => $plan->{registrar}, owner => $plan->{owner});
+    _audit($x, 'domain.added', domain => $d, registrar => $plan->{registrar}, owner => $plan->{owner}, ($none ? (no_registrar => 1) : ()), ($old ? (was => $old->{state}) : ()));
     my $rid = length $plan->{registrar} ? _queue($x, domain => $d, to => 'suite') : undef;
     if (defined $rid) { $pending->{request_id} = $rid + 0; $x->{store}->set_pending($d, $pending) }
     my $said = "$d is added: the realm serves its zone and takes its mail within a minute. "
              . (length $plan->{registrar} ? "Once the realm's nameservers answer for it, the node that holds the registrar account \"$plan->{registrar}\" points its nameservers here" . (defined $rid ? " (request $rid)" : $x->{requests} ? '' : ' (no request queue in this realm: the node does it at its next minute)') . '; the public resolvers are then asked every 5 minutes until both agree.'
-                                          : 'Set its nameservers to ' . join(', ', @{ $plan->{nameservers} }) . ' at the registrar by hand; the public resolvers are then asked every 5 minutes until both agree.');
+                                          : 'No registrar is asked (TEST: no registrar). Set its nameservers to ' . join(', ', @{ $plan->{nameservers} }) . ' at the registrar by hand if it is ever to be live; the public resolvers are asked every 5 minutes, and it goes into a certificate bundle only once both agree.');
+    $said = "It was removed before ($old->{state}); it is back as a new domain. $said" if $old;
     return { domain => $d, request_id => $rid, said => $said, steps => $plan->{steps}, registrar => $plan->{registrar}, owner => $plan->{owner} };
 }
 
@@ -191,7 +246,7 @@ sub assign ($x, $domain, $owner) {
     my $row = _get($x, $domain);
     my $d = $row->{domain};
     die "domains: $d is the realm's own domain: it belongs to no account\n" if $row->{base};
-    die "domains: $d is being removed\n" if $row->{state} eq 'removing';
+    die "domains: $d is " . ($row->{state} eq 'removed' ? 'removed' : 'being removed') . ": restore it first\n" if Hearth::Domains::Store::gone_state($row->{state});
     my $a = owner_of($x, $owner);
     my $dbh = $x->{store}->dbh;
     my $begun = $dbh->{AutoCommit} ? $dbh->begin_work : 0;
@@ -217,8 +272,10 @@ sub set_glue ($x, $domain, $to, %o) {
     my $d = $row->{domain};
     die "domains: to is 'suite' (the realm's nameservers) or 'registrar' (the registrar's own DNS)\n" unless ($to // '') =~ /^(?:suite|registrar)$/;
     die "domains: $d is the realm's own domain: its glue records (ns1/ns2 at their addresses) are changed with hearth registrar glue, by hand\n" if $row->{base};
-    die "domains: $d is being removed\n" if $row->{state} eq 'removing' && $to eq 'suite';
+    die "domains: $d is " . ($row->{state} eq 'removed' ? 'removed' : 'being removed') . ": restore it first\n" if Hearth::Domains::Store::gone_state($row->{state}) && $to eq 'suite';
+    die "domains: $d was added with no registrar (TEST): Hearth makes no registrar call for it -- change its nameservers at the registrar by hand\n" if $row->{no_registrar};
     die "domains: no registrar account is recorded for $d: Hearth makes no registrar call for it -- change its nameservers at the registrar by hand\n" unless length($row->{registrar} // '');
+    die "domains: " . registration_words($row) . " -- a registrar takes no change to such a domain; nothing is asked of it\n" if $to eq 'registrar' && registration_bad($row);
     _confirm($d, $o{confirm}, $to eq 'suite' ? "pointing its nameservers at the realm" : "handing its DNS back to the registrar");
     my $pending = { action => 'set-glue', to => $to, by => $x->{by}, at => _now_iso() };
     $x->{store}->set_delegate($d, $to);
@@ -234,41 +291,149 @@ sub set_glue ($x, $domain, $to, %o) {
 
 # ---- remove ---------------------------------------------------------------------------------------------------------------
 
+# the registration's state in words, for a refusal or a removal's answer
+sub registration_words ($row) {
+    my $d = $row->{domain};
+    return "the registration of $d expired on $row->{reg_expires} at the registrar" . (length($row->{registrar} // '') ? " account \"$row->{registrar}\"" : '') if defined $row->{reg_days_left} && $row->{reg_days_left} < 0 && defined $row->{reg_expires};
+    return "the registrar says $d is not in good standing (status " . ($row->{reg_status} // 'unknown') . (defined $row->{reg_error} && length $row->{reg_error} ? "; $row->{reg_error}" : '') . ')';
+}
+
+# the row of a domain to remove: the table's, or -- a domain only a config names, never imported -- a row made for it now
+# (serving what the config says), so its tombstone can say it is removed
+sub _row_for_removal ($x, $d, %o) {
+    my $row = Hearth::Util::valid_domain($d) ? $x->{store}->get($d) : undef;
+    return $row if $row;
+    my $named = config_named($x)->{$d};
+    die "domains: $d is not one of the realm's domains\n" unless $named;
+    return { domain => $d, state => 'active', registrar => '', serves => $named, config_only => 1, base => 0 } if $o{plan};
+    $x->{store}->add(domain => $d, registrar => '', state => 'active', added_by => ($x->{by} // '') . ' (recorded at its removal)', serves => [ @$named ]);
+    return $x->{store}->get($d);
+}
+
+# what removing a domain would do, in words (the page shows them before the button; the API's answer says the same)
+sub plan_remove ($x, $domain) {
+    my $d = lc($domain // '');
+    my $row = _row_for_removal($x, $d, plan => 1);
+    my @acc = $row->{config_only} ? () : $x->{store}->accounts_at($d);
+    my @aliases = $x->{store}->aliases_at($d);
+    my @nodes = config_nodes($x, $d);
+    my $named = config_named($x)->{$d};
+    my $expired = registration_expired($row);
+    my @w;
+    push @w, "$d cannot be removed while " . (@acc == 1 ? 'an account has its own address' : scalar(@acc) . ' accounts have their own address') . ' at it: ' . join(', ', @acc) . '. Give them another address or delete them first.' if @acc;
+    push @w, "Mail to $d is refused from the next minute on (\"$d was removed from this realm\")" . (@aliases ? '; its ' . scalar(@aliases) . ' address' . (@aliases == 1 ? '' : 'es') . ' (' . join(', ', map { $_->{address} } @aliases) . ') go' : '') . '. Mailboxes stay: they belong to accounts.';
+    push @w, "Its DKIM keys are archived on the mail nodes, and it leaves its certificate bundle at the bundle's next renewal (the certificate in use keeps its name until then; nothing is revoked).";
+    push @w, "Its zone stays on the realm's nameservers until the public resolvers no longer send the world here (or at the next check, forced); then the row stays as a tombstone, state removed.";
+    push @w, "It can be restored for " . keep_days($x) . " days (everything comes back: the mail, the zone, the DKIM keys, the addresses); after that the checker deletes the row once no node's config names it.";
+    push @w, "A config names it (" . join(' and ', map { $_ eq 'mail' ? 'features.mail.domains' : 'features.dns.zones' } @$named) . (@nodes ? ' on ' . join(', ', @nodes) : '') . "): the tombstone overrules the config -- every node leaves it out -- and hearth domains import does not bring it back. Take it out of the config at leisure." if $named && @$named;
+    if ($row->{no_registrar}) { push @w, "It was added with no registrar (TEST): no registrar is asked; only the realm's side is removed." }
+    elsif ($expired) { push @w, ucfirst(registration_words($row)) . ": only the realm's side is removed; no registrar is asked, and its DNS cannot be handed back to the registrar." }
+    elsif (!length($row->{registrar} // '')) { push @w, "No registrar account is recorded for it: no registrar is asked; only the realm's side is removed." }
+    else { push @w, "The registrar account \"$row->{registrar}\" is left alone unless you ask to hand its DNS back to the registrar." }
+    return { domain => $d, row => $row, accounts => \@acc, aliases => [ map { $_->{address} } @aliases ], config => $named // [], config_nodes => \@nodes, expired => $expired, no_registrar => ($row->{no_registrar} ? 1 : 0), words => \@w };
+}
+
 sub remove ($x, $domain, %o) {
     $x->{store}->need_022;
-    my $row = _get($x, $domain);
-    my $d = $row->{domain};
-    die "domains: $d is the realm's own domain: it cannot be removed\n" if $row->{base};
-    die "domains: $d is being removed already\n" if $row->{state} eq 'removing';
+    my $d = lc($domain // '');
+    my $known = Hearth::Util::valid_domain($d) ? $x->{store}->get($d) : undef;
+    die "domains: $d is the realm's own domain: it cannot be removed\n" if $d eq _bd($x) || ($known && $known->{base});
+    die "domains: $d is " . ($known->{state} eq 'removed' ? 'removed already' : 'being removed already') . "\n" if $known && Hearth::Domains::Store::gone_state($known->{state});
+    die "domains: $d is not one of the realm's domains\n" unless $known || config_named($x)->{$d};
     _confirm($d, $o{confirm}, 'the removal');
     my @acc = $x->{store}->accounts_at($d);
     die "domains: $d cannot be removed while " . (@acc == 1 ? 'an account has its own address' : scalar(@acc) . ' accounts have their own address') . ' at it: ' . join(', ', @acc) . " -- give them another address or delete them first\n" if @acc;
-    die "domains: config domains stay with the config: $d is in features.mail.domains or features.dns.zones -- take it out there (and run hearth apply) instead\n" if grep { $_ eq $d } config_domains($x);
     my $restore = $o{restore_registrar_dns} ? 1 : 0;
-    die "domains: no registrar account is recorded for $d, so its DNS cannot be handed back from here: leave restore_registrar_dns off and change it at the registrar by hand\n" if $restore && !length($row->{registrar} // '');
+    if ($restore && $known) {
+        die "domains: $d was added with no registrar (TEST): there is no registrar to hand its DNS back to -- leave restore_registrar_dns off\n" if $known->{no_registrar};
+        die "domains: no registrar account is recorded for $d, so its DNS cannot be handed back from here: leave restore_registrar_dns off and change it at the registrar by hand\n" unless length($known->{registrar} // '');
+        die "domains: " . registration_words($known) . ": its DNS cannot be handed back -- a registrar takes no change to a domain that is not in good standing (an expired one sits on the registrar's own parking nameservers already). Leave restore_registrar_dns off: only the realm's side is removed, with no registrar call\n" if registration_bad($known);
+    }
+    elsif ($restore) { die "domains: no registrar account is recorded for $d, so its DNS cannot be handed back from here: leave restore_registrar_dns off and change it at the registrar by hand\n" }
     my $force = $o{force} ? 1 : 0;
     my $dbh = $x->{store}->dbh;
-    my @aliases = $x->{store}->aliases_at($d);
-    my $removal = { by => $x->{by}, at => _now_iso(), force => ($force ? JSON::PP::true : JSON::PP::false), restore_registrar_dns => ($restore ? JSON::PP::true : JSON::PP::false), aliases => [ map { $_->{address} } @aliases ] };
+    my $days = keep_days($x);
     my $begun = $dbh->{AutoCommit} ? $dbh->begin_work : 0;
+    my ($row, @aliases, $removal);
     my $ok = eval {
+        $row = _row_for_removal($x, $d);
+        @aliases = $x->{store}->aliases_at($d);
+        $removal = { by => $x->{by}, at => _now_iso(), force => ($force ? JSON::PP::true : JSON::PP::false), restore_registrar_dns => ($restore ? JSON::PP::true : JSON::PP::false),
+                     aliases => [ map { $_->{address} } @aliases ],
+                     # what restore puts back: the rows as they were, the state, the owner
+                     alias_rows => [ map { { address => $_->{address}, email => $_->{email}, forward_to => $_->{forward_to}, enabled => ($_->{enabled} ? JSON::PP::true : JSON::PP::false) } } @aliases ],
+                     prev_state => $row->{state}, owner => $row->{owner}, keep_days => $days,
+                     registration_expired => (registration_expired($row) ? JSON::PP::true : JSON::PP::false), config_only => ($row->{added_by} // '') =~ /recorded at its removal/ ? JSON::PP::true : JSON::PP::false };
         $dbh->do(q{DELETE FROM identity.aliases WHERE lower(address) LIKE '%@' || ?}, undef, $d);
         $x->{store}->start_removal($d, $removal);
+        $x->{store}->set_keep_until($d, $days);
         if ($restore) { $x->{store}->set_delegate($d, 'registrar'); $x->{store}->set_pending($d, { action => 'set-glue', to => 'registrar', by => $x->{by}, at => _now_iso() }) }
         else { $x->{store}->set_pending($d, undef) }
         $dbh->commit if $begun;
         1;
     };
     unless ($ok) { my $e = $@; eval { $dbh->rollback } if $begun; die $e }
-    _audit($x, 'domain.removing', domain => $d, force => $force, restore_registrar_dns => $restore, aliases => $removal->{aliases}, owner => $row->{owner});
+    my $named = config_named($x)->{$d};
+    _audit($x, 'domain.removing', domain => $d, force => $force, restore_registrar_dns => $restore, aliases => $removal->{aliases}, owner => $row->{owner}, keep_days => $days,
+           (registration_expired($row) ? (registration => 'expired') : ()), ($named && @$named ? (config => $named) : ()));
     my $rid = $restore ? _queue($x, domain => $d, to => 'registrar') : undef;
     if (defined $rid) { $x->{store}->set_pending($d, { action => 'set-glue', to => 'registrar', by => $x->{by}, at => _now_iso(), request_id => $rid + 0 }) }
-    my @s = ("$d is being removed: mail to it is refused from the next minute on" . (@aliases ? ' (' . scalar(@aliases) . ' address' . (@aliases == 1 ? '' : 'es') . ' at it removed: ' . join(', ', map { $_->{address} } @aliases) . ')' : '') . '; mailboxes stay, they belong to accounts.');
-    push @s, $restore ? "The registrar account \"$row->{registrar}\" is asked to use its own DNS again" . (defined $rid ? " (request $rid)" : '') . '.'
-                      : 'The registrar is left alone: it still names the realm\'s nameservers until someone changes that there (remove with restore_registrar_dns to hand the DNS back to the registrar).';
+    my $now = $x->{store}->get($d);
+    my @s = ("$d is being removed: mail to it is refused from the next minute on (\"$d was removed from this realm\")" . (@aliases ? ' (' . scalar(@aliases) . ' address' . (@aliases == 1 ? '' : 'es') . ' at it removed: ' . join(', ', map { $_->{address} } @aliases) . ')' : '') . '; mailboxes stay, they belong to accounts.');
+    if ($restore) { push @s, "The registrar account \"$row->{registrar}\" is asked to use its own DNS again" . (defined $rid ? " (request $rid)" : '') . '.' }
+    elsif ($row->{no_registrar}) { push @s, "It was added with no registrar (TEST): no registrar is asked; only the realm's side is removed." }
+    elsif (registration_expired($row)) { push @s, ucfirst(registration_words($row)) . ": only the realm's side is removed, and no registrar is asked." }
+    elsif (!length($row->{registrar} // '')) { push @s, 'No registrar account is recorded for it: no registrar is asked; only the realm\'s side is removed (its nameservers at the registrar are whatever they are there).' }
+    else { push @s, 'The registrar is left alone: it still names the realm\'s nameservers until someone changes that there (remove with restore_registrar_dns to hand the DNS back to the registrar).' }
     push @s, $force ? 'The zone is dropped from the realm\'s nameservers at the next check (forced), the DKIM keys are archived on the mail nodes, and the domain leaves its certificate bundle at the next renewal.'
-                    : 'The zone stays on the realm\'s nameservers until the public resolvers no longer send the world here, then it is dropped and the row deleted; the DKIM keys are archived on the mail nodes, and the domain leaves its certificate bundle at the next renewal.';
-    return { domain => $d, aliases => $removal->{aliases}, request_id => $rid, force => $force, restore_registrar_dns => $restore, said => join(' ', @s) };
+                    : 'The zone stays on the realm\'s nameservers until the public resolvers no longer send the world here, then it is dropped; the DKIM keys are archived on the mail nodes, and the domain leaves its certificate bundle at the next renewal.';
+    push @s, "A config names it (" . join(' and ', map { $_ eq 'mail' ? 'features.mail.domains' : 'features.dns.zones' } @$named) . '): the removal overrules it on every node, and hearth domains import does not bring it back; take it out of the config at leisure.' if $named && @$named;
+    my $until = defined $now->{keep_epoch} ? POSIX::strftime('%Y-%m-%d %H:%M UTC', gmtime $now->{keep_epoch}) : "$days days from now";
+    push @s, "It can be restored until $until (hearth domains restore, or Restore on the admin page).";
+    return { domain => $d, aliases => $removal->{aliases}, request_id => $rid, force => $force, restore_registrar_dns => $restore, keep_until => $until, keep_days => $days, said => join(' ', @s) };
+}
+
+# ---- restore: a removal undone --------------------------------------------------------------------------------------------
+
+sub restore ($x, $domain, %o) {
+    $x->{store}->need_023;
+    my $row = _get($x, $domain);
+    my $d = $row->{domain};
+    die "domains: $d is not removed (its state: $row->{state}): nothing to restore\n" unless Hearth::Domains::Store::gone_state($row->{state});
+    my $now = $o{now} // time;
+    die "domains: the time to restore $d ran out on " . POSIX::strftime('%Y-%m-%d', gmtime $row->{keep_epoch}) . ": hearth domains add $d brings it back as a new domain\n"
+        if defined $row->{keep_epoch} && $row->{keep_epoch} < $now && !$o{late};
+    my $rm = $row->{removal} // {};
+    my $to = $rm->{prev_state} // 'active';
+    $to = 'active' unless grep { $_ eq $to } qw(added glue-pending active);
+    my $dbh = $x->{store}->dbh;
+    my (@back, @skipped);
+    my $pend = $row->{pending};
+    my $begun = $dbh->{AutoCommit} ? $dbh->begin_work : 0;
+    my $ok = eval {
+        $x->{store}->restore_row($d, $to);
+        for my $a (@{ $rm->{alias_rows} // [] }) {
+            my ($acc) = $dbh->selectrow_array(q{SELECT account_id FROM identity.accounts WHERE lower(email) = lower(?) AND status <> 'deleted'}, undef, $a->{email} // '');
+            my ($taken) = $dbh->selectrow_array('SELECT 1 FROM identity.aliases WHERE lower(address) = lower(?)', undef, $a->{address});
+            if (!defined $acc || $taken) { push @skipped, $a->{address} . (!defined $acc ? " (its account $a->{email} is gone)" : ' (the address is in use again)'); next }
+            $dbh->do('INSERT INTO identity.aliases (address, account_id, forward_to, enabled) VALUES (?, ?, ?, ?)', undef, $a->{address}, $acc, $a->{forward_to}, ($a->{enabled} ? 1 : 0));
+            push @back, $a->{address};
+        }
+        # the removal asked the registrar to take the DNS back and that has not happened: it is called off
+        if ($pend && ($pend->{to} // '') eq 'registrar' && !$pend->{done}) { $x->{store}->set_pending($d, undef); $x->{store}->set_delegate($d, 'suite') }
+        $dbh->commit if $begun;
+        1;
+    };
+    unless ($ok) { my $e = $@; eval { $dbh->rollback } if $begun; die $e }
+    _audit($x, 'domain.restored', domain => $d, state => $to, from => $row->{state}, aliases => \@back, (@skipped ? (skipped => \@skipped) : ()));
+    my $after = $x->{store}->get($d);
+    my @s = ("$d is restored: it is $to again. From the next minute the mail nodes take its mail and bring its DKIM keys back from the archive, and the dns nodes serve its zone" . ($row->{state} eq 'removed' ? ' again (written anew: it had been dropped)' : '') . '.');
+    push @s, scalar(@back) . ' address' . (@back == 1 ? '' : 'es') . ' at it made again: ' . join(', ', @back) . '.' if @back;
+    push @s, 'Not made again: ' . join(', ', @skipped) . '.' if @skipped;
+    push @s, $to eq 'active' ? 'It goes back into its certificate bundle at the bundle\'s next order.' : 'It goes into a certificate bundle once it is active.';
+    push @s, 'Its DNS was handed back to the registrar at the removal: set glue to the realm to point it here again.' if ($after->{delegate} // 'suite') eq 'registrar';
+    push @s, 'The registrar write the removal had queued (its DNS back to the registrar) is called off.' if $pend && ($pend->{to} // '') eq 'registrar' && ($after->{delegate} // '') eq 'suite';
+    return { domain => $d, state => $to, aliases => \@back, skipped => \@skipped, said => join(' ', @s) };
 }
 
 1;

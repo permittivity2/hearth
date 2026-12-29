@@ -276,11 +276,12 @@ sub mail_domains ($self, @set) {
     my $memo = $self->{mail_domains_memo};
     unless ($memo && time - $memo->{at} < 60) {
         require Hearth::Domains::Source;
-        my @t = eval { my $s = $self->store; $s->can('dbh') && $s->dbh ? Hearth::Domains::Source::mail(Hearth::Domains::Source::rows(cfg => $self->hearth, dbh => $s->dbh, cache_file => undef)) : () };
+        my @t = eval { my $s = $self->store; $s->can('dbh') && $s->dbh ? do { my @r = Hearth::Domains::Source::rows(cfg => $self->hearth, dbh => $s->dbh, cache_file => undef); $self->{mail_domains_gone} = [ Hearth::Domains::Source::out_of_mail(@r) ]; Hearth::Domains::Source::mail(@r) } : () };
         $memo = $self->{mail_domains_memo} = { at => time, domains => \@t };
     }
     my %seen;
-    return [ grep { !$seen{$_}++ } map { lc } ($self->base_domain, (ref $extra eq 'ARRAY' ? @$extra : ()), @{ $memo->{domains} }) ];
+    my %gone = map { $_ => 1 } @{ $self->{mail_domains_gone} // [] }; delete $gone{ lc $self->base_domain };      # less the tombstones (identity 023)
+    return [ grep { !$gone{$_} && !$seen{$_}++ } map { lc } ($self->base_domain, (ref $extra eq 'ARRAY' ? @$extra : ()), @{ $memo->{domains} }) ];
 }
 
 sub startup ($self) {
@@ -445,6 +446,7 @@ sub startup ($self) {
     $aact->post('/domains/assign')->to('domains#admin_domain_assign');
     $aact->post('/domains/glue')->to('domains#admin_domain_glue');
     $aact->post('/domains/remove')->to('domains#admin_domain_remove');
+    $aact->post('/domains/restore')->to('domains#admin_domain_restore');
     $aact->post('/requests')->to('main#admin_request_add');
     $aact->post('/requests/cancel')->to('main#admin_request_cancel');
     # the words templates need: a stamp (unix seconds, or a database string) as "2026-12-23 10:40", a status in words

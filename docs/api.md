@@ -781,8 +781,9 @@ The changes (docs/domains.md "Adding a domain" and after), each on the admin tok
 - `POST /admin/managed-domains` (domain-add) `{domain, registrar?, owner?, dry_run?}` -- 201 with the row (`item`), the
   steps and `request_id`: the realm serves the zone and takes the mail within a minute, and the one registrar write (the
   nameservers to the realm) is the fleet request `domains.set-glue` for the node that holds the registrar account, made
-  once the realm's nameservers answer for the zone. `registrar: "none"` makes no registrar call. `dry_run: true`
-  answers the steps (200) and writes nothing. Never a purchase.
+  once the realm's nameservers answer for the zone. `registrar: "none"` makes no registrar call, ever: a test domain,
+  shown as TEST (no registrar). A domain goes into a certificate bundle only once it is active. A removed domain may be
+  added again (it comes back new). `dry_run: true` answers the steps (200) and writes nothing. Never a purchase.
 - `PUT /admin/managed-domains/{domain}/owner` (domain-assign) `{owner: address | id | "none"}` -- the owner and the
   catch-all `@<domain>` in one step; with no user, mail to the domain is refused at RCPT ("Nobody receives mail at
   <domain> here: the domain has no owner in this realm").
@@ -790,13 +791,22 @@ The changes (docs/domains.md "Adding a domain" and after), each on the admin tok
   -- 202: setCustom or setDefault, queued as `domains.set-glue`; the row's `pending` shows it until it is made (or
   refused, with `pending.error`). The realm's own domain's glue stays with `hearth registrar glue`.
 - `DELETE /admin/managed-domains/{domain}` (domain-remove) `{confirm: <domain>, force?, restore_registrar_dns?}` -- 202,
-  state `removing`: refused while an account has its own address at the domain (named) and for a config domain; the
-  addresses at it go, mail is refused, the zone is dropped once the public resolvers no longer send the domain here
-  (`force`: at the next check), the registrar left alone unless `restore_registrar_dns`. Mailboxes stay.
+  state `removing`, a tombstone (identity 023): refused while an account has its own address at the domain (named);
+  a domain a node's config names is removed all the same (the tombstone overrules the config, and the import does not
+  bring it back). The addresses at it go, mail is refused ("<domain> was removed from this realm"), the zone is dropped
+  once the public resolvers no longer send the domain here (`force`: at the next check; state `removed`), it leaves its
+  certificate bundle at the next renewal; `restore_until` says until when it can be restored. No registrar call unless
+  `restore_registrar_dns` -- refused for a TEST domain and for a registration not in good standing (expired: nothing
+  to hand back). Mailboxes stay.
+- `POST /admin/managed-domains/{domain}/restore` (domain-restore) -- the removal undone within its time
+  (features.domains.keep_days, 14): the state it had, the mail, the zone, the DKIM keys, the addresses at it.
 
 hearth-cli: `admin domains add <domain> [--registrar] [--owner] [--dry-run]`, `admin domains assign <domain> <owner>`,
 `admin domains set-glue <domain> <to> <confirm>`, `admin domains remove <domain> <confirm> [--force]
-[--restore-registrar-dns]`; the mail domains' counts and DKIM keys are `admin domains mail` (and `admin domain <d>`).
+[--restore-registrar-dns]`, `admin domains restore <domain>`; the mail domains' counts and DKIM keys are `admin domains
+mail`. `admin domain <d>` (show-domain) is one domain whatever the realm knows of it: its status from the table
+(`managed`) and, for a mail domain, the counts, DKIM and DNS block; a domain of the table that takes no mail answers
+with `mail_domain` false and the reason, never "no such mail domain".
 
 ## The reference
 

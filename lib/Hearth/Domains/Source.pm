@@ -13,6 +13,17 @@ use Hearth::Util qw(slurp spew_atomic);
 #   dns      added, glue-pending, active, removing (the zone is served until the registrar no longer sends the world here)
 #   certs    the dns and mail lists without the removing ones (a removed domain leaves its bundle at the next renewal)
 #
+# A removal is a TOMBSTONE (identity 023; docs/domains.md "Removing"): a row in 'removing' or 'removed' SUBTRACTS its domain
+# from the lists the config makes too -- a domain features.mail.domains or features.dns.zones still names is no mail
+# domain while it is removing or removed, and no zone once it is removed -- so a config domain can be removed without a
+# config edit on every node, and `hearth domains import` never brings it back:
+#
+#   out_of_mail   removing, removed      subtracted from the mail domains (config and table): mail to it is refused
+#   out_of_dns    removed                subtracted from the zones (config and table): the zone is dropped
+#   not_in_bundle every row that is not active and delegated to the realm (added, glue-pending, removing, removed, or
+#                 handed back to the registrar): a domain Let's Encrypt cannot validate through the realm's nameservers
+#                 is never put into a certificate bundle -- one such name would fail the whole bundle's order
+#
 # The base domain is never a row the readers take (its own config makes it everything). Rows that serve nothing --
 # stage 1's, before `hearth domains import` runs again -- are taken by nobody, so turning the table on changes nothing.
 #
@@ -36,8 +47,8 @@ sub cache_file () { return $ENV{HEARTH_DOMAINS_SOURCE} // '/var/lib/hearth/domai
 sub rows_from_dbh ($dbh) {
     my ($ok) = $dbh->selectrow_array(q{SELECT count(*) FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'domains' AND column_name IN ('serves', 'pending')});
     return () unless ($ok // 0) == 2;
-    my $r = $dbh->selectall_arrayref(q{SELECT domain, state, array_to_json(serves)::text AS serves FROM identity.domains WHERE NOT base ORDER BY domain}, { Slice => {} });
-    return map { +{ domain => lc $_->{domain}, state => $_->{state}, serves => (eval { JSON::PP->new->decode($_->{serves} // '[]') } // []) } } @$r;
+    my $r = $dbh->selectall_arrayref(q{SELECT domain, state, delegate, array_to_json(serves)::text AS serves FROM identity.domains WHERE NOT base ORDER BY domain}, { Slice => {} });
+    return map { +{ domain => lc $_->{domain}, state => $_->{state}, delegate => ($_->{delegate} // 'suite'), serves => (eval { JSON::PP->new->decode($_->{serves} // '[]') } // []) } } @$r;
 }
 
 sub _save ($file, @rows) {
@@ -94,5 +105,12 @@ sub dns      (@rows) { return _names(grep { _serves($_, 'dns')  && _in($_->{stat
 sub names    (@rows) { return _names(grep { _serves($_, 'names') && _serves($_, 'dns') && _in($_->{state}, DNS_STATES) } @rows) }
 sub removing (@rows) { return _names(grep { ($_->{state} // '') eq 'removing' } @rows) }
 sub certs    (@rows) { return _names(grep { (_serves($_, 'dns') || _serves($_, 'mail')) && _in($_->{state}, MAIL_STATES) } @rows) }
+sub removed  (@rows) { return _names(grep { ($_->{state} // '') eq 'removed' } @rows) }
+# the tombstones (whatever the row serves: a removal is the administrator's word on the domain, config or not)
+sub out_of_mail   (@rows) { return _names(grep { _in($_->{state}, qw(removing removed)) } @rows) }
+sub out_of_dns    (@rows) { return removed(@rows) }
+sub not_in_bundle (@rows) { return _names(grep { ($_->{state} // '') ne 'active' || ($_->{delegate} // 'suite') eq 'registrar' } @rows) }
+# a list less the domains given, never the base domain: subtract([list], [out], $base)
+sub subtract ($list, $out, $base = '') { my %o = map { lc($_) => 1 } @$out; delete $o{ lc $base }; return grep { !$o{ lc $_ } } @$list }
 
 1;

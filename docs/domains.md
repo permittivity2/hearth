@@ -12,7 +12,9 @@ What a row says:
 | domain | lower case; the realm's `base_domain` is a row too (`base`) |
 | owner | an account (`account_id`), or **no user**. A deleted account leaves its domains with no user (ON DELETE SET NULL) |
 | registrar | the name of a registrar account under `features.registrar.providers` (docs/registrar.md); empty = not known, the registration is not checked |
-| state | `added` (nothing checked yet, or a registrar write waiting) -> `glue-pending` (waiting for the public resolvers to see the realm's nameservers) -> `active` (both agree); `removing` (mail refused, the zone kept until the world no longer asks the realm) |
+| state | `added` (nothing checked yet, or a registrar write waiting) -> `glue-pending` (waiting for the public resolvers to see the realm's nameservers) -> `active` (both agree); `removing` (mail refused, the zone kept until the world no longer asks the realm) -> `removed` (the tombstone: no zone, no mail, restorable until `keep_until`) |
+| no_registrar | added with `--registrar none` (identity 023): no registrar account of the realm holds it -- a test domain, or one whose registration expired. Shown as **TEST (no registrar)** in the lists and on its status; Hearth never asks a registrar about it |
+| keep_until | a removal's time: until then `restore` brings the domain back; after it the checker purges the row once no node's config names the domain |
 | serves | what the realm does for it: `mail`, `dns`, `names` (identity 022; "The table is the source") |
 | delegate | where its DNS is meant to be: `suite`, or `registrar` (handed back) |
 | pending | the registrar write that waits for the node holding the account, with what it waits for or why it was refused |
@@ -89,6 +91,7 @@ On a node with the feature, `hearth doctor` reports per domain:
 features:
   domains:
     enabled: true
+    keep_days: 14                   # how long a removal can be restored (read where the removal is made)
     resolvers: [8.8.8.8, 1.1.1.1]   # the public resolvers asked
     pending_minutes: 5              # glue while a domain waits
     active_minutes: 60              # glue once it is live
@@ -105,7 +108,7 @@ Every feature that needs the realm's domain list reads **the config plus the tab
 |---|---|
 | mail (`Hearth::Mail::domains`: Postfix's domains, the own-domain rule, DKIM keys and their records, MX/SPF/DMARC) | rows that serve `mail`, in `added`, `glue-pending` or `active` -- a domain being removed is no mail domain any more |
 | dns (`Hearth::DNS::zones`, the fleet listener's DNS-01 names) | rows that serve `dns`, in any state but gone -- a zone stays served while it is being removed; rows that serve `names` get `mail.<domain>` at the public addresses |
-| certificates (the realm bundles' `domains-N`) | the zones and mail domains above, without the ones being removed: a removed domain falls off its bundle at the next renewal |
+| certificates (the realm bundles' `domains-N`) | the zones and mail domains above, without every row that is not `active` and delegated to the realm: one added or glue-pending (Let's Encrypt cannot validate it yet), one handed back to the registrar, one removing or removed (it falls off its bundle at the next renewal) |
 | the login and the API (an account's own domain, the From menu) | the mail domains, as mail does |
 
 A row says what the realm does for its domain in `serves` (identity 022): `mail`, `dns`, `names`. `hearth domains import`
@@ -127,10 +130,23 @@ and used then, so a mail node never drops a domain because one query failed.
 `mail.dkim_keys`; every other mail node takes that one instead of making its own, so the pool signs with one key and the
 zone publishes one record. A key already on a node's disk is never replaced from there.
 
-**Config domains.** A domain the config names (`features.mail.domains`, `features.dns.zones`) is the config's: it can
-be assigned and re-pointed here, but not removed -- take it out of the config. Once every node runs this release and the
-import has filled `serves`, the config's entries for those domains may go (the table then brings the same lists); until
-then they are harmless duplicates.
+**Config domains.** A domain the config names (`features.mail.domains`, `features.dns.zones`) can be assigned,
+re-pointed and **removed** here: a removal is a tombstone (identity 023) that subtracts the domain from every list the
+config makes too -- the mail domains, the zones, the certificate bundles, the DKIM keys -- on every node, without a
+config edit anywhere ("Removing" below). Once every node runs this release and the import has filled `serves`, the
+config's entries may go (the table then brings the same lists); until then they are harmless duplicates.
+
+**The tombstone, list by list.** A row in `removing` or `removed` takes its domain out of the lists, config or table:
+
+| list | removing | removed |
+|---|---|---|
+| mail domains (Postfix, the own-domain rule, the login's and API's mail domains) | out: refused at RCPT with "<domain> was removed from this realm" | out |
+| DKIM keys | archived on each mail node (`/var/lib/hearth/dkim-archive/<domain>-<stamp>`), out of the signing tables | archived |
+| dns zones (PowerDNS, the fleet listener's DNS-01 names) | still served (the world may still ask) | out: the dns nodes drop the zone, a config zone too |
+| certificate bundles | out: leaves its bundle at the next renewal | out |
+| `hearth domains import` | never added again (said: "removed, not added again") | never added again |
+
+The base domain is never subtracted (it cannot be removed).
 
 ## Adding a domain
 
@@ -158,8 +174,15 @@ an unknown registrar account or owner. Then:
 4. The checker asks 8.8.8.8 and 1.1.1.1 every 5 minutes; when both name the realm's nameservers the state is `active` and
    every administrator gets a mail.
 
-`--registrar none` makes no registrar call at all: once the realm answers for the zone the domain is glue-pending, and its
-words say to set the nameservers at the registrar by hand. `hearth domains add` on the node that holds the account asks
+`--registrar none` makes no registrar call at all, ever: for a domain no registrar account of the realm holds -- a test
+domain, or one whose registration expired (a name nobody can validate). The row says `no_registrar`, and the lists, its
+status and the admin page show it as **TEST (no registrar)**; set glue is refused for it. Once the realm answers for the
+zone it is glue-pending, and its words say to set the nameservers at the registrar by hand.
+
+**Certificates follow the state.** A domain goes into a realm certificate bundle only once it is `active` -- both public
+resolvers send it to the realm's nameservers, so Let's Encrypt can validate it. One name that cannot validate fails its
+bundle's whole order, so an added or glue-pending domain (a TEST domain whose glue never points here among them) waits
+outside the bundles; the certificates' own pre-flight sets aside a name whose delegation is not the realm's in any case. `hearth domains add` on the node that holds the account asks
 the registrar at once (refusing before any row is made) and tries the write right away; anywhere else the request does it.
 
 ## Assigning
@@ -190,21 +213,45 @@ their addresses) are not this: they stay with `hearth registrar glue`, by hand -
 ## Removing
 
 ```sh
+sudo hearth domains remove example.org --dry-run                                  # what it would do, in words
 sudo hearth domains remove example.org --confirm example.org [--force] [--restore-registrar-dns]
+sudo hearth domains restore example.org                                           # within keep_days
+hearth-cli admin domains remove example.org example.org [--force]                 # or the admin page: Domains -> Remove
+hearth-cli admin domains restore example.org                                      # or Domains -> Removed -> Restore
 ```
 
-Refused while an account has its own address at the domain (named: give them another address or delete them first), for
-the base domain, and for a config domain. Otherwise, at once: state `removing`, every alias row at the domain goes (listed
-in the answer and the audit), the mail nodes refuse its mail from the next minute and move its DKIM keys to
-`/var/lib/hearth/dkim-archive/<domain>-<stamp>`, and it leaves its certificate bundle at the bundle's next renewal.
-Mailboxes are accounts', never removed here.
+Refused while an account has its own address at the domain (named: give them another address or delete them first) and
+for the base domain. **A config domain is removed like any other**: the removal is a tombstone that overrules the config
+on every node (a config domain the table has no row for gets one, recorded at its removal). At once: state `removing`,
+every alias row at the domain goes (listed in the answer and the audit, and kept in the removal's record for restore),
+the mail nodes refuse its mail from the next minute with "<domain> was removed from this realm" and move its DKIM keys to
+`/var/lib/hearth/dkim-archive/<domain>-<stamp>`, and it leaves its certificate bundle at the bundle's next renewal --
+**the certificate in use is not touched**: it keeps listing the name until the bundle is next ordered (a renewal, or a
+new domain joining it), and nothing is revoked. Mailboxes are accounts', never removed here.
 
 The zone stays on the realm's nameservers **until the public resolvers no longer send the domain here** (both name other
-nameservers, or do not know it); then the row is deleted -- `domain.removed` in the audit keeps the record -- and the dns
-nodes drop the zone at their next refresh (only a zone they served from the table: a config zone is never dropped this
-way). `--force` drops it at the next check without waiting. **The registrar is left alone by default**, and the answer
-says so: it keeps naming the realm's nameservers until someone changes that there; `--restore-registrar-dns` hands the DNS
-back to the registrar (setDefault, by the node that holds the account) as part of the removal.
+nameservers -- an expired domain sits on its registrar's parking nameservers -- or do not know it); then the state is
+`removed` and the dns nodes drop the zone at their next refresh, a config zone too. `--force` drops it at the next check
+without waiting. The row stays as the tombstone: `domain.removed` in the audit.
+
+**Restore** (`hearth domains restore`, `domain-restore`, Restore on the admin page) undoes a removal until `keep_until`
+(`features.domains.keep_days`, 14 days, read where the removal is made): the state it had, its mail from the next minute,
+its zone (written anew if it was dropped), its DKIM keys back from the archive (the key its zone published, never a new
+one), and the alias rows the removal took (not one whose account is gone or whose address is in use again). A registrar
+write the removal queued and that has not been made is called off. `hearth domains import <domain> --undo-remove` does
+the same from the import's side. After `keep_until`, `hearth domains add <domain>` brings it back as a new domain (no old
+addresses), and the checker **purges** the tombstone (`domain.purged` in the audit) -- but only once no node's config
+names the domain any more: the config would bring it back the moment the row went. Until then the doctor notes which
+nodes still name it (from the mail and dns nodes' facts, `config_domains` / `config_zones`).
+
+**The registrar.** No registrar is asked by a removal, and the answer says which case it is: the registrar left alone
+(it still names the realm's nameservers until someone changes that there), no registrar account recorded, a TEST domain,
+or **a registration that has expired at the registrar: only the realm's side is removed**. `--restore-registrar-dns`
+hands the DNS back to the registrar (setDefault, by the node that holds the account) as part of the removal -- refused
+for a TEST domain, for a domain with no registrar account, and for one whose registration is not in good standing at the
+registrar's last word (expired, on hold): a registrar takes no change to such a domain, and an expired one sits on its
+parking nameservers already. The node that makes the write refuses it on the same grounds, and the removal goes on
+without it.
 
 ## The fleet requests and who writes
 

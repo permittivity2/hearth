@@ -587,7 +587,7 @@ $t->get_ok('/api/v1/admin/domains/Other.Example' => \%admin)->status_is(200)->js
 $dns = $t->tx->res->json->{dns};
 is $dns->{mx}{points_here}, Mojo::JSON->false, 'an MX elsewhere'; is $dns->{spf}{present}, Mojo::JSON->false; is $dns->{spf}{record}, undef; is $dns->{dmarc}{policy}, 'none';
 is $t->tx->res->json->{dkim}[0]{published}, Mojo::JSON->false, 'another key published: not this one'; is $t->tx->res->json->{dkim}[0]{record_present}, Mojo::JSON->true;
-$t->get_ok('/api/v1/admin/domains/elsewhere.test' => \%admin)->status_is(404)->json_is('/error' => 'no such mail domain', 'a domain with accounts but not a mail domain: no');
+$t->get_ok('/api/v1/admin/domains/elsewhere.test' => \%admin)->status_is(404)->json_like('/error' => qr/^no such domain: elsewhere\.test is neither one of the realm's domains/, 'a domain with accounts but neither a mail domain nor in the domains table: no');
 $t->get_ok('/api/v1/admin/domains/example.com' => \%adm_session)->status_is(403);
 # a lookup that fails is said, the rest answered; no resolver at all is said too
 $app->hearth({ base_domain => 'boom.example', features => { api => {}, identity => {}, web => {}, mail => {} } });

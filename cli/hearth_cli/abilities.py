@@ -121,7 +121,7 @@ NAMES = {
     # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     "list-domains": ("admin", "domains", "mail"), "show-domain": ("admin", "domain"),
     "domains-list": ("admin", "domains", "ls"), "domain-status": ("admin", "domains", "status"), "my-domains": ("account", "domains"),
-    "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"),
+    "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"), "domain-restore": ("admin", "domains", "restore"),
 }
 
 # abilities whose paths start with these are built-ins of their own (2fa ..., the admin step-up): not generated
@@ -149,7 +149,7 @@ GROUP_HELP = {
     ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete, standing (limit, ban, reinstate) and its history, invites (how many it has left)",
     ("admin", "fleet"): "the fleet: the overview, one node, problems, features, certificates, backups, mail, versions",
     ("admin", "requests"): "the requests the admin page's buttons make: list, add, cancel",
-    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry), status <domain> [--fresh], add, assign, set-glue, remove; mail (the mail domains' counts and DKIM keys)",
+    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar), status <domain> [--fresh], add, assign, set-glue, remove (a tombstone, config domains too), restore; mail (the mail domains' counts and DKIM keys)",
 }
 
 # How a few commands take their arguments, where the record's rule (a required body field is a positional, the
@@ -224,7 +224,7 @@ TABLE_COLUMNS = {
     "contacts-duplicates": ("keep", "keep_name", "drop", "drop_name", "tier", "why"),
     # ---- end contacts-merge ----
     "list-domains": ("domain", "accounts", "aliases", "blocked", "dkim_selector", "mail_host", "dmarc_policy"),
-    "domains-list": ("domain", "owner", "registrar", "state", "level", "headline"), "my-domains": ("domain", "state", "level", "headline"),
+    "domains-list": ("domain", "owner", "registrar", "badge", "state", "level", "headline"), "my-domains": ("domain", "state", "level", "headline"),
     "list-apps": ("client_id", "name", "scope", "granted_at", "last_used_at", "tokens"),
     "oauth-clients": ("client_id", "name", "accounts", "tokens", "registered_by", "created_at", "last_used_at"),
 }

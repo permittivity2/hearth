@@ -25,6 +25,7 @@ use Hearth::Exporters ();
 #       pending_minutes: 5                # glue rechecked this often while a domain waits for its delegation
 #       active_minutes: 60                # ... and this often once it is live
 #       registrar_minutes: 60             # the registrar asked at most this often per domain
+#       keep_days: 14                     # a removal can be restored this long (its tombstone); then purged once no config names it
 #       nameservers: [ns1, ns2]           # optional: what the delegation should be, when the dns feature's own facts are
 #       public_ip: [203.0.113.5]          #   not what to compare with (default: the dns feature's, from its facts)
 
@@ -44,11 +45,12 @@ sub verbs ($self) {
         { name => 'list', summary => 'every domain of the realm: owner, registrar, state, glue per resolver, expiry (the table; nothing asked)', code => 'cmd_list', root => 1, read => 1 },
         { name => 'status', args => '<domain> [--fresh]', summary => 'one domain in words; --fresh asks the resolvers (and the registrar, where its account is configured here) now and records the answers', code => 'cmd_status', root => 1, read => 1 },
         { name => 'check', args => '[--all] [--domain <domain>]', summary => 'the periodic run (hearth-domains-check.timer, every 5 minutes): the glue of the domains due, the registrar at most hourly; once per realm whichever node takes the lock', code => 'cmd_check', root => 1 },
-        { name => 'import', args => '[<domain>...] [--registrar <name>]', summary => 'make the rows for the domains the realm serves (base_domain, the mail domains, the dns zones, the mail and dns nodes\' facts, and any named): owner from the catch-all, what the realm does for each, then a first check -- idempotent', code => 'cmd_import', root => 1 },
+        { name => 'import', args => '[<domain>...] [--registrar <name>] [--undo-remove]', summary => 'make the rows for the domains the realm serves (base_domain, the mail domains, the dns zones, the mail and dns nodes\' facts, and any named): owner from the catch-all, what the realm does for each, then a first check -- idempotent; a removed domain (its tombstone) is never added again, --undo-remove restores the ones named', code => 'cmd_import', root => 1 },
         { name => 'add', args => '<domain> [--registrar <name>|none] [--owner <email>] [--dry-run]', summary => 'bring a domain the registrar account holds into the realm: the zone, its mail and DKIM key, its certificate, then the one registrar write (the nameservers to the realm) once the realm answers for it; --dry-run shows every step and writes nothing', code => 'cmd_add', root => 1 },
         { name => 'assign', args => '<domain> <email>|--none', summary => 'give the domain to an account (its catch-all goes there) or to nobody (mail to it is refused at RCPT, in a sentence of its own)', code => 'cmd_assign', root => 1 },
         { name => 'set-glue', args => '<domain> suite|registrar --confirm <domain>', summary => 'point the domain\'s nameservers at the realm (setCustom) or back at the registrar\'s own DNS (setDefault): the write is made by the node that holds the registrar account', code => 'cmd_set_glue', root => 1 },
-        { name => 'remove', args => '<domain> --confirm <domain> [--force] [--restore-registrar-dns]', summary => 'take a domain out of the realm: mail refused at once, DKIM keys archived, out of its certificate bundle at the next renewal, the zone dropped once the registrar no longer sends the world here (--force: now); mailboxes stay', code => 'cmd_remove', root => 1 },
+        { name => 'remove', args => '<domain> --confirm <domain> [--force] [--restore-registrar-dns]', summary => 'take a domain out of the realm -- a config domain too (a tombstone overrules the config): mail refused at once, DKIM keys archived, out of its certificate bundle at the next renewal, the zone dropped once the registrar no longer sends the world here (--force: now); restorable for keep_days (14); mailboxes stay; no registrar call unless --restore-registrar-dns', code => 'cmd_remove', root => 1 },
+        { name => 'restore', args => '<domain>', summary => 'undo a removal within keep_days: the state it had, its mail, its zone, its DKIM keys and the addresses at it come back', code => 'cmd_restore', root => 1 },
     );
 }
 
@@ -230,7 +232,9 @@ sub advance ($self, $row, %o) {
     $store->save_registrar($d, $s);
     my $wrote = 0;
     if (@{ $s->{nameservers} // [] } || !($s->{our_dns} // 0)) {
-        return $stop->("the registrar account $reg cannot be used for $d: " . join('; ', @{ $s->{problems} })) unless $s->{ok} || $row->{state} eq 'removing';
+        # never for a domain out of good standing (expired, held): the registrar takes no change to it, and an expired one
+        # sits on its parking nameservers already -- the removal goes on without it
+        return $stop->("the registrar account $reg cannot be used for $d: " . join('; ', @{ $s->{problems} }) . ($row->{state} =~ /^remov/ ? ' -- the removal goes on without the registrar' : '')) unless $s->{ok};
         eval { $prov->set_default_nameservers($d); 1 } or return $stop->("the registrar refused: " . errmsg($@));
         $wrote = 1;
     }
@@ -283,11 +287,39 @@ sub finalize_removals ($self) {
         my ($gone, $g) = $force ? (1, undef) : $self->delegation_gone($row);
         $store->save_glue($row->{domain}, ok => 0, glue => $g, expected => $self->expected) if $g;
         next unless $gone;
-        $store->delete($row->{domain});
-        $self->_audit('domain.removed', domain => $row->{domain}, forced => $force, owner => $row->{owner}, registrar => $row->{registrar});
+        # the tombstone (identity 023): the row stays, state removed -- every list leaves the domain out, the config's too, and
+        # restore brings it back until keep_until; a database before 023 has no such state: the row goes, as before
+        if ($store->has_023) { $store->tombstone($row->{domain}) } else { $store->delete($row->{domain}) }
+        $self->_audit('domain.removed', domain => $row->{domain}, forced => $force, owner => $row->{owner}, registrar => $row->{registrar}, tombstone => ($store->has_023 ? 1 : 0));
         push @done, "$row->{domain}: removed" . ($force ? ' (forced)' : ': the public resolvers no longer send it here') . '; the dns nodes drop its zone at their next refresh';
     }
+    push @done, $self->purge_removed;
     return @done;
+}
+# the domains the realm's configs still name (this node's, and the mail and dns nodes' facts): { domain => [ 'node (feature)' ] }
+sub config_named ($self) {
+    require Hearth::Domains::Manage;
+    my $x = { cfg => $self->config->load, facts => $self->facts };
+    my $n = Hearth::Domains::Manage::config_named($x);
+    my $here = eval { $self->cli->node->hostname } // 'this node';
+    my $f = $x->{cfg}{features} // {};
+    my %mine = map { lc($_) => 1 } (ref $f->{mail} eq 'HASH' && ref $f->{mail}{domains} eq 'ARRAY' ? @{ $f->{mail}{domains} } : ()), map { ref $_ eq 'HASH' ? $_->{name} // '' : $_ } (ref $f->{dns} eq 'HASH' && ref $f->{dns}{zones} eq 'ARRAY' ? @{ $f->{dns}{zones} } : ());
+    return { map { my $d = $_; ($d => [ ($mine{$d} ? ("$here (this node)") : ()), Hearth::Domains::Manage::config_nodes($x, $d) ]) } keys %$n };
+}
+# a tombstone whose time is over (keep_until) goes -- unless a node's config still names the domain: the config would bring
+# it back the moment the row went, so the tombstone stays and the doctor says where to take it out
+sub purge_removed ($self) {
+    my $store = $self->store;
+    my @due = $store->purge_due($self->now) or return ();
+    my $named = $self->config_named;
+    my @l;
+    for my $row (@due) {
+        if (@{ $named->{ $row->{domain} } // [] }) { next }
+        $store->delete($row->{domain});
+        $self->_audit('domain.purged', domain => $row->{domain}, removed_at => ($row->{removal} // {})->{at});
+        push @l, "$row->{domain}: its time to be restored is over: the row is purged (the audit keeps domain.removing, domain.removed, domain.purged)";
+    }
+    return @l;
 }
 
 # a mail to every administrator when a domain arrives (glue-pending -> active)
@@ -402,9 +434,19 @@ sub import_domains ($self, %o) {
     my $map = $self->served_map(@{ $o{domains} // [] });
     my @d = @{ $map->{order} };
     my $bd = $self->base_domain;
-    my (@added, @filled, @same);
+    my (@added, @filled, @same, @removed, @restored);
+    my %named = map { $_ => 1 } @{ $o{domains} // [] };
     for my $d (@d) {
         die "domains: '$d' is not a domain name\n" unless valid_domain($d);
+        # a tombstone (identity 023): the removal stands -- a config that still names the domain does not bring it back;
+        # --undo-remove with the domain named restores it (Hearth::Domains::Manage::restore)
+        if (my $old = $store->get($d)) {
+            if (Hearth::Domains::Store::gone_state($old->{state})) {
+                if ($o{undo_remove} && $named{$d} && !$o{dry_run}) { require Hearth::Domains::Manage; my $r = Hearth::Domains::Manage::restore($self->manage_ctx, $d, now => $self->now, late => 1); push @restored, $r->{said} }
+                else { push @removed, $d }
+                next;
+            }
+        }
         my $owner = $d eq $bd ? undef : $self->catchall_owner($d);
         my $reg = $self->registrar_for($d, $o{registrar});
         if ($store->get($d)) {
@@ -421,7 +463,7 @@ sub import_domains ($self, %o) {
         for my $d (@added) { my $row = $store->get($d) or next; my $g = $self->check_glue($row); push @checked, { domain => $d, ok => $g->{ok}, state => $g->{state} } }
         $self->write_metrics;
     }
-    return { added => \@added, filled => \@filled, unchanged => \@same, checked => \@checked };
+    return { added => \@added, filled => \@filled, unchanged => \@same, checked => \@checked, removed => \@removed, restored => \@restored };
 }
 
 # ---- the admin page's requests: Check now, Set glue (docs/fleet.md "Admin requests") --------------------------------------
@@ -473,7 +515,8 @@ sub check ($self) {
     my @rows = eval { $store->list };
     return { problems => [ 'domains: cannot read the domains table: ' . errmsg($@) ], notes => [] } if $@;
     push @notes, 'domains: no domains recorded yet: sudo hearth domains import' unless @rows;
-    for my $r (@rows) { my ($p, $n) = Hearth::Domains::Check::problems($r, now => $self->now); push @problems, @$p; push @notes, @$n }
+    my $named = (grep { $_->{state} eq 'removed' } @rows) ? (eval { $self->config_named } // {}) : {};
+    for my $r (@rows) { my ($p, $n) = Hearth::Domains::Check::problems($r, now => $self->now, config_named => $named); push @problems, @$p; push @notes, @$n }
     return { problems => \@problems, notes => \@notes };
 }
 
@@ -525,7 +568,7 @@ sub cmd_list ($self, @args) {
     my @res = $self->resolvers;
     $self->say(table([ 'DOMAIN', 'OWNER', 'REGISTRAR', 'STATE', 'EXPIRES', (map { "GLUE $_" } @res), 'CHECKED', 'SAYS' ],
         map { my $r = $_; my $w = Hearth::Domains::Check::words($r, now => $self->now);
-              [ $r->{domain}, ($r->{base} ? '(the realm)' : $r->{owner} // 'no user'), (length $r->{registrar} ? $r->{registrar} : '-'), $r->{state},
+              [ $r->{domain}, ($r->{base} ? '(the realm)' : $r->{owner} // 'no user'), ($r->{no_registrar} ? 'TEST (no registrar)' : length $r->{registrar} ? $r->{registrar} : '-'), $r->{state},
                 (defined $r->{reg_expires} ? $r->{reg_expires} . (defined $r->{reg_days_left} ? " ($r->{reg_days_left}d)" : '') : '-'),
                 (map { my $x = ref $r->{glue} eq 'HASH' ? $r->{glue}{resolvers}{$_} : undef; $x ? ($x->{ok} ? 'ok' : 'NO') : '-' } @res),
                 Hearth::Domains::Check::ago($r->{glue_checked_epoch}, $self->now), $w->{headline} ] } @rows));
@@ -548,7 +591,7 @@ sub cmd_status ($self, @args) {
     }
     my $item = $self->item($row);
     if ($self->opt('json')) { $self->json($item); return $item->{level} eq 'problem' ? 1 : 0 }
-    $self->say("$d: $item->{headline}", map { "  $_" } @{ $item->{words} });
+    $self->say("$d: " . (defined $item->{badge} ? "[$item->{badge}] " : '') . $item->{headline}, map { "  $_" } @{ $item->{words} });
     $self->say("  (the registrar was not asked here: $_->{skipped})") for grep { $_->{skipped} } @reg;
     return $item->{level} eq 'problem' ? 1 : 0;
 }
@@ -647,10 +690,10 @@ sub cmd_remove ($self, @args) {
     die "usage: hearth domains remove <domain> --confirm <domain> [--force] [--restore-registrar-dns]\n" unless @args == 1;
     my $x = $self->manage_ctx;
     if ($self->dry_run) {
-        my $row = $x->{store}->get(lc $args[0]) or die "domains: $args[0] is not one of the realm's domains\n";
-        my @acc = $x->{store}->accounts_at($row->{domain});
-        $self->say("would remove $row->{domain}: " . (@acc ? 'refused while accounts have their own address at it: ' . join(', ', @acc) : 'the addresses at it go (' . (join(', ', map { $_->{address} } $x->{store}->aliases_at($row->{domain})) || 'none') . '), mail to it is refused, its DKIM keys archived, its zone dropped ' . ($o->{force} ? 'at the next check' : 'once the registrar no longer sends the world here')));
-        return 0;
+        my $p = Hearth::Domains::Manage::plan_remove($x, $args[0]);
+        if ($self->opt('json')) { $self->json({ domain => $p->{domain}, accounts => $p->{accounts}, aliases => $p->{aliases}, config => $p->{config}, words => $p->{words} }); return @{ $p->{accounts} } ? 1 : 0 }
+        $self->say("domains: removing $p->{domain} would" . (@{ $p->{accounts} } ? ' be refused:' : ':'), map { "  $_" } @{ $p->{words} });
+        return @{ $p->{accounts} } ? 1 : 0;
     }
     my $before = $x->{store}->get(lc $args[0]);
     $x->{no_request} = 1 if $before && length($before->{registrar} // '') && $self->provider($before->{registrar});
@@ -663,13 +706,32 @@ sub cmd_remove ($self, @args) {
     return 0;
 }
 
+sub cmd_restore ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth domains restore <domain>\n" unless @args == 1;
+    my $x = $self->manage_ctx;
+    if ($self->dry_run) {
+        my $row = $x->{store}->get(lc $args[0]) or die "domains: $args[0] is not one of the realm's domains\n";
+        die "domains: $row->{domain} is not removed (its state: $row->{state}): nothing to restore\n" unless Hearth::Domains::Store::gone_state($row->{state});
+        $self->say("would restore $row->{domain}: back to " . (($row->{removal} // {})->{prev_state} // 'active') . ', with ' . scalar(@{ ($row->{removal} // {})->{alias_rows} // [] }) . ' address(es) at it made again');
+        return 0;
+    }
+    my $r = Hearth::Domains::Manage::restore($x, $args[0], now => $self->now);
+    if ($self->opt('json')) { $self->json($r); return 0 }
+    $self->say("domains: $r->{said}");
+    return 0;
+}
+
 sub cmd_import ($self, @args) {
-    my $o = $self->getopts(\@args, 'registrar=s', 'no-check');
-    die "usage: hearth domains import [<domain>...] [--registrar <name>] [--no-check] [--dry-run]\n" if grep { /^-/ } @args;
+    my $o = $self->getopts(\@args, 'registrar=s', 'no-check', 'undo-remove');
+    die "usage: hearth domains import [<domain>...] [--registrar <name>] [--no-check] [--undo-remove] [--dry-run]\n" if grep { /^-/ } @args;
     die "domains: '$_' is not a domain name\n" for grep { !valid_domain(lc $_) } @args;
     die "domains: no registrar account named '$o->{registrar}' (hearth registrar providers)\n" if defined $o->{registrar} && !grep { $_ eq $o->{registrar} } $self->provider_names;
-    my $r = $self->import_domains(domains => [ map { lc } @args ], registrar => $o->{registrar}, dry_run => $self->dry_run, no_check => $o->{'no-check'}, by => 'import');
+    die "usage: hearth domains import <domain>... --undo-remove (name the removed domains to bring back)\n" if $o->{'undo-remove'} && !@args;
+    my $r = $self->import_domains(domains => [ map { lc } @args ], registrar => $o->{registrar}, dry_run => $self->dry_run, no_check => $o->{'no-check'}, by => 'import', undo_remove => $o->{'undo-remove'});
     if ($self->opt('json')) { $self->json($r); return 0 }
+    $self->say('domains: removed, not added again: ' . join(', ', @{ $r->{removed} }) . ' (hearth domains restore <domain>, or import <domain> --undo-remove, brings one back)') if @{ $r->{removed} // [] };
+    $self->say(map { "domains: $_" } @{ $r->{restored} // [] });
     my $w = $self->dry_run ? 'would add' : 'added';
     $self->say("domains: $w " . scalar(@{ $r->{added} }) . ': ' . (join(', ', @{ $r->{added} }) || 'none'));
     $self->say('domains: filled in ' . join(', ', @{ $r->{filled} })) if @{ $r->{filled} };

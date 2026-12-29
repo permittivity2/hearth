@@ -4404,8 +4404,8 @@
       ],
       "path" : "/api/v1/admin/domains/{domain}",
       "scope" : "admin",
-      "summary" : "One mail domain with its counts, its DKIM keys and what DNS publishes for it now.",
-      "title" : "Show a mail domain",
+      "summary" : "One domain of the realm: its status (as domain-status gives it, in `managed`) and, when it is a mail domain, its counts, its DKIM keys and what DNS publishes for it now.",
+      "title" : "Show a domain",
       "who" : "admin"
     },
     {
@@ -4413,7 +4413,7 @@
       "method" : "GET",
       "params" : [
         {
-          "about" : "One state: added, glue-pending, active, removing.",
+          "about" : "One state: added, glue-pending, active, removing, removed.",
           "in" : "query",
           "name" : "state",
           "required" : false
@@ -4572,8 +4572,25 @@
       ],
       "path" : "/api/v1/admin/managed-domains/{domain}",
       "scope" : "admin",
-      "summary" : "Take a domain out of the realm, its name typed to confirm: mail to it is refused at once, its zone goes once the registrar no longer sends the world here. Mailboxes stay.",
+      "summary" : "Take a domain out of the realm -- one a node's config names too -- its name typed to confirm: mail to it is refused at once, its zone goes once the registrar no longer sends the world here; restorable for 14 days. Mailboxes stay.",
       "title" : "Remove a domain",
+      "who" : "admin"
+    },
+    {
+      "id" : "domain-restore",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/managed-domains/{domain}/restore",
+      "scope" : "admin",
+      "summary" : "Undo a domain's removal within its time (14 days by default): its state, mail, zone, DKIM keys and the addresses at it come back.",
+      "title" : "Restore a removed domain",
       "who" : "admin"
     },
     {

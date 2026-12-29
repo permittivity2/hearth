@@ -249,11 +249,16 @@ sub tls_changed ($self) {
 # the mail domains: base_domain, features.mail.domains, and the domains table's mail rows (Hearth::Domains::Source: a domain
 # added through the domains API is a mail domain here without a config edit; one being removed is not, so its mail is
 # refused at RCPT from then on)
+# ... less the tombstones (a domain removing or removed through the domains API: identity 023), the config's own too -- the
+# base domain never
 sub domains ($self) {
     my $d = $self->fcfg->{domains} // [];
     my %seen;
-    return grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $d eq 'ARRAY' ? @$d : ($d)), $self->table_domains);
+    my @l = grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $d eq 'ARRAY' ? @$d : ($d)), $self->table_domains);
+    require Hearth::Domains::Source;
+    return Hearth::Domains::Source::subtract(\@l, [ $self->tombstoned_domains ], $self->base_domain);
 }
+sub tombstoned_domains ($self) { require Hearth::Domains::Source; return Hearth::Domains::Source::out_of_mail(Hearth::Domains::Source::for_module($self)) }
 sub config_domains ($self) { my $d = $self->fcfg->{domains} // []; my %seen; return grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $d eq 'ARRAY' ? @$d : ($d))) }
 sub table_domains ($self) { require Hearth::Domains::Source; return Hearth::Domains::Source::mail(Hearth::Domains::Source::for_module($self)) }
 sub mailbox_root ($self) { return $self->fcfg->{mailbox_root} // '/var/mail/vhosts' }
@@ -610,8 +615,14 @@ sub blocked_query ($self = undef) {
     my $q = "SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.aliases WHERE lower(address) = lower('%s') AND NOT enabled";
     $q .= " UNION SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.accounts WHERE standing = 'banned' AND status = 'active'"
         . " AND (lower(email) = lower('%s') OR replace(lower(email), '\@', '.') = split_part(lower('%s'), '\@', 2))" if $self && $self->standing_ready;
-    $q .= ' UNION ' . nobody_query() if $self && $self->domains_ready;
+    $q .= ' UNION ' . nobody_query() . ' UNION ' . removed_query() if $self && $self->domains_ready;
     return $q;
+}
+# A domain removed from the realm (identity 023's tombstone: removing or removed, a config domain too): no mail domain any
+# more, and the sender is told so in a sentence of its own instead of "Relay access denied". The base domain never.
+sub removed_query () {
+    return "SELECT 'REJECT 5.1.2 ' || d.domain || ' was removed from this realm: nobody receives mail at it here' FROM identity.domains d"
+         . " WHERE d.domain = split_part(lower('%s'), '\@', 2) AND NOT d.base AND d.state IN ('removing', 'removed')";
 }
 # A domain of the realm that belongs to no user (docs/domains.md "Assigning"): no catch-all, so nobody receives its mail --
 # and the sender is told so in a sentence of its own instead of "User unknown". An account or an alias row at the exact
@@ -1099,6 +1110,7 @@ sub prepare ($self) {
     # selector and one rotating in; the one rotating out goes once its days are up
     if ($self->dkim) {
         my $dir = $self->dkim_dir;
+        push @changed, $self->unarchive_dkim($self->domains);       # a restored domain: its own keys back before any is made
         for my $sel (grep { defined } $self->dkim_selector, $self->dkim_next) {
             push @changed, map { $self->_make_dkim_key($_, $sel) } $self->domains;
         }
@@ -1211,7 +1223,7 @@ sub _save_followed ($self) { my $f = $self->followed_file; eval { make_path((spl
 sub follow_domains ($self) {
     require Hearth::Domains::Source;
     my @rows = Hearth::Domains::Source::for_module($self);
-    my @changed = $self->archive_dkim(Hearth::Domains::Source::removing(@rows));
+    my @changed = $self->archive_dkim(Hearth::Domains::Source::out_of_mail(@rows));
     my $f = $self->followed_file;
     my $had = -f $f ? (eval { slurp($f) } // '') : undef;
     return @changed if defined $had && $had eq $self->_followed_text;
@@ -1224,16 +1236,35 @@ sub follow_domains ($self) {
     return @changed;
 }
 # a domain's DKIM keys out of /etc/hearth/dkim into the archive (a removal; docs/domains.md "Removing"): the signing tables
-# are rendered without it at the same run. Never a domain the config still names.
+# are rendered without it at the same run. A config domain too once its tombstone says so (identity 023): it is no mail
+# domain any more, whatever the config says. Never the base domain, never a domain this node still signs for.
 sub archive_dkim ($self, @domains) {
-    my %config = map { $_ => 1 } $self->config_domains;
+    my %signing = map { $_ => 1 } $self->domains;
+    my $bd = lc $self->base_domain;
     my @changed;
-    for my $d (grep { !$config{$_} && Hearth::Util::valid_domain($_) } @domains) {
+    for my $d (grep { $_ ne $bd && !$signing{$_} && Hearth::Util::valid_domain($_) } @domains) {
         my $from = $self->dkim_dir . "/$d";
         next unless -d $from;
         my $to = $self->dkim_archive_dir . "/$d-" . POSIX::strftime('%Y%m%d%H%M%S', gmtime);
         unless ($self->dry_run) { make_path($self->dkim_archive_dir); chmod 0700, $self->dkim_archive_dir; rename $from, $to or do { push @changed, "could not archive the DKIM keys of $d: $!"; next } }
         push @changed, "archived the DKIM keys of $d (being removed) in $to";
+    }
+    return @changed;
+}
+# a removal undone (hearth domains restore): a mail domain again with no keys here but an archive of them -- the newest
+# archive goes back, so the domain signs with the key its zone published before (never a new key over an archived one)
+sub unarchive_dkim ($self, @domains) {
+    my $dir = $self->dkim_dir;
+    my $arch = $self->dkim_archive_dir;
+    return () unless -d $arch;
+    my @changed;
+    for my $d (grep { Hearth::Util::valid_domain($_) } @domains) {
+        next if -d "$dir/$d";
+        my ($newest) = reverse sort grep { -d } glob("$arch/$d-[0-9]*");
+        next unless $newest;
+        unless ($self->dry_run) { make_path($dir); rename $newest, "$dir/$d" or do { push @changed, "could not bring the DKIM keys of $d back from $newest: $!"; next } }
+        push @changed, "brought the DKIM keys of $d back from $newest (the removal was undone)";
+        $self->{opendkim_changed} = 1;
     }
     return @changed;
 }
@@ -1971,6 +2002,8 @@ sub admin_facts ($self) {
                        signing => ($sel eq $cur ? JSON::PP::true : JSON::PP::false), key => (-f $self->dkim_dir . "/$zone/$sel.private" ? JSON::PP::true : JSON::PP::false),
                        public => $self->dkim_public_key($zone, $sel) } } $self->dkim_selectors } $self->domains) : () ];
     $f{vip_holder} = ($self->vip_held ? JSON::PP::true : JSON::PP::false) if defined $self->vip;
+    # the mail domains this node's config names (the domains checker keeps a tombstone while a node still names its domain)
+    $f{config_domains} = [ $self->config_domains ];
     return \%f;
 }
 sub admin_requests ($self) {

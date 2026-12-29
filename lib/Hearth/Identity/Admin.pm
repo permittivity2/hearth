@@ -132,7 +132,8 @@ sub event_words ($event, $d) {
         'app.registered' => 'an app registered itself', 'app.connected' => 'an app was allowed in', 'app.revoked' => 'an app was disconnected', 'app.removed' => 'an app was removed by an administrator',
         'invite.allowance' => 'number of invites set by an administrator', 'invite.settings' => 'the realm\'s invite numbers set by an administrator', 'settings.changed' => 'a realm setting was changed', 'send.limit' => 'mail out while limited set by an administrator',
         'domain.added' => 'domain added', 'domain.assigned' => 'domain assigned', 'domain.glue' => 'domain\'s nameservers to be changed', 'domain.glue-set' => 'domain\'s nameservers changed at the registrar',
-        'domain.glue-refused' => 'registrar write refused', 'domain.removing' => 'domain removal started', 'domain.removed' => 'domain removed',
+        'domain.glue-refused' => 'registrar write refused', 'domain.removing' => 'domain removal started', 'domain.removed' => 'domain removed (its zone dropped; restorable for a while)',
+        'domain.restored' => 'domain restored (its removal undone)', 'domain.purged' => 'removed domain purged (its time to be restored over)',
         'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
     );
     my $w = $w{$event} // $event;

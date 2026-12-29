@@ -13,10 +13,14 @@ use JSON::PP ();
 #   due(glue_pending_minutes => 5, glue_active_minutes => 60, registrar_minutes => 60, all => 0)   delete($domain)  counts
 #   (identity 022) set_pending($domain, \%pending | undef)  set_delegate($domain, 'suite'|'registrar')  set_serves($domain, [...])
 #   start_removal($domain, \%removal)  pending_rows  removing_rows  aliases_at($domain)  accounts_at($domain)  set_owner_and_catchall(...)
+#   (identity 023) tombstone($domain)  removed_rows  purge_due  restore_row($domain, $state)  set_no_registrar($domain, 0|1)
 # A database before identity 022 (a login node reading ahead of the leader's apply) is read without its columns: serves
 # empty, delegate 'suite', nothing pending -- and nothing that writes them works there (has_022 says why).
 
-use constant STATES => qw(added glue-pending active removing);
+use constant STATES => qw(added glue-pending active removing removed);
+# the states of a removal: the domain's tombstone (identity 023) subtracts it from every derived list, the config's too
+use constant GONE_STATES => qw(removing removed);
+sub gone_state ($state) { return (grep { $_ eq ($state // '') } GONE_STATES) ? 1 : 0 }
 
 sub new ($class, %o) { return bless { dbh => $o{dbh} }, $class }
 sub dbh ($self) { $self->{dbh} }
@@ -27,6 +31,13 @@ sub has_022 ($self) {
     my ($n) = eval { $self->{dbh}->selectrow_array(q{SELECT count(*) FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'domains' AND column_name IN ('serves', 'delegate', 'pending', 'removal')}) };
     return $self->{has_022} = (($n // 0) == 4 ? 1 : 0);
 }
+# identity 023's columns (keep_until, no_registrar) and the state 'removed'
+sub has_023 ($self) {
+    return $self->{has_023} if defined $self->{has_023};
+    my ($n) = eval { $self->{dbh}->selectrow_array(q{SELECT count(*) FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'domains' AND column_name IN ('keep_until', 'no_registrar')}) };
+    return $self->{has_023} = (($n // 0) == 2 ? 1 : 0);
+}
+sub need_023 ($self) { die "domains: the domains table has no columns of identity 023 yet: sudo hearth apply on an identity node after the upgrade\n" unless $self->has_023; return 1 }
 sub need_022 ($self) { die "domains: the domains table has no columns of identity 022 yet: sudo hearth apply on an identity node after the upgrade\n" unless $self->has_022; return 1 }
 use constant SERVES_ALL => qw(mail dns names);
 
@@ -42,7 +53,9 @@ d.glue_ok, d.glue::text AS glue, d.expected::text AS expected
 SQL
 my $COLS_022 = q{, array_to_json(d.serves)::text AS serves, d.delegate, d.pending::text AS pending, d.removal::text AS removal};
 my $COLS_021 = q{, '[]' AS serves, 'suite' AS delegate, NULL::text AS pending, NULL::text AS removal};
-sub _cols ($self) { return $COLS . ($self->has_022 ? $COLS_022 : $COLS_021) }
+my $COLS_023 = q{, d.keep_until::text AS keep_until, extract(epoch FROM d.keep_until)::bigint AS keep_epoch, d.no_registrar};
+my $COLS_022b = q{, NULL::text AS keep_until, NULL::bigint AS keep_epoch, false AS no_registrar};
+sub _cols ($self) { return $COLS . ($self->has_022 ? $COLS_022 : $COLS_021) . ($self->has_023 ? $COLS_023 : $COLS_022b) }
 
 sub _row ($r) {
     return undef unless $r;
@@ -51,8 +64,9 @@ sub _row ($r) {
     $r->{serves} = [] unless ref $r->{serves} eq 'ARRAY';
     $r->{delegate} //= 'suite';
     for my $k (qw(pending removal)) { $r->{$k} = undef unless ref $r->{$k} eq 'HASH' }
-    for my $k (qw(base reg_ok reg_locked reg_auto_renew reg_whois_privacy glue_ok)) { $r->{$k} = defined $r->{$k} ? ($r->{$k} ? 1 : 0) : undef }
+    for my $k (qw(base reg_ok reg_locked reg_auto_renew reg_whois_privacy glue_ok no_registrar)) { $r->{$k} = defined $r->{$k} ? ($r->{$k} ? 1 : 0) : undef }
     $r->{base} //= 0;
+    $r->{no_registrar} //= 0;
     $r->{reg_days_left} += 0 if defined $r->{reg_days_left};
     return $r;
 }
@@ -89,6 +103,7 @@ SQL
         $self->set_pending($o{domain}, $o{pending}) if ref $o{pending} eq 'HASH';
         $self->set_delegate($o{domain}, $o{delegate}) if defined $o{delegate};
     }
+    $self->set_no_registrar($o{domain}, 1) if $o{no_registrar} && $self->has_023;
     return 1;
 }
 sub _arr (@l) { return '{' . join(',', map { '"' . (s/(["\\])/\\$1/gr) . '"' } @l) . '}' }
@@ -110,6 +125,28 @@ sub set_notes ($self, $domain, $notes) { return $self->{dbh}->do('UPDATE identit
 sub start_removal ($self, $domain, $removal) {
     $self->need_022;
     return $self->{dbh}->do("UPDATE identity.domains SET state = 'removing', state_at = now(), removal = ?::jsonb WHERE domain = ?", undef, $JP->encode($removal // {}), lc $domain) + 0;
+}
+sub set_no_registrar ($self, $domain, $on) { $self->need_023; return $self->{dbh}->do('UPDATE identity.domains SET no_registrar = ? WHERE domain = ?', undef, ($on ? 1 : 0), lc $domain) + 0 }
+# the removal starts with its tombstone's time (identity 023): keep_until = now + the days given
+sub set_keep_until ($self, $domain, $days) {
+    return 0 unless $self->has_023;
+    return $self->{dbh}->do("UPDATE identity.domains SET keep_until = now() + make_interval(days => ?::int) WHERE domain = ?", undef, int($days), lc $domain) + 0;
+}
+# the zone is gone from the world (or forced): the row stays as the tombstone, state removed
+sub tombstone ($self, $domain) {
+    $self->need_023;
+    return $self->{dbh}->do("UPDATE identity.domains SET state = 'removed', state_at = now() WHERE domain = ? AND state = 'removing'", undef, lc $domain) + 0;
+}
+sub removed_rows ($self) { return $self->has_023 ? $self->list(state => 'removed') : () }
+# the tombstones whose time is up (keep_until passed)
+sub purge_due ($self, $now = time) {
+    return () unless $self->has_023;
+    return grep { defined $_->{keep_epoch} && $_->{keep_epoch} <= $now } $self->list(state => 'removed');
+}
+# a removal undone: the state it had, the removal's record and the tombstone's time cleared
+sub restore_row ($self, $domain, $state) {
+    die "domains: '$state' is not a state to restore to\n" unless grep { $_ eq $state } qw(added glue-pending active);
+    return $self->{dbh}->do("UPDATE identity.domains SET state = ?, state_at = now(), removal = NULL" . ($self->has_023 ? ', keep_until = NULL' : '') . " WHERE domain = ?", undef, $state, lc $domain) + 0;
 }
 sub pending_rows ($self) { return $self->has_022 ? grep { $_->{pending} } $self->list : () }
 sub removing_rows ($self) { return $self->list(state => 'removing') }
@@ -176,14 +213,14 @@ sub due ($self, %o) {
     my $all = $o{all} ? 1 : 0;
     my $glue = $self->{dbh}->selectcol_arrayref(<<'SQL', undef, $all, $gp, $ga);
 SELECT domain FROM identity.domains
- WHERE state <> 'removing' AND (? OR glue_checked_at IS NULL
+ WHERE state NOT IN ('removing', 'removed') AND (? OR glue_checked_at IS NULL
         OR (state IN ('added', 'glue-pending') AND glue_checked_at < now() - make_interval(mins => ?::int) + interval '20 seconds')
         OR (state = 'active' AND glue_checked_at < now() - make_interval(mins => ?::int) + interval '20 seconds'))
  ORDER BY domain
 SQL
     my $reg = $self->{dbh}->selectcol_arrayref(<<'SQL', undef, $all, $rm);
 SELECT domain FROM identity.domains
- WHERE state <> 'removing' AND registrar <> '' AND (? OR reg_checked_at IS NULL OR reg_checked_at < now() - make_interval(mins => ?::int) + interval '20 seconds')
+ WHERE state NOT IN ('removing', 'removed') AND registrar <> '' AND (? OR reg_checked_at IS NULL OR reg_checked_at < now() - make_interval(mins => ?::int) + interval '20 seconds')
  ORDER BY domain
 SQL
     return { glue => $glue, registrar => $reg };

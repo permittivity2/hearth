@@ -66,11 +66,12 @@ sub mail_domains ($app) {
     my $memo = $app->{mail_domains_memo};
     unless ($memo && time - $memo->{at} < 60) {
         require Hearth::Domains::Source;
-        my @t = eval { my $s = $app->identity; $s->can('dbh') && $s->dbh ? Hearth::Domains::Source::mail(Hearth::Domains::Source::rows(cfg => $app->hearth, dbh => $s->dbh, cache_file => undef)) : () };
+        my @t = eval { my $s = $app->identity; $s->can('dbh') && $s->dbh ? do { my @r = Hearth::Domains::Source::rows(cfg => $app->hearth, dbh => $s->dbh, cache_file => undef); $app->{mail_domains_gone} = [ Hearth::Domains::Source::out_of_mail(@r) ]; Hearth::Domains::Source::mail(@r) } : () };
         $memo = $app->{mail_domains_memo} = { at => time, domains => \@t };
     }
     my %seen;
-    return [ grep { !$seen{$_}++ } map { lc } ($app->base_domain, (ref $m->{domains} eq 'ARRAY' ? @{ $m->{domains} } : ()), @{ $memo->{domains} }) ];
+    my %gone = map { $_ => 1 } @{ $app->{mail_domains_gone} // [] }; delete $gone{ lc $app->base_domain };      # less the tombstones (identity 023)
+    return [ grep { !$gone{$_} && !$seen{$_}++ } map { lc } ($app->base_domain, (ref $m->{domains} eq 'ARRAY' ? @{ $m->{domains} } : ()), @{ $memo->{domains} }) ];
 }
 # the request's JSON body as a hash: {} for none, undef (a 400 rendered) when it is not a JSON object
 sub body ($c) {

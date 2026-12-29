@@ -3,6 +3,7 @@ package Hearth::Login::App::Controller::Domains;
 BEGIN { require Hearth::Login::App unless Hearth::Login::App::Controller::Main->can('new') }
 use Mojo::Base 'Hearth::Login::App::Controller::Main', -signatures;
 use Mojo::Util ();
+use POSIX ();
 use Hearth::Util ();
 use Hearth::Domains::Check ();
 use Hearth::Domains::Store ();
@@ -18,7 +19,9 @@ use Hearth::Domains::Store ();
 #   POST /admin/domains/add             domain, registrar, owner [, dry_run]: Add a domain (dry_run: the steps shown, nothing written)
 #   POST /admin/domains/assign          domain, owner ('' = no user): the owner and the catch-all in one step
 #   POST /admin/domains/glue            domain, to (suite|registrar), confirm (the name typed): the registrar write queued
-#   POST /admin/domains/remove          domain, confirm (the name typed) [, force, restore_registrar_dns]: the removal starts
+#   POST /admin/domains/remove          domain, confirm (the name typed) [, force, restore_registrar_dns]: the removal starts (a
+#                                       tombstone: a config domain too; restorable for keep_days)
+#   POST /admin/domains/restore         domain: a removal undone (the Removed list's Restore, or the domain's page)
 #   GET  /admin/domains/show?domain=&fragment=1   the status panel alone: the page repaints it every 15 s while the domain
 #                                       waits (added, glue-pending, removing, a registrar write pending)
 #
@@ -35,11 +38,14 @@ sub admin_domains ($c, %o) {
     $state = undef unless defined $state && grep { $_ eq $state } Hearth::Domains::Store::STATES();
     my @rows = $st ? eval { $st->list(defined $state ? (state => $state) : ()) } : ();
     my $now = time;
-    my @items = map { { %$_, w => Hearth::Domains::Check::words($_, now => $now) } } @rows;
+    my @all = map { { %$_, w => Hearth::Domains::Check::words($_, now => $now) } } @rows;
+    # the removed ones (their tombstones) in a list of their own with Restore, unless one state is asked for
+    my @items = defined $state ? @all : grep { !Hearth::Domains::Store::gone_state($_->{state}) } @all;
+    my @removed = defined $state ? () : grep { Hearth::Domains::Store::gone_state($_->{state}) } @all;
     my %n; $n{ $_->{w}{level} }++ for @items;
     my @res = sort keys %{ { map { %{ ref $_->{glue} eq 'HASH' ? $_->{glue}{resolvers} // {} : {} } } @rows } };
     @res = (Hearth::Domains::Check::RESOLVERS) unless @res;
-    return $c->admin_render('admin_domains', active => 'domains', table_ok => ($st ? 1 : 0), can_022 => ($st && $st->has_022 ? 1 : 0), items => \@items, counts => \%n, state => $state, resolvers => \@res, now => $now, %o);
+    return $c->admin_render('admin_domains', active => 'domains', table_ok => ($st ? 1 : 0), can_022 => ($st && $st->has_022 ? 1 : 0), items => \@items, removed => \@removed, counts => \%n, state => $state, resolvers => \@res, now => $now, %o);
 }
 
 sub admin_domain ($c, %o) {
@@ -56,11 +62,13 @@ sub admin_domain ($c, %o) {
     @reqs = sort { ($b->{asked_at} // 0) <=> ($a->{asked_at} // 0) } @reqs;
     my @aliases = eval { $st->aliases_at($d) };
     my @accounts = eval { $st->accounts_at($d) };
+    # what Remove would do, in words (Hearth::Domains::Manage::plan_remove: the registration expired, a config names it, ...)
+    my $plan = Hearth::Domains::Store::gone_state($row->{state}) ? undef : eval { require Hearth::Domains::Manage; Hearth::Domains::Manage::plan_remove($c->manage_ctx, $d) };
     return $c->admin_render('admin_domain', active => 'domains', r => $row, w => $w, now => $now, live => live($row), reqs => [ @reqs[0 .. ($#reqs < 4 ? $#reqs : 4)] ],
-                            aliases => \@aliases, accounts => \@accounts, can_022 => ($st->has_022 ? 1 : 0), %o);
+                            aliases => \@aliases, accounts => \@accounts, can_022 => ($st->has_022 ? 1 : 0), can_023 => ($st->has_023 ? 1 : 0), remove_plan => $plan, %o);
 }
 # does the domain's status move on its own now (the page repaints it)
-sub live ($row) { return ($row->{state} ne 'active' || $row->{pending}) ? 1 : 0 }
+sub live ($row) { return ($row->{state} ne 'active' && $row->{state} ne 'removed') || $row->{pending} ? 1 : 0 }
 
 # ---- the changes (Hearth::Domains::Manage) -------------------------------------------------------------------------------
 sub manage_ctx ($c) {
@@ -109,6 +117,14 @@ sub admin_domain_remove ($c) {
     $c->flash(notice => $r->{said});
     return $c->redirect_to(_show($r->{domain}));
 }
+sub admin_domain_restore ($c) {
+    my $st = $c->domains_store or return $c->admin_domains(error => NO_TABLE);
+    my $d = lc($c->param('domain') // '');
+    my $r = eval { Hearth::Domains::Manage::restore($c->manage_ctx, $d) }
+        or do { $c->flash(error => _err($@)); return $c->redirect_to($st->get($d) ? _show($d) : '/admin/domains') };
+    $c->flash(notice => $r->{said});
+    return $c->redirect_to(_show($r->{domain}));
+}
 # the registrar accounts the realm holds (the domains feature's facts), for the Add form
 sub registrar_choices ($c) { require Hearth::Domains::Manage; return Hearth::Domains::Manage::registrar_names({ facts => [ $c->facts ] }) }
 
@@ -144,7 +160,7 @@ __DATA__
 @@ admin_domains.html.ep
 %# Domains: every domain of the realm -- owner, registrar, state, expiry, the glue per resolver -- and Check now per row
 % layout 'hearth', title => 'Domains', app_name => 'Admin', menu_email => $s->{email};
-% my %pill = (ok => 'pill--ok', note => 'pill--warn', waiting => 'pill--warn', problem => 'pill--error', unknown => '');
+% my %pill = (ok => 'pill--ok', note => 'pill--warn', waiting => 'pill--warn', problem => 'pill--error', unknown => '', removed => '');
 <div class="wide">
 <h1>Domains</h1>
 %= include 'admin_banners'
@@ -204,7 +220,7 @@ __DATA__
 <tr class="domain domain--<%= $w->{level} %>">
 <td><a href="/admin/domains/show?domain=<%= Mojo::Util::url_escape($r->{domain}) %>"><strong><%= $r->{domain} %></strong></a></td>
 <td><% if ($r->{base}) { %><span class="text-muted">the realm</span><% } elsif (defined $r->{owner}) { %><a href="/admin/accounts/show?email=<%= Mojo::Util::url_escape($r->{owner}) %>"><%= $r->{owner} %></a><% } else { %><span class="text-muted">no user</span><% } %></td>
-<td><%= length($r->{registrar} // '') ? $r->{registrar} : '–' %></td>
+<td><% if ($r->{no_registrar}) { %><span class="pill pill--warn" title="added with no registrar: no registrar account of the realm holds it">TEST</span> <small class="sub">no registrar</small><% } else { %><%= length($r->{registrar} // '') ? $r->{registrar} : '–' %><% } %></td>
 <td><%= $r->{state} %></td>
 <td><% if (defined $r->{reg_expires}) { %><%= $r->{reg_expires} %><small class="sub"><%= defined $r->{reg_days_left} ? ($r->{reg_days_left} < 0 ? 'expired' : "$r->{reg_days_left} days left") : '' %><%= defined $r->{reg_auto_renew} ? ($r->{reg_auto_renew} ? ', auto-renew' : ', no auto-renew') : '' %></small><% } else { %>–<% } %></td>
 %       for my $res (@$resolvers) {
@@ -212,27 +228,53 @@ __DATA__
 <td><% if ($x) { %><span class="pill <%= $x->{ok} ? 'pill--ok' : 'pill--error' %>"><%= $x->{ok} ? 'ok' : 'no' %></span><small class="sub"><%= Hearth::Domains::Check::ago($x->{at}, $now) %></small><% } else { %><span class="text-muted">not checked</span><% } %></td>
 %       }
 <td><span class="pill <%= $pill{ $w->{level} } %>"><%= $w->{headline} %></span></td>
-<td><form method="post" action="/admin/domains/check"><input type="hidden" name="domain" value="<%= $r->{domain} %>"><button type="submit" class="btn btn-sm">Check now</button></form></td>
+<td><form method="post" action="/admin/domains/check"><input type="hidden" name="domain" value="<%= $r->{domain} %>"><button type="submit" class="btn btn-sm">Check now</button></form><% if (!$r->{base} && !Hearth::Domains::Store::gone_state($r->{state})) { %> <a class="btn btn-sm btn-danger" href="/admin/domains/show?domain=<%= Mojo::Util::url_escape($r->{domain}) %>#remove">Remove</a><% } %></td>
 </tr>
 %     }
 </tbody></table></div>
 %   }
 </div></section>
+%   if (@{ stash('removed') // [] }) {
+<section class="panel" id="removed"><div class="panel__head"><h2 class="panel__title">Removed</h2></div><div class="panel__body">
+<p>Domains taken out of the realm. Their tombstones keep them out of every list -- a node's config that still names one included -- until their time is up; Restore brings one back as it was (its mail, its zone, its DKIM keys, the addresses at it).</p>
+<div class="table-wrap"><table class="table table--compact"><thead><tr><th>Domain</th><th>State</th><th>Removed</th><th>Can be restored until</th><th></th></tr></thead><tbody>
+%     for my $r (@{ stash('removed') }) {
+%       my $rm = $r->{removal} // {};
+<tr class="domain domain--removed"><td><a href="/admin/domains/show?domain=<%= Mojo::Util::url_escape($r->{domain}) %>"><strong><%= $r->{domain} %></strong></a><% if ($r->{no_registrar}) { %> <span class="pill pill--warn">TEST</span><% } %></td>
+<td><%= $r->{state} %></td>
+<td><%= defined $rm->{at} ? substr($rm->{at}, 0, 10) : '–' %><small class="sub"><%= $rm->{by} // '' %></small></td>
+<td><%= defined $r->{keep_epoch} ? POSIX::strftime('%Y-%m-%d %H:%M', gmtime $r->{keep_epoch}) . ' UTC' : '–' %></td>
+<td><% if (!defined $r->{keep_epoch} || $r->{keep_epoch} > $now) { %><form method="post" action="/admin/domains/restore"><input type="hidden" name="domain" value="<%= $r->{domain} %>"><button type="submit" class="btn btn-sm btn-primary">Restore</button></form><% } else { %><span class="text-muted">time over</span><% } %></td></tr>
+%     }
+</tbody></table></div>
+</div></section>
+%   }
 % }
 </div>
 
 @@ admin_domain.html.ep
 %# One domain: its status in plain words, what each resolver said, the registrar's word, the recent Check now requests
 % layout 'hearth', title => $r->{domain}, app_name => 'Admin', menu_email => $s->{email};
-% my %pill = (ok => 'pill--ok', note => 'pill--warn', waiting => 'pill--warn', problem => 'pill--error', unknown => '');
+% my %pill = (ok => 'pill--ok', note => 'pill--warn', waiting => 'pill--warn', problem => 'pill--error', unknown => '', removed => '');
 <div class="wide">
 <p><a href="/admin/domains">&larr; Domains</a></p>
-<h1><%= $r->{domain} %> <span class="pill <%= $pill{ $w->{level} } %>"><%= $w->{headline} %></span></h1>
+<h1><%= $r->{domain} %> <span class="pill <%= $pill{ $w->{level} } // '' %>"><%= $w->{headline} %></span><% if ($r->{no_registrar}) { %> <span class="pill pill--warn" title="added with no registrar: no registrar account of the realm holds it">TEST · no registrar</span><% } %></h1>
 %= include 'admin_banners'
 %= include 'admin_domain_status'
 % if ($can_022 && !$r->{base}) {
 %   my $d = $r->{domain};
-%   if ($r->{state} ne 'removing') {
+%   my $gone = Hearth::Domains::Store::gone_state($r->{state});
+%   if ($gone && stash('can_023')) {
+<section class="panel" id="restore"><div class="panel__head"><h2 class="panel__title">Restore</h2></div><div class="panel__body">
+%     if (!defined $r->{keep_epoch} || $r->{keep_epoch} > $now) {
+<p>It was removed<%= defined(($r->{removal} // {})->{by}) ? ' by ' . $r->{removal}{by} : '' %>. Restore brings it back as it was<%= defined(($r->{removal} // {})->{prev_state}) ? " ($r->{removal}{prev_state})" : '' %>: its mail from the next minute, its zone, its DKIM keys from the archive, and the addresses that were at it (<%= join(', ', @{ ($r->{removal} // {})->{aliases} // [] }) || 'none' %>).</p>
+<form method="post" action="/admin/domains/restore"><input type="hidden" name="domain" value="<%= $d %>"><div class="form-actions"><button type="submit" class="btn btn-primary">Restore <%= $d %></button></div></form>
+%     } else {
+<p>Its time to be restored ran out. Add it again (Domains -> Add a domain) to bring it back as a new domain.</p>
+%     }
+</div></section>
+%   }
+%   if (!$gone) {
 <section class="panel" id="assign"><div class="panel__head"><h2 class="panel__title">Owner</h2></div><div class="panel__body">
 <p>It belongs to <strong><%= $r->{owner} // 'no user' %></strong>. The owner gets the mail of every address at <%= $d %> (its catch-all); with no user, mail to it is refused when it is sent, and the sender is told nobody receives mail there.</p>
 <form method="post" action="/admin/domains/assign"><input type="hidden" name="domain" value="<%= $d %>">
@@ -241,30 +283,35 @@ __DATA__
 </form>
 </div></section>
 %   }
-%   if (length($r->{registrar} // '')) {
+%   if (length($r->{registrar} // '') && !$r->{no_registrar}) {
 <section class="panel" id="glue-set"><div class="panel__head"><h2 class="panel__title">Nameservers at the registrar</h2></div><div class="panel__body">
 <p>Its DNS is meant to be <strong><%= $r->{delegate} eq 'registrar' ? "at the registrar's own nameservers" : "at the realm's nameservers" %></strong>. The registrar account "<%= $r->{registrar} %>" is changed by the node that holds it, once, after the realm's nameservers answer for the domain -- not at all when it is so already.</p>
 <form method="post" action="/admin/domains/glue"><input type="hidden" name="domain" value="<%= $d %>">
   <div class="form-row"><label class="form-label" for="glue-to">Point it at</label><select class="form-select" id="glue-to" name="to">
-%     if ($r->{state} ne 'removing') {
+%     if (!$gone) {
     <option value="suite"<%= $r->{delegate} eq 'suite' ? ' selected' : '' %>>the realm's nameservers</option>
 %     }
-    <option value="registrar"<%= $r->{delegate} eq 'registrar' || $r->{state} eq 'removing' ? ' selected' : '' %>>the registrar's own DNS (hand it back)</option>
+    <option value="registrar"<%= $r->{delegate} eq 'registrar' || $gone ? ' selected' : '' %>>the registrar's own DNS (hand it back)</option>
   </select></div>
   <div class="form-row"><label class="form-label" for="glue-confirm">Type the domain to confirm</label><input class="form-input" id="glue-confirm" name="confirm" type="text" placeholder="<%= $d %>" autocomplete="off" spellcheck="false" required></div>
   <div class="form-actions"><button type="submit" class="btn">Set the nameservers</button></div>
 </form>
 </div></section>
 %   }
-%   if ($r->{state} ne 'removing') {
+%   if (!$gone) {
+%     my $rp = stash('remove_plan');
 <section class="panel danger-zone" id="remove"><div class="panel__head"><h2 class="panel__title">Remove</h2></div><div class="panel__body">
 %     if (@$accounts) {
 <p>It cannot be removed while these accounts have their own address at it: <%= join(', ', @$accounts) %>. Give them another address or delete them first.</p>
 %     } else {
-<p>Mail to it is refused from the next minute on<%= @$aliases ? ' and its ' . scalar(@$aliases) . ' address' . (@$aliases == 1 ? '' : 'es') . ' (' . join(', ', map { $_->{address} } @$aliases) . ') go' : '' %>; its DKIM keys are archived and it leaves its certificate at the next renewal. Its zone stays on the realm's nameservers until the world no longer asks them, then the domain is gone. Mailboxes stay: they belong to accounts.</p>
-<p>The registrar is left alone unless you tick the box: it keeps naming the realm's nameservers until someone changes that there.</p>
+<p><strong>What removing it does:</strong></p>
+<ul>
+%       for my $l (@{ $rp ? $rp->{words} : [] }) {
+<li><%= $l %></li>
+%       }
+</ul>
 <form method="post" action="/admin/domains/remove"><input type="hidden" name="domain" value="<%= $d %>">
-%       if (length($r->{registrar} // '')) {
+%       if (length($r->{registrar} // '') && !$r->{no_registrar} && !($rp && $rp->{expired})) {
   <div class="form-row"><label class="check"><input type="checkbox" name="restore_registrar_dns" value="1"> <span>Also hand its DNS back to the registrar "<%= $r->{registrar} %>" (its own nameservers)</span></label></div>
 %       }
   <div class="form-row"><label class="check"><input type="checkbox" name="force" value="1"> <span>Drop the zone at the next check, without waiting for the resolvers</span></label></div>

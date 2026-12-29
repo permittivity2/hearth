@@ -53,7 +53,8 @@ use Hearth::Domains::Store ();
 #   POST   /api/v1/admin/managed-domains              domain-add: {domain, registrar?, owner?, dry_run?} -- the row, then domains.set-glue for the registrar's node
 #   PUT    /api/v1/admin/managed-domains/<d>/owner    domain-assign: {owner: address | id | none}: the owner and the catch-all in one step
 #   PUT    /api/v1/admin/managed-domains/<d>/nameservers  domain-set-glue: {to: suite|registrar, confirm: <d>}: queued for the registrar's node
-#   DELETE /api/v1/admin/managed-domains/<d>          domain-remove: {confirm: <d>, force?, restore_registrar_dns?}: state removing (Hearth::Domains::Manage)
+#   DELETE /api/v1/admin/managed-domains/<d>          domain-remove: {confirm: <d>, force?, restore_registrar_dns?}: state removing (Hearth::Domains::Manage), a tombstone
+#   POST   /api/v1/admin/managed-domains/<d>/restore  domain-restore: a removal undone within keep_days
 #   GET    /api/v1/admin/oauth-clients                oauth-clients: the apps registered with the login service (OAuth 2.1), each with how
 #                                                     many accounts allowed it (docs/api.md "Apps and AI clients")
 #   POST   /api/v1/admin/accounts/<id>/invites        set-invite-allowance: {left: N} invites per window (0 unlimited), {days: D}, {default: true}
@@ -517,11 +518,25 @@ sub list_domains ($c) {
     my @items = map { domain_item($c, $_, $facts, $counts, $check) } @{ Hearth::API::Account::mail_domains($app) };
     return $c->render(json => { items => \@items, total => scalar @items, checked => jbool($check), nodes => scalar(grep { ($_->{feature} // '') eq 'mail' } @$facts) });
 }
+# one domain, whichever way the realm knows it: its row in the domains table (`managed`: domain-status's item, null when it has
+# none) and, when it is a mail domain here, the counts, the DKIM keys and what DNS publishes (`mail_domain` true). A domain
+# of the table that takes no mail here (a zone alone, removed, or a mail domain whose nodes say nothing yet) is never "no
+# such mail domain": it answers its status with `mail_domain` false and a sentence saying why there is no mail block.
 sub show_domain ($c) {
     my $app = $c->app;
     my $d = lc($c->param('domain') // '');
-    return $c->api_error(404, 'no such mail domain') unless grep { $_ eq $d } @{ Hearth::API::Account::mail_domains($app) };
-    return $c->render(json => domain_item($c, $d, facts($app), domain_counts($app), 1));
+    my $st = Hearth::API::Account::domains_store($app);
+    my $row = $st && Hearth::Util::valid_domain($d) ? eval { $st->get($d) } : undef;
+    my $mail = grep { $_ eq $d } @{ Hearth::API::Account::mail_domains($app) };
+    return $c->api_error(404, "no such domain: $d is neither one of the realm's domains (domains-list) nor one of its mail domains (list-domains)") unless $mail || $row;
+    my $managed = $row ? Hearth::Domains::Check::item($row) : undef;
+    unless ($mail) {
+        my $why = Hearth::Domains::Store::gone_state($row->{state}) ? "$d is $row->{state}: it takes no mail in this realm"
+                : !(grep { $_ eq 'mail' } @{ $row->{serves} // [] }) ? "$d is one of the realm's domains, but the realm takes no mail for it (it serves: " . (join(', ', @{ $row->{serves} // [] }) || 'nothing yet: sudo hearth domains import fills that in') . ')'
+                : "$d is one of the realm's domains; its mail block comes once the mail nodes take it (within a minute of being added)";
+        return $c->render(json => { domain => $d, mail_domain => jbool(0), managed => $managed, said => $why, state => $row->{state}, level => $managed->{level}, headline => $managed->{headline}, badge => $managed->{badge}, words => $managed->{words} });
+    }
+    return $c->render(json => { %{ domain_item($c, $d, facts($app), domain_counts($app), 1) }, mail_domain => jbool(1), managed => $managed });
 }
 
 # ---- the realm's domains (docs/domains.md) ---------------------------------------------------------------------------------
@@ -603,7 +618,14 @@ sub domain_remove ($c) {
     my $st = Hearth::API::Account::domains_store($c->app) or return $c->api_error(503, NO_DOMAINS);
     my $b = body($c) // return;
     my $r = eval { Hearth::Domains::Manage::remove(manage_ctx($c, $st), $c->param('domain'), confirm => (ref $b->{confirm} ? '' : $b->{confirm}), force => _flag($b->{force}), restore_registrar_dns => _flag($b->{restore_registrar_dns})) } or return _refused($c, $@);
-    return $c->render(status => 202, json => { domain => $r->{domain}, state => 'removing', aliases => $r->{aliases}, request_id => (defined $r->{request_id} ? $r->{request_id} + 0 : undef), force => jbool($r->{force}), restore_registrar_dns => jbool($r->{restore_registrar_dns}), said => $r->{said} });
+    return $c->render(status => 202, json => { domain => $r->{domain}, state => 'removing', aliases => $r->{aliases}, request_id => (defined $r->{request_id} ? $r->{request_id} + 0 : undef), force => jbool($r->{force}), restore_registrar_dns => jbool($r->{restore_registrar_dns}),
+                                               restore_until => $st->get($r->{domain}) ? Hearth::Domains::Check::item($st->get($r->{domain}))->{restore_until} : undef, said => $r->{said} });
+}
+sub domain_restore ($c) {
+    my $st = Hearth::API::Account::domains_store($c->app) or return $c->api_error(503, NO_DOMAINS);
+    return $c->api_error(503, 'the domains table has no columns of identity 023 yet: hearth apply on an identity node after the upgrade') unless $st->has_023;
+    my $r = eval { Hearth::Domains::Manage::restore(manage_ctx($c, $st), $c->param('domain')) } or return _refused($c, $@);
+    return $c->render(json => { domain => $r->{domain}, state => $r->{state}, aliases => $r->{aliases}, skipped => $r->{skipped}, said => $r->{said}, item => Hearth::Domains::Check::item($st->get($r->{domain})) });
 }
 # the public resolvers the realm asks (features.domains.resolvers here, else 8.8.8.8 and 1.1.1.1)
 sub resolvers_of ($app) { my $r = $app->feature('domains')->{resolvers}; return ref $r eq 'ARRAY' && @$r ? [ @$r ] : [ Hearth::Domains::Check::RESOLVERS ] }
