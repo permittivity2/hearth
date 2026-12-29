@@ -392,6 +392,7 @@ sub startup ($self) {
     $aact->post('/accounts/limit')->to('main#admin_limit');
     $aact->post('/accounts/standing')->to('invites#admin_standing');
     $aact->post('/accounts/invites')->to('invites#admin_invites');
+    $aact->post('/invites/settings')->to('invites#admin_invite_settings');
     $aact->post('/accounts/delete')->to('main#admin_delete');
     $aact->post('/requests')->to('main#admin_request_add');
     $aact->post('/requests/cancel')->to('main#admin_request_cancel');
@@ -3214,6 +3215,21 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <div class="form-actions"><button type="submit" class="btn btn-primary">Add account</button></div>
 </form>
 </div></section>
+% my $ist = app->standing; my $is = ($ist && $ist->table_ok) ? scalar(eval { $ist->invite_settings }) : undef;
+% if ($is) {
+<section class="panel" id="limits"><div class="panel__head"><h2 class="panel__title">How many invites people may send</h2></div><div class="panel__body">
+<p>Every account may send at most <strong><%= $is->{quota} %></strong> invite<%= $is->{quota} == 1 ? '' : 's' %> in any <strong><%= $is->{window_days} %></strong> days (plus what its score earns), from its <%= $is->{wait_days} %>th day. An invite that runs out unused or is withdrawn gives its place back. An account's own numbers, set on its page, stay as they are.</p>
+%   if ($is->{settings_ok}) {
+<form method="post" action="/admin/invites/settings" class="form-actions" style="flex-wrap:wrap;align-items:flex-end">
+  <div class="form-row" style="margin:0"><label class="form-label" for="limits-n">Invites <small>(empty = <%= $is->{config_quota} %>, the config's)</small></label><input class="form-input" id="limits-n" name="limit" type="number" min="1" max="100000" step="1" inputmode="numeric" value="<%= $is->{quota_set} ? $is->{quota} : '' %>" placeholder="<%= $is->{config_quota} %>" style="max-width:8rem"></div>
+  <div class="form-row" style="margin:0"><label class="form-label" for="limits-d">In any this many days <small>(empty = <%= $is->{config_window_days} %>)</small></label><input class="form-input" id="limits-d" name="days" type="number" min="1" max="3650" step="1" inputmode="numeric" value="<%= $is->{window_days_set} ? $is->{window_days} : '' %>" placeholder="<%= $is->{config_window_days} %>" style="max-width:8rem"></div>
+  <button type="submit" class="btn btn-primary">Set for everyone</button>
+</form>
+%   } else {
+<p class="form-hint">To change them here, the database needs identity 018: <code>sudo hearth apply</code> on an identity node. Until then: features.login.invites.quota and window_days in the config.</p>
+%   }
+</div></section>
+% }
 </div>
 
 @@ admin_features.html.ep

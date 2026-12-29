@@ -57,8 +57,8 @@ like Hearth::Identity::Invites::name_refusal('-ann', 'example.com'), qr/starting
 like Hearth::Identity::Invites::name_refusal('', 'example.com'), qr/Choose a name/, 'nothing';
 
 # ---- the settings ---------------------------------------------------------------------------------------------------
-is_deeply Hearth::Identity::Invites::settings({}), { enabled => 1, quota => 5, wait_days => 14, days => 14 }, 'defaults: 5 invites, 14 days to wait, a link good for 14 days';
-is_deeply Hearth::Identity::Invites::settings({ features => { login => { invites => { quota => 3, wait_days => 0, enabled => 'false' } } } }), { enabled => 0, quota => 3, wait_days => 0, days => 14 }, 'features.login.invites';
+is_deeply Hearth::Identity::Invites::settings({}), { enabled => 1, quota => 5, wait_days => 14, window_days => 30, days => 14 }, 'defaults: 5 invites in any 30 days, 14 days to wait, a link good for 14 days';
+is_deeply Hearth::Identity::Invites::settings({ features => { login => { invites => { quota => 3, wait_days => 0, window_days => 7, enabled => 'false' } } } }), { enabled => 0, quota => 3, wait_days => 0, window_days => 7, days => 14 }, 'features.login.invites';
 
 # ---- in the database -----------------------------------------------------------------------------------------------
 SKIP: {
@@ -113,7 +113,7 @@ SKIP: {
     # the quota
     $st->send_invite($ann, "p$_\@elsewhere.example") for 1 .. 3;
     my $q = $st->invite_state($ann);
-    ok !$q->{open}, 'five out: closed'; is $q->{reason}, 'You have no invites left.', 'in words'; is $q->{left}, 0, '0 left';
+    ok !$q->{open}, 'five out: closed'; is $q->{reason}, 'You have no invites left. Next invite in 30 days.', 'in words, with when the next frees up'; is $q->{left}, 0, '0 left';
     # the invite's page
     ok !$st->invite_by_token('x' x 40), 'an unknown token';
     my $inv = $st->invite_by_token($token); is $inv->{inviter_email}, 'ann@example.com', 'the token names the invite and its sender';

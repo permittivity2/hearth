@@ -125,7 +125,7 @@ sub event_words ($event, $d) {
         'recovery.confirmed' => 'recovery address confirmed', 'recovery_codes.renewed' => 'new recovery codes made',
         'browser.trusted' => 'a browser was trusted for 30 days', 'browser.forgotten' => 'a trusted browser was forgotten', 'browsers.forgotten' => 'every trusted browser was forgotten',
         'app.registered' => 'an app registered itself', 'app.connected' => 'an app was allowed in', 'app.revoked' => 'an app was disconnected', 'app.removed' => 'an app was removed by an administrator',
-        'invite.allowance' => 'number of invites set by an administrator',
+        'invite.allowance' => 'number of invites set by an administrator', 'invite.settings' => 'the suite\'s invite numbers set by an administrator',
         'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
     );
     my $w = $w{$event} // $event;
@@ -143,7 +143,16 @@ sub event_words ($event, $d) {
     $w .= ' with a recovery code' if $event eq 'admin.step_up' && ($d->{method} // '') eq 'recovery';
     $w =~ s/\(an operator\)$/($d->{reason})/ if $event eq 'second_factor.required' && defined $d->{reason};
     $w .= ' (a session that may only set up a second factor)' if $event eq 'login.ok' && $d->{enrol_only};
-    $w .= ': ' . ($d->{left} eq 'default' ? "back to the suite's rules" : $d->{left} eq 'unlimited' ? 'unlimited' : "$d->{left} left") . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'invite.allowance' && defined $d->{left};
+    if ($event eq 'invite.allowance' && defined $d->{left}) {
+        # the count per window (identity 018; before it the number was the invites left) and the window when it was set
+        my $both_default = $d->{left} eq 'default' && (!defined $d->{days} || $d->{days} eq 'default');
+        my @p = $both_default ? ("back to the suite's numbers")
+              : (($d->{left} eq 'default' ? "the suite's number" : $d->{left} eq 'unlimited' ? 'unlimited' : "$d->{left} invite" . ($d->{left} eq '1' ? '' : 's')),
+                 (defined $d->{days} ? ($d->{days} eq 'default' ? "the suite's window" : "in any $d->{days} days") : ()));
+        $w .= ': ' . join(' ', @p) =~ s/(\S) (the suite's window)/$1, $2/r . (defined $d->{by} ? " (by $d->{by})" : '');
+    }
+    $w .= ': ' . join(', ', map { $_ eq 'quota' ? ($d->{quota} eq 'config' ? "the config's number" : "$d->{quota} invites") : ($d->{window_days} eq 'config' ? "the config's window" : "in any $d->{window_days} days") } grep { defined $d->{$_} } qw(quota window_days))
+          . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'invite.settings';
     $w .= " ($d->{left} left)" if $event eq 'recovery_code.used' && defined $d->{left};
     $w = 'a mail could not be sent' . (defined $d->{what} ? " ($d->{what})" : '') . (defined $d->{error} ? ": $d->{error}" : '') if $event eq 'mail.failed';
     $w .= " through the API" . (defined $d->{token} ? " (token $d->{token})" : '') if ($d->{via} // '') eq 'api' && $event !~ /^alias\.blocked$/;

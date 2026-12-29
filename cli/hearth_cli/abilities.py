@@ -99,6 +99,7 @@ NAMES = {
     "grant-role": ("admin", "accounts", "grant-role"), "revoke-role": ("admin", "accounts", "revoke-role"),
     "set-limits": ("admin", "accounts", "limits"), "delete-account": ("admin", "accounts", "delete"),
     "set-standing": ("admin", "accounts", "standing"), "standing-history": ("admin", "accounts", "history"), "set-invite-allowance": ("admin", "accounts", "invites"),
+    "invite-settings": ("admin", "invites", "show"), "set-invite-settings": ("admin", "invites", "set"),
     "fleet": ("admin", "fleet", "show"), "fleet-node": ("admin", "fleet", "node"), "fleet-problems": ("admin", "fleet", "problems"),
     "fleet-features": ("admin", "fleet", "features"), "fleet-certificates": ("admin", "fleet", "certificates"),
     "fleet-backups": ("admin", "fleet", "backups"), "fleet-mail": ("admin", "fleet", "mail"), "fleet-upgrades": ("admin", "fleet", "upgrades"),

@@ -45,6 +45,7 @@ sub box_words ($bar) {
     return 'Invites: unlimited' if $bar->{open} && $bar->{unlimited};
     return 'You have ' . $n . ' invite' . ($n == 1 ? '' : 's') . ' left' if $bar->{open};
     return 'Invites open in ' . $bar->{opens_in_days} . ' day' . ($bar->{opens_in_days} == 1 ? '' : 's') if defined $bar->{opens_in_days};
+    return 'Next invite in ' . $bar->{next_free_in_days} . ' day' . ($bar->{next_free_in_days} == 1 ? '' : 's') if !$n && defined $bar->{next_free_in_days} && ($bar->{standing} // 'good') eq 'good';
     return $n ? 'Invites are paused' : 'No invites left';
 }
 
@@ -152,17 +153,32 @@ sub admin_standing ($c) {
     return $c->redirect_to(Hearth::Login::App::Controller::Main::account_url($a) . '#standing');
 }
 
-# POST /admin/accounts/invites: email, left=N (the invites left from now; 0 = unlimited) or default=1 (the suite's rules again)
+# POST /admin/accounts/invites: email, left=N (the invites per window; 0 = unlimited; empty = the suite's) and days=D (the
+# account's own window; empty or 0 = the suite's), or default=1 (both the suite's again)
 sub admin_invites ($c) {
     my $s = $c->current;
     my $a = Hearth::Login::App::Controller::Main::_admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my $st = $c->standing_store or return $c->admin_account_page($a, error => 'The invite tables are not in the database yet (identity 015).');
-    my $left = $c->param('default') ? undef : $c->param('left') // '';
-    my $r = eval { $st->set_invite_allowance($a->{account_id}, $left, by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page') }
-        or return $c->admin_account_page($a, error => Hearth::Identity::Standing::error_text($@));
+    my $by = { account_id => $s->{account_id}, email => $s->{email} };
+    my $r = eval {
+        $c->param('default') ? $st->set_invite_allowance($a->{account_id}, undef, by => $by, via => 'page')
+                             : $st->set_invite_limit($a->{account_id}, limit => ($c->param('left') // ''), (defined $c->param('days') ? (days => $c->param('days')) : ()), by => $by, via => 'page');
+    } or return $c->admin_account_page($a, error => Hearth::Identity::Standing::error_text($@));
     my $i = $r->{state};
-    $c->flash(notice => "$a->{email}: " . (!defined $r->{to} ? 'invites by the suite\'s rules again, ' . $i->{left} . ' left of ' . $i->{quota} . '.' : $i->{unlimited} ? 'unlimited invites.' : "$i->{left} invite" . ($i->{left} == 1 ? '' : 's') . ' left.'));
+    my $back = !defined $r->{to} && !defined $r->{to_days};
+    $c->flash(notice => "$a->{email}: " . ($back ? 'invites by the suite\'s numbers again, ' : '') . Hearth::Identity::Standing::allowance_words($i) . '.');
     return $c->redirect_to(Hearth::Login::App::Controller::Main::account_url($a) . '#invites');
+}
+
+# POST /admin/invites/settings: limit=N (the invites per window for everyone), days=D (the window) -- empty = the
+# config's (features.login.invites.quota / window_days); the admin page's Invite
+sub admin_invite_settings ($c) {
+    my $s = $c->current;
+    my $st = $c->standing_store or do { $c->flash(error => 'The invite tables are not in the database yet (identity 015).'); return $c->redirect_to('/admin/invite#limits') };
+    my $r = eval { $st->set_invite_settings(quota => ($c->param('limit') // ''), window_days => ($c->param('days') // ''), by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page') };
+    if ($r) { $c->flash(notice => "Every account: at most $r->{quota} invite" . ($r->{quota} == 1 ? '' : 's') . " in any $r->{window_days} days (plus what a score earns; an account's own numbers stay).") }
+    else { $c->flash(error => Hearth::Identity::Standing::error_text($@)) }
+    return $c->redirect_to('/admin/invite#limits');
 }
 
 1;
@@ -207,26 +223,31 @@ __DATA__
 </div></section>
 
 @@ admin_invites.html.ep
-%# the admin's view of one account's invites: used, left (or unlimited), the default the rules give, the wait; a number left or the default
-% my $i = stash('standing_view')->{invites};
+%# the admin's view of one account's invites: used in the window, left (or unlimited), the suite's numbers, the wait;
+%# its own count per window and its own window (each empty = the suite's), or both back to the suite's
+% my $v = stash('standing_view'); my $i = $v->{invites};
 % my $perk = ($i->{default_quota} // 0) - ($i->{suite_quota} // 0);
+% my $dw = sub { my $d = shift // 0; "$d day" . ($d == 1 ? '' : 's') };
 <section class="panel" id="invites"><div class="panel__head"><h2 class="panel__title">Invites</h2></div><div class="panel__body">
 <dl class="kv">
-  <dt>Used</dt><dd><%= $i->{used} %> out or accepted</dd>
-  <dt>Left</dt><dd><%= $i->{unlimited} ? 'unlimited' : "$i->{left} of $i->{quota}" %><%= !defined $i->{own} ? ' -- by the suite\'s rules' : ' -- set by an administrator' . ($i->{unlimited} ? '' : " ($i->{quota} in all)") %></dd>
-  <dt>By default</dt><dd><%= $i->{default_quota} %> in all (the suite's <%= $i->{suite_quota} %><%= $perk > 0 ? ", plus $perk for its score of " . (0 + sprintf('%.2f', $i->{score} // 0)) : '' %>)</dd>
+  <dt>Used</dt><dd><%= $i->{used} %> sent in the last <%= $dw->($i->{window_days}) %>, out or accepted</dd>
+  <dt>Left</dt><dd><%= $i->{unlimited} ? 'unlimited' : "$i->{left} of $i->{quota} per " . $dw->($i->{window_days}) %><%= defined $i->{next_free_in_days} ? ' -- the next frees up in ' . $dw->($i->{next_free_in_days}) : '' %><%= (defined $i->{own} || defined $i->{own_window_days}) ? ' -- set by an administrator' : ' -- by the suite\'s numbers' %></dd>
+  <dt>By default</dt><dd><%= $i->{default_quota} %> per <%= $dw->($i->{default_window_days}) %> (the suite's <%= $i->{suite_quota} %><%= $perk > 0 ? ", plus $perk for its score of " . (0 + sprintf('%.2f', $i->{score} // 0)) : '' %>; <a href="/admin/invite#limits">change it for everyone</a>)</dd>
   <dt>The wait</dt><dd><%= $i->{admin} ? 'none: an administrator never waits' : $i->{wait_days_left} ? "$i->{wait_days_left} day" . ($i->{wait_days_left} == 1 ? '' : 's') . " to go (a new account waits $i->{wait_days} days)" : "over (a new account waits $i->{wait_days} days)" %></dd>
   <dt>Now</dt><dd><%= $i->{open} ? 'may invite' : ($i->{reason} // 'may not invite') %></dd>
 </dl>
 <form method="post" action="/admin/accounts/invites" class="form-actions" style="flex-wrap:wrap;align-items:flex-end;margin-top:var(--space-4)">
   <input type="hidden" name="email" value="<%= $a->{email} %>">
-  <div class="form-row" style="margin:0"><label class="form-label" for="invites-left">Invites left <small>(0 = unlimited)</small></label><input class="form-input" id="invites-left" name="left" type="number" min="0" max="100000" step="1" inputmode="numeric" value="<%= $i->{unlimited} ? 0 : $i->{left} %>" required style="max-width:8rem"></div>
+  <div class="form-row" style="margin:0"><label class="form-label" for="invites-left">Invites <small>(0 = unlimited; empty = the suite's)</small></label><input class="form-input" id="invites-left" name="left" type="number" min="0" max="100000" step="1" inputmode="numeric" value="<%= !defined $i->{own} ? '' : $i->{unlimited} ? 0 : $i->{own} %>" placeholder="<%= $i->{default_quota} %>" style="max-width:8rem"></div>
+% if ($v->{window_ok}) {
+  <div class="form-row" style="margin:0"><label class="form-label" for="invites-days">In any this many days <small>(empty = the suite's)</small></label><input class="form-input" id="invites-days" name="days" type="number" min="0" max="3650" step="1" inputmode="numeric" value="<%= $i->{own_window_days} // '' %>" placeholder="<%= $i->{default_window_days} %>" style="max-width:8rem"></div>
+% }
   <button type="submit" class="btn btn-primary">Set</button>
-% if (defined $i->{own}) {
+% if (defined $i->{own} || defined $i->{own_window_days}) {
   <button type="submit" name="default" value="1" class="btn btn-ghost" formnovalidate>Back to the default</button>
 % }
 </form>
-<p class="form-hint">The number counts from now: the invites out or accepted stay counted, and one that runs out unused or is withdrawn gives its place back.</p>
+<p class="form-hint">An account may send at most that many invites in any that many days: an invite counts from the day it was sent, and one that runs out unused or is withdrawn gives its place back.</p>
 </div></section>
 
 @@ invite_result.html.ep
@@ -340,7 +361,7 @@ __DATA__
 <details class="panel block" id="invites" open>
 <summary><h2 class="panel__title">Invites <small>(<%= $iv->{unlimited} ? 'unlimited' : "$iv->{left} left" %>)</small></h2><span class="more"><span class="when-closed">Show</span><span class="when-open">Hide</span></span></summary>
 <div class="panel__body">
-<p>Invite someone with the box at the top of every page: they get a mail with a link to make an account here. <% if ($iv->{unlimited}) { %>Your invites are <strong>unlimited</strong><% } else { %>You have <strong><%= $iv->{left} %></strong> of <%= $iv->{quota} %> left<% } %><%= $iv->{open} ? '.' : ' -- ' . lcfirst($iv->{reason} // '') %> An invite that runs out or that you withdraw gives its place back. What the people you invite do counts toward your score (above).</p>
+<p>Invite someone with the box at the top of every page: they get a mail with a link to make an account here. <% if ($iv->{unlimited}) { %>Your invites are <strong>unlimited</strong><% } else { %>You have <strong><%= $iv->{left} %></strong> of <%= $iv->{quota} %> left: you may send <%= $iv->{quota} %> in any <%= $iv->{window_days} // 30 %> days<% } %><%= $iv->{open} ? '.' : ' -- ' . lcfirst($iv->{reason} // '') %> An invite counts from the day you sent it; one that runs out or that you withdraw gives its place back. What the people you invite do counts toward your score (above).</p>
 % if (@$invite_rows) {
 <div class="rows">
 % for my $i (@$invite_rows) {

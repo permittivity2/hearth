@@ -7,6 +7,7 @@ use Hearth::Identity::Password ();
 use Hearth::Identity::Account ();
 use Hearth::Identity::Admin ();
 use Hearth::Identity::Invites ();
+use Hearth::Identity::Standing ();
 use Hearth::Fleet::Overview ();
 use Hearth::API::Account ();
 
@@ -47,6 +48,9 @@ use Hearth::API::Account ();
 #   GET    /api/v1/admin/domains/<domain>             show-domain: one domain, DNS asked (MX, SPF, DMARC, each selector's key)
 #   GET    /api/v1/admin/oauth-clients                oauth-clients: the apps registered with the login service (OAuth 2.1), each with how
 #                                                     many accounts allowed it (docs/api.md "Apps and AI clients")
+#   POST   /api/v1/admin/accounts/<id>/invites        set-invite-allowance: {left: N} invites per window (0 unlimited), {days: D}, {default: true}
+#   GET    /api/v1/admin/invite-settings              invite-settings: the suite's invite numbers (N in any D days), and the config's
+#   PUT    /api/v1/admin/invite-settings              set-invite-settings: {limit: N, days: D}, null = the config's
 #   DELETE /api/v1/admin/oauth-clients/<client_id>    delete-oauth-client: the app goes, with every consent and token of its (409 for a suite client)
 #
 # Without the fleet.requests table (nodes before 0.89.0) the requests abilities answer 503 with the page's sentence.
@@ -196,22 +200,53 @@ sub standing_history ($c) {
                                 history => [ map { +{ event_id => $_->{event_id} + 0, action => $_->{action}, from_standing => $_->{from_standing}, to_standing => $_->{to_standing},
                                                       reason => $_->{reason}, abuse => jbool($_->{abuse}), by_email => $_->{by_email}, at => iso($_->{at}) } } @{ $v->{history} } ] });
 }
-# the admin page's Invites block (docs/invites.md "An account's own number"): {left: N} N left from now, 0 unlimited; {default: true}
+# the admin page's Invites block (docs/invites.md "An account's own numbers"): {left: N} N invites per window (0 unlimited;
+# `limit` is the same field by its new name), {days: D} the account's own window (0 = the suite's), {default: true} both
+# the suite's again
 sub set_invite_allowance ($c) {
     my $me = $c->api_current; my $a = target($c) or return;
     my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
     my $b = body($c) // return;
     my $default = Hearth::Util::bool($b->{default});
-    my $left = ref $b->{left} ? '' : $b->{left};
-    return $c->api_error(400, 'give left (the invites left from now, 0 = unlimited) or default: true') unless $default || (defined $left && length $left);
-    my $r = eval { $st->set_invite_allowance($a->{account_id}, ($default ? undef : $left), by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') }
+    my $left = exists $b->{left} ? $b->{left} : $b->{limit}; $left = '' if ref $left;
+    my $days = ref $b->{days} ? '' : $b->{days};
+    my $has_left = defined $left && length $left; my $has_days = defined $days && length $days;
+    return $c->api_error(400, 'give left (the invites per window, 0 = unlimited), days (the window, 0 = the suite\'s), or default: true') unless $default || $has_left || $has_days;
+    my $by = { account_id => $me->{account_id}, email => $me->{email} };
+    my $r = eval { $default ? $st->set_invite_allowance($a->{account_id}, undef, by => $by, via => 'api')
+                            : $st->set_invite_limit($a->{account_id}, ($has_left ? (limit => $left) : ()), ($has_days ? (days => $days) : ()), by => $by, via => 'api') }
         or return Hearth::API::Account::refused($c, $@);
     my $i = $r->{state};
-    my $set = !defined $r->{to} ? 'default' : $i->{unlimited} ? 'unlimited' : "$i->{left} left";
-    my $said = !defined $r->{to} ? "$a->{email} invites by the suite's rules again: $i->{left} left of $i->{quota}." : $i->{unlimited} ? "$a->{email} has unlimited invites."
-             : "$a->{email} has $i->{left} invite" . ($i->{left} == 1 ? '' : 's') . ' left.';
+    my $back = !defined $r->{to} && !defined $r->{to_days};
+    my $set = $back ? 'default' : $i->{unlimited} ? 'unlimited' : "$i->{quota} per $i->{window_days} days";
+    my $said = "$a->{email}: " . ($back ? 'invites by the suite\'s numbers again, ' : '') . Hearth::Identity::Standing::allowance_words($i) . '.';
     return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, set => $set,
                                 invites => { %{ Hearth::API::Account::invites_json($i) }, wait_days_left => ($i->{wait_days_left} // 0) + 0, admin => jbool($i->{admin}) }, said => $said });
+}
+# the suite's invite numbers (docs/invites.md "How many"): what holds, and what the config alone gives
+sub invite_settings_json ($s) {
+    return { limit => $s->{quota} + 0, window_days => $s->{window_days} + 0, wait_days => $s->{wait_days} + 0, link_days => $s->{days} + 0, enabled => jbool($s->{enabled}),
+             limit_set => jbool($s->{quota_set}), window_days_set => jbool($s->{window_days_set}), config_limit => $s->{config_quota} + 0, config_window_days => $s->{config_window_days} + 0,
+             editable => jbool($s->{settings_ok}) };
+}
+sub invite_settings ($c) {
+    my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
+    return $c->render(json => invite_settings_json($st->invite_settings));
+}
+# {limit: N, days: D}: either or both; null or "" puts one back to the config's
+sub set_invite_settings ($c) {
+    my $me = $c->api_current;
+    my $st = Hearth::API::Account::standing_store($c) or return Hearth::API::Account::no_invites($c);
+    my $b = body($c) // return;
+    my %set;
+    for ([ limit => 'quota' ], [ days => 'window_days' ], [ window_days => 'window_days' ]) {
+        my ($in, $k) = @$_;
+        next unless exists $b->{$in};
+        $set{$k} = ref $b->{$in} ? 'x' : $b->{$in};
+    }
+    return $c->api_error(400, 'give limit (the invites per window), days (the window), or both; null puts one back to the config\'s') unless %set;
+    my $r = eval { $st->set_invite_settings(%set, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') } or return Hearth::API::Account::refused($c, $@);
+    return $c->render(json => { %{ invite_settings_json($r) }, said => "Every account: at most $r->{quota} invite" . ($r->{quota} == 1 ? '' : 's') . " in any $r->{window_days} days (plus what a score earns)." });
 }
 sub set_password ($c) {
     my $me = $c->api_current; my $app = $c->app; my $store = $app->identity; my $a = target($c) or return;

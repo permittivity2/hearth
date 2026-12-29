@@ -3,8 +3,8 @@
 An account invites people from outside the suite; what the people it invited do -- and the people they invited, and
 so on down -- moves its **score**; an administrator can **limit** or **ban** an account, and the score below 0 limits
 one by itself. It is all part of the identity and login features: there is nothing to enable. The tables are schema
-identity 015 (`schema/identity/015_invites_and_standing.sql`) and 016 (`016_invite_quota.sql`, an account's own
-number), the code `Hearth::Identity::Invites` (the rules),
+identity 015 (`schema/identity/015_invites_and_standing.sql`), 016 (`016_invite_quota.sql`, an account's own
+number) and 018 (`018_invite_window.sql`, the rolling window: an account's own window and the suite's numbers), the code `Hearth::Identity::Invites` (the rules),
 `Hearth::Identity::Credit` (the arithmetic) and `Hearth::Identity::Standing` (the store, the mails, the daily job).
 
 ## The invite box
@@ -12,8 +12,9 @@ number), the code `Hearth::Identity::Invites` (the rules),
 Every page someone is signed in to -- the login's account and admin pages, notes, drive, the calendar's web view,
 contacts, search, the API's reference -- carries a box at the top: a text box and an **Invite** button. Its words say
 **"You have 5 invites left"** (**"Invites: unlimited"** for an account an administrator made unlimited). While the account may not invite, the box is frozen (the box and the button disabled)
-and says why in a few words: **"Invites open in 12 days"** (an account invites from its 14th day), "No invites left",
-"Invites are paused" (the account is limited or banned); hovering shows the whole sentence. The box is in the skin's
+and says why in a few words: **"Invites open in 12 days"** (an account invites from its 14th day), **"Next invite in
+3 days"** (it sent all its window allows: the oldest of them leaves the window then), "No invites left", "Invites are
+paused" (the account is limited or banned); hovering shows the whole sentence. The box is in the skin's
 `header.html.ep` (`docs/theme.md`); an app gets it from `Hearth::Theme::install`'s `invite` callback, which asks the
 suite's database once per page (`Hearth::Identity::Standing::invite_bar`). Webmail (Roundcube's own skin) has none.
 
@@ -31,8 +32,9 @@ invite tree, `identity.accounts.invited_by`), it is signed in and lands on its a
 
 ## The rules of an invite
 
-- **Five invites per account** (`features.login.invites.quota`), plus what the score earns (the perks below). An
-  invite that runs out unused or is withdrawn gives its place back.
+- **At most five invites in any 30 days** -- a rolling window, not a total (see "How many" below), plus what the score
+  earns (the perks below). An invite counts from the day it was sent; one that runs out unused or is withdrawn gives
+  its place back.
 - **Not in the first 14 days** of an account (`features.login.invites.wait_days`), **not while it is limited or banned,
   and not for 14 days after** a limit or a ban is lifted (`invite_block_days`, below).
 - **One invite per person, suite-wide**: an address similar to one with an invite out or accepted is refused. Similar
@@ -55,28 +57,52 @@ invite tree, `identity.accounts.invited_by`), it is signed in and lands on its a
   an alias row that holds one of these addresses already keeps it. `noreply`, `no-reply` and `mailer-daemon` reach
   nobody.
 
-## An account's own number
+## How many: a rolling window
 
-An administrator may set, for one account, how many invites it has **left**, in place of the rules above: on the
-admin page's account view (`login.<base_domain>/admin/accounts/show?email=...`, the **Invites** block under
-Standing), with `sudo hearth account invites <email> --set N` (or `--default`), or the API's `set-invite-allowance`.
+An account may send at most **N invites within any trailing D days** -- by default **5 in 30 days**. `used` is the
+invites it sent in the last D days that are out or accepted (an invite counts from the day it was sent; one that ran
+out unused or was withdrawn gives its place back, as it always did), `left` is N minus that. When none is left the
+reason says when the next frees up -- "You have no invites left. Next invite in 3 days." (the day the oldest of them
+leaves the window) -- and the header box "Next invite in 3 days". N is the suite's number plus what the score earns.
 
-- **N** gives the account N invites from now. What is stored is its own total, `identity.accounts.invite_quota` =
-  the invites it has out or accepted + N, so one that runs out unused or is withdrawn still gives its place back.
+**The suite's numbers** come from the database first (`identity.invite_settings`, identity 018) and then the config
+(`features.login.invites.quota` and `window_days`, 5 and 30 by default). An administrator sets them on the admin
+page's **Invite** (`login.<base_domain>/admin/invite`, "How many invites people may send": an empty box = the
+config's), with `sudo hearth account invite-settings --limit N --days D` (`--default`: the config's again; without
+options it prints them), or the API's `set-invite-settings` (read with `invite-settings`). N is 1 to 100000 and D 1 to
+3650 (to stop invites altogether: `features.login.invites.enabled: false`). Each change is audited
+(`invite.settings`). An account's own numbers stay as they are.
+
+## An account's own numbers
+
+An administrator may set, for one account, its own **count per window** and its own **window**, each in place of the
+suite's: on the admin page's account view (`login.<base_domain>/admin/accounts/show?email=...`, the **Invites** block
+under Standing: two boxes, each empty = the suite's), with `sudo hearth account invites <email> --set N [--days D]`
+(`--days D` alone changes the window only; `--default` both back), or the API's `set-invite-allowance`
+(`{"left": N}`, `{"days": D}`, either or both, or `{"default": true}`).
+
+- **N** lets the account send N invites in any D days (`identity.accounts.invite_quota`; since identity 018 it is the
+  count per window -- before it, the number was a total that the admin page set as "left from now": the migration
+  rewrites no row, so an account's old total is read as its count per window, which never gives it fewer invites
+  left today than it had).
 - **0 is unlimited** (stored as -1): the account never runs out. The header box says "Invites: unlimited"; the
   API's `left` still answers a number (999) with `unlimited: true` beside it, for clients that read only `left`.
-- **Back to the default** (`--default`, `{"default": true}`) clears it (NULL): the suite's quota plus what the score
-  earns, as for every account.
+- **D** is the account's own window in days, 1 to 3650 (`identity.accounts.invite_window_days`); 0 or empty = the
+  suite's.
+- **Back to the default** (`--default`, `{"default": true}`, the block's button) clears both (NULL): the suite's
+  numbers plus what the score earns, as for every account.
 - The other rules still hold: a new account waits its 14 days (an administrator never waits), a limited or banned
   account may not invite, and every address is checked as ever.
-- Every change is a row of the audit log (`invite.allowance`: from, to, what was set, by whom, by which door); the
+- Every change is a row of the audit log (`invite.allowance`: from, to, the window, by whom, by which door); the
   account is not mailed.
 
-The block says, in words: the invites used (out or accepted); what is left (or "unlimited") and whether by the
-suite's rules or a number an administrator set; what the rules give by default (the suite's quota, plus the extra
-invites for the account's score); the 14-day wait (days to go, over, or "none: an administrator never waits"); and
-whether it may invite now, or why not. Then a number box (0 = unlimited) with **Set**, and **Back to the default**
-once a number is set.
+The block says, in words: the invites used in the window (out or accepted); what is left (or "unlimited") per how
+many days, when the next frees up, and whether by the suite's numbers or numbers an administrator set; what the suite
+gives by default (its number, plus the extra invites for the account's score, with a link to change it for everyone);
+the 14-day wait (days to go, over, or "none: an administrator never waits"); and whether it may invite now, or why
+not. Then the two boxes (invites, 0 = unlimited; days) with **Set**, and **Back to the default** once a number is set.
+The account's own page says "You have 3 of 5 left: you may send 5 in any 30 days" with its own numbers when it has
+them.
 
 ## Standing: good, limited, banned
 
@@ -143,7 +169,10 @@ that healed, and asks for the reviews.
 sudo hearth account invites [<email>]                      the invites (one account's, or everyone's) and whether it may invite
 sudo hearth account invites send <email> <address> [--link]   invite as the account, under the same rules; --link prints the link
 sudo hearth account invites revoke <email> <invite_id>     withdraw one
-sudo hearth account invites <email> --set N | --default    its own number: N left from now (0 = unlimited), or the rules again
+sudo hearth account invites <email> --set N [--days D] | --days D | --default
+                                                           its own numbers: N in any D days (N 0 = unlimited, D 0 = the suite's), or both the suite's again
+sudo hearth account invite-settings [--limit N] [--days D] | --default
+                                                           the suite's numbers (5 in 30 by default), or set them for every account (audited)
 sudo hearth account standing <email>                       standing, score, history, the tree, the changes (--json)
 sudo hearth account limit <email> --reason <words> [--not-abuse]
 sudo hearth account ban <email> --reason <words> [--not-abuse]
@@ -157,12 +186,17 @@ sudo hearth account credit rules [<name> <value>]          the constants, or set
 `invites` (GET /invites), `invite-send` (POST /invites), `invite-revoke` (DELETE /invites/{id}), `invite-accept` (POST
 /invites/accept, for anyone: the link's token, a name, a password), `standing` (GET /account/standing), and the
 administrator's `set-standing` (POST /admin/accounts/{id}/standing), `standing-history` (GET
-/admin/accounts/{id}/standing) and `set-invite-allowance` (POST /admin/accounts/{id}/invites: `{"left": N}`, 0 =
-unlimited, or `{"default": true}`; audited). `invites`, `invite-send` and `standing` always answer `left` as a number
-(999 for an unlimited account) with `unlimited` beside it; `invites` and `standing` add `custom` (an administrator
-set the number) and `default_quota` (what the rules give). hearth-cli: `invites list|send|revoke`, `invitation join`,
-`account standing`, `admin accounts standing|history|invites` (`hearth-cli admin accounts invites <id> 3`, `... 0`
-for unlimited, `... --default`).
+/admin/accounts/{id}/standing), `set-invite-allowance` (POST /admin/accounts/{id}/invites: `{"left": N}` invites per
+window, 0 = unlimited; `{"days": D}` its own window, 0 = the suite's; or `{"default": true}`; audited),
+`invite-settings` (GET /admin/invite-settings: the suite's `limit`, `window_days`, `wait_days`, `link_days`, whether an
+administrator set them, the config's) and `set-invite-settings` (PUT /admin/invite-settings: `{"limit": N, "days":
+D}`, null = the config's). `invites`, `invite-send` and `standing` always answer `left` as a number (999 for an
+unlimited account) with `unlimited` beside it; `invites` and `standing` add `custom` (an administrator set the number)
+and `default_quota` (what the suite gives), and since identity 018, added beside them so the phone apps built on them
+keep working: `limit` (N, null when unlimited), `window_days`, `custom_window`, `default_window_days`,
+`next_free_in_days` and `next_free_at` (null unless none is left). hearth-cli: `invites list|send|revoke`,
+`invitation join`, `account standing`, `admin accounts standing|history|invites` (`hearth-cli admin accounts invites
+<id> 3 --days 30`, `... 0` for unlimited, `... --default`), `admin invites show|set` (`--limit 5 --days 30`).
 
 ## Config
 
@@ -171,7 +205,8 @@ features:
   login:
     invites:
       enabled: true      # false: no box, no invites
-      quota: 5           # invites per account (the score's perks add to it)
+      quota: 5           # invites per account in any window_days days (the score's perks add to it)
+      window_days: 30    # the rolling window (the admin page's Invite overrides both, in the database)
       wait_days: 14      # a new account invites from this day
       days: 14           # an invite's link works this long
 ```

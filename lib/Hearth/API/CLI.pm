@@ -75,6 +75,7 @@ my %NAMES = (
     'grant-role' => [qw(admin accounts grant-role)], 'revoke-role' => [qw(admin accounts revoke-role)],
     'set-limits' => [qw(admin accounts limits)], 'delete-account' => [qw(admin accounts delete)],
     'set-standing' => [qw(admin accounts standing)], 'standing-history' => [qw(admin accounts history)], 'set-invite-allowance' => [qw(admin accounts invites)],
+    'invite-settings' => [qw(admin invites show)], 'set-invite-settings' => [qw(admin invites set)],
     'fleet' => [qw(admin fleet show)], 'fleet-node' => [qw(admin fleet node)], 'fleet-problems' => [qw(admin fleet problems)],
     'fleet-features' => [qw(admin fleet features)], 'fleet-certificates' => [qw(admin fleet certificates)],
     'fleet-backups' => [qw(admin fleet backups)], 'fleet-mail' => [qw(admin fleet mail)], 'fleet-upgrades' => [qw(admin fleet upgrades)],

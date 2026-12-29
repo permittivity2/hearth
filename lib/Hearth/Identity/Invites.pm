@@ -6,7 +6,7 @@ use Hearth::Util ();
 # Hearth::Identity::Standing asks these before it writes an invite, the account page and the API say their words.
 #
 #   canonical($address)                    the similar-address key: lowercase, no +tag, gmail's dots gone, googlemail = gmail
-#   settings($cfg)                         features.login.invites with its defaults: { enabled, quota, wait_days, days }
+#   settings($cfg)                         features.login.invites with its defaults: { enabled, quota, wait_days, window_days, days }: quota invites in any window_days days (5 in 30)
 #   reserved_names()                       the local parts no account may take, on every suite (whathappened first)
 #   is_reserved($local)                    is this local part (or address) one of them
 #   whathappened($bd)                      whathappened@<base_domain>: mail to it reaches every administrator
@@ -43,7 +43,7 @@ sub settings ($cfg) {
     my $f = ref $cfg eq 'HASH' && ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{login} eq 'HASH' ? $cfg->{features}{login}{invites} : undef;
     $f = {} unless ref $f eq 'HASH';
     my $num = sub ($k, $d) { my $v = $f->{$k}; return (defined $v && $v =~ /^\d+$/) ? $v + 0 : $d };
-    return { enabled => (exists $f->{enabled} ? (Hearth::Util::bool($f->{enabled}) ? 1 : 0) : 1), quota => $num->('quota', 5), wait_days => $num->('wait_days', 14), days => $num->('days', 14) || 14 };
+    return { enabled => (exists $f->{enabled} ? (Hearth::Util::bool($f->{enabled}) ? 1 : 0) : 1), quota => $num->('quota', 5), wait_days => $num->('wait_days', 14), window_days => ($num->('window_days', 30) || 30), days => $num->('days', 14) || 14 };
 }
 
 my @RESERVED = qw(whathappened postmaster abuse admin administrator root hostmaster webmaster security noreply no-reply mailer-daemon);

@@ -21,7 +21,7 @@
   % if (ref $theme_invite eq 'HASH' && ($theme_invite->{reason} // '') !~ /off on this suite/) {
   %   my $i = $theme_invite;
   %   my $n = $i->{left} // 0;
-  %   my $words = ($i->{open} && $i->{unlimited}) ? 'Invites: unlimited' : $i->{open} ? ('You have ' . $n . ' invite' . ($n == 1 ? '' : 's') . ' left') : defined $i->{opens_in_days} ? ('Invites open in ' . $i->{opens_in_days} . ' day' . ($i->{opens_in_days} == 1 ? '' : 's')) : !$n ? 'No invites left' : 'Invites are paused';
+  %   my $words = ($i->{open} && $i->{unlimited}) ? 'Invites: unlimited' : $i->{open} ? ('You have ' . $n . ' invite' . ($n == 1 ? '' : 's') . ' left') : defined $i->{opens_in_days} ? ('Invites open in ' . $i->{opens_in_days} . ' day' . ($i->{opens_in_days} == 1 ? '' : 's')) : (!$n && defined $i->{next_free_in_days} && ($i->{standing} // 'good') eq 'good') ? ('Next invite in ' . $i->{next_free_in_days} . ' day' . ($i->{next_free_in_days} == 1 ? '' : 's')) : !$n ? 'No invites left' : 'Invites are paused';
   <form class="topbar__invite invitebar<%= $i->{open} ? '' : ' is-closed' %>" method="post" action="<%= $theme_invite_action %>" data-invite title="<%= $i->{open} ? 'Invite someone by their email address: they get a link to join' : ($i->{reason} // $words) %>">
     <input type="hidden" name="back" value="<%= $theme_back %>">
     <input class="form-input invitebar__input" type="email" name="address" placeholder="<%= $words %>" aria-label="<%= $words %>: invite someone by email" autocomplete="off"<%== $i->{open} ? '' : ' disabled' %>>

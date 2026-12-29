@@ -14,10 +14,13 @@ use Hearth::Identity::Credit ();
 #
 #   new(dbh => $dbh, cfg => \%config | sub { \%config }, mailer => $mailer, now => sub { time })
 #   table_ok                                      is schema identity 015 in the database (checked once a minute until it is)
-#   invite_state($id)                             { open, left, quota, used, opens_in_days, reason, score, unlimited, own, default_quota,
-#                                                   admin, wait_days_left }: may this account invite now (own: the administrator's number, identity 016)
-#   set_invite_allowance($id, $left | undef, by => ..., via => ...)   $left invites left from now (0 = unlimited), undef = the rules again;
-#                                                 audited; { from, to, state } or dies { status, error }
+#   invite_state($id)                             { open, left, quota, limit, used, window_days, next_free_in_days, next_free_at, opens_in_days,
+#                                                   reason, score, unlimited, own, own_window_days, default_quota, admin, wait_days_left }: may this
+#                                                   account invite now -- at most `quota` invites in any trailing `window_days` days (identity 018)
+#   set_invite_limit($id, limit => N|''|undef, days => D|0|undef, by => ..., via => ...)   the account's own count per window
+#                                                 (0 = unlimited) and window; empty = the suite's; audited; { from, to, from_days, to_days, state }
+#   set_invite_allowance($id, $left | undef, days => D, ...)   the same, the older way: $left the count, undef (no days) = both the suite's
+#   settings  invite_settings  set_invite_settings(quota => N, window_days => D, by => ...)   the suite's numbers (config, then identity 018's table)
 #   invite_bar($id)                               the page header's few facts (undef before the migration)
 #   send_invite($id, $address, via => ...)        { invite_id, address, link, mailed, expires_at, left } or dies { status, error }
 #   invites_of($id)  revoke_invite($id, $invite_id)  invite_by_token($raw)
@@ -48,7 +51,6 @@ sub now ($self) { return $self->{now} ? $self->{now}->() : time + 60 }
 sub login_base ($self) { return 'https://login.' . $self->bd }
 sub account_url ($self) { return 'https://account.' . $self->bd . '/' }
 sub mailer ($self) { return $self->{mailer} //= do { require Hearth::Mailer; Hearth::Mailer->for_suite($self->cfg) } }
-sub settings ($self) { return Hearth::Identity::Invites::settings($self->cfg) }
 
 sub refuse ($status, $error) { die { status => $status, error => $error } }
 # the sentence of a refusal (or of any error) for a page or a terminal
@@ -119,9 +121,20 @@ sub managed ($self) {
     my @zones = eval { map { $_->[0] } @{ $self->{dbh}->selectall_arrayref("SELECT lower(name) FROM pdns.domains") } };
     return Hearth::Identity::Invites::managed_domains($self->cfg, @zones);
 }
+# every invite the account has out or accepted, ever (an invite that ran out unused or was withdrawn gives its place back)
 sub used ($self, $id) {
     my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM identity.invites WHERE account_id = ? AND (status = 'accepted' OR (status = 'sent' AND expires_at > now()))", undef, $id);
     return $n + 0;
+}
+# the invites that count in a window of $days (identity 018): out or accepted, SENT in the last $days days -- for each,
+# the seconds until it leaves the window, oldest first
+sub window_frees ($self, $id, $days) {
+    return map { $_->[0] + 0 } @{ $self->{dbh}->selectall_arrayref(<<'SQL', undef, $days, $id, $days) };
+SELECT extract(epoch FROM i.created_at + make_interval(days => ?) - now())::float8
+  FROM identity.invites i
+ WHERE i.account_id = ? AND (i.status = 'accepted' OR (i.status = 'sent' AND i.expires_at > now())) AND i.created_at > now() - make_interval(days => ?)
+ ORDER BY i.created_at, i.invite_id
+SQL
 }
 # when the account may invite again after a limit or a ban was lifted (unix seconds), or 0
 sub invite_block_until ($self, $id, $r) {
@@ -129,23 +142,84 @@ sub invite_block_until ($self, $id, $r) {
     return defined $at ? $at + $r->{invite_block_days} * DAY : 0;
 }
 
-# the administrator's own number for the account (identity 016): undef = the rules, -1 = unlimited, N = its total.
-# undef too before the migration: the column is looked for once a minute until it is there.
-sub quota_column_ok ($self) {
-    return 1 if $self->{quota_col};
-    return 0 if defined $self->{quota_col_checked} && time - $self->{quota_col_checked} < 60;
-    $self->{quota_col_checked} = time;
-    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'invite_quota'") };
-    return $self->{quota_col} = $ok ? 1 : 0;
+# a column or a table of a later migration, looked for once a minute until it is there
+sub _has ($self, $key, $sql) {
+    return 1 if $self->{"has_$key"};
+    return 0 if defined $self->{"has_${key}_checked"} && time - $self->{"has_${key}_checked"} < 60;
+    $self->{"has_${key}_checked"} = time;
+    my ($ok) = eval { $self->{dbh}->selectrow_array($sql) };
+    return $self->{"has_$key"} = $ok ? 1 : 0;
 }
+# the administrator's own number for the account (identity 016): undef = the suite's, -1 = unlimited, N = its count per window
+sub quota_column_ok ($self) { return $self->_has(quota_col => "SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'invite_quota'") }
+# its own window (identity 018): undef = the suite's, D = days
+sub window_column_ok ($self) { return $self->_has(window_col => "SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'invite_window_days'") }
+# the suite's numbers an administrator set (identity 018)
+sub settings_table_ok ($self) { return $self->_has(settings_tab => "SELECT to_regclass('identity.invite_settings') IS NOT NULL") }
 sub invite_override ($self, $id) {
     return undef unless defined $id && $id =~ /^\d+$/ && $self->quota_column_ok;
     my ($q) = $self->{dbh}->selectrow_array('SELECT invite_quota FROM identity.accounts WHERE account_id = ?', undef, $id);
     return defined $q ? $q + 0 : undef;
 }
+sub invite_window_override ($self, $id) {
+    return undef unless defined $id && $id =~ /^\d+$/ && $self->window_column_ok;
+    my ($d) = $self->{dbh}->selectrow_array('SELECT invite_window_days FROM identity.accounts WHERE account_id = ?', undef, $id);
+    return defined $d ? $d + 0 : undef;
+}
+
+# the suite's invite numbers: features.login.invites with its defaults (Hearth::Identity::Invites::settings), the
+# administrator's quota and window_days from identity.invite_settings over them; config_quota/config_window_days say
+# what the config alone gives, quota_set/window_days_set whether an administrator's number holds
+sub settings ($self) {
+    my $s = Hearth::Identity::Invites::settings($self->cfg);
+    my %db = $self->settings_table_ok ? (map { $_->[0] => $_->[1] + 0 } @{ scalar(eval { $self->{dbh}->selectall_arrayref(q{SELECT name, value FROM identity.invite_settings}) }) // [] }) : ();
+    $s->{config_quota} = $s->{quota}; $s->{config_window_days} = $s->{window_days};
+    for my $k (qw(quota window_days)) { $s->{"${k}_set"} = defined $db{$k} ? 1 : 0; $s->{$k} = $db{$k} if defined $db{$k} }
+    return $s;
+}
+sub invite_settings ($self) { my $s = $self->settings; return { %$s, settings_ok => $self->settings_table_ok } }
+
+# Set the suite's numbers (the admin page's Invite, `hearth account invite-settings`, the API's set-invite-settings):
+# quota => N (1..100000) and/or window_days => D (1..3650); '' or undef for either = back to the config's (or its
+# default). A key left out is not touched. Audited (invite.settings) on the administrator's account when known.
+sub set_invite_settings ($self, %o) {
+    refuse(503, 'The suite\'s invite numbers are not in the database yet (identity 018): sudo hearth apply on an identity node.') unless $self->settings_table_ok;
+    my %max = (quota => 100000, window_days => 3650);
+    my %what = (quota => 'The number of invites per window', window_days => 'The window');
+    my %to;
+    for my $k (qw(quota window_days)) {
+        next unless exists $o{$k};
+        my $v = $o{$k}; $v = '' unless defined $v; $v =~ s/^\s+|\s+$//g;
+        if (!length $v) { $to{$k} = undef; next }
+        refuse(400, "$what{$k} is a whole number of " . ($k eq 'quota' ? 'invites' : 'days') . ", 1 to $max{$k} (empty for the config's).") unless $v =~ /^\d{1,6}$/ && $v >= 1 && $v <= $max{$k};
+        $to{$k} = $v + 0;
+    }
+    refuse(400, 'Give the number of invites, the window in days, or both.') unless %to;
+    my $before = $self->settings;
+    my $by = ref $o{by} eq 'HASH' ? $o{by} : {};
+    for my $k (sort keys %to) {
+        if (defined $to{$k}) { $self->{dbh}->do('INSERT INTO identity.invite_settings (name, value, set_by) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, set_by = EXCLUDED.set_by, set_at = now()', undef, $k, $to{$k}, $by->{email}) }
+        else { $self->{dbh}->do('DELETE FROM identity.invite_settings WHERE name = ?', undef, $k) }
+    }
+    $self->_audit($by->{account_id}, 'invite.settings', { (map { ($_ => (defined $to{$_} ? $to{$_} : 'config'), "from_$_" => $before->{$_}) } sort keys %to),
+                                                          (defined $by->{email} ? (by => $by->{email}) : ()), ($o{via} ? (via => $o{via}) : ()) });
+    return $self->invite_settings;
+}
 
 # whole days to go, at least 1 (a minute and a half of slack: the database's stamps carry fractions of a second)
 sub _days_left ($secs) { my $d = POSIX::ceil($secs / DAY - 0.001); return $d < 1 ? 1 : $d }
+sub _days_words ($d) { return "$d day" . ($d == 1 ? '' : 's') }
+# the numbers in a few words, for a notice or a terminal: "3 invites left (5 per 30 days)", "unlimited invites"
+sub allowance_words ($i) {
+    return 'unlimited invites' if $i->{unlimited};
+    my $n = ($i->{left} // 0) + 0;
+    return "$n invite" . ($n == 1 ? '' : 's') . " left ($i->{quota} per " . _days_words($i->{window_days} // 30) . ')';
+}
+# An account may send at most `quota` invites within any trailing `window_days` days: `used` counts the invites out or
+# accepted that were SENT in the window, `left` what remains, and when none does `next_free_in_days` says when the
+# oldest of them leaves the window (next_free_at, unix seconds). `quota` (= `limit`) is the account's own number
+# (identity 016; -1 unlimited) or the suite's plus the score's extra invites; `window_days` the account's own window
+# (identity 018) or the suite's.
 sub invite_state ($self, $id, $a = undef) {
     $a //= $self->account($id) or return { open => 0, left => 0, reason => 'No such account.' };
     my $s = $self->settings;
@@ -154,54 +228,80 @@ sub invite_state ($self, $id, $a = undef) {
     my $score = $self->score_of($id, $r);
     my $default = $s->{quota} + Hearth::Identity::Credit::extra_invites($self->perks, $score);
     my $own = $self->invite_override($id);
+    my $own_days = $self->invite_window_override($id);
+    my $window = $own_days // $s->{window_days};
     my $unlimited = (defined $own && $own == UNLIMITED) ? 1 : 0;
-    my $used = $self->used($id);
-    my $quota = $unlimited ? $used + UNLIMITED_LEFT : defined $own ? $own : $default;
+    my @frees = $self->window_frees($id, $window);
+    my $used = scalar @frees;
+    my $limit = $unlimited ? undef : defined $own ? $own : $default;
+    my $quota = $unlimited ? $used + UNLIMITED_LEFT : $limit;
     my $left = $quota - $used; $left = 0 if $left < 0;
+    my ($next_in, $next_at);
+    if (!$unlimited && $left == 0 && $quota > 0 && $used >= $quota) { my $secs = $frees[$used - $quota]; $next_in = _days_left($secs); $next_at = int(time + $secs) }
     # an administrator never waits: the wait is for new people
     my ($is_admin) = $self->{dbh}->selectrow_array("SELECT 1 FROM identity.account_roles WHERE account_id = ? AND role = 'admin'", undef, $id);
     my $opens = $is_admin ? 0 : ($a->{created_epoch} // 0) + $s->{wait_days} * DAY;
     my $wait_left = $now < $opens ? _days_left($opens - $now) : 0;
-    my %st = (open => 0, left => $left, quota => $quota, used => $used, score => $score, opens_in_days => undef, standing => $a->{standing},
-              unlimited => $unlimited, own => $own, default_quota => $default, suite_quota => $s->{quota}, admin => ($is_admin ? 1 : 0), wait_days => $s->{wait_days}, wait_days_left => $wait_left);
+    my %st = (open => 0, left => $left, quota => $quota, limit => $limit, used => $used, score => $score, opens_in_days => undef, standing => $a->{standing},
+              unlimited => $unlimited, own => $own, own_window_days => $own_days, window_days => $window, default_window_days => $s->{window_days},
+              next_free_in_days => $next_in, next_free_at => $next_at,
+              default_quota => $default, suite_quota => $s->{quota}, admin => ($is_admin ? 1 : 0), wait_days => $s->{wait_days}, wait_days_left => $wait_left);
     return { %st, reason => 'Invites are off on this suite.' } unless $s->{enabled};
     return { %st, reason => 'Your account is banned: it cannot invite anyone.' } if $a->{standing} eq 'banned';
     return { %st, reason => 'Your account is limited: no invites while it lasts.' } if $a->{standing} eq 'limited';
     return { %st, reason => 'Your account is not active.' } unless ($a->{status} // '') eq 'active';
-    if ($wait_left) { my $d = $wait_left; return { %st, opens_in_days => $d, reason => "Invites open in $d day" . ($d == 1 ? '' : 's') . '.' } }
+    if ($wait_left) { my $d = $wait_left; return { %st, opens_in_days => $d, reason => 'Invites open in ' . _days_words($d) . '.' } }
     my $until = $self->invite_block_until($id, $r);
-    if ($now < $until) { my $d = _days_left($until - $now); return { %st, opens_in_days => $d, reason => "Invites open again in $d day" . ($d == 1 ? '' : 's') . ' (after your account was limited).' } }
-    return { %st, reason => 'You have no invites left.' } unless $left > 0;
+    if ($now < $until) { my $d = _days_left($until - $now); return { %st, opens_in_days => $d, reason => 'Invites open again in ' . _days_words($d) . ' (after your account was limited).' } }
+    return { %st, reason => 'You have no invites left.' . (defined $next_in ? ' Next invite in ' . _days_words($next_in) . '.' : '') } unless $left > 0;
     return { %st, open => 1, reason => undef };
 }
 # the header's facts, cheap enough for every page: undef before the migration (the header then shows nothing)
 sub invite_bar ($self, $id) {
     return undef unless defined $id && $self->table_ok;
     my $st = eval { $self->invite_state($id) } or return undef;
-    return { open => $st->{open} ? 1 : 0, left => $st->{left} + 0, opens_in_days => $st->{opens_in_days}, reason => $st->{reason}, standing => $st->{standing}, ($st->{unlimited} ? (unlimited => 1) : ()) };
+    return { open => $st->{open} ? 1 : 0, left => $st->{left} + 0, opens_in_days => $st->{opens_in_days}, reason => $st->{reason}, standing => $st->{standing}, ($st->{unlimited} ? (unlimited => 1) : ()),
+             (defined $st->{next_free_in_days} && !$st->{open} ? (next_free_in_days => $st->{next_free_in_days}) : ()) };
 }
 
-# An administrator sets how many invites the account has LEFT from now: N stores its total as used + N (so withdrawn
-# and unused invites still give their place back), 0 is unlimited, undef puts it back to the rules. Audited on the
-# account (invite.allowance, with who did it); the account is not mailed.
-sub set_invite_allowance ($self, $id, $left, %o) {
+# An administrator sets the account's own numbers: limit => N invites per window (0 = unlimited; '' or undef = the
+# suite's), days => D its own window in days (1..3650; 0, '' or undef = the suite's). A key left out is not touched.
+# Audited on the account (invite.allowance, with who did it); the account is not mailed. { from, to, from_days,
+# to_days, state } or dies { status, error }.
+sub set_invite_limit ($self, $id, %o) {
     my $a = $self->account($id) or refuse(404, 'No such account.');
     refuse(503, 'The invite numbers are not in the database yet (identity 016): sudo hearth apply on an identity node.') unless $self->quota_column_ok;
-    if (defined $left) {
-        $left =~ s/^\s+|\s+$//g;
-        refuse(400, 'The number of invites left is a whole number: 0 for unlimited.') unless $left =~ /^\d{1,6}$/;
-        refuse(400, 'At most 100000 invites left; 0 is unlimited.') if $left > 100000;
+    refuse(400, 'Give the number of invites, the window in days, or both.') unless exists $o{limit} || exists $o{days};
+    my @given = ($o{limit}, $o{days});   # copies: a map over $o{...} itself could make the keys
+    my ($limit, $days) = map { my $v = $_ // q{}; $v =~ s/^\s+|\s+$//g; $v } @given;
+    if (exists $o{limit} && length $limit) {
+        refuse(400, 'The number of invites is a whole number: 0 for unlimited.') unless $limit =~ /^\d{1,6}$/;
+        refuse(400, 'At most 100000 invites; 0 is unlimited.') if $limit > 100000;
+    }
+    if (exists $o{days} && length $days) {
+        refuse(400, 'The window is a whole number of days, 1 to 3650 (0 for the suite\'s).') unless $days =~ /^\d{1,6}$/ && $days <= 3650;
+        refuse(503, 'The invite window is not in the database yet (identity 018): sudo hearth apply on an identity node.') unless $self->window_column_ok;
     }
     my $from = $self->invite_override($id);
-    $self->expire_invites;
-    my $used = $self->used($id);
-    my $to = !defined $left ? undef : $left == 0 ? UNLIMITED : $used + $left;
-    $self->{dbh}->do('UPDATE identity.accounts SET invite_quota = ? WHERE account_id = ?', undef, $to, $id);
+    my $from_days = $self->invite_window_override($id);
+    my ($to, $to_days) = ($from, $from_days);
+    if (exists $o{limit}) { $to = !length $limit ? undef : $limit == 0 ? UNLIMITED : $limit + 0; $self->{dbh}->do('UPDATE identity.accounts SET invite_quota = ? WHERE account_id = ?', undef, $to, $id) }
+    if (exists $o{days} && $self->window_column_ok) { $to_days = (!length $days || $days == 0) ? undef : $days + 0; $self->{dbh}->do('UPDATE identity.accounts SET invite_window_days = ? WHERE account_id = ?', undef, $to_days, $id) }
     my $words = sub ($q) { !defined $q ? 'default' : $q == UNLIMITED ? 'unlimited' : $q + 0 };
     my $by = ref $o{by} eq 'HASH' ? $o{by} : {};
-    $self->_audit($id, 'invite.allowance', { from => $words->($from), to => $words->($to), used => $used, left => (!defined $left ? 'default' : $left == 0 ? 'unlimited' : $left + 0),
+    my $state = $self->invite_state($id);
+    $self->_audit($id, 'invite.allowance', { from => $words->($from), to => $words->($to), left => $words->($to), used => $state->{used},
+                                             (exists $o{days} ? (days => $to_days // 'default', from_days => $from_days // 'default') : ()),
                                              (defined $by->{email} ? (by => $by->{email}) : ()), ($o{via} ? (via => $o{via}) : ()) });
-    return { from => $from, to => $to, state => $self->invite_state($id) };
+    return { from => $from, to => $to, from_days => $from_days, to_days => $to_days, state => $state };
+}
+# the older call (the admin page's form, the API's set-invite-allowance, `hearth account invites --set`): $left = N
+# invites per window (0 = unlimited), days => D beside it when given; undef with no days = both back to the suite's
+sub set_invite_allowance ($self, $id, $left, %o) {
+    my %set = (!defined $left && !exists $o{days}) ? (limit => undef, days => undef) : ((defined $left ? (limit => $left) : ()), (exists $o{days} ? (days => $o{days}) : ()));
+    # a suite before identity 018: "back to the default" touches the count alone
+    delete $set{days} if exists $set{days} && !(defined $set{days} && length $set{days} && $set{days} ne '0') && !$self->window_column_ok;
+    return $self->set_invite_limit($id, %set, by => $o{by}, via => $o{via});
 }
 
 sub own_keys ($self, $a) { return [ map { Hearth::Identity::Invites::canonical($_) } grep { defined && length } ($a->{email}, $a->{recovery_email}) ] }
@@ -436,7 +536,7 @@ sub admin_view ($self, $id) {
     my $a = $self->account($id);
     my ($inviter) = defined $a->{invited_by} ? $self->{dbh}->selectrow_array('SELECT email FROM identity.accounts WHERE account_id = ?', undef, $a->{invited_by}) : ();
     my ($invited) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.accounts WHERE invited_by = ?', undef, $id);
-    return { %$s, history => $self->history($id), counts => $self->counts($id), invited_by => $inviter, invited => $invited + 0, tree => $self->descendants_count($id) };
+    return { %$s, history => $self->history($id), counts => $self->counts($id), invited_by => $inviter, invited => $invited + 0, tree => $self->descendants_count($id), window_ok => $self->window_column_ok };
 }
 
 # ---- the daily job ------------------------------------------------------------------------------------------------

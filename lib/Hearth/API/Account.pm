@@ -277,9 +277,16 @@ sub invite_item ($r) {
 # the invites facts as JSON: `left` stays a number -- an unlimited account reads 999 there (UNLIMITED_LEFT), so a client
 # that knows only `left` (the phone apps) shows an open box -- `unlimited` says the truth, `custom` that an administrator
 # set the account's own number (identity 016), `default_quota` what the rules give (the suite's quota plus the score's)
+# -- and since identity 018 the rolling window, as fields added beside them (the apps built on the ones above keep
+# working): `limit` invites (null when unlimited) in any `window_days` days, `used` the ones sent in that window,
+# `next_free_in_days`/`next_free_at` when the oldest of them leaves it (null unless none is left), `custom_window` that
+# the window is the account's own, `default_window_days` the suite's
 sub invites_json ($s) {
     return { open => jbool($s->{open}), left => ($s->{left} // 0) + 0, quota => ($s->{quota} // 0) + 0, used => ($s->{used} // 0) + 0, unlimited => jbool($s->{unlimited}),
-             custom => jbool(defined $s->{own}), default_quota => ($s->{default_quota} // 0) + 0, opens_in_days => $s->{opens_in_days}, reason => $s->{reason} };
+             custom => jbool(defined $s->{own}), default_quota => ($s->{default_quota} // 0) + 0, opens_in_days => $s->{opens_in_days}, reason => $s->{reason},
+             limit => (defined $s->{limit} ? $s->{limit} + 0 : undef), window_days => ($s->{window_days} // 30) + 0, custom_window => jbool(defined $s->{own_window_days}),
+             default_window_days => ($s->{default_window_days} // $s->{window_days} // 30) + 0,
+             next_free_in_days => (defined $s->{next_free_in_days} ? $s->{next_free_in_days} + 0 : undef), next_free_at => (defined $s->{next_free_at} ? iso($s->{next_free_at}) : undef) };
 }
 sub invites ($c) {
     my $me = $c->api_current; my $st = standing_store($c) or return no_invites($c);

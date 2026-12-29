@@ -3226,13 +3226,19 @@
           "required" : true
         },
         {
-          "about" : "The invites left from now, a whole number; 0 = unlimited.",
+          "about" : "The invites the account may send in its window, a whole number; 0 = unlimited.",
           "in" : "body",
           "name" : "left",
           "required" : false
         },
         {
-          "about" : "true: back to the suite's rules (left is then ignored).",
+          "about" : "The account's own window in days, 1 to 3650; 0 = the suite's.",
+          "in" : "body",
+          "name" : "days",
+          "required" : false
+        },
+        {
+          "about" : "true: both back to the suite's numbers (left and days are then ignored).",
           "in" : "body",
           "name" : "default",
           "required" : false
@@ -3240,8 +3246,41 @@
       ],
       "path" : "/api/v1/admin/accounts/{id}/invites",
       "scope" : "admin",
-      "summary" : "What the admin page's Invites block does: the number of invites the account has left from now (0 = unlimited), or back to the suite's rules.",
-      "title" : "Set how many invites an account has left",
+      "summary" : "What the admin page's Invites block does: how many invites the account may send in any so many days (0 = unlimited), its own window, or back to the suite's numbers.",
+      "title" : "Set an account's invite numbers",
+      "who" : "admin"
+    },
+    {
+      "id" : "invite-settings",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/invite-settings",
+      "scope" : "admin",
+      "summary" : "How many invites every account may send in any so many days, the wait of a new account, and how long a link works.",
+      "title" : "Show the suite's invite numbers",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-invite-settings",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "Invites per window for every account, 1 to 100000; null = the config's.",
+          "in" : "body",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "The window in days, 1 to 3650; null = the config's.",
+          "in" : "body",
+          "name" : "days",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/invite-settings",
+      "scope" : "admin",
+      "summary" : "How many invites every account may send (limit) in any so many days (days): what the admin page's Invite sets.",
+      "title" : "Set the suite's invite numbers",
       "who" : "admin"
     },
     {

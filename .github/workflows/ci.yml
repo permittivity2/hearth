@@ -133,7 +133,8 @@ jobs:
           # invites and standing (docs/invites.md): the daily job's timer and a run by hand, the 14-day wait in the account's words
           systemctl is-active hearth-identity-standing.timer
           sudo hearth account credit run | grep "good day" >/dev/null
-          sudo hearth account invites ann@example.test | grep "may invite, 5 of 5 left" >/dev/null
+          sudo hearth account invites ann@example.test | grep "may invite, 5 of 5 left in any 30 days" >/dev/null
+          sudo hearth account invite-settings | grep "may send 5 invites in any 30 days" >/dev/null     # the suite's rolling window (identity 018)
           # dns for real: PowerDNS on the suite database, zone derived from base_domain and the sites
           sudo hearth enable dns
           sudo hearth dns zones

@@ -57,7 +57,9 @@ sub verbs ($self) {
         { name => 'invites', args => '[<email>]', summary => 'the invites an account sent (or every account\'s), with their state; and whether it may invite now', code => 'cmd_invites', root => 1, read => 1 },
         { name => 'invites', args => 'send <email> <address> [--link]', summary => 'send an invite as the account, under the same rules as its page (the 14-day wait, the quota, similar addresses, the suite\'s domains); --link prints the link too, to hand over by another way', code => 'cmd_invites', root => 1 },
         { name => 'invites', args => 'revoke <email> <invite_id>', summary => 'withdraw an invite the account has out', code => 'cmd_invites', root => 1 },
-        { name => 'invites', args => '<email> [--set <N>] [--default]', mcp_words => 'set', summary => 'the account\'s own number of invites: --set N gives it N left from now (0 = unlimited), --default puts it back to the suite\'s rules (the quota plus what its score earns); audited', code => 'cmd_invites', root => 1 },
+        { name => 'invites', args => '<email> [--set <N>] [--days <D>] [--default]', mcp_words => 'set', summary => 'the account\'s own invite numbers: --set N lets it send N invites in any D days (0 = unlimited), --days D its own window (0 = the suite\'s), --default puts both back to the suite\'s (invite-settings, plus what its score earns); audited', code => 'cmd_invites', root => 1 },
+        { name => 'invite-settings', summary => 'the suite\'s invite numbers: how many invites every account may send in any so many days (identity 018\'s, else features.login.invites: 5 in 30)', code => 'cmd_invite_settings', root => 1, read => 1 },
+        { name => 'invite-settings', args => '[--limit <N>] [--days <D>] [--default]', mcp_words => 'set', summary => 'set the suite\'s invite numbers: --limit N invites in any --days D days, for every account without its own; --default = the config\'s again; audited', code => 'cmd_invite_settings', root => 1 },
         { name => 'standing', args => '<email>', summary => 'the account\'s standing (good, limited, banned), its score and changes, the history of limits, bans and reinstatements, who invited it and its tree', code => 'cmd_standing', root => 1, read => 1 },
         { name => 'limit', args => '<email> --reason <words> [--not-abuse]', summary => 'limit the account: mail out capped per day, shared links paused, no invites; for abuse (the default) the accounts above it in the invite tree lose points', code => 'cmd_limit', root => 1 },
         { name => 'ban', args => '<email> --reason <words> [--not-abuse]', summary => 'ban the account: no mail in, none out but to whathappened@<base_domain>, links off, sign-in shows why; the tree above loses points', code => 'cmd_ban', root => 1 },
@@ -496,18 +498,21 @@ sub _account_or_die ($self, $email) {
 sub _refusal ($e) { return 'identity: ' . lcfirst(Hearth::Identity::Standing::error_text($e)) =~ s/\.?\s*$//r . "\n" }
 
 sub cmd_invites ($self, @args) {
-    my $o = $self->getopts(\@args, 'link', 'set=s', 'default');
+    my $o = $self->getopts(\@args, 'link', 'set=s', 'days=s', 'default');
     my $st = $self->_standing_ready;
     my $sub = $args[0] // '';
-    if (defined $o->{set} || $o->{default}) {
-        die "usage: hearth account invites <email> --set <N> | --default   (N invites left from now; 0 = unlimited)\n" unless @args == 1 && (defined $o->{set} xor $o->{default});
+    if (defined $o->{set} || defined $o->{days} || $o->{default}) {
+        die "usage: hearth account invites <email> --set <N> [--days <D>] | --days <D> | --default   (N invites in any D days; N 0 = unlimited, D 0 = the suite's)\n"
+            unless @args == 1 && ($o->{default} xor (defined $o->{set} || defined $o->{days}));
         my $a = $self->_account_or_die($args[0]);
-        my $what = $o->{default} ? "the suite's rules" : $o->{set} =~ /^\s*0+\s*$/ ? 'unlimited' : "$o->{set} left";
+        my $what = $o->{default} ? "the suite's numbers" : join(', ', (defined $o->{set} ? ($o->{set} =~ /^\s*0+\s*$/ ? 'unlimited' : "$o->{set} per window") : ()), (defined $o->{days} ? ($o->{days} =~ /^\s*0+\s*$/ ? "the suite's window" : "a window of $o->{days} days") : ()));
         if ($self->dry_run) { $self->say("identity: would set the invites of $a->{email} to $what"); return 0 }
         my $who = $ENV{SUDO_USER} // getpwuid($<) // 'root';
-        my $r = eval { $st->set_invite_allowance($a->{account_id}, ($o->{default} ? undef : $o->{set}), by => { email => "$who (hearth account)" }, via => 'cli') } or die _refusal($@);
+        my $by = { email => "$who (hearth account)" };
+        my $r = eval { $o->{default} ? $st->set_invite_allowance($a->{account_id}, undef, by => $by, via => 'cli')
+                                     : $st->set_invite_limit($a->{account_id}, (defined $o->{set} ? (limit => $o->{set}) : ()), (defined $o->{days} ? (days => $o->{days}) : ()), by => $by, via => 'cli') } or die _refusal($@);
         my $i = $r->{state};
-        $self->say("identity: $a->{email}: " . (!defined $r->{to} ? "invites by the suite's rules again, $i->{left} left of $i->{quota}" : $i->{unlimited} ? 'unlimited invites' : "$i->{left} invite" . ($i->{left} == 1 ? '' : 's') . " left ($i->{quota} in all)")
+        $self->say("identity: $a->{email}: " . (!defined $r->{to} && !defined $r->{to_days} ? "invites by the suite's numbers again, " : '') . Hearth::Identity::Standing::allowance_words($i)
                    . ($i->{open} ? '' : " -- but now: $i->{reason}"));
         return 0;
     }
@@ -545,10 +550,31 @@ sub cmd_invites ($self, @args) {
     return 0;
 }
 
-# "may invite, 3 of 5 left", "Invites open in 8 days, unlimited (a number set by an administrator)"
+# "may invite, 3 of 5 left in any 30 days", "Invites open in 8 days, unlimited (a number set by an administrator)"
 sub _invite_words ($s, $open) {
-    return ($s->{open} ? $open : ($s->{reason} // 'may not invite') =~ s/\.$//r) . ', ' . ($s->{unlimited} ? 'unlimited' : "$s->{left} of $s->{quota} left")
-         . (defined $s->{own} ? ' (a number set by an administrator)' : '');
+    return ($s->{open} ? $open : ($s->{reason} // 'may not invite') =~ s/\.$//r) . ', ' . ($s->{unlimited} ? 'unlimited' : "$s->{left} of $s->{quota} left in any " . ($s->{window_days} // 30) . ' days')
+         . (defined $s->{own} || defined $s->{own_window_days} ? ' (' . (defined $s->{own} && defined $s->{own_window_days} ? 'numbers' : 'a number') . ' set by an administrator)' : '');
+}
+
+# the suite's numbers: how many invites every account may send in any so many days (identity 018's table over the config)
+sub cmd_invite_settings ($self, @args) {
+    my $o = $self->getopts(\@args, 'limit=s', 'days=s', 'default');
+    die "usage: hearth account invite-settings [--limit <N>] [--days <D>] | --default\n" if @args || ($o->{default} && (defined $o->{limit} || defined $o->{days}));
+    my $st = $self->_standing_ready;
+    if (defined $o->{limit} || defined $o->{days} || $o->{default}) {
+        my %set = $o->{default} ? (quota => undef, window_days => undef) : ((defined $o->{limit} ? (quota => $o->{limit}) : ()), (defined $o->{days} ? (window_days => $o->{days}) : ()));
+        if ($self->dry_run) { $self->say('identity: would set the suite\'s invite numbers: ' . join(', ', map { "$_ " . ($set{$_} // 'the config\'s') } sort keys %set)); return 0 }
+        my $who = $ENV{SUDO_USER} // getpwuid($<) // 'root';
+        eval { $st->set_invite_settings(%set, by => { email => "$who (hearth account)" }, via => 'cli'); 1 } or die _refusal($@);
+    }
+    my $s = $st->invite_settings;
+    if ($self->opt('json')) { $self->json($s); return 0 }
+    $self->say("identity: every account may send $s->{quota} invite" . ($s->{quota} == 1 ? '' : 's') . " in any $s->{window_days} days (plus what its score earns), from its $s->{wait_days}th day");
+    $self->say('  ' . ($s->{quota_set} ? 'the number set by an administrator' : 'the number from the config') . " (config: $s->{config_quota}); "
+               . ($s->{window_days_set} ? 'the window set by an administrator' : 'the window from the config') . " (config: $s->{config_window_days})"
+               . ($s->{enabled} ? '' : '; invites are OFF on this suite (features.login.invites.enabled)'));
+    $self->say('  to change them here the database needs identity 018: sudo hearth apply on an identity node') unless $s->{settings_ok};
+    return 0;
 }
 
 sub cmd_standing ($self, @args) {
