@@ -156,6 +156,10 @@ sudo hearth account 2fa require <email>    an operator's mark: the account must 
                                            the account page's Security block while the grace runs (features.login.second_factor_grace_days,
                                            7), then may do nothing but set one up; the API's `required` says so; --off lifts it (an account
                                            that holds the admin role is marked again by the next apply on a login node)
+sudo hearth account 2fa lifetime [<minutes>|default]   how long a step-up holds (the admin page's second factor and the API's
+                                           admin token), 60 minutes by default; with a number (5 to 1440) or default, set
+                                           it for the step-ups after this (identity 019; the admin page's Settings is the same
+                                           setting); audited settings.changed; --json
 ```
 
 The admin role brings the mark with it (`docs/login.md`, "The second factor"): `hearth account role <email> grant admin`
@@ -177,3 +181,9 @@ a factor: the session may do nothing but enrol one; cleared by the request that 
 themselves are marked by the login feature's apply (it reads `features.login.admin_second_factor`; a migration cannot):
 every account holding the admin role and not marked yet, once, audited `second_factor.required` with the reason `the
 admin role`. A sign-in the API refused for want of a factor is the audit row `login.refused`.
+
+`019_suite_settings.sql`: the suite's settings an administrator changes (`docs/login.md`, "The second factor") --
+`identity.settings` (name, value, updated_at, updated_by; a name missing is the code's default), the first being
+`second_factor_minutes` (the step-up's lifetime, 60 by default, 5 to 1440), and `identity.sessions.second_factor_until`:
+when a session's proof runs out, written at the step-up from the setting of that moment, so a change moves only the
+step-ups after it; a session that proved the factor before the migration keeps its hour.

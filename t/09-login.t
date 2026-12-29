@@ -1033,13 +1033,13 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     my %origin = (Origin => 'https://login.home.test', Host => 'login.home.test', 'X-Forwarded-Proto' => 'https');
     my $no_queue = qr/^The request queue is not set up on this suite yet \(it needs hearthd 0\.89\.0 on the nodes and the fleet feature with a database\)\.$/;
     $ta->app->requests(undef);
-    my @pages = ('/admin' => 'Home', '/admin/fleet' => 'Fleet', '/admin/accounts' => 'Accounts', '/admin/invite' => 'Invite', '/admin/features' => 'Features', '/admin/activity' => 'Activity', '/admin/requests' => 'Requests');
+    my @pages = ('/admin' => 'Home', '/admin/fleet' => 'Fleet', '/admin/accounts' => 'Accounts', '/admin/invite' => 'Invite', '/admin/features' => 'Features', '/admin/settings' => 'Settings', '/admin/activity' => 'Activity', '/admin/requests' => 'Requests');
     while (my ($path, $label) = splice @pages, 0, 2) {
         $ta->get_ok($path)->status_is(200)->element_exists('body.has-pane > input#pane-toggle.sidenav-toggle', "$path: the menu's toggle")->element_exists('nav.sidenav.sidenav--tree.sidenav--page[aria-label=Admin]', 'the menu')
            ->text_like('nav.sidenav--page a.sidenav__item.is-active' => qr/^$label\s*$/, "$path: $label is the active item")->element_exists(qq{nav.sidenav--page a.sidenav__item[href="$path"][aria-current=page]})
            ->element_exists('main .pane-bar label[for=pane-toggle]', 'the bar with the hamburger for a phone')->element_exists('nav.sidenav--page .sidenav__foot a[href="/account"]', 'Your account in the foot')->header_is('Cache-Control' => 'no-store');
     }
-    is_deeply [ map { $_->text =~ s/\s+$//r } $ta->get_ok('/admin')->tx->res->dom->find('nav.sidenav--page a.sidenav__item')->each ], [qw(Home Fleet Accounts Invite Features Activity Requests), 'Your account'], 'the items in order; no Features sub-items without an overview or facts';
+    is_deeply [ map { $_->text =~ s/\s+$//r } $ta->get_ok('/admin')->tx->res->dom->find('nav.sidenav--page a.sidenav__item')->each ], [qw(Home Fleet Accounts Invite Features Settings Activity Requests), 'Your account'], 'the items in order; no Features sub-items without an overview or facts';
     $ta->get_ok('/admin')->element_exists_not('nav.sidenav--page a[href="/admin/requests"] .badge', 'no count without a queue')->text_like('#requests-summary .card__line' => $no_queue, 'the home page\'s Requests card says what is missing');
     $ta->get_ok('/admin/requests')->status_is(200)->text_like('.banner--info' => $no_queue, 'so does the Requests page')->element_exists_not('#requests');
     $ta->get_ok('/admin/features/certificates')->status_is(200)->content_like(qr/No node has reported its certificates yet\. The request queue is not set up on this suite yet/, 'a feature page without facts or a queue: both said')->element_exists_not('form[action="/admin/requests"]', 'no Renew now button');

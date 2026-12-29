@@ -125,7 +125,7 @@ sub event_words ($event, $d) {
         'recovery.confirmed' => 'recovery address confirmed', 'recovery_codes.renewed' => 'new recovery codes made',
         'browser.trusted' => 'a browser was trusted for 30 days', 'browser.forgotten' => 'a trusted browser was forgotten', 'browsers.forgotten' => 'every trusted browser was forgotten',
         'app.registered' => 'an app registered itself', 'app.connected' => 'an app was allowed in', 'app.revoked' => 'an app was disconnected', 'app.removed' => 'an app was removed by an administrator',
-        'invite.allowance' => 'number of invites set by an administrator', 'invite.settings' => 'the suite\'s invite numbers set by an administrator',
+        'invite.allowance' => 'number of invites set by an administrator', 'invite.settings' => 'the suite\'s invite numbers set by an administrator', 'settings.changed' => 'a suite setting was changed',
         'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
     );
     my $w = $w{$event} // $event;
@@ -154,6 +154,7 @@ sub event_words ($event, $d) {
     $w .= ': ' . join(', ', map { $_ eq 'quota' ? ($d->{quota} eq 'config' ? "the config's number" : "$d->{quota} invites") : ($d->{window_days} eq 'config' ? "the config's window" : "in any $d->{window_days} days") } grep { defined $d->{$_} } qw(quota window_days))
           . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'invite.settings';
     $w .= " ($d->{left} left)" if $event eq 'recovery_code.used' && defined $d->{left};
+    $w = "the second factor's lifetime set to $d->{to} minutes" . ($d->{default} ? " (the default)" : '') . (defined $d->{from} ? " (was $d->{from})" : '') if $event eq 'settings.changed' && ($d->{name} // '') eq 'second_factor_minutes' && defined $d->{to};
     $w = 'a mail could not be sent' . (defined $d->{what} ? " ($d->{what})" : '') . (defined $d->{error} ? ": $d->{error}" : '') if $event eq 'mail.failed';
     $w .= " through the API" . (defined $d->{token} ? " (token $d->{token})" : '') if ($d->{via} // '') eq 'api' && $event !~ /^alias\.blocked$/;
     return $w;

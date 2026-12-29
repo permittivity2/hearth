@@ -105,6 +105,7 @@ NAMES = {
     "fleet-backups": ("admin", "fleet", "backups"), "fleet-mail": ("admin", "fleet", "mail"), "fleet-upgrades": ("admin", "fleet", "upgrades"),
     "list-requests": ("admin", "requests", "list"), "add-request": ("admin", "requests", "add"), "cancel-request": ("admin", "requests", "cancel"),
     "admin-activity": ("admin", "activity"),
+    "second-factor-lifetime": ("admin", "2fa-lifetime", "show"), "set-second-factor-lifetime": ("admin", "2fa-lifetime", "set"),
     "list-domains": ("admin", "domains"), "show-domain": ("admin", "domain"),
 }
 
@@ -142,7 +143,7 @@ GROUP_HELP = {
 # not carry is still a positional (drive put's local files are no parameter of the API).
 ARGUMENTS = {
     "search": [("q", "+")],
-    "invite-send": [("address", "1")], "set-standing": [("standing", "1")], "set-invite-allowance": [("left", "?")],
+    "invite-send": [("address", "1")], "set-standing": [("standing", "1")], "set-invite-allowance": [("left", "?")], "set-second-factor-lifetime": [("minutes", "?")],
     "drive-list": [("path", "?")], "drive-tree": [("dir", "?")], "drive-find": [("q", "1")], "drive-item": [("path", "?")],
     "drive-download": [("path", "?")], "drive-upload": [("file", "+")], "drive-mkdir": [("name", "1")],
     "drive-move": [("paths", "*"), ("to", "1")], "drive-zip": [("paths", "*")], "drive-delete": [("path", "?")], "drive-restore": [("name", "?")],
@@ -169,7 +170,7 @@ BYTES = {"drive-download", "drive-zip", "mail-attachment", "notes-export", "cont
 MULTIPART = {"drive-upload", "calendar-import"}
 # BEGIN calendar import
 # a body field that is a switch on the command line: `--replace` with no value sends true; left out, nothing is sent
-FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default")}
+FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default"), ("set-second-factor-lifetime", "default")}
 # options of hearth-cli's own on a command, no field of the record's: (name, help) for a switch, (name, help, metavar) for one that
 # takes a value; `--wait` polls calendar-import-status until done, `--resume <upload_id>` goes on with an upload in parts that stopped
 EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],

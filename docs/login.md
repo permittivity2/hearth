@@ -394,15 +394,26 @@ drift either way for a phone's clock. Wrong codes are audit rows (`second_factor
 the account's next try answers 429 until they age out -- on the page and through the API alike.
 
 **Administrators step up.** With `features.login.admin_second_factor: true` (the default) the **admin page** asks an
-administrator's session for the factor **once an hour**: `/admin/...` sends a session whose proof is older than that
-(`identity.sessions.second_factor_at`) to `/second-factor`, a one-field form (the app's code, or a recovery code), and
+administrator's session for the factor **once per the suite's second-factor lifetime** (an hour unless an
+administrator changed it: below): `/admin/...` sends a session whose proof ran out (`identity.sessions.second_factor_until`,
+written at the step-up; before identity 019, `second_factor_at` plus an hour) to `/second-factor`, a one-field form (the app's code, or a recovery code), and
 back to the page it was going to; an administrator **without** an enrolled app is sent to the Security block with a
 sentence saying why. The sign-in itself and the session's life do not change: reading mail and files needs no code;
 administering does. The API's admin abilities ask the same way -- `POST /api/v1/auth/admin-token` with the code buys a
-**one-hour admin token** (`docs/api.md`, "Tokens"), and nothing else runs them: not an administrator's sign-in token,
+**admin token** that lives as long (`docs/api.md`, "Tokens"), and nothing else runs them: not an administrator's sign-in token,
 never a personal token. Every step-up is audited (`admin.step_up`, with `via` page or api and the method) and the
 Security block lists the last ones. `false` switches the step-up off for the suite: the admin page runs on the password
 alone and the admin token is minted on the sign-in token alone (`hearth doctor` notes it).
+
+**The second factor's lifetime** is one suite-wide setting for both doors -- the admin page's step-up and the API's
+admin token -- in minutes: **60** by default, 5 to 1440. An administrator changes it on the admin page under
+**Settings** (`/admin/settings`: the field and Save, *Back to the default*), through the API (`second-factor-lifetime`,
+`set-second-factor-lifetime`; `hearth-cli admin 2fa-lifetime show|set <minutes>`), or on a node with `sudo hearth account
+2fa lifetime [<minutes>|default]`. It lives in the suite's database (`identity.settings`, name `second_factor_minutes`,
+identity 019), so every login and API node reads the same value. A change applies to the step-ups after it: each
+step-up writes its own expiry (the session's `second_factor_until`, the admin token's `expires_at`), so the ones made
+before keep theirs. A sign-in that proved the factor counts as a step-up for the same time; a trusted browser never
+does. Audited `settings.changed` (from, to) on the administrator who changed it.
 
 An administrator locked out of their app (the phone is gone, the codes with it) asks an operator:
 `sudo hearth account 2fa reset <email>` on the administrator box removes the app and its codes (audited
@@ -515,7 +526,7 @@ features:
     mail_from: noreply@example.com
     reset_hours: 2                  # a reset link's life; an invitation's is invite_days
     invite_days: 7
-    admin_second_factor: true       # the admin page (and the API's admin token) ask administrators for an authenticator app's code once an hour,
+    admin_second_factor: true       # the admin page (and the API's admin token) ask administrators for an authenticator app's code once per the lifetime (Settings; 60 min),
                                     #  and every administrator must have a factor (the admin role marks the account; apply marks today's)
     second_factor_grace_days: 7     # the days a marked account has to enrol a factor; then a sign-in without one may only do that (0: no grace)
                                     #  (the api daemon reads max_failures, session_days, admin_second_factor and this: apply restarts it too on a change)
@@ -582,12 +593,12 @@ elsewhere; what was typed is one word, the client's address the last) -- for the
 ## The admin page: `login.<base_domain>/admin`
 For accounts with the `admin` role (the account page links to it, and so do the Admin tile of the launcher
 and the Admin entries of the account menu on every page, which a plain user never sees). Plain users get 403;
-signed-out visitors go to the sign-in form and back; an administrator's session proves the **second factor once an
-hour** (above) -- a stale session is sent to `/second-factor` and back, one without an enrolled app to the account
+signed-out visitors go to the sign-in form and back; an administrator's session proves the **second factor once per
+the suite's lifetime** (an hour by default; above) -- a stale session is sent to `/second-factor` and back, one without an enrolled app to the account
 page's Security block. One shell for every page: a **menu at the left** (the notes
 pane's pattern, a drawer behind a Menu button on a phone) with the active item marked -- Home, Fleet, Accounts,
 Invite, Features (with Certificates, Backups, Mail and Fleet upgrades under it when the suite has those features),
-Activity, Requests (with the number of requests in flight) -- and the page at the right. The page never lists
+Settings, Activity, Requests (with the number of requests in flight) -- and the page at the right. The page never lists
 every account: that list grows for ever; it is searched.
 
 - **Home** (`/admin`) -- a box to find an account, then three cards: the fleet (nodes, reachable, features with
@@ -626,6 +637,9 @@ every account: that list grows for ever; it is searched.
 - **Invite** (`/admin/invite`) -- invite someone (an account without a password: they set one through a link
   that works once, for `features.login.invite_days` days, mailed to them or shown to you) or add an account with a
   password and, if wanted, the admin role. Both land on the new account's page.
+- **Settings** (`/admin/settings`) -- the suite's settings an administrator changes (identity 019): the **second
+  factor's lifetime** in minutes (5 to 1440, 60 by default) with Save and *Back to the default*; it says who set it
+  and when, and how long your own step-up still holds (above, "The second factor").
 - **Features** (`/admin/features`) -- one card per feature of the suite (the overview's columns): how many
   nodes run it, how many are ok / problem / down, the first problem line, and a headline from the facts the
   nodes report (the soonest certificate expiry, the oldest last backup, the mail queue, the hearthd versions). Four

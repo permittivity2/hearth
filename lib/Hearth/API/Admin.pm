@@ -52,6 +52,8 @@ use Hearth::API::Account ();
 #   GET    /api/v1/admin/invite-settings              invite-settings: the suite's invite numbers (N in any D days), and the config's
 #   PUT    /api/v1/admin/invite-settings              set-invite-settings: {limit: N, days: D}, null = the config's
 #   DELETE /api/v1/admin/oauth-clients/<client_id>    delete-oauth-client: the app goes, with every consent and token of its (409 for a suite client)
+#   GET    /api/v1/admin/settings/second-factor-lifetime   second-factor-lifetime: how long a step-up holds, in minutes (identity 019)
+#   PUT    /api/v1/admin/settings/second-factor-lifetime   set-second-factor-lifetime: {minutes: 5..1440} or {default: true}; new step-ups only
 #
 # Without the fleet.requests table (nodes before 0.89.0) the requests abilities answer 503 with the page's sentence.
 
@@ -121,6 +123,25 @@ sub register ($class, $app) {
 }
 
 # ---- the handlers, one per ability, named after the ids ----------------------------------------------------------------
+
+# ---- the suite's settings ------------------------------------------------------------------------------------------
+sub lifetime_json ($st) {
+    return { minutes => $st->{minutes} + 0, default => $st->{default} + 0, min => $st->{min} + 0, max => $st->{max} + 0, custom => jbool($st->{custom}),
+             updated_at => $st->{updated_at}, updated_by => (defined $st->{updated_by} && length $st->{updated_by} ? $st->{updated_by} : undef) };
+}
+sub second_factor_lifetime ($c) { return $c->render(json => lifetime_json($c->app->identity->step_up_setting)) }
+sub set_second_factor_lifetime ($c) {
+    my $me = $c->api_current;
+    my $store = $c->app->identity;
+    my $b = body($c) // return;
+    my $default = Hearth::Util::bool($b->{default});
+    my $m = ref $b->{minutes} ? '' : $b->{minutes};
+    return $c->api_error(400, 'give minutes (5 to 1440) or default: true') unless $default || (defined $m && length $m);
+    return $c->api_error(503, 'the suite\'s settings are not in the database yet (identity 019): sudo hearth apply on an identity node') unless $store->settings_cols;
+    my $r = eval { $store->set_step_up_minutes($default ? undef : $m, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') }
+        or return $c->api_error(400, Hearth::Util::errmsg($@));
+    return $c->render(json => { %{ lifetime_json($r) }, said => "A step-up now holds for $r->{minutes} minutes" . ($r->{custom} ? '.' : ' (the default).') });
+}
 
 # ---- accounts -------------------------------------------------------------------------------------------------
 sub list_accounts ($c) {

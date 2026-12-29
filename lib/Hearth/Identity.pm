@@ -43,6 +43,7 @@ sub verbs ($self) {
         { name => 'audit', args => '[<email>] [--last <count>] [--since <when>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes; --since 24h, 7d, a date or a stamp', code => 'cmd_audit', root => 1, read => 1 },
         { name => '2fa', args => 'status <email>', summary => 'the account\'s second factor: the authenticator app and the code by mail (since when, last used), recovery codes left, the recovery address and its confirmation, trusted browsers, the last step-ups', code => 'cmd_2fa', root => 1, read => 1 },
         { name => '2fa', args => 'reset <email>', summary => 'remove the account\'s factors, recovery codes and trusted browsers (a person locked out of theirs): audited, the person told by mail; they enrol again on the account page', code => 'cmd_2fa', root => 1 },
+        { name => '2fa', args => 'lifetime [<minutes>|default]', summary => 'how long a step-up holds (the admin page\'s second factor and the API\'s admin token), in minutes; with a number (5 to 1440) or default, set it for the step-ups after this', code => 'cmd_2fa', root => 1 },
         { name => '2fa', args => 'require <email> [--off]', summary => 'an operator\'s mark: the account must have a second factor (the page sends it to enrol at sign-in and says so; the API\'s `required`); --off lifts it', code => 'cmd_2fa', root => 1 },
         # the administrator's exception: accounts make no aliases themselves -- every account owns <local>.<domain>,
         # and any address at it is the account's already (docs/mail.md); an exact row is for an address elsewhere,
@@ -421,8 +422,9 @@ sub cmd_audit ($self, @args) {
 # the second factor (docs/login.md "The second factor"): what an account has enrolled, and the operator's reset
 sub cmd_2fa ($self, $action = '', @args) {
     my $opts = $self->getopts(\@args, 'off');
+    return $self->cmd_2fa_lifetime(@args) if $action eq 'lifetime';
     my $email = shift @args;
-    die "usage: hearth account 2fa status|reset|require [--off] <email>\n" unless $action =~ /^(status|reset|require)$/ && defined $email && !@args;
+    die "usage: hearth account 2fa status|reset|require [--off] <email> | lifetime [<minutes>|default]\n" unless $action =~ /^(status|reset|require)$/ && defined $email && !@args;
     my $a = $self->_find($email);
     my $store = $self->store;
     my $f = $store->second_factor_of($a->{account_id});
@@ -468,6 +470,25 @@ sub cmd_2fa ($self, $action = '', @args) {
     eval { $self->mailer->send(to => $a->{email}, subject => "Your second factor at $bd was reset",
                                body => "Hello,\n\nAn operator removed the second factor of $a->{email} at $bd -- the authenticator app with its recovery codes, the code by mail, and the trusted browsers. Nothing else about the account changed.\n\nIf you asked for this, set a second factor up again at " . $self->link_base . "/account#security -- an administrator needs one for the admin page.\nIf you did not, tell an administrator now.\n"); 1 }
         or do { my $e = errmsg($@); eval { $store->mail_failed($a->{account_id}, '2fa-reset', $e) }; $self->say_err("identity: could not mail $a->{email} through " . $self->mailer->where . " ($e); tell them yourself") };
+    return 0;
+}
+
+# hearth account 2fa lifetime [<minutes>|default]: the suite's second-factor lifetime (identity 019), shown or set
+sub cmd_2fa_lifetime ($self, @args) {
+    die "usage: hearth account 2fa lifetime [<minutes>|default]\n" if @args > 1;
+    my $store = $self->store;
+    my $st = $store->step_up_setting;
+    my $words = sub ($r) { "$r->{minutes} minutes" . ($r->{custom} ? (length($r->{updated_by} // '') ? ", set by $r->{updated_by}" : '') . (defined $r->{updated_at} ? " at $r->{updated_at}" : '') : ' (the default)') };
+    unless (@args) {
+        if ($self->opt('json')) { $self->json({ %$st, custom => ($st->{custom} ? JSON::PP::true : JSON::PP::false), stored => ($st->{stored} ? JSON::PP::true : JSON::PP::false) }); return 0 }
+        $self->say('identity: a step-up holds for ' . $words->($st) . "; bounds $st->{min} to $st->{max}" . ($st->{stored} ? '' : ' (identity 019 is not in the database yet: sudo hearth apply)'));
+        return 0;
+    }
+    my $v = Hearth::Identity::Store::parse_step_up_minutes($args[0]);
+    die "identity: the suite's settings are not in the database yet (identity 019): sudo hearth apply\n" unless $store->settings_cols;
+    if ($self->dry_run) { $self->say('identity: would set the second factor\'s lifetime to ' . ($v // "the default ($st->{default})") . ' minutes'); return 0 }
+    my $r = $store->set_step_up_minutes($v, by => { email => 'an operator (' . ($ENV{SUDO_USER} // 'root') . ')' }, via => 'cli');
+    $self->say('identity: a step-up holds for ' . $words->($r) . ' from now on (the admin page and the API\'s admin token); step-ups made before keep their expiry');
     return 0;
 }
 

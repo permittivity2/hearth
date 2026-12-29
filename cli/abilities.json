@@ -3658,6 +3658,39 @@
       "who" : "admin"
     },
     {
+      "id" : "second-factor-lifetime",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/settings/second-factor-lifetime",
+      "scope" : "admin",
+      "summary" : "How long a step-up holds: the admin page's second factor and the admin token from admin-token, in minutes.",
+      "title" : "Show the second factor's lifetime",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-second-factor-lifetime",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "A whole number of minutes, 5 to 1440.",
+          "in" : "body",
+          "name" : "minutes",
+          "required" : false
+        },
+        {
+          "about" : "true: back to the default (minutes is then ignored).",
+          "in" : "body",
+          "name" : "default",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/settings/second-factor-lifetime",
+      "scope" : "admin",
+      "summary" : "Change how long a step-up holds, in minutes (5 to 1440), or back to the default (60).",
+      "title" : "Set the second factor's lifetime",
+      "who" : "admin"
+    },
+    {
       "id" : "admin-activity",
       "method" : "GET",
       "params" : [
