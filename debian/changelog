@@ -1,3 +1,21 @@
+hearthd (0.123.0) unstable; urgency=medium
+
+  * wording: "realm" is one Hearth installation (identified by its base
+    domain) and "domain" is a DNS domain name -- docs/glossary.md; the
+    admin pages, help, errors and API texts say so. `realm:` is read as
+    `base_domain:` in the config; API answers that carry base_domain
+    carry realm too; `--realm` is accepted by hearth-cli.
+  * drive: copy -- ability drive-copy, `hearth-cli drive cp`, Copy on the
+    page and in the selection bar (a new blob, "name (2)" on a clash,
+    quota checked first); drive-move takes to_id and on_conflict.
+  * domains: removal works for domains named in a node's config (a
+    tombstone: mail refused, zone dropped, DKIM archived, the name leaves
+    its certificate bundle at renewal), restore within keep_days (14),
+    no registrar call for an expired domain, `add --registrar none` for
+    test domains, `admin domain <name>` shows the managed status.
+    schema identity/023.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 29 Dec 2026 04:49:07 -0600
 hearthd (0.122.0) unstable; urgency=medium
 
   * domains: add a domain that exists at the registrar (zone, mail
