@@ -97,8 +97,9 @@ in `identity.oauth_tokens` (migrations `identity/010` and `011`):
 4. **The admin token: the step-up.** `POST /api/v1/auth/admin-token` with a **sign-in token** of an account
    holding the admin role and `{"code": "123456"}` -- the six digits the account's authenticator app shows
    (`docs/login.md`, "The second factor") -- or `{"recovery_code": "..."}` answers `{"token", "expires_in": 3600,
-   "expires_at", "scope": "admin"}`: a token of kind `admin`, bound to the same session, good for an hour, no
-   refresh (step up again). It is the one token every admin ability takes; `GET /auth/introspect` says `"kind":
+   "expires_at", "scope": "admin"}`: a token of kind `admin`, bound to the same session, good for the suite's
+   second-factor lifetime (an hour unless an administrator changed it: `second-factor-lifetime`, the admin page's
+   Settings; `expires_in` says), no refresh (step up again). It is the one token every admin ability takes; `GET /auth/introspect` says `"kind":
    "admin"` and when the hour is up. Without an enrolled app the answer is `403 {"error": "an administrator
    needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)", "how":
    "/auth/second-factor"}`; a wrong code `401 {"error": "that code is not right"}`, and after five wrong codes in
@@ -260,6 +261,11 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   /admin/oauth-clients/{client_id}` (`delete-oauth-client`: the app is gone with every consent and token, audited
   `app.removed`; a suite client -- Roundcube's, the API's own, the search daemon's -- answers 409);
   `hearth-cli admin oauth-clients|revoke-oauth-client`.
+- **The second factor's lifetime.** `GET /admin/settings/second-factor-lifetime` (`second-factor-lifetime`) answers how
+  long a step-up holds, in minutes (`minutes`, `default` 60, `min` 5, `max` 1440, `custom`, `updated_at`, `updated_by`);
+  `PUT` the same path (`set-second-factor-lifetime`) with `{"minutes": 120}` or `{"default": true}` changes it for the
+  step-ups after it -- the admin page's and the admin token's; the ones made before keep their expiry. The admin page's
+  Settings is the same setting (`docs/login.md`, "The second factor").
 
 **The MCP server** (`Hearth::API::MCP`, `POST https://api.<bd>/mcp`): a Model Context Protocol server over the
 **Streamable HTTP** transport, part of the API daemon (no daemon of its own, no port, no session state, so the
@@ -747,7 +753,7 @@ are in; `cal import family.ics --calendar family --replace`; `cal imports` is th
 `contacts merge-all [--tier sure|likely] [--yes]` (a built-in: shows the pairs and asks first), `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
 `contacts ai-consent [--agree|--withdraw]` (a built-in: prints the notice and asks before agreeing); and for an administrator `admin accounts
 list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
-show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains [--check 1]`, `admin domain <domain>`.
+show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains [--check 1]`, `admin domain <domain>`, `admin 2fa-lifetime show|set [<minutes>] [--default]`.
 A placeholder in the path (`{address}`) is an argument, a required body field is one too (`blocks add <address>`),
 the other fields and the query parameters are `--name value` options (`admin accounts list --q ann`), a password
 is asked for at the prompt, `--body '{...}'` sends a raw body and `--body-file <path>` reads one from a file. Two

@@ -93,6 +93,7 @@ like exception(sub { Hearth::Identity::TOTP::seal($secret, '') }), qr/no login s
     sub selectrow_array ($self, $sql, $attr = undef, @b) {
         push @{ $self->{sql} }, $sql;
         return (1) if $sql =~ /information_schema\.columns/;
+        return () if $sql =~ /^SELECT value FROM identity\.settings WHERE name = \?/;   # the suite's settings (identity 018): none set, the defaults
         if ($sql =~ /SELECT secret FROM identity\.second_factors WHERE account_id = \? AND kind = 'totp' AND confirmed_at IS NULL/) { my $f = $self->{factors}{ $b[0] }; return ($f && !defined $f->{confirmed_at}) ? ($f->{secret}) : () }
         if ($sql =~ /SELECT count\(\*\) FROM identity\.recovery_codes WHERE account_id = \? AND used_at IS NULL/) { return (scalar grep { $_->{account_id} == $b[0] && !defined $_->{used_at} } values %{ $self->{codes} }) }
         if ($sql =~ /SELECT count\(\*\) FROM identity\.audit WHERE event = 'second_factor\.failed' AND account_id = \? AND at > now\(\) - make_interval\(mins => \?\)/) {
@@ -184,7 +185,7 @@ like exception(sub { Hearth::Identity::TOTP::seal($secret, '') }), qr/no login s
         if ($sql =~ /^UPDATE identity\.recovery_codes SET used_at = now\(\) WHERE code_hash = \? AND account_id = \? AND used_at IS NULL/) { my $c = $self->{codes}{ $b[0] }; return '0E0' unless $c && $c->{account_id} == $b[1] && !defined $c->{used_at}; $c->{used_at} = $self->{now}; return 1 }
         if ($sql =~ /^DELETE FROM identity\.second_factors WHERE account_id = \?$/) { die "not in a transaction\n" unless $self->{in_tx}; my $n = (delete $self->{factors}{ $b[0] } ? 1 : 0) + (delete $self->{mail}{ $b[0] } ? 1 : 0); return $n || '0E0' }
         if ($sql =~ /^UPDATE identity\.sessions SET second_factor_at = NULL WHERE account_id = \?/) { $_->{sf_at} = undef for grep { $_->{account_id} == $b[0] } values %{ $self->{sessions} }; return 1 }
-        if ($sql =~ /^UPDATE identity\.sessions SET second_factor_at = now\(\) WHERE session_id = \?/) { die "not in a transaction\n" unless $self->{in_tx}; my $s = $self->{sessions}{ $b[0] } or return '0E0'; $s->{sf_at} = $self->{now}; return 1 }
+        if ($sql =~ /^UPDATE identity\.sessions SET second_factor_at = now\(\)(?:, second_factor_until = now\(\) \+ make_interval\(secs => \d+\))? WHERE session_id = \?/) { die "not in a transaction\n" unless $self->{in_tx}; my $s = $self->{sessions}{ $b[0] } or return '0E0'; $s->{sf_at} = $self->{now}; return 1 }
         if ($sql =~ /^INSERT INTO identity\.oauth_tokens \(token_hash, kind, client_id, session_id, account_id, expires_at, scope\) VALUES \(\?, \?, \?, \?, \?, now\(\) \+ make_interval\(secs => \?\), \?\)/) {
             die "not in a transaction\n" unless $self->{in_tx}; die "no such session $b[3]\n" unless $self->{sessions}{ $b[3] };
             $self->{tokens}{ $b[0] } = { kind => $b[1], client_id => $b[2], session_id => $b[3], account_id => $b[4], expires => $self->{now} + $b[5], scope => $b[6] }; return 1;

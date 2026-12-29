@@ -188,7 +188,7 @@ my @AUTH = (
         description => 'Every admin ability takes this token and no other: not an administrator\'s sign-in token (a day on a password alone), never a personal token. '
                      . 'Send a sign-in token of an account with the admin role and the six-digit code the authenticator app shows now (or one of the recovery codes, spent by this), or -- with the mail factor on -- '
                      . '`send: "mail"` first (202: a ten-digit code and an approve link go to the recovery address) and then the code, or an empty body once the mail\'s Approve button was pressed (GET /auth/second-factor says `challenge.status`); '
-                     . 'the answer is a token of scope `admin`, kind `admin`, bound to the same session, good for `expires_in` seconds (an hour) -- then step up again, there is no refresh. '
+                     . 'the answer is a token of scope `admin`, kind `admin`, bound to the same session, good for `expires_in` seconds (the suite\'s second-factor lifetime: an hour unless an administrator changed it, see second-factor-lifetime) -- then step up again, there is no refresh. '
                      . 'The step-up is audited (`admin.step_up`), and the account page shows the last ones.',
         params => [ { name => 'code', in => 'body', required => 0, about => 'The six digits the authenticator app shows now, or the ten of a mailed code.', example => '492039' },
                     { name => 'recovery_code', in => 'body', required => 0, about => 'One of the recovery codes instead, used once.', example => 'K7PQ2-XM4HC' },
@@ -1425,6 +1425,24 @@ my @ADMIN = (
         params => [ { name => 'client_id', in => 'path', required => 1, about => 'The client id from oauth-clients.', example => 'app_k3m9x2q7w1v5n8b4c6z0a2s4' } ],
         response => '{"ok": true, "accounts_disconnected": 1}',
         notes => [ 'An unknown client id answers 404; one of the suite\'s own 409.' ],
+    },
+# ---- the suite's settings (identity 018; the admin page's Settings) -------------------------------------------------
+    {
+        id => 'second-factor-lifetime', title => 'Show the second factor\'s lifetime', method => 'GET', path => '/admin/settings/second-factor-lifetime', who => 'admin',
+        summary => 'How long a step-up holds: the admin page\'s second factor and the admin token from admin-token, in minutes.',
+        description => 'The suite\'s setting the admin page shows under Settings: `minutes` (60 unless an administrator changed it), `default`, the bounds `min` and `max`, '
+                     . '`custom` (an administrator set it) with `updated_at` and `updated_by`. A sign-in that proved the second factor counts as a step-up for this long too.',
+        response => '{"minutes": 60, "default": 60, "min": 5, "max": 1440, "custom": false, "updated_at": null, "updated_by": null}',
+    },
+    {
+        id => 'set-second-factor-lifetime', title => 'Set the second factor\'s lifetime', method => 'PUT', path => '/admin/settings/second-factor-lifetime', who => 'admin',
+        summary => 'Change how long a step-up holds, in minutes (5 to 1440), or back to the default (60).',
+        description => 'What the Save button under Settings on the admin page does. The new lifetime applies to the step-ups after it -- the admin page\'s and the admin token\'s -- '
+                     . 'and the ones made before keep their own expiry (the admin token you send this with included). Audited on your account (`settings.changed`, from and to).',
+        params => [ { name => 'minutes', in => 'body', required => 0, about => 'A whole number of minutes, 5 to 1440.', example => '60' },
+                    { name => 'default', in => 'body', required => 0, about => 'true: back to the default (minutes is then ignored).', example => 'false' } ],
+        response => '{"minutes": 120, "default": 60, "min": 5, "max": 1440, "custom": true, "updated_at": "2026-12-28T10:00:00Z", "updated_by": "admin@example.com", "said": "A step-up now holds for 120 minutes."}',
+        notes => [ 'Neither minutes nor default, or minutes out of bounds: 400 with the sentence. Before schema identity 018 is in the database: 503.' ],
     },
 # ---- the activity ------------------------------------------------------------------------------------------------
     {

@@ -68,6 +68,13 @@ sub standing_col ($self) {
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'standing'") };
     return $self->{standing_col} = $ok ? 1 : 0;
 }
+# ...and identity.settings with sessions.second_factor_until (the suite's settings, the step-up's own expiry) since
+# identity 018. Checked once per handle.
+sub settings_cols ($self) {
+    return $self->{settings_cols} if defined $self->{settings_cols};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'sessions' AND column_name = 'second_factor_until'") };
+    return $self->{settings_cols} = $ok ? 1 : 0;
+}
 # an account's standing by its id: good, limited or banned ('good' before identity 015, or for no such row) -- the share
 # links ask it, a limited or banned owner's links are paused
 sub standing_of ($self, $id) {
@@ -231,12 +238,17 @@ sub create_session ($self, %s) {
 sub clear_enrol_only ($self, $sid) { return $self->grace_cols ? $self->{dbh}->do('UPDATE identity.sessions SET enrol_only = false WHERE session_id = ? AND enrol_only', undef, $sid) + 0 : 0 }
 # the session proved the second factor at its sign-in: its second_factor_at is now (the admin page's gate and the API's
 # step-up read it), no audit row of its own -- the login.ok row says how (factor => ...)
-sub session_proved ($self, $sid) { $self->{dbh}->do('UPDATE identity.sessions SET second_factor_at = now() WHERE session_id = ?', undef, $sid); 1 }
+sub session_proved ($self, $sid) {
+    return $self->{dbh}->do('UPDATE identity.sessions SET second_factor_at = now(), second_factor_until = now() + make_interval(secs => ?) WHERE session_id = ?', undef, $self->step_up_seconds, $sid) && 1 if $self->settings_cols;
+    $self->{dbh}->do('UPDATE identity.sessions SET second_factor_at = now() WHERE session_id = ?', undef, $sid); 1
+}
 # the live session with its account, or undef (expired, unknown, or the account is not active); second_factor_epoch
-# (identity 011) says when the session last proved the second factor, as unix seconds, undef when it never did
+# (identity 011) says when the session last proved the second factor, as unix seconds, undef when it never did;
+# second_factor_until_epoch (identity 018) when that proof runs out (step_up_live reads the two)
 sub session ($self, $id) {
     my $recovery = $self->api_cols ? 'a.recovery_email, ' : '';
     my $sf = $self->sf_cols ? 'extract(epoch FROM s.second_factor_at)::bigint AS second_factor_epoch, ' : '';
+    $sf .= 'extract(epoch FROM s.second_factor_until)::bigint AS second_factor_until_epoch, ' if $sf && $self->settings_cols;
     my $mf = $self->mf_cols ? 'a.recovery_email_confirmed_at, a.second_factor_required, ' : '';
     my $gr = $self->grace_cols ? 's.enrol_only, a.second_factor_required_since, floor(extract(epoch FROM a.second_factor_required_since))::bigint AS second_factor_required_epoch, ' : '';
     my $sd = $self->standing_col ? 'a.standing, a.standing_reason, ' : '';
@@ -540,7 +552,12 @@ sub delete_oauth_token ($self, $raw) { return $self->{dbh}->do('DELETE FROM iden
 # take. Only SHA-256 hashes are stored; a token is shown once. The API's daemon calls these; its handlers read the
 # config (the lives) and pass them in.
 use constant API_CLIENT => 'hearth-api';
-use constant ADMIN_TOKEN_SECONDS => 3600;     # the admin token's life, and how long a session's step-up holds on the admin page
+use constant ADMIN_TOKEN_SECONDS => 3600;     # the step-up's life by default: the admin token's, and how long a session's proof holds on the admin page
+# the step-up's life is the suite's setting second_factor_minutes (identity 018: the admin page's Settings, the API's
+# second-factor-lifetime, `hearth account 2fa lifetime`), within these bounds; written into each step-up as it is made
+use constant STEP_UP_MINUTES_DEFAULT => 60;
+use constant STEP_UP_MINUTES_MIN     => 5;
+use constant STEP_UP_MINUTES_MAX     => 1440;
 use constant ADMIN_NOT_PERSONAL => 'admin abilities run on a one-hour admin token from /auth/admin-token, never on a personal token';
 use constant SECOND_FACTOR_TRIES => 5;        # wrong codes per account in ten minutes before the next try is refused (the second factor, below)
 
@@ -842,22 +859,70 @@ sub remove_second_factor ($self, $id, %o) {
 }
 # the step-up, once the code was right: the session's second_factor_at is now (the admin page's gate reads it), and --
 # unless token => 0 (the page needs none) -- an admin token of the API's client is minted on the same session:
-# kind admin, scope admin, ADMIN_TOKEN_SECONDS, dying with the session like an access token. Audited admin.step_up
+# kind admin, scope admin, step_up_seconds (the suite's setting), dying with the session like an access token. Audited admin.step_up
 # with method (totp | recovery | none, when the suite asks for no factor) and via. Returns { token, expires_in,
 # expires_at (epoch) } -- token undef when none was asked for.
 sub admin_step_up ($self, $id, $session_id, %o) {
-    my $secs = ADMIN_TOKEN_SECONDS;
+    my $secs = $self->step_up_seconds;
+    my $until = $self->settings_cols ? ', second_factor_until = now() + make_interval(secs => ' . ($secs + 0) . ')' : '';
     my $raw = (exists $o{token} && !$o{token}) ? undef : _random(48);
     my $dbh = $self->{dbh};
     $dbh->begin_work;
     eval {
-        $dbh->do('UPDATE identity.sessions SET second_factor_at = now() WHERE session_id = ?', undef, $session_id);
+        $dbh->do("UPDATE identity.sessions SET second_factor_at = now()$until WHERE session_id = ?", undef, $session_id);
         $self->create_oauth_token(token => $raw, kind => 'admin', client_id => API_CLIENT, session_id => $session_id, account_id => $id, seconds => $secs, scope => 'admin') if defined $raw;
         $self->_audit($id, 'admin.step_up', { method => $o{method} // 'totp', (defined $raw ? (token => 'admin', seconds => $secs) : ()), _via(via => $o{via}), (defined $o{client} ? (client => $o{client}) : ()) });
         $dbh->commit;
         1;
     } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
     return { token => $raw, expires_in => $secs, expires_at => time + $secs };
+}
+# whether a session row's second-factor proof still holds: its own expiry when the step-up wrote one (identity 018),
+# else the hour from when it was proved (a step-up made before 018)
+sub step_up_live ($s, $now = time) {
+    return 0 unless ref $s eq 'HASH' && defined $s->{second_factor_epoch};
+    return $s->{second_factor_until_epoch} > $now ? 1 : 0 if defined $s->{second_factor_until_epoch};
+    return $s->{second_factor_epoch} > $now - ADMIN_TOKEN_SECONDS ? 1 : 0;
+}
+# the suite's settings (identity 018): one value by name, undef when unset or before 018
+sub setting ($self, $name) {
+    return undef unless $self->settings_cols;
+    my ($v) = eval { $self->{dbh}->selectrow_array('SELECT value FROM identity.settings WHERE name = ?', undef, $name) };
+    return $v;
+}
+# the step-up's life in minutes: the setting second_factor_minutes, else the default (a value out of bounds is clamped)
+sub step_up_minutes ($self) {
+    my $v = $self->setting('second_factor_minutes');
+    return STEP_UP_MINUTES_DEFAULT unless defined $v && $v =~ /^\d+$/;
+    return $v < STEP_UP_MINUTES_MIN ? STEP_UP_MINUTES_MIN : $v > STEP_UP_MINUTES_MAX ? STEP_UP_MINUTES_MAX : $v + 0;
+}
+sub step_up_seconds ($self) { return $self->step_up_minutes * 60 }
+# the setting's facts for the page, the API and the CLI: { minutes, default, min, max, custom, updated_at, updated_by }
+sub step_up_setting ($self) {
+    my $row = $self->settings_cols ? eval { $self->{dbh}->selectrow_hashref("SELECT value, updated_by, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at FROM identity.settings WHERE name = 'second_factor_minutes'") } : undef;
+    return { minutes => $self->step_up_minutes, default => STEP_UP_MINUTES_DEFAULT, min => STEP_UP_MINUTES_MIN, max => STEP_UP_MINUTES_MAX,
+             custom => ($row ? 1 : 0), updated_at => ($row ? $row->{updated_at} : undef), updated_by => ($row ? $row->{updated_by} : undef), stored => ($self->settings_cols ? 1 : 0) };
+}
+# a minutes value as typed: a whole number in bounds, or 'default'; returns the number (undef = default) or dies with the sentence
+sub parse_step_up_minutes ($v) {
+    $v = '' unless defined $v; $v =~ s/^\s+|\s+$//g;
+    return undef if lc $v eq 'default';
+    die 'the lifetime is a whole number of minutes, from ' . STEP_UP_MINUTES_MIN . ' to ' . STEP_UP_MINUTES_MAX . " (or default)\n"
+        unless $v =~ /^\d{1,6}$/ && $v >= STEP_UP_MINUTES_MIN && $v <= STEP_UP_MINUTES_MAX;
+    return $v + 0;
+}
+# set the step-up's life (undef: back to the default), audited settings.changed on the administrator (by => {account_id,
+# email}) with from and to; the step-ups made before keep their expiry. Returns step_up_setting after it.
+sub set_step_up_minutes ($self, $minutes, %o) {
+    die "the suite's settings are not in the database yet (identity 018): sudo hearth apply on an identity node\n" unless $self->settings_cols;
+    my $to = defined $minutes ? parse_step_up_minutes($minutes) : undef;
+    my $from = $self->step_up_minutes;
+    my $by = ref $o{by} eq 'HASH' ? $o{by} : {};
+    my $who = $by->{email} // $o{via} // '';
+    if (defined $to) { $self->{dbh}->do('INSERT INTO identity.settings (name, value, updated_at, updated_by) VALUES (?, ?, now(), ?) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = EXCLUDED.updated_by', undef, 'second_factor_minutes', $to, $who) }
+    else { $self->{dbh}->do("DELETE FROM identity.settings WHERE name = 'second_factor_minutes'") }
+    $self->_audit($by->{account_id}, 'settings.changed', { name => 'second_factor_minutes', from => $from, to => (defined $to ? $to : STEP_UP_MINUTES_DEFAULT), (defined $to ? () : (default => JSON::PP::true)), _via(via => $o{via}) });
+    return $self->step_up_setting;
 }
 # wrong codes for the account in the last N minutes (the throttle: SECOND_FACTOR_TRIES, then the next try is refused)
 sub second_factor_tries ($self, $id, $minutes = 10) {

@@ -86,11 +86,12 @@ use Hearth::Login::Connect ();
 #   POST /approve/<token>           decision=approve|refuse: the waiting page continues, or the attempt ends. The clicker is
 #                                   not signed in by it: the link approves one attempt, never the device that opened it
 #   GET  /confirm/<token>           the recovery address's confirmation page (from the mail); POST /confirm/<token> confirms it
-# An administrator's session proves the factor once an hour for the admin page -- under('/admin') sends a session whose
-# proof is older to /second-factor and back, and an admin without a factor to the account page's Security block to enrol:
+# An administrator's session proves the factor for the admin page once per the suite's second-factor lifetime (an hour by
+# default; Settings below) -- under('/admin') sends a session whose proof ran out to /second-factor and back, and an admin
+# without a factor to the account page's Security block to enrol:
 #   GET  /second-factor             the code form (?next=/admin/... to go back to); with the mail factor, a Send button and the poll
 #   POST /second-factor             code (six digits from the app, ten from the mail, or a recovery code) or approved=1 -> the
-#                                   session's second_factor_at is now, back to next; a wrong code 401 and the form, five wrong in
+#                                   session's second_factor_at is now (good until now + the lifetime), back to next; a wrong code 401 and the form, five wrong in
 #                                   ten minutes 429; POST /second-factor/send mails a code, GET /second-factor/status is the poll
 #   GET  /account/api               the API as this account may use it (docs/login.md "The API"): the abilities from
 #                                   Hearth::API::Abilities -- the user ones, and for an administrator the admin group marked as
@@ -380,6 +381,7 @@ sub startup ($self) {
     $adm->get('/invite')->to('main#admin_invite_page');
     $adm->get('/features')->to('main#admin_features');
     $adm->get('/features/:name')->to('main#admin_feature');
+    $adm->get('/settings')->to('main#admin_settings');
     $adm->get('/activity')->to('main#admin_activity');
     $adm->get('/requests')->to('main#admin_requests');
     my $aact = $adm->under('/')->to('main#same_origin');
@@ -393,6 +395,7 @@ sub startup ($self) {
     $aact->post('/accounts/standing')->to('invites#admin_standing');
     $aact->post('/accounts/invites')->to('invites#admin_invites');
     $aact->post('/accounts/delete')->to('main#admin_delete');
+    $aact->post('/settings/second-factor')->to('main#admin_settings_second_factor');
     $aact->post('/requests')->to('main#admin_request_add');
     $aact->post('/requests/cancel')->to('main#admin_request_cancel');
     # the words templates need: a stamp (unix seconds, or a database string) as "2026-12-23 10:40", a status in words
@@ -733,7 +736,7 @@ sub app_revoke ($c) {
 # the account's factor, or undef -- a store that cannot say (the tables not there yet) counts as none enrolled
 sub factor_of ($c, $id) { return scalar eval { $c->app->store->second_factor_of($id) } }
 # has the session proved the factor within the hour
-sub stepped_up ($s) { return (defined $s->{second_factor_epoch} && $s->{second_factor_epoch} > time - Hearth::Identity::Store::ADMIN_TOKEN_SECONDS) ? 1 : 0 }
+sub stepped_up ($s) { return Hearth::Identity::Store::step_up_live($s) }
 # too many wrong codes for the account lately: refuse before looking at this one (and say so in the journal)
 sub code_throttled ($c, $s) {
     return 0 if (eval { $c->app->store->second_factor_tries($s->{account_id}, 10) } // 0) < Hearth::Identity::Store::SECOND_FACTOR_TRIES;
@@ -1253,6 +1256,7 @@ sub admin_nav ($c, $active) {
         ($have->{backup}       ? { key => 'backups',      href => '/admin/features/backups',      label => 'Backups', sub => 1 } : ()),
         ($have->{mail}         ? { key => 'mail',         href => '/admin/features/mail',         label => 'Mail', sub => 1 } : ()),
         ($have->{fleet} || $have->{node} ? { key => 'upgrades', href => '/admin/features/fleet',  label => 'Fleet upgrades', sub => 1 } : ()),
+        { key => 'settings', href => '/admin/settings', label => 'Settings' },
         { key => 'activity', href => '/admin/activity', label => 'Activity' },
         { key => 'requests', href => '/admin/requests', label => 'Requests', badge => ($inflight ? $inflight : undef) },
     );
@@ -1370,6 +1374,27 @@ sub admin_limit ($c) {
     if ($r->{default}) { $c->flash(notice => "$a->{email}: $what limit back to the suite's default" . (defined $r->{default_mb} ? ' (' . Hearth::Util::size_text($r->{default_mb}) . ').' : '.')) }
     else { $c->flash(notice => "$a->{email}: $what limit " . Hearth::Util::size_text($r->{mb}) . ($f eq 'mail' ? ' (Dovecot reads it at the next sign-in or delivery).' : ' (the drive reads it at once).')) }
     return $c->redirect_to(account_url($a));
+}
+
+# ---- Settings: the suite's settings an administrator changes here (identity 018: identity.settings) ----------------
+
+# GET /admin/settings: the second factor's lifetime (how long a step-up holds: this page and the API's admin token)
+sub admin_settings ($c, %o) {
+    my $st = eval { $c->app->store->step_up_setting } // { minutes => Hearth::Identity::Store::STEP_UP_MINUTES_DEFAULT, default => Hearth::Identity::Store::STEP_UP_MINUTES_DEFAULT,
+                                                          min => Hearth::Identity::Store::STEP_UP_MINUTES_MIN, max => Hearth::Identity::Store::STEP_UP_MINUTES_MAX, stored => 0 };
+    my $s = $c->current;
+    my $left = defined $s->{second_factor_until_epoch} ? $s->{second_factor_until_epoch} - time : undef;
+    return $c->admin_render('admin_settings', active => 'settings', sf => $st, sf_left => $left, factor_on => ($c->app->admin_second_factor ? 1 : 0), %o);
+}
+# POST /admin/settings/second-factor: minutes (5..1440) or default=1; new step-ups only, the ones made keep their expiry
+sub admin_settings_second_factor ($c) {
+    my $s = $c->current;
+    my $v = $c->param('default') ? undef : ($c->param('minutes') // '');
+    my $r = eval { $c->app->store->set_step_up_minutes($v, by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page') }
+        or return $c->admin_settings(error => ucfirst(Hearth::Util::errmsg($@)) . '.', status => 400);
+    $c->app->log->info('second-factor lifetime set to ' . $r->{minutes} . ' minutes by ' . Hearth::Util::one_line($s->{email}));
+    $c->flash(notice => "The second factor now holds for $r->{minutes} minutes" . ($r->{custom} ? '' : ' (the default)') . ' after each step-up, here and for the API\'s admin token. Step-ups made before keep their own expiry.');
+    return $c->redirect_to('/admin/settings');
 }
 
 # ---- the fleet screen: the overview the masters' timer keeps, read, never asked for here --------------------------
@@ -3179,6 +3204,32 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 </tbody></table></div>
 </div></section>
 % }
+</div>
+
+@@ admin_settings.html.ep
+%# Settings: the suite's settings an administrator changes here (identity 018); the second factor's lifetime first
+% layout 'hearth', title => 'Settings', app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
+<h1>Settings</h1>
+%= include 'admin_banners'
+<section class="panel" id="second-factor"><div class="panel__head"><h2 class="panel__title">Second factor lifetime</h2></div><div class="panel__body">
+<p>How long a second factor proved by an administrator holds: the admin page asks for the code again after this, and the API's admin token (<code>POST /api/v1/auth/admin-token</code>) lives this long. A sign-in that proved the factor counts as a step-up too. A change applies to the step-ups after it; the ones made before keep their own expiry.</p>
+% unless ($factor_on) {
+<p class="banner banner--info">This suite does not ask its administrators for a second factor on the admin page (features.login.admin_second_factor is off): the lifetime still sets the API's admin token.</p>
+% }
+% unless ($sf->{stored}) {
+<p class="banner banner--info">The suite's settings are not in the database yet (identity 018): run <code>sudo hearth apply</code> on an identity node. Until then the lifetime is <%= $sf->{default} %> minutes.</p>
+% }
+<p>Now: <strong><%= $sf->{minutes} %> minutes</strong><%= $sf->{custom} ? '' : ' (the default)' %><% if ($sf->{custom} && $sf->{updated_by}) { %>, set by <%= $sf->{updated_by} %><%= $sf->{updated_at} ? ' on ' . when_text($sf->{updated_at}) : '' %><% } %>.<% if (defined $sf_left && $sf_left > 0) { %> Your own step-up holds for <%= int(($sf_left + 59) / 60) %> more minute<%= int(($sf_left + 59) / 60) == 1 ? '' : 's' %>.<% } %></p>
+<form method="post" action="/admin/settings/second-factor" class="search-row">
+  <label class="form-label" for="sf-minutes">Minutes <small>(<%= $sf->{min} %> to <%= $sf->{max} %>)</small></label>
+  <input class="form-input" id="sf-minutes" name="minutes" type="number" min="<%= $sf->{min} %>" max="<%= $sf->{max} %>" step="1" value="<%= $sf->{minutes} %>" required>
+  <button type="submit" class="btn btn-primary">Save</button>
+</form>
+% if ($sf->{custom}) {
+<form method="post" action="/admin/settings/second-factor"><input type="hidden" name="default" value="1"><button type="submit" class="btn btn-sm">Back to the default (<%= $sf->{default} %> minutes)</button></form>
+% }
+</div></section>
 </div>
 
 @@ admin_invite.html.ep
