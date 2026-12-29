@@ -90,6 +90,10 @@ domain name. Every term is in `docs/glossary.md`.
 - **Domains:** `hearth enable domains` keeps one table of the realm's domains -- owner, registrar, state -- and checks
   each from the outside every few minutes: the delegation at the public resolvers, the registration at the registrar;
   the admin page's Domains, the API and `hearth domains list|status|check|import` (`docs/domains.md`).
+- **Billing:** `hearth enable billing` sells add-ons through Stripe -- the catalog synced by lookup key, Checkout links
+  the person confirms in a browser (nothing in Hearth can charge), the signed webhook stored once and processed by
+  fetching fresh, subscriptions/invoices/entitlements mirrored, a nightly reconcile; test mode until told live
+  (`docs/billing.md`).
 - **Database:** `hearth enable db` installs PostgreSQL and provisions the realm's role, database and schema
   migrations; `manager: patroni` with a `cluster: { name, vip, members }` block makes a node a member of a Patroni +
   etcd cluster of two to seven nodes -- Hearth writes etcd's and Patroni's configuration in Debian's layout, the

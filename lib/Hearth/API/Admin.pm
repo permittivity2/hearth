@@ -55,6 +55,7 @@ use Hearth::Domains::Store ();
 #   PUT    /api/v1/admin/managed-domains/<d>/nameservers  domain-set-glue: {to: suite|registrar, confirm: <d>}: queued for the registrar's node
 #   DELETE /api/v1/admin/managed-domains/<d>          domain-remove: {confirm: <d>, force?, restore_registrar_dns?}: state removing (Hearth::Domains::Manage), a tombstone
 #   POST   /api/v1/admin/managed-domains/<d>/restore  domain-restore: a removal undone within keep_days
+#   GET    /api/v1/admin/billing/customers         billing-customers: the realm's Stripe customers (Hearth::API::Billing)
 #   GET    /api/v1/admin/oauth-clients                oauth-clients: the apps registered with the login service (OAuth 2.1), each with how
 #                                                     many accounts allowed it (docs/api.md "Apps and AI clients")
 #   POST   /api/v1/admin/accounts/<id>/invites        set-invite-allowance: {left: N} invites per window (0 unlimited), {days: D}, {default: true}
@@ -664,5 +665,8 @@ sub admin_activity ($c) {
     my @items = map { Hearth::API::Account::activity_item($_) } @rows;
     return $c->render(json => { items => \@items, total => $total + 0, next => (@items == $limit ? $items[-1]{id} : undef) });
 }
+
+# ---- billing (docs/billing.md): the realm's Stripe customers ---------------------------------------------------------------
+sub billing_customers ($c) { require Hearth::API::Billing; return Hearth::API::Billing::customers($c) }
 
 1;

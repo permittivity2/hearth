@@ -190,6 +190,37 @@ jobs:
           sudo hearth dns refresh | grep "dropped zone cfgzone.example" >/dev/null
           ! sudo hearth dns zones | grep -q "cfgzone.example"
           sudo rm /etc/hearth/config.d/ci-cfgzone.yml
+          # billing (docs/billing.md): on in test mode against a Stripe double on the loopback (t/fake-stripe-server.pl: no network,
+          # no real Stripe): the key from stdin (0640 root:hearth, never printed), the catalog synced by lookup key (a second sync
+          # writes nothing), a Checkout LINK through hearth-cli (never a charge), a signed webhook stored once, a bad one refused
+          perl t/fake-stripe-server.pl http://127.0.0.1:12111 > /tmp/fake-stripe.log 2>&1 &
+          printf "features:\n  billing:\n    api_base: http://127.0.0.1:12111\n" | sudo tee /etc/hearth/config.d/billing-ci.yml >/dev/null
+          sudo hearth enable billing
+          systemctl is-active hearth-billing.timer
+          (sudo hearth billing status --offline || true) | grep "key: NOT here" >/dev/null
+          echo "rk_test_ciFakeKeyForTheDouble0001" | sudo hearth billing key | grep "rk_test_\.\.\." >/dev/null
+          sudo stat -c "%a %G" /etc/hearth/secrets/stripe.key | grep -x "640 hearth" >/dev/null
+          sudo hearth billing catalog sync | grep "storage-mail-100gb-year-v1: made the price" >/dev/null
+          sudo hearth billing catalog sync | grep -c "is as the catalog says" | grep -x 9 >/dev/null
+          sudo hearth billing status | grep "catalog: 3 of 3 products and 6 of 6 prices in Stripe" >/dev/null
+          ! sudo hearth billing status | grep -q "ciFakeKey"
+          sudo hearth billing catalog show | grep -E '^offsite-backup\s+offsite-100gb-year-v1\s+\$50/year\s+yes' >/dev/null
+          echo "ci-password" | sudo hearth account add buyer@example.test --name Buyer
+          echo "ci-password" | hearth-cli -p example.com login --api http://127.0.0.1:8087 buyer@example.test >/dev/null
+          hearth-cli -j billing show | grep '"enabled" : true' >/dev/null
+          hearth-cli billing buy storage-mail --blocks 2 | grep "https://checkout.stripe.com/c/pay/cs_test_" >/dev/null
+          hearth-cli billing buy storage-drive --monthly | grep -E '^words\s+\$2/month' >/dev/null
+          sudo hearth billing customers | grep "buyer@example.test" >/dev/null
+          hearth-cli -j billing invoices | grep '"items"' >/dev/null
+          hearth-cli logout >/dev/null
+          echo "whsec_ciSigningSecretOfTheDouble1" | sudo hearth billing webhook secret >/dev/null
+          body='{"id":"evt_ci0001","type":"charge.refunded","livemode":false,"created":1,"data":{"object":{"id":"ch_ci0001","object":"charge"}}}'
+          ts=$(date +%s); sig=$(printf '%s' "$ts.$body" | openssl dgst -sha256 -hmac "whsec_ciSigningSecretOfTheDouble1" | sed 's/^.* //')
+          curl -fsS -H "Host: api.example.com" -H "Stripe-Signature: t=$ts,v1=$sig" -H "Content-Type: application/json" --data-binary "$body" http://127.0.0.1/billing/stripe/webhook | grep '"received":true' >/dev/null
+          curl -fsS -H "Host: api.example.com" -H "Stripe-Signature: t=$ts,v1=$sig" -H "Content-Type: application/json" --data-binary "$body" http://127.0.0.1/billing/stripe/webhook | grep '"duplicate":true' >/dev/null
+          curl -s -o /dev/null -w "%{http_code}\n" -H "Host: api.example.com" -H "Stripe-Signature: t=$ts,v1=00$sig" -H "Content-Type: application/json" --data-binary "$body" http://127.0.0.1/billing/stripe/webhook | grep -x 400 >/dev/null
+          sudo hearth billing events | grep -E "^evt_ci0001\s+charge\.refunded" >/dev/null
+          hearth status
           # mail for real: postfix + dovecot on the identity schema; a message to an account lands in its mailbox
           echo "ci-password" | sudo hearth account add mailbox@example.com --name Mailbox
           sudo hearth enable mail

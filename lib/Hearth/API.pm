@@ -83,6 +83,9 @@ sub config_view ($self) {
     my $cfg = eval { $self->config->load } // {};
     my $l = ref $cfg->{features} eq 'HASH' ? $cfg->{features}{login} : undef;
     $v->{login_settings} = { map { $_ => $l->{$_} } grep { exists $l->{$_} } @{ LOGIN_SETTINGS() } } if ref $l eq 'HASH';
+    # the billing feature's whole block: the daemon answers billing's abilities and its webhook with it (mode, app, catalog)
+    my $b = ref $cfg->{features} eq 'HASH' ? $cfg->{features}{billing} : undef;
+    $v->{billing_settings} = $b if ref $b eq 'HASH';
     return $v;
 }
 

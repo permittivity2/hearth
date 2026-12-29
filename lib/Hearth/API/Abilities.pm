@@ -11,8 +11,8 @@ use JSON::PP ();
 # module too, with no API running, for the account page's API section (docs/login.md): the abilities an account may
 # use, each with its page from Hearth::API::Reference. Nothing here touches a database.
 #
-#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, drive, notes, calendar, contacts, search, admin
-#   Hearth::API::Abilities::auth|account|mail|drive|notes|calendar|contacts|search|admin()  one module's records
+#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, drive, notes, calendar, contacts, search, billing, admin
+#   Hearth::API::Abilities::auth|account|mail|drive|notes|calendar|contacts|search|billing|admin()  one module's records
 #   Hearth::API::Abilities::visible(@roles)       the records an account with these roles may use: every one for an
 #                                                 administrator, the user ones (who anyone | signed-in) for everyone else
 #   Hearth::API::Abilities::is_admin(@roles)      does the list hold the admin role
@@ -1479,6 +1479,41 @@ my @SEARCH = (
     },
 );
 
+# ---- billing (docs/billing.md): the account's plan, its invoices, a Checkout link -- never a charge ----------------------------
+my @BILLING = (
+    {
+        id => 'billing', title => 'Show my plan and billing', method => 'GET', path => '/billing', who => 'signed-in', scope => 'read',
+        summary => 'What this account has bought and what it may buy: its subscriptions, the entitlements they give, and the prices on sale.',
+        description => 'The realm\'s billing as this account sees it (docs/billing.md): `subscriptions` as Stripe last said (mirrored from its webhooks and the nightly reconcile, never from a redirect), each with its lines (`product`, `lookup_key`, `quantity` = the number of 100 GB blocks); '
+                     . '`entitlements` -- what the purchases give: `kind` (storage_mail, storage_drive, offsite_backup, ...), `quantity`, `state` (active, grace while a payment is late, paused, ended); '
+                     . '`prices` -- what is on sale, the yearly price first, `words` as a person reads it ("$20/year"). `applied` is false in this release: the purchases are recorded and nothing changes a limit yet. '
+                     . '`mode` is test on a realm that takes no real money. A realm without billing answers `enabled: false` with the same fields, empty.',
+        response => '{"enabled": true, "mode": "test", "customer": true, "subscriptions": [{"id": "sub_...", "status": "active", "cancel_at_period_end": false, "current_period_start": "2026-12-29T10:00:00Z", "current_period_end": "2027-12-29T10:00:00Z", "canceled_at": null, "ended_at": null, "items": [{"product": "storage-mail", "name": "Extra mail storage, 100 GB", "lookup_key": "storage-mail-100gb-year-v1", "quantity": 1, "interval": "year", "cents": 2000, "currency": "usd"}]}], "entitlements": [{"kind": "storage_mail", "quantity": 1, "subject": null, "source": "stripe", "state": "active", "starts_at": "2026-12-29T10:00:00Z", "ends_at": null}], "applied": false, "prices": [{"product": "storage-mail", "name": "Extra mail storage, 100 GB", "kind": "storage_mail", "unit": "block_100gb", "lookup_key": "storage-mail-100gb-year-v1", "interval": "year", "cents": 2000, "currency": "usd", "words": "$20/year", "ready": true}]}',
+        notes => [ 'Money is in integer cents with its `currency`. A price with `ready: false` is in the catalog but not in Stripe yet (the operator\'s `hearth billing catalog sync`): billing-checkout refuses it.' ],
+    },
+    {
+        id => 'invoices', title => 'List my invoices', method => 'GET', path => '/billing/invoices', who => 'signed-in', scope => 'read',
+        summary => 'This account\'s invoices, newest first: number, status, totals, the period, Stripe\'s page and PDF.',
+        description => 'Stripe\'s invoices mirrored (drafts left out): `status` is open, paid, void or uncollectible; `total`, `tax`, `amount_paid`, `amount_due` in cents; `hosted_url` is Stripe\'s page for the invoice (where an open one is paid) and `pdf_url` its PDF; `lines` what it is for.',
+        params => [ { name => 'limit', in => 'query', about => 'How many, 50 by default.', example => '20' } ],
+        response => '{"items": [{"number": "ABCD-0001", "status": "paid", "paid": true, "currency": "usd", "subtotal": 2000, "tax": 0, "total": 2000, "amount_paid": 2000, "amount_due": 2000, "period_start": "2026-12-29T10:00:00Z", "period_end": "2027-12-29T10:00:00Z", "created_at": "2026-12-29T10:00:00Z", "hosted_url": "https://invoice.stripe.com/i/...", "pdf_url": "https://pay.stripe.com/invoice/.../pdf", "lines": [{"kind": "block", "description": "1 x Extra mail storage, 100 GB", "lookup_key": "storage-mail-100gb-year-v1", "quantity": 1, "amount": 2000, "period_start": "2026-12-29T10:00:00Z", "period_end": "2027-12-29T10:00:00Z"}]}], "total": 1}',
+        notes => [ 'A realm without billing answers an empty list.' ],
+    },
+    {
+        id => 'billing-checkout', title => 'Get a link to buy', method => 'POST', path => '/billing/checkout', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'A link to Stripe\'s own checkout page for a product: the person opens it in a browser, sees the price and confirms there. Nothing is charged by this call.',
+        description => 'The money guard (docs/billing.md): no ability, app, script or AI client can spend money -- this answers a link (`url`, Stripe Checkout, valid about a day), and the purchase happens only when the person confirms on that page with a card or Cash App Pay. '
+                     . 'The yearly price unless `monthly` is true; `blocks` is how many 100 GB blocks (1 by default). Stripe sends the person back to the account page; what was bought is recorded when Stripe\'s webhook says it is paid, never on the way back. '
+                     . 'The first purchase makes the account\'s Stripe customer (its address).',
+        params => [ { name => 'product', in => 'body', required => 1, about => 'The product\'s key: storage-mail, storage-drive, offsite-backup (billing lists what is on sale).', example => 'storage-mail' },
+                    { name => 'blocks', in => 'body', about => 'How many 100 GB blocks, 1 by default.', example => 1 },
+                    { name => 'monthly', in => 'body', about => 'true: the monthly price (the yearly one by default).', example => 'false' } ],
+        response => '{"url": "https://checkout.stripe.com/c/pay/cs_test_...", "session_id": "cs_test_...", "expires_at": "2026-12-30T10:00:00Z", "product": "storage-mail", "lookup_key": "storage-mail-100gb-year-v1", "interval": "year", "quantity": 1, "cents_each": 2000, "total_cents": 2000, "currency": "usd", "mode": "test", "words": "$20/year"}',
+        notes => [ 'An unknown product, a product with no price of that interval on sale, or blocks out of 1..50: 400 with the sentence. A price not in Stripe yet: 409. A realm without billing, or a billing node without its Stripe key: 503.',
+                   'In test mode the page takes Stripe\'s test cards only (4242 4242 4242 4242): no real money moves.' ],
+    },
+);
+
 my @ADMIN = (
 # ---- accounts -------------------------------------------------------------------------------------------------
     {
@@ -1843,6 +1878,14 @@ my @ADMIN = (
                     { name => 'limit', in => 'query', about => 'How many, 50 by default, 500 at most.', example => '50' }, { name => 'before', in => 'query', about => 'Only rows older than this id.', example => '1200' } ],
         response => '{"items": [{"id": 1201, "at": "2026-12-23T10:40:12Z", "event": "account.disabled", "words": "suspended", "who": "bob@example.com", "client": "", "details": {}}], "total": 1, "next": null}',
     },
+# ---- billing (docs/billing.md) -----------------------------------------------------------------------------------
+    {
+        id => 'billing-customers', title => 'List the billing customers', method => 'GET', path => '/admin/billing/customers', who => 'admin',
+        summary => 'The accounts that are Stripe customers in this realm\'s billing mode: the customer id, live subscriptions, invoices, what they paid, a link to the customer in Stripe\'s dashboard.',
+        params => [ { name => 'q', in => 'query', about => 'Part of an address, or a customer id.', example => 'ann' }, { name => 'limit', in => 'query', about => 'How many, 100 by default.', example => '100' } ],
+        response => '{"items": [{"customer_id": 3, "account_id": 12, "account": "ann@example.com", "email": "ann@example.com", "stripe_customer_id": "cus_...", "mode": "test", "created_at": "2026-12-29T10:00:00Z", "live_subscriptions": 1, "invoices": 1, "paid_cents": 2000, "dashboard_url": "https://dashboard.stripe.com/test/customers/cus_..."}], "total": 1, "mode": "test"}',
+        notes => [ 'A customer whose account was deleted stays (the records): `account` and `account_id` are null. A realm without billing answers 503.' ],
+    },
 );
 
 # a record as a reader sees it: a copy, with what a record may leave out filled in the way Hearth::API::App's ability()
@@ -1863,8 +1906,9 @@ sub notes   { return map { complete($_) } @NOTES }
 sub calendar { return map { complete($_) } @CALENDAR }
 sub contacts { return map { complete($_) } @CONTACTS }
 sub search  { return map { complete($_) } @SEARCH }
+sub billing { return map { complete($_) } @BILLING }
 sub admin   { return map { complete($_) } @ADMIN }
-sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), admin()) }
+sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), billing(), admin()) }
 
 sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
 sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }

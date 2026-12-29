@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth billing -- waiting events every 10 minutes, the reconcile once a day
+
+# No [Install] section: hearth ties the timer to hearth.target with the billing feature. Every node with the feature
+# runs it; the first to take the database's lock does the run (docs/billing.md).
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+RandomizedDelaySec=30s

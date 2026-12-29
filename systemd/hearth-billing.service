@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth billing -- the Stripe events not processed yet, and the daily reconcile
+Documentation=man:hearth(8)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/hearth --quiet billing run

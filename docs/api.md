@@ -191,6 +191,7 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | search | one search over everything the realm runs, relayed to the search app; every hit carries the handle its own ability takes; `ai=1` is Ask |
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use; the person's identities as the webmail keeps them (list, show, add, change -- name, reply-to, Bcc, signature, the default -- remove) |
 | AI approvals | every use of the realm's AI that needs the person's agreement -- search's Ask, the calendar's AI, events proposed from incoming mail, Merge & fix's AI -- with its notice and whether the person agreed; agree (by the notice's sha) and withdraw each ("AI approvals", below) |
+| billing | the account's plan (subscriptions, entitlements, the prices on sale), its invoices, a Checkout link to buy (`billing-checkout`: a link the person confirms in a browser, never a charge); the administrator's Stripe customers ("Billing", below; `docs/billing.md`) |
 | admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed, standing -- Limit, Ban, Reinstate -- and its history, its invite numbers (`set-invite-allowance`: `{left: N}` invites per window, 0 = unlimited, `{days: D}` its own window, or `{default: true}`) and the realm's (`invite-settings`, `set-invite-settings`: `{limit: N, days: D}`), mail out while limited (`send-limit-settings`, `set-send-limit-settings`: `{per_day: N}`; an account's own `send-limit`, `set-send-limit`: `{per_day: N}`, `{unlimited: true}`, `{default: true}`)), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below), the OAuth clients -- the registered apps, and removing one ("Apps and AI clients", below) |
 
 **Your space.** The `account` ability's answer carries `space`, what the account page's *Your space* block shows
@@ -818,6 +819,30 @@ mail`. `admin domain <d>` (show-domain) is one domain whatever the realm knows o
 (`managed`) and, for a mail domain, the counts, DKIM and DNS block; a domain of the table that takes no mail answers
 with `mail_domain` false and the reason, never "no such mail domain".
 
+## Billing
+
+`API: in (billing, invoices, billing-checkout, billing-customers)` -- the realm's paid add-ons through Stripe
+(`docs/billing.md`), on a realm whose API nodes run the `billing` feature. `GET /billing` (billing) is what the account has
+and may buy: `subscriptions` as Stripe last said (mirrored from its webhooks and the nightly reconcile), each with its
+lines (`product`, `lookup_key`, `quantity` = 100 GB blocks); `entitlements` (`kind`, `quantity`, `state`: active, grace,
+paused, ended); `prices` on sale, the yearly one first, with `words` ("$20/year") and `ready` (in Stripe); `applied` is
+false in this release -- the purchases are recorded, no limit changes yet. A realm without billing answers the same
+fields empty with `enabled: false`. `GET /billing/invoices` (invoices) lists the account's invoices (drafts left out):
+number, status, totals in cents, the period, Stripe's page (`hosted_url`) and PDF (`pdf_url`), the lines.
+
+`POST /billing/checkout` (billing-checkout) `{product, blocks, monthly}` answers 201 with a **link** to Stripe's checkout
+page (`url`, `session_id`, `expires_at`, the price in cents and in words). **The money guard:** no ability, app token,
+script or AI client (MCP) can spend money -- the person opens the link in a browser and confirms there; what was bought
+is recorded only when Stripe's webhook says it is paid, never on the redirect back. A read token cannot ask for a link
+(403); an app's write token can (the row records which app asked). 400 for an unknown product, a price of that interval
+not on sale or blocks out of 1..50; 409 for a price not in Stripe yet; 503 where billing is off or has no key.
+
+`GET /admin/billing/customers` (billing-customers, the admin token) lists the realm's Stripe customers in its mode:
+account, customer id, live subscriptions, invoices, what they paid, a link to the customer in Stripe's dashboard.
+
+Stripe's webhook is no ability: `POST /billing/stripe/webhook` on the same address, no token, the `Stripe-Signature`
+header checked on the raw body (docs/billing.md "The webhook"); refusals count in `hearth_billing_webhook_refused_total`.
+
 ## The reference
 
 The records are the documentation, and the reference is **per login, behind the token**: every page
@@ -940,7 +965,7 @@ are in; `cal import family.ics --calendar family --replace`; `cal imports` is th
 `contacts merge-all [--tier sure|likely] [--yes]` (a built-in: shows the pairs and asks first), `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
 `contacts ai-consent [--agree|--withdraw]` (a built-in: prints the notice and asks before agreeing); and for an administrator `admin accounts
 list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
-show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains ls [--state <s>] [--owner <address|none>]`, `admin domains status <domain> [--fresh]`, `admin domains mail [--check 1]` (the mail domains' counts and DKIM; it was `admin domains` before the realm's domains came), `admin domain <domain>`, `admin 2fa-lifetime show|set [<minutes>] [--default]`; `account domains` lists the domains an account owns.
+show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains ls [--state <s>] [--owner <address|none>]`, `admin domains status <domain> [--fresh]`, `admin domains mail [--check 1]` (the mail domains' counts and DKIM; it was `admin domains` before the realm's domains came), `admin domain <domain>`, `admin 2fa-lifetime show|set [<minutes>] [--default]`; `account domains` lists the domains an account owns; `billing show|invoices|buy <product> [--blocks N] [--monthly]` (buy prints a link to Stripe's page, never a charge) and for an administrator `admin billing customers [--q <text>]`.
 A placeholder in the path (`{address}`) is an argument, a required body field is one too (`blocks add <address>`),
 the other fields and the query parameters are `--name value` options (`admin accounts list --q ann`), a password
 is asked for at the prompt, `--body '{...}'` sends a raw body and `--body-file <path>` reads one from a file. Two
@@ -1071,5 +1096,6 @@ The daemon's own counters (requests by method and status, latency buckets, in fl
 read by the metrics node through the web feature as `/_hearth/metrics/api/` on the node's default
 server; on the site itself `/metrics` answers 404 (`docs/metrics-exposed.md`). Beside them two of the
 API's own: `hearth_api_refused_total` (credentials that opened nothing) and
-`hearth_api_signin_throttled_total` (sign-ins the throttle refused), both `{app="api"}`; the alerts
+`hearth_api_signin_throttled_total` (sign-ins the throttle refused), both `{app="api"}`, and, for the billing feature,
+`hearth_billing_webhook_refused_total` (Stripe webhook requests refused: a bad or stale signature, no event, the other mode); the alerts
 `ApiTokenRefusals` and `ApiSignInThrottles` in the shipped rules read them ("Limits", above).

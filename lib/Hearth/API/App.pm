@@ -11,6 +11,7 @@ use Hearth::API::Notes;
 use Hearth::API::Calendar;
 use Hearth::API::Contacts;
 use Hearth::API::Search;
+use Hearth::API::Billing;
 use Hearth::API::Admin;
 use Hearth::API::Relay;
 use Hearth::API::Reference ();
@@ -32,7 +33,7 @@ use Hearth::Util ();
 #                            account may use (no admin ability for a plain account); path as the reference shows it, a placeholder
 #                            in braces (/api/v1/blocks/{address}); params [{name,in,required,about}], enough to build the call.
 #                            hearth-cli reads it right after signing in and builds its command tree from it (index_record below).
-#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search and
+#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search, ::Billing and
 #                            ::Admin register theirs at startup, in that order, from the records of Hearth::API::Abilities (the contract;
 #                            the handlers are named after the ids); the mail ones speak IMAP and submission as the person
 #                            (Hearth::Mail::Client); the drive, notes, calendar, contacts and search ones are relayed to the apps' own
@@ -54,6 +55,7 @@ use Hearth::Util ();
 #   GET  /.well-known/oauth-protected-resource[/mcp]   RFC 9728: who the authorization server is (https://login.<bd>) and the scopes
 #   GET  /.well-known/oauth-authorization-server       the login's OAuth 2.1 metadata, served here too (Hearth::Login::OAuth::metadata)
 #   GET  /.well-known/openid-configuration             the same document under the other name
+#   POST /billing/stripe/webhook  Stripe's events for the billing feature (Hearth::API::Billing): no token, the signature on the raw body
 #   anything else            404 {"error":"no such ability"}; a handler that dies answers 500 {"error":"something went wrong ..."}
 #
 # The token. A call carries `Authorization: Bearer <token>` and nothing else is read: no cookie, no
@@ -255,6 +257,7 @@ sub startup ($self) {
     Hearth::API::Calendar->register($self);
     Hearth::API::Contacts->register($self);
     Hearth::API::Search->register($self);
+    Hearth::API::Billing->register($self);
     Hearth::API::Admin->register($self);
     # the reference: the files as `hearth api docs` wrote them, and the HTML view for a browser (docs, html_index, html_page)
     $r->get('/')->to('main#front');

@@ -3784,6 +3784,62 @@
       "who" : "signed-in"
     },
     {
+      "id" : "billing",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/billing",
+      "scope" : "read",
+      "summary" : "What this account has bought and what it may buy: its subscriptions, the entitlements they give, and the prices on sale.",
+      "title" : "Show my plan and billing",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "invoices",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "How many, 50 by default.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/billing/invoices",
+      "scope" : "read",
+      "summary" : "This account's invoices, newest first: number, status, totals, the period, Stripe's page and PDF.",
+      "title" : "List my invoices",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "billing-checkout",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The product's key: storage-mail, storage-drive, offsite-backup (billing lists what is on sale).",
+          "in" : "body",
+          "name" : "product",
+          "required" : true
+        },
+        {
+          "about" : "How many 100 GB blocks, 1 by default.",
+          "in" : "body",
+          "name" : "blocks",
+          "required" : false
+        },
+        {
+          "about" : "true: the monthly price (the yearly one by default).",
+          "in" : "body",
+          "name" : "monthly",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/billing/checkout",
+      "scope" : "write",
+      "summary" : "A link to Stripe's own checkout page for a product: the person opens it in a browser, sees the price and confirms there. Nothing is charged by this call.",
+      "title" : "Get a link to buy",
+      "who" : "signed-in"
+    },
+    {
       "id" : "list-accounts",
       "method" : "GET",
       "params" : [
@@ -4723,6 +4779,29 @@
       "scope" : "admin",
       "summary" : "The identity audit log in words, newest first: everyone's, or one address's.",
       "title" : "Show the activity",
+      "who" : "admin"
+    },
+    {
+      "id" : "billing-customers",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "Part of an address, or a customer id.",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        },
+        {
+          "about" : "How many, 100 by default.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/billing/customers",
+      "scope" : "admin",
+      "summary" : "The accounts that are Stripe customers in this realm's billing mode: the customer id, live subscriptions, invoices, what they paid, a link to the customer in Stripe's dashboard.",
+      "title" : "List the billing customers",
       "who" : "admin"
     }
   ],

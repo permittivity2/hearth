@@ -1,0 +1,16 @@
+name: billing
+summary: Paid services through Stripe -- the catalog, Checkout links, the webhook, the mirror of subscriptions and invoices, the entitlements; test mode until told live
+module: Hearth::Billing
+requires: [identity]
+packages: [libmojolicious-perl, libio-socket-ssl-perl]   # Stripe's REST API over HTTPS (Mojo::UserAgent)
+units: [hearth-billing.timer]
+ports: []
+footprint:
+  ram_mb: 0
+  disk_mb: 1
+# docs/billing.md. Enable it on the nodes that run the api feature: Stripe's webhooks arrive at
+# https://api.<realm>/billing/stripe/webhook, and the account's abilities (billing, invoices, billing-checkout) answer there.
+#   features:
+#     billing:
+#       enabled: true
+#       mode: test                 # test or live: the key's own (rk_test_... / rk_live_...); live also needs allow_live: true
