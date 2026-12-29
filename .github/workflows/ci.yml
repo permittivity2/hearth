@@ -73,11 +73,15 @@ jobs:
           # Some runners carry GitHub's egress proxy on 127.0.0.2:443 (egress-outbound-proxy.service); Linux then refuses
           # nginx the IPv4 wildcard of 443 and nginx keeps its old configuration. Such a runner gets the sites on named
           # addresses (features.web.listen, docs/web.md) -- the wildcard default is tested everywhere else.
-          sudo ss -ltnpH '( sport = :80 or sport = :443 )' | tee /tmp/ports-before.txt
-          if grep -v '"nginx"' /tmp/ports-before.txt | grep -q .; then
-            addrs=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | sort -u | paste -sd, -)
-            printf 'features:\n  web:\n    listen: [127.0.0.1, %s, "::"]\n' "$addrs" | sudo tee /etc/hearth/config.d/web-listen.yml
-          fi
+          web_listen_if_held() {    # asked again before the certificates open :443, in case the proxy came up late
+            sudo ss -ltnpH '( sport = :80 or sport = :443 )' | tee /tmp/ports-before.txt
+            if ! test -f /etc/hearth/config.d/web-listen.yml && grep -v '"nginx"' /tmp/ports-before.txt | grep -q .; then
+              addrs=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | sort -u | paste -sd, -)
+              printf 'features:\n  web:\n    listen: [127.0.0.1, %s, "::"]\n' "$addrs" | sudo tee /etc/hearth/config.d/web-listen.yml
+              sudo hearth apply   # a running nginx moves from the wildcard to the addresses: Hearth restarts it (a reload cannot)
+            fi
+          }
+          web_listen_if_held
           sudo hearth enable web
           curl -fsS -H "Host: example.com" http://127.0.0.1/ | grep "<h1>example.com</h1>" >/dev/null   # not -q: with pipefail, -q closing the pipe early kills the writer
           printf "features:\n  web:\n    enabled: true\n    sites:\n      app:\n        proxy: http://127.0.0.1:9\n" | sudo tee /etc/hearth/config.d/web.yml >/dev/null
@@ -241,6 +245,7 @@ jobs:
           curl -sS -o /dev/null -w "%{http_code} %{redirect_url}\n" -H "Host: webmail.example.com" http://127.0.0.1/ | grep "302 .*login.example.com/oauth/authorize" >/dev/null
           hearth status
           # certificates: the internal CA signs one certificate for every name; nginx serves it on :443, mail too
+          web_listen_if_held
           sudo hearth enable certificates
           sudo hearth cert status
           sudo hearth cert ca > /tmp/hearth-ca.crt

@@ -480,6 +480,8 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     like "@{ $we->check->{problems} }", qr/nginx does not listen on :443: LISTEN 0 4096 127\.0\.0\.2:443 .*outbound-proxy.* holds it -- free the port, or name the addresses/, 'the doctor names a foreign holder of :443';
     $ss_holder = 'LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=7115,fd=9))';
     is_deeply $we->check->{problems}, [], 'nginx holding it: fine';
+    $ss_holder = 'LISTEN 0 511 0.0.0.0:443 0.0.0.0:*';
+    is_deeply $we->check->{problems}, [], 'ss without the processes (not root): nothing said';
     $ss_holder = '';
     spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  edges: [nope]\n");
     like "@{ web()->check->{problems} }", qr/fleet\.edges: 'nope' is not an IPv4 address/, 'a bad edge address';

@@ -986,6 +986,7 @@ sub check ($self) {
             next if $rc != 0;
             my @held = grep { /\S/ } split /\n/, $out // '';
             next if !@held || grep { /"nginx"/ } @held;
+            next if grep { !/users:\(/ } @held;     # not root (hearth status as a user): ss names no process, so nobody can be told apart
             push @$problems, "nginx does not listen on :$port: " . join(' | ', map { s/^\s+|\s+$//gr } @held)
               . ' holds it -- free the port, or name the addresses the sites answer on (features.web.listen, docs/web.md)';
         }
