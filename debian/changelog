@@ -1,3 +1,25 @@
+hearthd (0.133.0) unstable; urgency=medium
+
+  * a forgot-password reset also revokes personal tokens, connected apps
+    and trusted browsers (each a realm setting, on by default); the page
+    says so. A password change on the account page can do the same with
+    `revoke_all` (off by default); a password set by an administrator,
+    `hearth account passwd` and Roundcube's password change end sessions
+    (and the first two revoke everything). Phone apps sign in again after
+    a reset. schema identity/026.
+  * sign-in limits: 10 failures per client address and, separately, 50 per
+    account in 15 minutes, so guesses from many addresses cannot lock an
+    account out at 10; a trusted browser passes the account count.
+  * realm settings "Sign-in security" (Settings page, API `security-settings`
+    / `set-security-settings`, `hearth-cli admin security show|set`,
+    `hearth account security`): the two limits and windows, what a reset
+    revokes, the revoke_all default, the weak-password check and the
+    minimum length. Changing them from the page or the API needs a fresh
+    authenticator code.
+  * the account page asks for the current password before a recovery
+    address is set when the account has no second factor.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 30 Dec 2026 09:33:30 -0600
 hearthd (0.132.0) unstable; urgency=medium
 
   * security (review of 2026-12-30): a connected app's token is refused on
