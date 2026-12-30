@@ -332,6 +332,16 @@ SELECT count(*) FROM identity.audit
 SQL
     return $n + 0;
 }
+# the failures for this address alone, from any client: the account-wide limit (features.login.max_failures_account, 50 by
+# default -- Hearth::Identity::Throttle), counted apart from the client's own so that guesses from many addresses cannot
+# lock an account out at the client's number (security review 2026-12-30, #6)
+sub recent_failures_for ($self, $email, $minutes = 15) {
+    my ($n) = $self->{dbh}->selectrow_array(<<'SQL', undef, $minutes, lc($email // ''));
+SELECT count(*) FROM identity.audit
+ WHERE event = 'login.failed' AND at > now() - make_interval(mins => ?) AND details->>'email' = ?
+SQL
+    return $n + 0;
+}
 sub login_throttled ($self, $email, $client) { $self->_audit(undef, 'login.throttled', { email => lc $email, client => $client }); 1 }
 sub basic_ok ($self, $id, $client) { $self->_audit($id, 'login.basic', { client => $client }); 1 }
 # an account's live sessions, newest first
@@ -343,6 +353,51 @@ sub delete_other_sessions ($self, $id, $keep, %o) {
     my $n = $self->{dbh}->do('DELETE FROM identity.sessions WHERE account_id = ? AND session_id <> ?', undef, $id, $keep // '') + 0;
     $self->_audit($id, 'sessions.cleared', { count => $n, _via(%o) }) if $n;
     return $n;
+}
+# What a new password takes with it (docs/login.md "What a new password ends"; security review 2026-12-30, #2): every
+# session but keep (the row's own id; '' keeps none) with the sign-in, admin and webmail tokens that hang from them,
+# every personal API token, every app the account allowed in through OAuth (consent, tokens, refresh tokens, codes),
+# every trusted browser and every open second-factor challenge but the kept session's -- in one transaction. Answers
+# { sessions, tokens, apps, browsers } (how many of each went) and audits access.revoked with those counts and the
+# reason (reset | change | admin | cli), via and the like riding along. A table a database does not have yet (an older
+# schema) counts 0. tokens => 0, apps => 0, browsers => 0 leave that kind alone (a reset under the realm's settings,
+# Hearth::Identity::Security: reset_revokes_*); the sessions always go.
+sub revoke_access ($self, $id, %o) {
+    my $keep = $o{keep} // '';
+    my $dbh = $self->{dbh};
+    my %n = (sessions => 0, tokens => 0, apps => 0, browsers => 0);
+    my $did = sub ($sql, @b) { my $r = $dbh->do($sql, undef, @b); return (!$r || $r eq '0E0') ? 0 : $r + 0 };
+    $dbh->begin_work;
+    eval {
+        $n{sessions} = $did->('DELETE FROM identity.sessions WHERE account_id = ? AND session_id <> ?', $id, $keep);
+        my %on = map { $_ => ($o{$_} // 1) ? 1 : 0 } qw(tokens apps browsers);
+        $n{tokens} = $did->("DELETE FROM identity.oauth_tokens WHERE account_id = ? AND kind = 'personal'", $id) if $on{tokens} && $self->api_cols;
+        if ($on{apps} && $self->oauth_app_cols) {
+            ($n{apps}) = $dbh->selectrow_array('SELECT count(*) FROM identity.oauth_consents WHERE account_id = ?', undef, $id);
+            $n{apps} += 0;
+            my $apps = "(SELECT client_id FROM identity.oauth_clients WHERE kind = 'app')";
+            $did->("DELETE FROM identity.oauth_tokens WHERE account_id = ? AND (kind = 'app' OR client_id IN $apps)", $id);
+            $did->("DELETE FROM identity.oauth_codes WHERE account_id = ? AND client_id IN $apps", $id);
+            $did->('DELETE FROM identity.oauth_consents WHERE account_id = ?', $id);
+        }
+        if ($self->mf_cols) {
+            $n{browsers} = $did->('DELETE FROM identity.trusted_browsers WHERE account_id = ?', $id) if $on{browsers};
+            # an open sign-in challenge was made on the old password: it goes whatever the settings say
+            $did->('DELETE FROM identity.second_factor_challenges WHERE account_id = ? AND (session_id IS NULL OR session_id <> ?)', $id, $keep);
+        }
+        $self->_audit($id, 'access.revoked', { %n, (map { defined $o{$_} ? ($_ => $o{$_}) : () } qw(reason by)), _via(%o) });
+        $dbh->commit;
+        1;
+    } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
+    return \%n;
+}
+# the same counts in words, for a page or a terminal: "2 other sessions signed out, 1 personal API token revoked, ..."
+# ('nothing else was signed in' when all are 0)
+sub revoked_words ($n, %o) {
+    my $s = $o{all} ? 'session' : 'other session';
+    my @w = map { my ($k, $one, $what) = @$_; my $v = $n->{$k} // 0; $v ? "$v $one" . ($v == 1 ? '' : 's') . " $what" : () }
+            [sessions => $s, 'signed out'], [tokens => 'personal API token', 'revoked'], [apps => 'connected app', 'disconnected'], [browsers => 'trusted browser', 'forgotten'];
+    return @w ? join(', ', @w) : 'nothing else was signed in';
 }
 sub count_sessions ($self) { my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.sessions WHERE expires_at > now()'); return $n + 0 }
 

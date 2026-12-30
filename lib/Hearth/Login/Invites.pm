@@ -94,8 +94,7 @@ sub invite_accept ($c) {
     $name = lc($name =~ s/^\s+|\s+$//gr); $name =~ s/@.*$//;
     $dn =~ s/^\s+|\s+$//g;
     my %back = (name => $name, display_name => $dn, status => 400);
-    return $c->invite_form(%back, error => 'The password must be at least 10 characters.') if length $pw < 10;
-    if (defined(my $why = Hearth::Identity::Password::weak_words($pw, email => "$name\@" . $c->app->base_domain, name => $dn, realm => $c->app->base_domain))) { return $c->invite_form(%back, error => $why) }
+    if (defined(my $why = Hearth::Login::App::Controller::Main::password_refusal($c, $pw, email => "$name\@" . $c->app->base_domain, name => $dn))) { return $c->invite_form(%back, error => $why) }
     return $c->invite_form(%back, error => 'The two passwords differ.') if $pw ne $pw2;
     return $c->invite_form(%back, error => 'The display name is up to 100 characters.') if length $dn > 100;
     my $id = eval { $st->accept_invite($c->param('token'), name => $name, display_name => $dn, password_hash => Hearth::Identity::Password::hash($pw), client => $c->tx->remote_address) };
@@ -334,10 +333,10 @@ __DATA__
   <p class="form-hint">2 to 32 letters, digits or hyphens. Every address at <em>yourname.<%= $bd %></em> is yours too, for the shops and sites you give an address to.</p></div>
   <div class="form-row"><label class="form-label" for="display_name">Your name <small>(shown beside your address; may stay empty)</small></label>
   <input class="form-input" id="display_name" name="display_name" maxlength="100" value="<%= $display_name %>"></div>
-  <div class="form-row"><label class="form-label" for="password">Password <small>(10 characters or more)</small></label>
-  <input class="form-input" id="password" name="password" type="password" autocomplete="new-password" required minlength="10"></div>
+  <div class="form-row"><label class="form-label" for="password">Password <small>(<%= password_min %> characters or more)</small></label>
+  <input class="form-input" id="password" name="password" type="password" autocomplete="new-password" required minlength="<%= password_min %>"></div>
   <div class="form-row"><label class="form-label" for="password2">Password, again</label>
-  <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10"></div>
+  <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="<%= password_min %>"></div>
   <p class="form-hint"><%= $inv->{address} %> becomes your recovery address: a forgotten-password link goes there.</p>
   <div class="form-actions"><button type="submit" class="btn btn-primary">Make my account</button></div>
 </div></form>

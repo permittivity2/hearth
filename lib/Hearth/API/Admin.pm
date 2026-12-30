@@ -9,6 +9,8 @@ use Hearth::Identity::Account ();
 use Hearth::Identity::Admin ();
 use Hearth::Identity::Invites ();
 use Hearth::Identity::Standing ();
+use Hearth::Identity::Store ();
+use Hearth::API::Auth ();
 use Hearth::Fleet::Overview ();
 use Hearth::API::Account ();
 use Hearth::Domains::Check ();
@@ -75,6 +77,9 @@ use Hearth::Domains::Store ();
 #   GET    /api/v1/admin/settings/domains-buy         domains-buy-settings: the purchase guard (the realm's settings over the config file)
 #   PUT    /api/v1/admin/settings/domains-buy         set-domains-buy-settings: {max_usd?, per_day?, code} (a number or default; code: a FRESH second
 #                                                     factor, Hearth::Identity::StepUp, beside the admin token); audited
+#   GET    /api/v1/admin/settings/security            security-settings: the realm's sign-in security (Hearth::Identity::Security)
+#   PUT    /api/v1/admin/settings/security            set-security-settings: any of its fields (a value or default) + code (a FRESH
+#                                                     second factor, purpose settings.security); audited
 #
 # Without the fleet.requests table (nodes before 0.89.0) the requests abilities answer 503 with the page's sentence.
 
@@ -211,6 +216,43 @@ sub set_domains_buy_settings ($c) {
         or return $c->api_error(400, Hearth::Util::errmsg($@));
     my $v = domains_buy_settings_json($app, $dbh);
     return $c->render(json => { %$v, said => ($v->{on} ? "Buying is on: at most \$$v->{max_usd} an order" : 'Buying is off (the ceiling is 0)') . ", $v->{per_day} order" . ($v->{per_day} == 1 ? '' : 's') . ' in any 24 hours.' });
+}
+
+# the realm's sign-in security settings (Hearth::Identity::Security; docs/login.md "Sign-in security settings")
+sub security_settings ($c) {
+    require Hearth::Identity::Security;
+    return $c->render(json => Hearth::Identity::Security::json(Hearth::Identity::Security::current($c->app->identity, $c->app->hearth)));
+}
+sub set_security_settings ($c) {
+    require Hearth::Identity::Security;
+    my $me = $c->api_current; my $app = $c->app; my $store = $app->identity;
+    my $b = body($c) // return;
+    my %given = map { $_ => $b->{$_} } grep { $_ ne 'code' && $_ ne 'recovery_code' } keys %$b;
+    return $c->api_error(400, 'session_ids_hashed is not set here: sudo hearth account sessions hash on an identity node turns it on') if exists $given{session_ids_hashed};
+    # the values are read before the code is checked: a typo must not spend a code
+    my $to = eval { Hearth::Identity::Security::prepare($store, $app->hearth, \%given) } or return $c->api_error(400, Hearth::Util::errmsg($@));
+    return $c->api_error(503, 'the realm\'s settings are not in the database yet (identity 019): sudo hearth apply on an identity node') unless $store->can('settings_cols') && $store->settings_cols;
+    for my $k (qw(code recovery_code)) { return $c->api_error(400, "$k is a single value") if ref $b->{$k} }
+    require Hearth::Identity::StepUp;
+    my %code = defined $b->{recovery_code} && !(defined $b->{code} && length $b->{code}) ? (recovery_code => $b->{recovery_code}) : Hearth::Identity::StepUp::typed($b->{code});
+    my ($ok, $why, $reason) = Hearth::Identity::StepUp::confirm($store, $me->{account_id}, %code, purpose => Hearth::Identity::Security::PURPOSE,
+                                                                session_id => $me->{session_id}, client => $c->tx->remote_address, via => 'api');
+    unless ($ok) {
+        $c->app->log->warn('sign-in security settings: the step-up for ' . Hearth::Util::one_line($me->{email}) . " was refused: $reason");
+        $c->res->headers->header('Retry-After' => 600) if $reason eq 'too_many';
+        return $c->api_error($reason eq 'missing' ? 400 : $reason eq 'too_many' ? 429 : 403, "changing the sign-in security settings needs a fresh second-factor code: $why", reason => $reason);
+    }
+    my $before = Hearth::Identity::Security::current($store, $app->hearth);
+    my $v = eval { Hearth::Identity::Security::apply($store, $app->hearth, $to, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') }
+        or return $c->api_error(400, Hearth::Util::errmsg($@));
+    $c->app->log->info('sign-in security settings set by ' . Hearth::Util::one_line($me->{email}) . ': ' . join(', ', map { "$_=" . ($to->{$_} // 'default') } sort keys %$to));
+    return $c->render(json => { %{ Hearth::Identity::Security::json($v) }, said => security_said($before, $v, $to) });
+}
+# "Saved: failed sign-ins per account 50 -> 100, the shortest password 10 -> 12." (or "Nothing changed.")
+sub security_said ($before, $after, $to) {
+    my $show = sub ($k, $x) { Hearth::Identity::Security::field($k)->{kind} eq 'bool' ? ($x ? 'on' : 'off') : $x };
+    my @w = map { Hearth::Identity::Security::WORDS->{$_} . ' ' . $show->($_, $before->{$_}) . ' -> ' . $show->($_, $after->{$_}) } grep { $before->{$_} != $after->{$_} } sort keys %$to;
+    return @w ? 'Saved: ' . join(', ', @w) . '.' : 'Nothing changed.';
 }
 
 # ---- accounts -------------------------------------------------------------------------------------------------
@@ -397,12 +439,14 @@ sub set_password ($c) {
         return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, link => $link, kind => $kind, expires_in => $life, mailed => jbool($mailed), (defined $mail_error ? (mail_error => $mail_error) : ()) });
     }
     my $pw = ref $b->{password} ? '' : $b->{password} // '';
-    return $c->api_error(400, 'the new password must be at least 10 characters (or ask for a reset_link)') if length($pw) < 10;
-    if (defined(my $why = Hearth::Identity::Password::weak($pw, email => $a->{email}, name => $a->{display_name}, realm => $c->app->base_domain))) { return $c->api_error(400, "the new password is too easy to guess: $why (or ask for a reset_link)") }
+    if (defined(my $why = Hearth::API::Auth::password_refusal($c, $pw, 'the new password', email => $a->{email}, name => $a->{display_name}))) { return $c->api_error(400, "$why (or ask for a reset_link)") }
     $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($pw));
-    $store->delete_other_sessions($a->{account_id}, '');
+    # an administrator sets a password when something went wrong: every session, personal token, connected app and trusted
+    # browser of the account goes with the old one (docs/login.md "What a new password ends")
+    my $n = Hearth::API::Auth::revoke_access($store, $a->{account_id}, keep => '', reason => 'admin', via => 'api', by => $me->{email});
     $c->audit('password.set', account_id => $a->{account_id}, by => $me->{email});
-    return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, password_set => JSON::PP::true, said => "Password set for $a->{email}; their sessions were signed out." });
+    return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, password_set => JSON::PP::true, revoked => $n,
+                                said => "Password set for $a->{email}: " . Hearth::Identity::Store::revoked_words($n, all => 1) . '.' });
 }
 sub grant_role ($c) {
     my $store = $c->app->identity; my $a = target($c) or return;

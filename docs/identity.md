@@ -10,7 +10,11 @@ There is no daemon yet; the login service will sit on this schema.
 sudo hearth account list [--all|--archived]              the active and disabled accounts (--archived: the archived ones; --all: everything)
 sudo hearth account add <email> [--name <n>] [--role <r>]... [--no-password]
 sudo hearth account show <email>                         details, roles, every table holding its rows
-sudo hearth account passwd <email>                       new password (stdin)
+sudo hearth account passwd <email>                       new password (stdin); every session, personal API token, connected app
+                                                         and trusted browser of the account goes with the old one (docs/login.md)
+sudo hearth account security [--set <name>=<value>]... [--default <name>]... [--json]
+                                                         the realm's sign-in security settings, shown or set (docs/login.md
+                                                         "Sign-in security settings"); no code asked of root
 sudo hearth account invite <email> [--name <n>] [--role <r>]... [--mail]   an account without a password + a one-time link (7 days) to set one
 sudo hearth account reset-link <email> [--mail]          a one-time link (2 hours) to set a new password; printed, or mailed with --mail
 sudo hearth account disable|enable <email>               disable ends its sessions (the admin page says Suspend)

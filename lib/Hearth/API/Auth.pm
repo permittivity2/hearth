@@ -7,6 +7,8 @@ use Time::Local ();
 use Mojo::Util ();
 use Hearth::Identity::Password;
 use Hearth::Identity::Store ();
+use Hearth::Identity::Throttle ();
+use Hearth::Identity::Security ();
 use Hearth::Identity::Admin ();
 use Hearth::Identity::TOTP ();
 use Hearth::Identity::FactorMail ();
@@ -97,6 +99,24 @@ sub session_handle ($sid) { return substr(sha256_hex($sid // ''), 0, 12) }
 # the event; the API adds no second row of its own for the same deed)
 sub via_of ($me) { return (via => 'api', (($me->{kind} // '') eq 'personal' && defined $me->{name} && length $me->{name} ? (token => $me->{name}) : ())) }
 sub bool ($x) { return $x ? \1 : \0 }
+# the realm's sign-in security settings (Hearth::Identity::Security), once a request
+sub security ($c) { return $c->stash->{'hearth.security'} //= Hearth::Identity::Security::current($c->app->identity, $c->app->hearth) }
+# a chosen password's refusal in the API's words ("the <what> must be at least N characters", "the <what> is too easy to
+# guess: <why>"), or undef -- the realm's shortest password and whether easy ones are refused
+sub password_refusal ($c, $pw, $what, %who) {
+    my $v = eval { security($c) } // { min_length => 10, weak_check => 1 };
+    return "$what must be at least $v->{min_length} characters" if length($pw) < $v->{min_length};
+    return undef unless $v->{weak_check};
+    my $why = Hearth::Identity::Password::weak($pw, %who, realm => $c->app->base_domain);
+    return defined $why ? "$what is too easy to guess: $why" : undef;
+}
+# a new password's revocations (Hearth::Identity::Store::revoke_access; docs/login.md "What a new password ends"): the counts
+# as the answers carry them in `revoked` -- { sessions, tokens, apps, browsers }, numbers. A store without it (a fake in a
+# test) ends the sessions alone, as before.
+sub revoke_access ($store, $id, %o) {
+    my $n = $store->can('revoke_access') ? $store->revoke_access($id, %o) : { sessions => $store->delete_other_sessions($id, $o{keep} // ''), tokens => 0, apps => 0, browsers => 0 };
+    return { map { $_ => ($n->{$_} // 0) + 0 } qw(sessions tokens apps browsers) };
+}
 
 # a timestamp as the store answers it -- Postgres' '2026-12-24 15:00:00.123+00' (in any offset), or epoch seconds -- as
 # ISO 8601 in UTC, 'YYYY-MM-DDTHH:MM:SSZ'; undef stays undef, anything else is passed through as it is
@@ -124,6 +144,17 @@ sub basic_credentials ($c) {
     return ();
 }
 
+# the account's count reached, not the client's: a trusted device's token of that very account in the body lets it on (the
+# password still has to be right; security review 2026-12-30, #6)
+sub trusted_past_throttle ($c, $store, $email, $t) {
+    return 0 unless ($t->{by} // '') eq 'account' && $store->can('trusted_browser');
+    my $browser = ref $c->req->json eq 'HASH' ? str($c->req->json, 'browser') : '';
+    return 0 unless length $browser;
+    my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
+    return 0 unless $a && ($a->{status} // '') eq 'active';
+    return eval { $store->trusted_browser($browser, $a->{account_id}) } ? 1 : 0;
+}
+
 sub sign_in ($c) {
     my ($email, $pw);
     if (length($c->req->headers->authorization // '')) { ($email, $pw) = basic_credentials($c) or return }
@@ -132,18 +163,18 @@ sub sign_in ($c) {
     return $c->api_error(400, 'email and password are required') unless length $email && length $pw;
     my $store = $c->app->identity;
     my $client = client($c);
-    # the sign-in page's throttle, through the same store functions: too many failures lately for this address or
-    # from this client, and the attempt is refused before the password is even looked at
-    my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
-    my $max = int(feature($c, 'login', 'max_failures', 10)) || 10;
-    if ($fails >= $max) {
+    # the sign-in page's throttle (Hearth::Identity::Throttle): too many failures lately from this client, or for this
+    # account from every client, and the attempt is refused before the password is even looked at -- a trusted device's
+    # token of this very account in the body (`browser`) goes past the account's count, never past the client's
+    my $t = Hearth::Identity::Throttle::check_realm($store, $c->app->hearth, $email, $client, settings => security($c));
+    if ($t->{by} && !trusted_past_throttle($c, $store, $email, $t)) {
         eval { $store->login_throttled($email, $client) };
         Hearth::App::Metrics::count($c->app, 'hearth_api_signin_throttled_total');     # the daemon's counter: the ApiSignInThrottles alert
         # one journal line per refusal, for the badips feature's rules (docs/badips.md): "throttled" only when this client's own
         # failures reached the limit -- an account under attack from elsewhere must not get its owner's address banned
-        $c->app->log->warn(Hearth::Util::throttle_words($email, $client, (eval { $store->recent_failures_from($client, 15) } // 0) >= $max));
-        $c->res->headers->header('Retry-After' => 900);
-        return $c->api_error(429, 'too many failed sign-ins for this address or from here; wait 15 minutes');
+        $c->app->log->warn(Hearth::Util::throttle_words($email, $client, $t->{by} eq 'client'));
+        $c->res->headers->header('Retry-After' => $t->{minutes} * 60);
+        return $c->api_error(429, "too many failed sign-ins for this address or from here; wait $t->{minutes} minutes");
     }
     my %session = (ip => $client, ua => user_agent($c), token_seconds => token_seconds($c), session_days => int(feature($c, 'login', 'session_days', 30)) || 30);
     my $a = $store->can('check_credentials') ? $store->check_credentials($email, $pw) : undef;
@@ -262,9 +293,15 @@ sub change_password ($c) {
     return $c->api_error(400, 'current and new are required') unless length $cur && length $new;
     my $store = $c->app->identity;
     return $c->api_error(403, 'the current password is not right') unless Hearth::Identity::Password::verify($cur, $store->password_hash($me->{account_id}));
-    return $c->api_error(400, 'the new password must be at least 10 characters') if length($new) < 10;
-    if (defined(my $why = Hearth::Identity::Password::weak($new, email => $me->{email}, name => $me->{display_name}, realm => $c->app->base_domain))) { return $c->api_error(400, "the new password is too easy to guess: $why") }
+    if (defined(my $why = password_refusal($c, $new, 'the new password', email => $me->{email}, name => $me->{display_name}))) { return $c->api_error(400, $why) }
     $store->set_password($me->{account_id}, Hearth::Identity::Password::hash($new), via_of($me));
+    # revoke_all (off by default): also every personal API token, connected app and trusted browser, as a reset does -- the
+    # calling session stays (a personal token calling has none: it is revoked with the rest)
+    # revoke_all left out: the realm's revoke_all_default (off unless an administrator turned it on)
+    if (exists $b->{revoke_all} && defined $b->{revoke_all} ? Hearth::Util::bool($b->{revoke_all}) : (eval { security($c)->{revoke_all_default} } // 0)) {
+        my $n = revoke_access($store, $me->{account_id}, keep => $me->{session_id} // '', reason => 'change', via_of($me));
+        return $c->render(json => { ok => \1, other_sessions_ended => $n->{sessions}, revoked => $n });
+    }
     my $n = $store->delete_other_sessions($me->{account_id}, $me->{session_id} // '', via_of($me));
     return $c->render(json => { ok => \1, other_sessions_ended => $n + 0 });
 }
@@ -592,12 +629,15 @@ sub accept_invitation ($c) {
     my $store = $c->app->identity;
     my $t = $raw =~ /^[A-Za-z0-9]{32,128}$/ ? eval { $store->token($raw) } : undef;
     return $c->api_error(410, 'this link is not valid any more') unless $t && ($t->{status} // '') eq 'active';
-    return $c->api_error(400, 'the password must be at least 10 characters') if length($pw) < 10;
-    if (defined(my $why = Hearth::Identity::Password::weak($pw, email => $t->{email}, name => $t->{display_name}, realm => $c->app->base_domain))) { return $c->api_error(400, "the password is too easy to guess: $why") }
+    if (defined(my $why = password_refusal($c, $pw, 'the password', email => $t->{email}, name => $t->{display_name}))) { return $c->api_error(400, $why) }
     $store->set_password($t->{account_id}, Hearth::Identity::Password::hash($pw), via => 'api', link => $t->{kind});
     $store->spend_token($raw);
-    $store->delete_other_sessions($t->{account_id}, '', via => 'api');
-    return $c->render(json => { ok => \1, email => $t->{email} });
+    # a reset link: every session, personal token, connected app (the phone apps too) and trusted browser goes with the old
+    # password (security review 2026-12-30, #2); an invitation's new account has none
+    my $sec = eval { security($c) } // {};
+    my $n = revoke_access($store, $t->{account_id}, keep => '', reason => (($t->{kind} // '') eq 'invite' ? 'invite' : 'reset'), via => 'api',
+                          map { $_ => ($sec->{"reset_revokes_$_"} // 1) } qw(tokens apps browsers));
+    return $c->render(json => { ok => \1, email => $t->{email}, revoked => $n });
 }
 
 1;

@@ -75,6 +75,8 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
     sub known_roles ($self) { return map { { role => $_, description => $self->{roles}{$_} } } sort keys %{ $self->{roles} } }
     sub create ($self, %a) { my $id = $self->{next}++; $self->{accounts}{$id} = { account_id => $id, email => $a{email}, display_name => $a{display_name}, status => 'active', created_at => '2026-12-07 00:00:00+00', roles => [ @{ $a{roles} // [] } ], hash => $a{secret_hash} }; $self->_rec('create', $a{email}); return $id }
     sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; $self->_rec('set_password', $id); 1 }
+    # a new password's revocations (Hearth::Identity::Store::revoke_access): the counts, recorded
+    sub revoke_access ($self, $id, %o) { $self->_rec('revoke_access', $id, $o{reason}); return { sessions => 2, tokens => 1, apps => 0, browsers => 1 } }
     sub set_status ($self, $id, $st) { my $a = $self->{accounts}{$id}; $a->{status} = $st; $st eq 'active' ? (delete @$a{qw(disabled_at archived_at deleted_at)}) : ($a->{"${st}_at"} = '2026-12-23 13:00:00+00'); $self->_rec('set_status', $id, $st); 1 }
     sub audit_rows ($self, %o) { my @r = ({ audit_id => 3, at => '2026-12-07 02:40:11.123456-06', event => 'login.failed', account_id => undef, details => '{"client":"203.0.113.9","email":"ann@example.test"}', email => undef },
                                         { audit_id => 2, at => '2026-12-07 02:30:00-06', event => 'login.ok', account_id => 1, details => '{"client":"203.0.113.9"}', email => 'ann@example.test' },
@@ -174,6 +176,7 @@ is $rc, 1, 'unknown role refused on grant';
 
 { open my $in, '<', \"new-pass\n"; local *STDIN = $in; ($rc, $out, $err) = run('account', 'passwd', 'bob@example.test') }
 is $rc, 0, 'passwd'; ok Hearth::Identity::Password::verify('new-pass', $store->{accounts}{2}{hash}), 'new password stored';
+like $out, qr/password set for bob\@example\.test; 2 sessions signed out, 1 personal API token revoked, 1 trusted browser forgotten/, 'passwd revokes everything and says what went (docs/login.md "What a new password ends")';
 
 ($rc, $out, $err) = run('account', 'disable', 'bob@example.test');
 like $out, qr/bob\@example\.test is now disabled \(sessions ended\)/, 'disabled'; is $store->{accounts}{2}{status}, 'disabled', 'status set';

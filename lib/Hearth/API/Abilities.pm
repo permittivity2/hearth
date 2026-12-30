@@ -52,7 +52,7 @@ my @AUTH = (
                    'An account that must have a second factor (an administrator on a realm that asks its administrators for one -- the default -- or an account an operator marked with `hearth account 2fa require`) and has none yet gets its token with a word beside it while the grace runs: `"second_factor": {"required": true, "enrolled": [], "grace_ends_at": "2027-01-01T10:00:00Z", "days_left": 6}` (features.login.second_factor_grace_days, 7 by default). Once the grace has run the sign-in answers 403 `{"error": "set up a second factor first", "how": "https://account.example.com/#security", "grace_ended_at": "2027-01-01T10:00:00Z"}` and mints nothing: the factor is set up on the account page, in a browser.',
                    'An unknown address answers 401, the same as a wrong password.',
                    'An Authorization header that is not Basic base64(email:password) answers 400. This is the one ability that reads Basic: every other reads a bearer token and nothing else, and answers a Basic header with the usual 401.',
-                   'Ten failed sign-ins in fifteen minutes for an address or from a client address answer 429 with `Retry-After: 900` until the window passes.',
+                   'Ten failed sign-ins in fifteen minutes from one client address (features.login.max_failures), or fifty for one account from every client together (features.login.max_failures_account), answer 429 with `Retry-After: 900` until the window passes. A trusted device\'s `browser` token of that very account goes past the account\'s count, never past the client\'s.',
                    'The sign-in shows in the account page\'s sessions list as one made through the API, with the client address and user agent.' ],
     },
     {
@@ -82,12 +82,15 @@ my @AUTH = (
     {
         id => 'change-password', title => 'Change the password', method => 'POST', path => '/auth/password', who => 'signed-in', scope => 'write',
         summary => 'Set a new password; the current one is required.',
-        description => 'As on the account page: the current password must be right, the new one at least ten characters, and every other session of the account ends (its tokens with it). The token used here keeps working.',
+        description => 'As on the account page: the current password must be right, the new one at least ten characters, and every other session of the account ends (its tokens with it). The token used here keeps working. '
+                     . 'With `revoke_all: true` every personal API token, connected app (its tokens and refresh tokens: the phone apps sign in again) and trusted browser goes too, as a forgot-password reset does, and the answer says how many of each in `revoked`.',
         params => [ { name => 'current', in => 'body', required => 1, about => 'The password as it is.', example => '...' },
-                    { name => 'new', in => 'body', required => 1, about => 'The new password, ten characters or more.', example => '...' } ],
+                    { name => 'new', in => 'body', required => 1, about => 'The new password, ten characters or more.', example => '...' },
+                    { name => 'revoke_all', in => 'body', required => 0, about => 'true: also revoke every personal token, disconnect every app and forget every trusted browser (off by default).', example => 'false' } ],
         response => '{"ok": true, "other_sessions_ended": 2}',
         notes => [ 'A wrong current password answers 403 `{"error": "the current password is not right"}`.',
-                   'With a personal token there is no session of its own to keep: every session ends.' ],
+                   'With a personal token there is no session of its own to keep: every session ends (and with revoke_all the token itself is revoked).',
+                   'With revoke_all the answer carries `"revoked": {"sessions": 2, "tokens": 1, "apps": 1, "browsers": 0}` beside other_sessions_ended.' ],
     },
     {
         id => 'list-sessions', title => 'List the sessions', method => 'GET', path => '/auth/sessions', who => 'signed-in', scope => 'read',
@@ -157,10 +160,11 @@ my @AUTH = (
         id => 'accept-invitation', title => 'Accept an invitation', method => 'POST', path => '/auth/accept-invitation', who => 'anyone',
         summary => 'Set the first password of an invited account with the token from its invitation link.',
         description => 'The invitation link an administrator sent reads login.<base_domain>/reset/<token>; its token is what goes here, with the password to set (ten characters or more). '
-                     . 'The link is spent, every session of the account ends, and the account signs in with the new password. A password-reset link\'s token works the same way.',
+                     . 'The link is spent, every session of the account ends, and the account signs in with the new password. A password-reset link\'s token works the same way, and takes everything signed in with it: '
+                     . 'every session, personal API token, connected app (the phone apps sign in again) and trusted browser; `revoked` says how many of each.',
         params => [ { name => 'token', in => 'body', required => 1, about => 'The token from the link.', example => '...' },
                     { name => 'password', in => 'body', required => 1, about => 'The password to set, ten characters or more.', example => '...' } ],
-        response => '{"ok": true, "email": "you@example.com"}',
+        response => '{"ok": true, "email": "you@example.com", "revoked": {"sessions": 1, "tokens": 0, "apps": 1, "browsers": 0}}',
         notes => [ 'A token that was spent, has expired or is unknown answers 410 `{"error": "this link is not valid any more"}`, so does one of an account that is not active.' ],
     },
     # the second factor at the sign-in (docs/login.md "The second factor"): the attempt the sign-in answered with, and what settles it
@@ -1813,8 +1817,8 @@ my @ADMIN = (
     },
     {
         id => 'set-password', title => 'Set a password or make a reset link', method => 'POST', path => '/admin/accounts/#id/password', who => 'admin',
-        summary => 'Set an account\'s password (their sessions end), or answer a reset link.',
-        description => 'With password: set, at least 10 characters, every session of the account signed out. With reset_link: true, a link the person sets a new password through -- a reset link (features.login.reset_hours) for an account with a password, an invitation link (invite_days) for one without; mail: true mails it to them as well. The link is answered either way.',
+        summary => 'Set an account\'s password (everything they had signed in ends), or answer a reset link.',
+        description => 'With password: set, at least 10 characters; every session, personal API token, connected app and trusted browser of the account goes, and `revoked` says how many of each. With reset_link: true, a link the person sets a new password through -- a reset link (features.login.reset_hours) for an account with a password, an invitation link (invite_days) for one without; mail: true mails it to them as well. The link is answered either way.',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' }, { name => 'password', in => 'body', about => 'The new password, 10 characters or more.', example => 'a long new password' },
                     { name => 'reset_link', in => 'body', about => 'true: make a link instead.', example => 'true' }, { name => 'mail', in => 'body', about => 'With reset_link: mail it too.', example => 'false' } ],
         response => '{"account_id": 12, "email": "ann@example.com", "link": "https://login.example.com/reset/...", "kind": "reset", "expires_in": "2 hours", "mailed": false}',
@@ -2114,6 +2118,39 @@ my @ADMIN = (
         response => '{"max_usd": "25.00", "per_day": 1, "on": true, "from": {"max_usd": "realm", "per_day": "realm"}, "config": {"max_usd": "0.00", "per_day": 1}, "custom": true, "updated_at": "2026-12-29T10:00:00Z", "updated_by": "admin@example.com", "stored": true, "max_usd_max": 100000, "per_day_max": 1000, "said": "Buying is on: at most $25.00 an order, 1 order in any 24 hours."}',
         notes => [ 'Neither field, or a value out of bounds: 400 with the sentence. Before identity 019 is in the database: 503.',
                    'No code: 400. No second factor enrolled, a wrong code, a code used already, an expired mailed code: 403 with the reason in words; too many wrong codes in ten minutes: 429 (the same count as the sign-in\'s). `sudo hearth domains buy-settings` on a domains node stays root\'s, with no code.' ],
+    },
+    {
+        id => 'security-settings', title => 'Show the sign-in security settings', method => 'GET', path => '/admin/settings/security', who => 'admin',
+        summary => 'The realm\'s sign-in security: the throttle\'s two counts and windows, what a forgot-password reset revokes, the password change\'s default, the password rules, and whether session ids are stored hashed.',
+        description => 'What Settings -> Sign-in security on the admin page shows (docs/login.md "Sign-in security settings"). '
+                     . '`client_failures` in `client_minutes` (10 in 15): failed sign-ins from one client address before it is refused; `account_failures` in `account_minutes` (50 in 15): for one account from every client -- the sign-in page, the API\'s sign-in and HTTP Basic (calendar and contacts sync, WebDAV) alike. '
+                     . '`reset_revokes_tokens`, `reset_revokes_apps`, `reset_revokes_browsers` (all true): what a forgot-password reset takes besides every session. `revoke_all_default` (false): the account page\'s "Also disconnect apps ..." box ticked by default, and change-password\'s revoke_all when the body leaves it out. '
+                     . '`weak_check` (true) and `min_length` (10): the password rules at every door where a password is chosen. `session_ids_hashed`: read-only here, `sudo hearth account sessions hash` turns it on. '
+                     . '`from` says per setting where it comes from (`realm`: set here; `config`: features.login.max_failures or max_failures_account in the config file; `default`), with `defaults`, `bounds` (min and max of the numbers), `custom`, `updated_at`, `updated_by`, `stored` (false before identity 019: nothing can be set yet).',
+        response => '{"client_failures": 10, "client_minutes": 15, "account_failures": 50, "account_minutes": 15, "reset_revokes_tokens": true, "reset_revokes_apps": true, "reset_revokes_browsers": true, "revoke_all_default": false, "weak_check": true, "min_length": 10, "session_ids_hashed": false, "from": {"client_failures": "default", "client_minutes": "default", "account_failures": "default", "account_minutes": "default", "reset_revokes_tokens": "default", "reset_revokes_apps": "default", "reset_revokes_browsers": "default", "revoke_all_default": "default", "weak_check": "default", "min_length": "default"}, "defaults": {"client_failures": 10, "client_minutes": 15, "account_failures": 50, "account_minutes": 15, "reset_revokes_tokens": true, "reset_revokes_apps": true, "reset_revokes_browsers": true, "revoke_all_default": false, "weak_check": true, "min_length": 10}, "bounds": {"client_failures": {"min": 3, "max": 1000}, "client_minutes": {"min": 3, "max": 1440}, "account_failures": {"min": 3, "max": 100000}, "account_minutes": {"min": 3, "max": 1440}, "min_length": {"min": 8, "max": 128}}, "custom": false, "updated_at": null, "updated_by": null, "stored": true}',
+    },
+    {
+        id => 'set-security-settings', title => 'Set the sign-in security settings', method => 'PUT', path => '/admin/settings/security', who => 'admin',
+        summary => 'Change one or more of the sign-in security settings, or put one back to its default; needs a fresh second-factor code.',
+        description => 'What the Save button under Settings -> Sign-in security does. Give any of the fields security-settings shows (session_ids_hashed excepted); a field left out stays as it is; `default` (the word) or null puts one back to the config file\'s or the default. '
+                     . 'Numbers: client_failures 3 to 1000, account_failures 3 to 100000 and never below client_failures, the windows 3 to 1440 minutes, min_length 8 to 128. The switches: true or false. '
+                     . 'Stored in the realm\'s settings (identity.settings), read by every login and API node before the config file. Every change is audited on your account (`settings.changed`, the setting\'s name, from and to). The answer is security-settings\' after the change, with `said`. '
+                     . 'Besides the admin token this asks for a FRESH second factor in `code` (six digits from the authenticator app, ten from a mail sent for this session, or a recovery code), checked by Hearth::Identity::StepUp for the purpose settings.security and audited. A code the step-up used already does not count again.',
+        params => [ { name => 'client_failures', in => 'body', about => 'Failed sign-ins from one client address before it is refused (3 to 1000), or default.', example => '10' },
+                    { name => 'client_minutes', in => 'body', about => 'Their window in minutes (3 to 1440), or default.', example => '15' },
+                    { name => 'account_failures', in => 'body', about => 'Failed sign-ins for one account from every client (3 to 100000, not below client_failures), or default.', example => '50' },
+                    { name => 'account_minutes', in => 'body', about => 'Their window in minutes (3 to 1440), or default.', example => '15' },
+                    { name => 'reset_revokes_tokens', in => 'body', about => 'A forgot-password reset revokes personal API tokens: true or false, or default.', example => 'true' },
+                    { name => 'reset_revokes_apps', in => 'body', about => 'A forgot-password reset disconnects apps: true or false, or default.', example => 'true' },
+                    { name => 'reset_revokes_browsers', in => 'body', about => 'A forgot-password reset forgets trusted browsers: true or false, or default.', example => 'true' },
+                    { name => 'revoke_all_default', in => 'body', about => 'The password change\'s "also disconnect" box ticked by default: true or false, or default.', example => 'false' },
+                    { name => 'weak_check', in => 'body', about => 'Refuse easy passwords: true or false, or default.', example => 'true' },
+                    { name => 'min_length', in => 'body', about => 'The shortest password a person may choose (8 to 128), or default.', example => '12' },
+                    { name => 'code', in => 'body', required => 1, type => 'code', about => 'A fresh second-factor code: the authenticator app\'s six digits (or a recovery code, or a code mailed for this session). Asked for at the prompt by hearth-cli.', example => '123456' } ],
+        body => '{"account_failures": 100, "min_length": 12, "code": "123456"}',
+        response => '{"client_failures": 10, "client_minutes": 15, "account_failures": 100, "account_minutes": 15, "reset_revokes_tokens": true, "reset_revokes_apps": true, "reset_revokes_browsers": true, "revoke_all_default": false, "weak_check": true, "min_length": 12, "session_ids_hashed": false, "from": {"account_failures": "realm", "min_length": "realm"}, "custom": true, "updated_at": "2026-12-30T10:00:00Z", "updated_by": "admin@example.com", "stored": true, "said": "Saved: failed sign-ins per account 50 -> 100, the shortest password 10 -> 12."}',
+        notes => [ 'No field, an unknown field, a value out of bounds, or an account limit below the client limit: 400 with the sentence, before any code is looked at. Before identity 019 is in the database: 503.',
+                   'No code: 400. No second factor enrolled, a wrong code, a code used already, an expired mailed code: 403 with the reason in words; too many wrong codes in ten minutes: 429. `sudo hearth account security --set ...` on an identity node stays root\'s, with no code.' ],
     },
 # ---- the activity ------------------------------------------------------------------------------------------------
     {

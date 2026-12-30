@@ -83,7 +83,7 @@ sub fresh () { my $t = Test::Mojo->new('Hearth::Login::App'); $t->app->hearth($c
         $t->post_ok($p => \%h => form => {})->status_is(403, "an app's token: 403 on $p");
     }
     # a personal write token stays what it was (the person's own credential, as on the API)
-    $t->post_ok('/account/recovery' => { Authorization => 'Bearer ' . ('p' x 48), Origin => 'https://login.home.test' } => form => { recovery_email => 'me@elsewhere.test' })->status_is(302, 'a personal write token: as before');
+    $t->post_ok('/account/recovery' => { Authorization => 'Bearer ' . ('p' x 48), Origin => 'https://login.home.test' } => form => { recovery_email => 'me@elsewhere.test', current => 'open sesame 1' })->status_is(302, 'a personal write token with the current password: as before');
     is $store->{accounts}{1}{recovery_email}, 'me@elsewhere.test', 'set';
     $store->{accounts}{1}{recovery_email} = undef;
     $t->get_ok('/whoami' => { Authorization => 'Bearer ' . ('a' x 48) })->status_is(200, 'the app\'s token still answers whoami');

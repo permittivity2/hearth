@@ -134,6 +134,7 @@ sub event_words ($event, $d) {
         'domain.added' => 'domain added', 'domain.assigned' => 'domain assigned', 'domain.glue' => 'domain\'s nameservers to be changed', 'domain.glue-set' => 'domain\'s nameservers changed at the registrar',
         'domain.glue-refused' => 'registrar write refused', 'domain.removing' => 'domain removal started', 'domain.removed' => 'domain removed (its zone dropped; restorable for a while)',
         'domain.restored' => 'domain restored (its removal undone)', 'domain.purged' => 'removed domain purged (its time to be restored over)',
+        'access.revoked' => 'a new password signed everything else out',
         'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
     );
     my $w = $w{$event} // $event;
@@ -148,6 +149,11 @@ sub event_words ($event, $d) {
     $w .= ': ' . ($d->{name} // $d->{client}) . (($event eq 'app.connected' && defined $d->{scope}) ? " ($d->{scope})" : '') if $event =~ /^app\./ && (defined $d->{name} || defined $d->{client});
     $w .= ": $d->{tool}" . (defined $d->{status} ? " ($d->{status})" : '') if $event eq 'mcp.call' && defined $d->{tool};
     $w .= " -- $d->{reason}" if $event eq 'token.revoked' && defined $d->{reason};
+    if ($event eq 'access.revoked') {
+        require Hearth::Identity::Store;
+        my %why = (reset => 'a forgot-password reset', change => 'a password change', admin => 'an administrator set the password', cli => 'an operator set the password (hearth account passwd)', invite => 'an invitation was accepted');
+        $w = (defined $d->{reason} && $why{ $d->{reason} } ? $why{ $d->{reason} } : 'a new password') . ': ' . Hearth::Identity::Store::revoked_words($d, all => (($d->{reason} // '') ne 'change')) . (defined $d->{by} ? " (by $d->{by})" : '');
+    }
     $w .= ' with a recovery code' if $event eq 'admin.step_up' && ($d->{method} // '') eq 'recovery';
     if ($event =~ /^domain\./ && defined $d->{domain}) {
         $w .= ": $d->{domain}";
@@ -172,6 +178,13 @@ sub event_words ($event, $d) {
           . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'invite.settings';
     $w .= " ($d->{left} left)" if $event eq 'recovery_code.used' && defined $d->{left};
     $w = "the second factor's lifetime set to $d->{to} minutes" . ($d->{default} ? " (the default)" : '') . (defined $d->{from} ? " (was $d->{from})" : '') if $event eq 'settings.changed' && ($d->{name} // '') eq 'second_factor_minutes' && defined $d->{to};
+    if ($event eq 'settings.changed' && defined $d->{name} && defined $d->{to}) {
+        require Hearth::Identity::Security;
+        if (my ($f) = grep { $_->{name} eq $d->{name} } @{ Hearth::Identity::Security::FIELDS() }) {
+            my $show = sub ($v) { $f->{kind} eq 'bool' ? ($v ? 'on' : 'off') : $v };
+            $w = 'sign-in security: ' . Hearth::Identity::Security::WORDS()->{ $f->{key} } . ' set to ' . $show->($d->{to}) . ($d->{default} ? ' (the default)' : '') . (defined $d->{from} ? ' (was ' . $show->($d->{from}) . ')' : '') . (defined $d->{by} ? " (by $d->{by})" : '');
+        }
+    }
     $w = "a limited account's mail out set to $d->{to} recipients a day" . ($d->{default} ? ' (the default)' : '') . (defined $d->{from} ? " (was $d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'settings.changed' && ($d->{name} // '') eq 'limited_daily_sends' && defined $d->{to};
     $w = "the ceiling of one domain purchase set to \$$d->{to}" . ($d->{to} =~ /^0(?:\.00)?$/ ? ' (buying off)' : '') . ($d->{default} ? " (the config file's)" : '') . (defined $d->{from} ? " (was \$$d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'settings.changed' && ($d->{name} // '') eq 'domains_buy_max_usd' && defined $d->{to};
     $w = "domain purchases a day set to $d->{to}" . ($d->{default} ? " (the config file's)" : '') . (defined $d->{from} ? " (was $d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'settings.changed' && ($d->{name} // '') eq 'domains_buy_per_day' && defined $d->{to};

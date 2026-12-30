@@ -86,7 +86,11 @@ that block and marks the item, and the address bar's `#blocked` does the same on
   step-ups (when, through the API or on the admin page, from where).
 - **Recovery address** -- another address of yours that a forgot-password link may be mailed to (identity 010):
   without one it goes to the mailbox here, which is what you may be locked out of when you need the link. An empty
-  box clears it; the API's `/account` sets it too.
+  box clears it; the API's `/account` sets it too. A new address asks for your **current password** (or, with a second
+  factor, a current code): a reset link goes there, so a stolen session or token must not be able to point it
+  elsewhere (security review 2026-12-30, finding 1).
+- **Password** -- the current one, the new one twice, and "Also disconnect apps, revoke personal API tokens and forget
+  trusted browsers" ("What a new password ends", below).
 - **Sessions** -- where you are signed in (a session the API made says so, with the client's user agent), and
   "sign out everywhere else".
 - **Tokens** -- the personal tokens the API minted for your account (`docs/api.md`): name, what each may do (read;
@@ -563,7 +567,10 @@ features:
     admin_second_factor: true       # the admin page (and the API's admin token) ask administrators for an authenticator app's code once per the lifetime (Settings; 60 min),
                                     #  and every administrator must have a factor (the admin role marks the account; apply marks today's)
     second_factor_grace_days: 7     # the days a marked account has to enrol a factor; then a sign-in without one may only do that (0: no grace)
-                                    #  (the api daemon reads max_failures, session_days, admin_second_factor and this: apply restarts it too on a change)
+                                    #  (the api daemon reads max_failures, max_failures_account, session_days, admin_second_factor and this: apply restarts it too on a change)
+    max_failures: 10                # failed sign-ins from one client address in 15 minutes before it is refused ("Brute force")
+    max_failures_account: 50        # failed sign-ins for one account from every client in 15 minutes; both are the fallback of
+                                    #  the realm's Sign-in security settings (identity.settings), which come first
     oauth_access_seconds: 3600      # the realm's own OAuth clients' access tokens (Roundcube's), and the fallback for oauth.access_seconds
     oauth:                          # OAuth 2.1 for apps and AI clients ("Apps and AI clients", above)
       registration: true            #   may apps register themselves (POST /oauth/register); false: an operator registers every client
@@ -615,8 +622,29 @@ it moved over, the old row deleted, one transaction per session; expired plain r
 A second run has nothing to do; `--dry-run` says what it would do. The API's session `id` (list-sessions,
 end-session) stays twelve hex characters; a session's id there changes once, when its row is rewritten.
 
+## What a new password ends
+A new password signs out what the old one let in -- how much depends on who set it and why (security review
+2026-12-30, finding 2). Every case is one `access.revoked` audit row on the account with the counts (`sessions`,
+`tokens`, `apps`, `browsers`) and the reason, and the page or the answer says what went in words ("4 sessions signed
+out, 1 personal API token revoked, 1 connected app disconnected, 1 trusted browser forgotten"):
+
+| How the password was set | What goes |
+|---|---|
+| A **forgot-password reset** (the page's `/reset/<token>`, the API's accept-invitation with a reset link's token) | every session, and -- each a realm setting, all on by default -- every personal API token, every connected app (its consent, tokens, refresh tokens and codes) and every trusted browser. The reset page says so before the password is set |
+| A **change on the account page** (or the API's change-password) | every other session; with the box "Also disconnect apps, revoke personal API tokens and forget trusted browsers" (`revoke_all: true` over the API) the rest as well, this session kept. The box is off unless the realm's `revoke_all_default` turns it on (then the API's `revoke_all` left out means true too) |
+| **An administrator** sets it (the admin page, the API's set-password) | everything: every session, personal token, app and trusted browser -- an administrator sets a password when something went wrong |
+| **`sudo hearth account passwd`** | everything, as an administrator's |
+| **Roundcube's** Settings > Password (`identity.set_password()` in the database, identity 026) | every session, Roundcube's own included (the function cannot tell which is the person's): Roundcube's next call finds its token gone and the person signs in again with the new password. Tokens, apps and trusted browsers stay -- the person knew the old password |
+
+Open second-factor challenges made on the old password go every time. **The phone apps (Hearth for Android and
+iOS) are connected apps**: a reset (or a change with the box ticked, or an administrator's) signs them out, and they
+ask the person to sign in again -- that is the point. HTTP Basic's ten-minute memory of a good password is keyed by
+the stored hash, so it ends at the next request; the WebDAV daemon's own 60-second memory of an answer may let a
+revoked personal token through for up to a minute.
+
 ## Passwords
-A new password is 10 characters or more, and not one that is too easy to guess
+A new password is 10 characters or more (the realm's `min_length`, Sign-in security settings below: 8 to 128), and
+-- while the realm's `weak_check` is on, the default -- not one that is too easy to guess
 (`Hearth::Identity::Password::weak`): one of the commonest passwords, a common word or the person's own address,
 name or the realm's name with only digits or symbols around it (`Password123!`, `P@ssw0rd2026`, `ann2026!` for
 ann@..., `example2026` in example.com), or a run along the keyboard or a repeat (`1234567890`, `qwertyuiop`,
@@ -641,18 +669,53 @@ sudo hearth login app remove <client_id>    the app goes with every consent and 
 ```
 
 ## Brute force
-Ten failed sign-ins in 15 minutes for an address, or from one client address, and the login service
-refuses further attempts for that address or client with `429 Too Many Requests` (`Retry-After: 900`),
-right password or not, until the failures age out. Every refusal is an `identity.audit` event
-(`login.throttled`). `features.login.max_failures` sets the number. One exception, so that nobody can lock an
-account out by guessing at it from elsewhere: a browser the account's owner trusted for 30 days (the second
-factor's "Trust this browser") is let past the count for that address while its own client's failures are under
-the limit -- the password, and then the per-client count, still apply. The count comes from the audit log,
-so it holds across restarts and nodes sharing a database.
+Two counts of failed sign-ins, each over its own window (`Hearth::Identity::Throttle`), at every door that takes a
+password -- the sign-in page, the API's sign-in and HTTP Basic at `/auth` (calendar and contacts sync, `auth: basic`
+sites, WebDAV by password):
+
+- **per client address**: 10 failures in 15 minutes from one client and it is refused, whatever account it tries;
+- **per account**: 50 failures in 15 minutes for one account from every client together, and that account is
+  refused for the rest of the window, right password or not.
+
+The account's number is higher on purpose (security review 2026-12-30, finding 6): before 0.133.0 ten guesses from
+anywhere locked the owner out; now locking someone out takes fifty, while one guesser is still stopped at ten. Both
+numbers and both windows are the realm's Sign-in security settings (below); without them `features.login.max_failures`
+and `max_failures_account`, else 10 and 50. A refusal answers `429 Too Many Requests` with `Retry-After` set to the
+window of the count that was reached, and is an `identity.audit` event (`login.throttled`). One exception, so that
+nobody can lock an account out from elsewhere: a browser the account's owner trusted for 30 days (the second
+factor's "Trust this browser"; over the API the `browser` token sign-in-second-factor answered with `trust: true`)
+is let past the **account's** count, never past its own client's -- and the password still has to be right. The
+counts come from the audit log, so they hold across restarts and nodes sharing a database.
 Each failure and each refusal is also one line in the daemon's journal, at warn level -- `sign-in failed for
 <address> from <client>`, `sign-in throttled for <address> from <client>` when this client's own failures reached the limit, else
 `sign-in refused for <address> from <client>: the account is throttled` (an account under attack from
 elsewhere; what was typed is one word, the client's address the last) -- for the badips feature's rules to read (`docs/badips.md`, "Where to run it").
+
+## Sign-in security settings
+The realm's knobs for all of the above, in identity.settings (identity 019), read by every login and API node before
+the config file (`Hearth::Identity::Security`):
+
+| Setting | Default | What it does |
+|---|---|---|
+| `client_failures`, `client_minutes` | 10, 15 | failed sign-ins from one client address and their window (3..1000; 3..1440 minutes) |
+| `account_failures`, `account_minutes` | 50, 15 | failed sign-ins for one account from every client and their window (3..100000, never below `client_failures`; 3..1440) |
+| `reset_revokes_tokens`, `reset_revokes_apps`, `reset_revokes_browsers` | on | what a forgot-password reset takes besides every session ("What a new password ends") |
+| `revoke_all_default` | off | the account page's "Also disconnect apps ..." box ticked by default (and change-password's `revoke_all` when left out) |
+| `weak_check` | on | refuse easy passwords ("Passwords") |
+| `min_length` | 10 | the shortest password a person or an administrator may choose (8..128) |
+| `session_ids_hashed` | -- | read-only here: `sudo hearth account sessions hash` turns it on ("Sessions") |
+
+Three ways to change them, each audited `settings.changed` { name, from, to } on the account that did it:
+
+- the admin page's **Settings -> Sign-in security** (one form; only what was changed is written; "Back to the config
+  file's and the defaults");
+- the API: `GET /api/v1/admin/settings/security` (security-settings) and `PUT` (set-security-settings: any of the
+  fields, a value or `default`), hearth-cli `admin security show|set`, the MCP tools of the same names;
+- root on an identity node: `sudo hearth account security [--set <name>=<value>]... [--default <name>]... [--json]`.
+
+The page and the API ask for a **fresh second-factor code** besides the admin page's step-up or the admin token
+(`Hearth::Identity::StepUp`, purpose `settings.security`, as the domain purchase guard does); root's verb asks none.
+A value is checked before the code is looked at, so a typo never spends a code.
 
 ## The admin page: `login.<base_domain>/admin`
 For accounts with the `admin` role (the account page links to it, and so do the Admin tile of the launcher

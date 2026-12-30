@@ -98,6 +98,7 @@ my %NAMES = (
     'list-requests' => [qw(admin requests list)], 'add-request' => [qw(admin requests add)], 'cancel-request' => [qw(admin requests cancel)],
     'admin-activity' => [qw(admin activity)],
     'second-factor-lifetime' => [qw(admin 2fa-lifetime show)], 'set-second-factor-lifetime' => [qw(admin 2fa-lifetime set)], 'domains-buy-settings' => [qw(admin domains buy-settings show)], 'set-domains-buy-settings' => [qw(admin domains buy-settings set)],
+    'security-settings' => [qw(admin security show)], 'set-security-settings' => [qw(admin security set)],
     # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     'list-domains' => [qw(admin domains mail)], 'show-domain' => [qw(admin domain)],
     'domains-list' => [qw(admin domains ls)], 'domain-status' => [qw(admin domains status)], 'my-domains' => [qw(account domains)],
@@ -142,7 +143,7 @@ my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-pho
 my %FLAGS = map { $_ => 1 } ('calendar-import replace', 'set-invite-allowance default', 'set-second-factor-lifetime default',
     'set-send-limit-settings default', 'set-send-limit default', 'set-send-limit unlimited',
     'search ai', 'domain-status fresh', 'domain-add dry_run', 'domain-remove force', 'domain-remove restore_registrar_dns', 'contacts-empty-trash confirm', 'contacts-destroy confirm', 'mail-identity-create default', 'mail-identity-update default',
-    'mail-list unseen', 'billing-checkout monthly');
+    'mail-list unseen', 'billing-checkout monthly', 'change-password revoke_all');
 # EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
 my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],
              'drive-upload' => [ [ chunked => 'send every file in parts of part_size (drive-upload-start, -part, -finish); a file over 60 MB goes that way by itself' ],

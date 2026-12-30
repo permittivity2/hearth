@@ -81,6 +81,12 @@
           "in" : "body",
           "name" : "new",
           "required" : true
+        },
+        {
+          "about" : "true: also revoke every personal token, disconnect every app and forget every trusted browser (off by default).",
+          "in" : "body",
+          "name" : "revoke_all",
+          "required" : false
         }
       ],
       "path" : "/api/v1/auth/password",
@@ -4609,7 +4615,7 @@
       ],
       "path" : "/api/v1/admin/accounts/{id}/password",
       "scope" : "admin",
-      "summary" : "Set an account's password (their sessions end), or answer a reset link.",
+      "summary" : "Set an account's password (everything they had signed in ends), or answer a reset link.",
       "title" : "Set a password or make a reset link",
       "who" : "admin"
     },
@@ -5344,6 +5350,94 @@
       "scope" : "admin",
       "summary" : "Change the ceiling of one domain purchase (dollars; 0 turns buying off) and the orders allowed in any 24 hours, or put either back to the config file's.",
       "title" : "Set the domain purchase guard",
+      "who" : "admin"
+    },
+    {
+      "id" : "security-settings",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/settings/security",
+      "scope" : "admin",
+      "summary" : "The realm's sign-in security: the throttle's two counts and windows, what a forgot-password reset revokes, the password change's default, the password rules, and whether session ids are stored hashed.",
+      "title" : "Show the sign-in security settings",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-security-settings",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "Failed sign-ins from one client address before it is refused (3 to 1000), or default.",
+          "in" : "body",
+          "name" : "client_failures",
+          "required" : false
+        },
+        {
+          "about" : "Their window in minutes (3 to 1440), or default.",
+          "in" : "body",
+          "name" : "client_minutes",
+          "required" : false
+        },
+        {
+          "about" : "Failed sign-ins for one account from every client (3 to 100000, not below client_failures), or default.",
+          "in" : "body",
+          "name" : "account_failures",
+          "required" : false
+        },
+        {
+          "about" : "Their window in minutes (3 to 1440), or default.",
+          "in" : "body",
+          "name" : "account_minutes",
+          "required" : false
+        },
+        {
+          "about" : "A forgot-password reset revokes personal API tokens: true or false, or default.",
+          "in" : "body",
+          "name" : "reset_revokes_tokens",
+          "required" : false
+        },
+        {
+          "about" : "A forgot-password reset disconnects apps: true or false, or default.",
+          "in" : "body",
+          "name" : "reset_revokes_apps",
+          "required" : false
+        },
+        {
+          "about" : "A forgot-password reset forgets trusted browsers: true or false, or default.",
+          "in" : "body",
+          "name" : "reset_revokes_browsers",
+          "required" : false
+        },
+        {
+          "about" : "The password change's \"also disconnect\" box ticked by default: true or false, or default.",
+          "in" : "body",
+          "name" : "revoke_all_default",
+          "required" : false
+        },
+        {
+          "about" : "Refuse easy passwords: true or false, or default.",
+          "in" : "body",
+          "name" : "weak_check",
+          "required" : false
+        },
+        {
+          "about" : "The shortest password a person may choose (8 to 128), or default.",
+          "in" : "body",
+          "name" : "min_length",
+          "required" : false
+        },
+        {
+          "about" : "A fresh second-factor code: the authenticator app's six digits (or a recovery code, or a code mailed for this session). Asked for at the prompt by hearth-cli.",
+          "in" : "body",
+          "name" : "code",
+          "required" : true,
+          "type" : "code"
+        }
+      ],
+      "path" : "/api/v1/admin/settings/security",
+      "scope" : "admin",
+      "summary" : "Change one or more of the sign-in security settings, or put one back to its default; needs a fresh second-factor code.",
+      "title" : "Set the sign-in security settings",
       "who" : "admin"
     },
     {

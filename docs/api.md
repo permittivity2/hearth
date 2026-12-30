@@ -72,7 +72,9 @@ in `identity.oauth_tokens` (migrations `identity/010` and `011`):
    OAuth client `hearth-api` (registered by the feature on enable, like the search daemon's
    `hearth-search`), good for `features.api.token_seconds` (a day); `refresh_token` lives as long as
    the session. An unknown address and a wrong password answer the same 401; the login's throttle
-   applies (ten failures in fifteen minutes per address or account: `429` + `Retry-After: 900`),
+   applies (ten failures in fifteen minutes from one client address, fifty for one account from every client --
+   the realm's Sign-in security settings: `429` + `Retry-After` the window in seconds; a trusted device's `browser`
+   token of that account goes past the account's count, never the client's),
    because the daemon counts failures through the same store functions.
    Each refusal is also one line in `hearth-api.service`'s journal, at warn level -- `sign-in failed for
    <address> from <client>`, `sign-in throttled for <address> from <client>` -- the latter only when this
@@ -283,6 +285,17 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   `settings.changed` and `step_up.confirmed`. The node that buys reads these before its config file.
   `hearth-cli admin domains buy-settings show|set` (set asks for the code at the prompt, after its own step-up); on a
   node `sudo hearth domains buy-settings [--max-usd] [--per-day]` (root's, no code).
+- **Sign-in security.** `GET /admin/settings/security` (`security-settings`) answers the realm's sign-in security
+  settings flat -- `client_failures`/`client_minutes` (10/15), `account_failures`/`account_minutes` (50/15),
+  `reset_revokes_tokens|apps|browsers` (true), `revoke_all_default` (false), `weak_check` (true), `min_length` (10),
+  `session_ids_hashed` (read-only) -- with `from` per setting (`realm`, `config`, `default`), `defaults`, `bounds`,
+  `custom`, `updated_at`, `updated_by`, `stored`. `PUT` the same path (`set-security-settings`) with any of them (a value,
+  or `"default"`/null) and **`code`: a fresh second-factor code** (purpose `settings.security`, the same answers as the
+  purchase guard's above); values are checked before the code (400: out of bounds, an unknown name, the account's
+  number below the client's, session_ids_hashed). Audited `settings.changed` per setting. `hearth-cli admin security
+  show|set`; on a node `sudo hearth account security [--set <name>=<value>] [--default <name>]` (root's, no code).
+  docs/login.md "Sign-in security settings" and "What a new password ends" (change-password's additive `revoke_all`
+  and `revoked`, accept-invitation's and set-password's `revoked`).
 - **Mail out while limited.** An account in good standing has no limit on mail out. `GET /admin/send-limit`
   (`send-limit-settings`) answers the realm's number of recipients a day for a LIMITED account (`per_day`, `default` 20,
   `min` 0, `max` 100000, `custom`, `updated_at`, `updated_by`, `editable`); `PUT` the same path
@@ -1157,8 +1170,9 @@ build runs them too.
   through at three times the rate before any one of them answers 429 -- the limit guards a node, the sign-in
   throttle (per account and per client, in the database) guards the accounts. The zones live in `/etc/nginx/conf.d/hearth-limits.conf`, written by the web
   feature on apply.
-- The sign-in throttle, above: ten failures in fifteen minutes for an address or from a client, and the next
-  attempts are refused (`429`, `Retry-After: 900`) until they age out.
+- The sign-in throttle, above: ten failures in fifteen minutes from a client, fifty for one account from every client
+  (the realm's Sign-in security settings, docs/login.md "Brute force"), and the next attempts are refused (`429`,
+  `Retry-After` the window) until they age out.
 - **Refused tokens are counted and recorded.** A credential that opens nothing (no such token, expired, its
   session ended) is one journal line, one step on the daemon's counter `hearth_api_refused_total`, and an
   `identity.audit` row `token.refused` -- the client's address and the first six characters of the credential's

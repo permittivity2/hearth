@@ -7,6 +7,8 @@ use Hearth::Theme;
 use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Identity::Password;
+use Hearth::Identity::Throttle ();
+use Hearth::Identity::Security ();
 use Hearth::Mailer;
 use Hearth::Fleet::Overview ();
 use POSIX ();
@@ -179,8 +181,10 @@ sub blocklinks ($self, @set) {
     return $self->{blocklinks} = Hearth::Mail::BlockLink::Store->new(dbh => $dbh);
 }
 has session_days => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{session_days} : undef) // 30 };
-# the throttle: this many failed sign-ins for an address or from a client in 15 minutes, and sign-in is refused for a while
-has max_failures => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{max_failures} : undef) // 10 };
+# the throttle (Hearth::Identity::Throttle): this many failed sign-ins from one client in 15 minutes (max_failures, 10), or
+# for one account from every client (max_failures_account, 50), and sign-in is refused for the rest of the window
+has max_failures => sub ($self) { (Hearth::Identity::Throttle::limits($self->hearth->{features}{login}))[0] };
+has max_failures_account => sub ($self) { (Hearth::Identity::Throttle::limits($self->hearth->{features}{login}))[1] };
 has cookie_name  => 'hearth_session';
 has oauth_access_seconds => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{oauth_access_seconds} : undef) // 3600 };
 has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
@@ -451,9 +455,13 @@ sub startup ($self) {
     $aact->post('/domains/restore')->to('domains#admin_domain_restore');
     $aact->post('/domains/buy')->to('domains#admin_domain_buy');
     $aact->post('/settings/domains-buy')->to('main#admin_settings_domains_buy');
+    $aact->post('/settings/security')->to('main#admin_settings_security');
     $aact->post('/requests')->to('main#admin_request_add');
     $aact->post('/requests/cancel')->to('main#admin_request_cancel');
     # the words templates need: a stamp (unix seconds, or a database string) as "2026-12-23 10:40", a status in words
+    # the realm's sign-in security settings and the shortest password, for every controller and template (Hearth::Identity::Security)
+    $self->helper(security     => sub ($c) { Hearth::Login::App::Controller::Main::security($c) });
+    $self->helper(password_min => sub ($c) { Hearth::Login::App::Controller::Main::password_policy($c)->{min} });
     $self->helper(when_text   => sub ($c, $x) { Hearth::Login::App::Controller::Main::when_text($x) });
     $self->helper(ago_text    => sub ($c, $x) { Hearth::Login::App::Controller::Main::ago_text($x) });
     $self->helper(status_word => sub ($c, $x) { Hearth::Login::App::Controller::Main::status_word($x) });
@@ -657,10 +665,15 @@ sub password ($c) {
     my $store = $c->app->store;
     my ($cur, $new, $again) = map { $c->param($_) // '' } qw(current password password2);
     return $c->account(error => 'The current password is not right.') unless Hearth::Identity::Password::verify($cur, $store->password_hash($s->{account_id}));
-    return $c->account(error => 'The new password must be at least 10 characters.') if length($new) < 10;
-    if (defined(my $why = Hearth::Identity::Password::weak_words($new, email => $s->{email}, name => $s->{display_name}, realm => $c->app->base_domain))) { return $c->account(error => $why) }
+    if (defined(my $why = $c->password_refusal($new, email => $s->{email}, name => $s->{display_name}))) { return $c->account(error => $why =~ s/^The password/The new password/r) }
     return $c->account(error => 'The two copies of the new password differ.') if $new ne $again;
     $store->set_password($s->{account_id}, Hearth::Identity::Password::hash($new));
+    # "Also disconnect apps, revoke tokens and forget trusted browsers" (off by default): what a reset does, this session kept
+    if (Hearth::Util::bool($c->param('revoke_all') // '')) {     # the box (ticked by default when the realm's revoke_all_default says so)
+        my $n = $c->revoke_access($s->{account_id}, keep => $s->{session_id}, reason => 'change', via => 'page');
+        $c->flash(notice => 'Password changed. ' . ucfirst(Hearth::Identity::Store::revoked_words($n)) . '.');
+        return $c->redirect_to('/account');
+    }
     $store->delete_other_sessions($s->{account_id}, $s->{session_id});
     $c->flash(notice => 'Password changed. Every other session was signed out.');
     return $c->redirect_to('/account');
@@ -714,6 +727,14 @@ sub blocklink_toggle ($c) {
     return $c->redirect_to('/account');
 }
 
+# a new password's revocations (Hearth::Identity::Store::revoke_access): { sessions, tokens, apps, browsers }; a store without
+# it (a fake in a test) ends the sessions alone, as before
+sub revoke_access ($c, $id, %o) {
+    my $store = $c->app->store;
+    return $store->revoke_access($id, %o) if $store->can('revoke_access');
+    return { sessions => $store->delete_other_sessions($id, $o{keep} // '') + 0, tokens => 0, apps => 0, browsers => 0 };
+}
+
 sub sessions_clear ($c) {
     my $s = $c->current;
     my $n = $c->app->store->delete_other_sessions($s->{account_id}, $s->{session_id});
@@ -736,6 +757,13 @@ sub recovery_set ($c) {
         my $how = $c->code_ok($s, $c->param('code') // '');
         return $c->account(error => CODE_BROKEN) if $how && $how eq 'error';
         unless ($how) { $c->code_wrong($s); return $c->account(error => 'Changing the recovery address needs a current code: the app\'s six digits, a mailed code, or a recovery code.') }
+    }
+    # without a factor a new address needs the current password: a reset link goes there, so whoever holds a session or a
+    # token must not be able to point it elsewhere and reset the password with it (security review 2026-12-30, #1);
+    # clearing it (the links go to the mailbox here again) needs nothing
+    elsif ($email =~ /\S/) {
+        return $c->account(error => 'Changing the recovery address needs your current password.')
+            unless Hearth::Identity::Password::verify($c->param('current') // '', $store->password_hash($s->{account_id}));
     }
     eval { $store->set_recovery_email($s->{account_id}, $email); 1 } or return $c->account(error => ucfirst($@ =~ s/\s+$//r) . '.');
     my $set = $email =~ /\S/ ? 1 : 0;
@@ -981,13 +1009,29 @@ sub trusted_browser_of ($c, $id) {
     my $store = $c->app->store;
     return $store->can('trusted_browser') ? scalar eval { $store->trusted_browser($raw, $id) } : undef;
 }
-# the address-wide sign-in throttle is anyone's to trip (ten wrong guesses from anywhere): a browser the account's owner
-# trusted (its cookie bound to that account) is let through it while this client's own failures are under the limit -- the
-# password and the per-client count still apply (security review 2026-12-30, #6)
-sub trusted_past_throttle ($c, $email, $client) {
+# the realm's sign-in security settings (Hearth::Identity::Security: identity.settings over features.login over the defaults),
+# read once a request
+sub security ($c) { return $c->stash->{'hearth.security'} //= Hearth::Identity::Security::current($c->app->store, $c->app->hearth) }
+# what a password door asks: { min, weak } (the shortest password, whether easy ones are refused)
+sub password_policy ($c) { my $v = eval { $c->security }; return $v ? { min => $v->{min_length}, weak => $v->{weak_check} } : { min => 10, weak => 1 } }
+# a chosen password's refusal in the page's words, or undef: too short for the realm, or (when the check is on) too easy
+sub password_refusal ($c, $pw, %who) {
+    my $p = $c->password_policy;
+    return "The password must be at least $p->{min} characters." if length($pw) < $p->{min};
+    return $p->{weak} ? Hearth::Identity::Password::weak_words($pw, %who, realm => $c->app->base_domain) : undef;
+}
+# the throttle's count for this address and client (Hearth::Identity::Throttle::check: { client, account, by, minutes })
+sub throttle ($c, $email, $client) {
+    return Hearth::Identity::Throttle::check_realm($c->app->store, $c->app->hearth, $email, $client, settings => $c->security);
+}
+# the account-wide count is anyone's to trip (wrong guesses from many addresses): a browser the account's owner trusted (its
+# cookie bound to that account) is let through it -- never through this client's own count. The password still has to be
+# right (security review 2026-12-30, #6). $t is the throttle's answer; 1 when this browser may go on.
+sub trusted_past_throttle ($c, $email, $client, $t = undef) {
     return 0 unless $c->cookie(BROWSER_COOKIE);
     my $store = $c->app->store;
-    return 0 if (eval { $store->recent_failures_from($client, 15) } // $c->app->max_failures) >= $c->app->max_failures;
+    $t //= $c->throttle($email, $client);
+    return 0 if ($t->{by} // '') eq 'client';
     my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
     return 0 unless $a && ($a->{status} // '') eq 'active';
     return $c->trusted_browser_of($a->{account_id}) ? 1 : 0;
@@ -1611,7 +1655,8 @@ sub admin_settings ($c, %o) {
                                                           min => Hearth::Identity::Store::STEP_UP_MINUTES_MIN, max => Hearth::Identity::Store::STEP_UP_MINUTES_MAX, stored => 0 };
     my $s = $c->current;
     my $left = defined $s->{second_factor_until_epoch} ? $s->{second_factor_until_epoch} - time : undef;
-    return $c->admin_render('admin_settings', active => 'settings', sf => $st, sf_left => $left, factor_on => ($c->app->admin_second_factor ? 1 : 0), dbuy => $c->domains_buy_view, %o);
+    return $c->admin_render('admin_settings', active => 'settings', sf => $st, sf_left => $left, factor_on => ($c->app->admin_second_factor ? 1 : 0), dbuy => $c->domains_buy_view,
+                            sec => scalar(eval { Hearth::Identity::Security::current($c->app->store, $c->app->hearth) }), %o);
 }
 # the domain purchase guard (Hearth::Domains::Buy; docs/domains.md "Buying a domain"): the realm's settings over the domains
 # nodes' config file (their facts); undef where the realm has no domains feature in sight (no table, no facts)
@@ -1662,6 +1707,43 @@ sub admin_settings_domains_buy ($c) {
     $c->app->log->info('domain purchase guard set by ' . Hearth::Util::one_line($s->{email}) . ": max_usd $v->{max_usd}, per_day $v->{per_day}");
     $c->flash(notice => ($v->{on} ? "Buying domains is on: at most \$$v->{max_usd} an order" : 'Buying domains is off (the ceiling is 0)') . ", $v->{per_day} order" . ($v->{per_day} == 1 ? '' : 's') . ' in any 24 hours.');
     return $c->redirect_to('/admin/settings#domains-buy');
+}
+# POST /admin/settings/security: the realm's sign-in security (Hearth::Identity::Security). The form sends every field;
+# only the ones changed from what holds now are written (a field left at the config file's or the default stays so);
+# default=all puts every one back. A fresh second-factor code on top of the page's step-up (purpose settings.security).
+sub admin_settings_security ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my $now = Hearth::Identity::Security::current($store, $c->app->hearth);
+    my %given;
+    if (($c->param('default') // '') eq 'all') { %given = map { $_ => undef } grep { $now->{from}{$_} eq 'realm' } Hearth::Identity::Security::keys_all() }
+    else {
+        for my $k (Hearth::Identity::Security::keys_all()) {
+            my $v = $c->param($k);
+            next unless defined $v && length($v =~ s/^\s+|\s+$//gr);
+            my $p = eval { Hearth::Identity::Security::parse($k, $v) };
+            return $c->admin_settings(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?\s*$//r) . '.', status => 400) unless defined $p;
+            next if $p == $now->{$k};
+            $given{$k} = $p;
+        }
+    }
+    return $c->admin_settings(notice => 'Nothing changed.') unless %given;
+    my $to = eval { Hearth::Identity::Security::prepare($store, $c->app->hearth, \%given) }
+        or return $c->admin_settings(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?\s*$//r) . '.', status => 400);
+    require Hearth::Identity::StepUp;
+    my ($ok, $why, $reason) = Hearth::Identity::StepUp::confirm($store, $s->{account_id}, Hearth::Identity::StepUp::typed(scalar $c->param('code')), purpose => Hearth::Identity::Security::PURPOSE,
+                                                                session_id => $s->{session_id}, client => $c->tx->remote_address, via => 'page');
+    unless ($ok) {
+        $c->app->log->warn('sign-in security settings: the step-up for ' . Hearth::Util::one_line($s->{email}) . " was refused: $reason");
+        $c->res->headers->header('Retry-After' => 600) if $reason eq 'too_many';
+        return $c->admin_settings(error => 'Changing the sign-in security settings needs a fresh code: ' . ucfirst($why) . '.', status => ($reason eq 'too_many' ? 429 : $reason eq 'missing' ? 400 : 403));
+    }
+    my $v = eval { Hearth::Identity::Security::apply($store, $c->app->hearth, $to, by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page') }
+        or return $c->admin_settings(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?$//r) . '.', status => 400);
+    $c->app->log->info('sign-in security settings set by ' . Hearth::Util::one_line($s->{email}) . ': ' . join(', ', map { "$_=" . ($to->{$_} // 'default') } sort keys %$to));
+    require Hearth::API::Admin;
+    $c->flash(notice => Hearth::API::Admin::security_said($now, $v, $to));
+    return $c->redirect_to('/admin/settings#security');
 }
 # POST /admin/settings/second-factor: minutes (5..1440) or default=1; new step-ups only, the ones made keep their expiry
 sub admin_settings_second_factor ($c) {
@@ -1785,8 +1867,7 @@ sub admin_add ($c) {
     my $admin = $c->param('admin') ? 1 : 0;
     return $c->admin_invite_page(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (defined(my $why = Hearth::Identity::Invites::reserved_refusal($email, Hearth::Identity::Invites::managed_domains($c->app->hearth)))) { return $c->admin_invite_page(error => $why) }
-    return $c->admin_invite_page(error => 'The password must be at least 10 characters.') if length($pw) < 10;
-    if (defined(my $why = Hearth::Identity::Password::weak_words($pw, email => $email, name => $name, realm => $c->app->base_domain))) { return $c->admin_invite_page(error => $why) }
+    if (defined(my $why = $c->password_refusal($pw, email => $email, name => $name))) { return $c->admin_invite_page(error => $why) }
     return $c->admin_invite_page(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
     my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => Hearth::Identity::Password::hash($pw), roles => [ 'user', ($admin ? 'admin' : ()) ], admin_second_factor => $c->app->admin_second_factor) };
     return $c->admin_invite_page(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
@@ -1815,11 +1896,11 @@ sub admin_password ($c) {
     my $store = $c->app->store;
     my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my $pw = $c->param('password') // '';
-    return $c->admin_account_page($a, error => 'The new password must be at least 10 characters.') if length($pw) < 10;
-    if (defined(my $why = Hearth::Identity::Password::weak_words($pw, email => $a->{email}, name => $a->{display_name}, realm => $c->app->base_domain))) { return $c->admin_account_page($a, error => $why) }
+    if (defined(my $why = $c->password_refusal($pw, email => $a->{email}, name => $a->{display_name}))) { return $c->admin_account_page($a, error => $why =~ s/^The password/The new password/r) }
     $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($pw));
-    $store->delete_other_sessions($a->{account_id}, '');
-    $c->flash(notice => "Password set for $a->{email}; their sessions were signed out.");
+    # an administrator sets a password when something went wrong: everything the account had signed in goes with the old one
+    my $n = $c->revoke_access($a->{account_id}, keep => '', reason => 'admin', via => 'page', by => $c->current->{email});
+    $c->flash(notice => "Password set for $a->{email}: " . Hearth::Identity::Store::revoked_words($n, all => 1) . '.');
     return $c->redirect_to(account_url($a));
 }
 
@@ -2176,14 +2257,19 @@ sub reset ($c) {
     my $store = $c->app->store;
     my ($new, $again) = map { $c->param($_) // '' } qw(password password2);
     $c->stash(t => $t);
-    return $c->render('reset', error => 'The password must be at least 10 characters.', status => 400) if length($new) < 10;
-    if (defined(my $why = Hearth::Identity::Password::weak_words($new, email => $t->{email}, name => $t->{display_name}, realm => $c->app->base_domain))) { return $c->render('reset', error => $why, status => 400) }
+    if (defined(my $why = $c->password_refusal($new, email => $t->{email}, name => $t->{display_name}))) { return $c->render('reset', error => $why, status => 400) }
     return $c->render('reset', error => 'The two copies differ.', status => 400) if $new ne $again;
     return $c->render('expired', status => 410) unless $t->{status} eq 'active';
     $store->set_password($t->{account_id}, Hearth::Identity::Password::hash($new));
     $store->spend_token($c->param('token'));
-    $store->delete_other_sessions($t->{account_id}, '');
-    $c->flash(notice => $t->{kind} eq 'invite' ? 'Your password is set. Sign in with it.' : 'Password changed; every session was signed out. Sign in with the new one.');
+    # a reset is for someone who may have lost control of the account: every session, personal API token, connected app
+    # (the phone apps included: they sign in again) and trusted browser goes with the old password (security review
+    # 2026-12-30, #2); the page says what went
+    my $sec = $c->security;
+    my $n = $c->revoke_access($t->{account_id}, keep => '', reason => $t->{kind} eq 'invite' ? 'invite' : 'reset', via => 'page',
+                              tokens => $sec->{reset_revokes_tokens}, apps => $sec->{reset_revokes_apps}, browsers => $sec->{reset_revokes_browsers});
+    $c->flash(notice => $t->{kind} eq 'invite' ? 'Your password is set. Sign in with it.'
+                      : 'Password changed. ' . ucfirst(Hearth::Identity::Store::revoked_words($n, all => 1)) . '. Sign in with the new password' . ($n->{apps} ? '; apps you disconnected here ask you to allow them again' : '') . '.');
     return $c->redirect_to('/login');
 }
 
@@ -2194,14 +2280,14 @@ sub login ($c) {
     my $store = $c->app->store;
     # too many failures lately, for this address or from this client: refuse before even checking
     my $client = $c->tx->remote_address;
-    my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
-    if ($fails >= $c->app->max_failures && !$c->trusted_past_throttle($email, $client)) {
+    my $t = $c->throttle($email, $client);
+    if ($t->{by} && !$c->trusted_past_throttle($email, $client, $t)) {
         eval { $store->login_throttled($email, $client) };
         # one journal line per refusal, for the badips feature's rules (docs/badips.md): "throttled" only when this client's own
         # failures reached the limit -- an account under attack from elsewhere must not get its owner's address banned
-        $c->app->log->warn(Hearth::Util::throttle_words($email, $client, (eval { $store->recent_failures_from($client, 15) } // 0) >= $c->app->max_failures));
-        $c->stash(error => 'Too many failed sign-ins for this address or from here. Wait 15 minutes and try again.', email => $email, next => $next);
-        $c->res->headers->header('Retry-After' => 900);
+        $c->app->log->warn(Hearth::Util::throttle_words($email, $client, $t->{by} eq 'client'));
+        $c->stash(error => "Too many failed sign-ins for this address or from here. Wait $t->{minutes} minutes and try again.", email => $email, next => $next);
+        $c->res->headers->header('Retry-After' => $t->{minutes} * 60);
         return $c->render('form', status => 429);
     }
     my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
@@ -2391,12 +2477,12 @@ sub auth ($c) {
 sub basic_session ($c, $email, $pw) {
     my $store = $c->app->store;
     my $client = $c->tx->remote_address;
-    my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
-    if ($fails >= $c->app->max_failures) {
+    my $t = $c->throttle($email, $client);
+    if ($t->{by}) {
         eval { $store->login_throttled($email, $client) };
-        $c->app->log->warn(Hearth::Util::throttle_words($email, $client, (eval { $store->recent_failures_from($client, 15) } // 0) >= $c->app->max_failures));
-        $c->res->headers->header('Retry-After' => 900);
-        $c->render(json => { error => 'too many failed sign-ins; wait 15 minutes' }, status => 429);
+        $c->app->log->warn(Hearth::Util::throttle_words($email, $client, $t->{by} eq 'client'));
+        $c->res->headers->header('Retry-After' => $t->{minutes} * 60);
+        $c->render(json => { error => "too many failed sign-ins; wait $t->{minutes} minutes" }, status => 429);
         return undef;
     }
     my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
@@ -2702,15 +2788,17 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 % layout 'hearth', title => ($t->{kind} eq 'invite' ? 'Set your password' : 'New password');
 <div class="narrow">
 <h1><%= $t->{kind} eq 'invite' ? 'Welcome' . (defined $t->{display_name} && length $t->{display_name} ? ", $t->{display_name}" : '') : 'Set a new password' %></h1>
-<p class="lead"><%= $t->{kind} eq 'invite' ? "Set the password for $t->{email}." : "For $t->{email}. Every signed-in session ends when it is set." %></p>
+% my $sec = eval { $c->security } // {};
+% my @also = (($sec->{reset_revokes_tokens} // 1) ? 'every personal API token' : (), ($sec->{reset_revokes_apps} // 1) ? 'every connected app (the phone apps too: they ask you to sign in again)' : (), ($sec->{reset_revokes_browsers} // 1) ? 'every trusted browser' : ());
+<p class="lead"><%= $t->{kind} eq 'invite' ? "Set the password for $t->{email}." : "For $t->{email}. When it is set, everything signed in to the account is signed out: every session" . (@also ? ', ' . join(', ', @also[0 .. $#also - 1]) . (@also > 1 ? ' and ' : '') . $also[-1] : '') . '.' %></p>
 % if ($error) {
 <p class="banner banner--error error"><%= $error %></p>
 % }
 <form method="post" action="/reset/<%= param('token') %>" class="panel"><div class="panel__body">
-  <div class="form-row"><label class="form-label" for="password">Password <small>(10 characters or more)</small></label>
-  <input class="form-input" id="password" name="password" type="password" autocomplete="new-password" required minlength="10" autofocus></div>
+  <div class="form-row"><label class="form-label" for="password">Password <small>(<%= password_min %> characters or more)</small></label>
+  <input class="form-input" id="password" name="password" type="password" autocomplete="new-password" required minlength="<%= password_min %>" autofocus></div>
   <div class="form-row"><label class="form-label" for="password2">Password, again</label>
-  <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10"></div>
+  <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="<%= password_min %>"></div>
   <div class="form-actions"><button type="submit" class="btn btn-primary">Set password</button></div>
 </div></form>
 </div>
@@ -3075,10 +3163,11 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 <form method="post" action="/account/password">
   <div class="form-row"><label class="form-label" for="current">Current password</label>
   <input class="form-input" id="current" name="current" type="password" autocomplete="current-password" required></div>
-  <div class="form-row"><label class="form-label" for="password">New password <small>(10 characters or more)</small></label>
-  <input class="form-input" id="password" name="password" type="password" autocomplete="new-password" required minlength="10"></div>
+  <div class="form-row"><label class="form-label" for="password">New password <small>(<%= password_min %> characters or more)</small></label>
+  <input class="form-input" id="password" name="password" type="password" autocomplete="new-password" required minlength="<%= password_min %>"></div>
   <div class="form-row"><label class="form-label" for="password2">New password, again</label>
-  <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10"></div>
+  <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="<%= password_min %>"></div>
+  <div class="form-row"><label><input type="checkbox" name="revoke_all" value="1"<%= (eval { $c->security->{revoke_all_default} }) ? ' checked' : '' %>> Also disconnect apps, revoke personal API tokens and forget trusted browsers <small>(every other session is signed out either way; tick this if someone else may have had your password)</small></label></div>
   <div class="form-actions"><button type="submit" class="btn btn-primary">Change password</button></div>
 </form>
 </div></section>
@@ -3191,6 +3280,9 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 % if ($any_factor) {
   <div class="form-row"><label class="form-label" for="recovery-code">Your second factor <small>(a change needs <%= $code_hint %>)</small></label>
   <input class="form-input" id="recovery-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false"></div>
+% } else {
+  <div class="form-row"><label class="form-label" for="recovery-current">Your current password <small>(a new address needs it: a forgot-password link goes there)</small></label>
+  <input class="form-input" id="recovery-current" name="current" type="password" autocomplete="current-password"></div>
 % }
   <div class="form-actions"><button type="submit" class="btn">Save</button></div>
 </form>
@@ -3603,7 +3695,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <section class="panel" id="password"><div class="panel__head"><h2 class="panel__title">Set a password</h2></div><div class="panel__body">
 <p>Their sessions end when it is set; they can change it on their account page.</p>
 <form method="post" action="/admin/accounts/password"><input type="hidden" name="email" value="<%= $a->{email} %>">
-  <div class="form-row"><label class="sr-only" for="pw">New password</label><input class="form-input" id="pw" name="password" type="password" placeholder="new password (10 characters or more)" minlength="10" required autocomplete="new-password"></div>
+  <div class="form-row"><label class="sr-only" for="pw">New password</label><input class="form-input" id="pw" name="password" type="password" placeholder="new password (<%= password_min %> characters or more)" minlength="<%= password_min %>" required autocomplete="new-password"></div>
   <div class="form-actions"><button type="submit" class="btn">Set password</button></div></form>
 </div></section>
 <section class="panel" id="link"><div class="panel__head"><h2 class="panel__title"><%= $has_password ? 'Reset link' : 'Invitation link' %></h2></div><div class="panel__body">
@@ -3679,6 +3771,45 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <form method="post" action="/admin/settings/second-factor"><input type="hidden" name="default" value="1"><button type="submit" class="btn btn-sm">Back to the default (<%= $sf->{default} %> minutes)</button></form>
 % }
 </div></section>
+% if (my $sec = stash('sec')) {
+%   my $src = sub { my $k = shift; $sec->{from}{$k} eq 'realm' ? '' : $sec->{from}{$k} eq 'config' ? ' (the config file)' : ' (the default)' };
+%   my $onoff = begin
+%     my ($k, $label) = @_;
+  <div class="form-row"><label class="form-label" for="sec-<%= $k %>"><%= $label %><small><%= $src->($k) %></small></label>
+  <select class="form-input" id="sec-<%= $k %>" name="<%= $k %>" style="max-width:7rem"><option value="on"<%= $sec->{$k} ? ' selected' : '' %>>on</option><option value="off"<%= $sec->{$k} ? '' : ' selected' %>>off</option></select></div>
+%   end
+%   my $num = begin
+%     my ($k, $label) = @_;
+  <div class="form-row"><label class="form-label" for="sec-<%= $k %>"><%= $label %> <small>(<%= $sec->{bounds}{$k}{min} %> to <%= $sec->{bounds}{$k}{max} %>)<%= $src->($k) %></small></label>
+  <input class="form-input" id="sec-<%= $k %>" name="<%= $k %>" type="number" min="<%= $sec->{bounds}{$k}{min} %>" max="<%= $sec->{bounds}{$k}{max} %>" step="1" value="<%= $sec->{$k} %>" style="max-width:9rem"></div>
+%   end
+<section class="panel" id="security"><div class="panel__head"><h2 class="panel__title">Sign-in security</h2></div><div class="panel__body">
+<p>How hard guessing a password is, what a forgot-password reset takes with it, and the password rules -- for the whole realm: the sign-in page, the API's sign-in and HTTP Basic (calendar and contacts sync, WebDAV). Set here, they come before the config file's <code>features.login.max_failures</code> and <code>max_failures_account</code>.</p>
+%   unless ($sec->{stored}) {
+<p class="banner banner--info">The realm's settings are not in the database yet (identity 019): run <code>sudo hearth apply</code> on an identity node. Until then the config file's numbers and the defaults hold.</p>
+%   }
+<form method="post" action="/admin/settings/security">
+<h3>Failed sign-ins</h3>
+<p class="text-muted">A client address is refused after this many failures in its window; an account after its own number from every client together -- guesses from many addresses cannot lock it out at the client's number. A browser the account's owner trusted goes past the account's count, never past the client's.</p>
+  <%= $num->('client_failures', 'Per client address') %><%= $num->('client_minutes', 'Its window, minutes') %>
+  <%= $num->('account_failures', 'Per account, from every client') %><%= $num->('account_minutes', 'Its window, minutes') %>
+<h3>A forgot-password reset also</h3>
+<p class="text-muted">Every session ends either way. The phone apps are connected apps: disconnected, they ask the person to sign in again.</p>
+  <%= $onoff->('reset_revokes_tokens', 'Revokes personal API tokens') %><%= $onoff->('reset_revokes_apps', 'Disconnects apps') %><%= $onoff->('reset_revokes_browsers', 'Forgets trusted browsers') %>
+<h3>Passwords</h3>
+  <%= $onoff->('revoke_all_default', 'The account page\'s "Also disconnect apps, revoke tokens, forget browsers" ticked by default') %>
+  <%= $onoff->('weak_check', 'Refuse easy passwords (common words, the address, keyboard runs)') %><%= $num->('min_length', 'The shortest password') %>
+<p>Session ids stored hashed: <strong><%= $sec->{session_ids_hashed} ? 'yes' : 'no' %></strong><%= $sec->{session_ids_hashed} ? '' : ' -- turned on once by sudo hearth account sessions hash on an identity node, after every node runs 0.132 or later' %>.</p>
+  <div class="form-row"><label class="form-label" for="sec-code">Code <small>(authenticator app, or a recovery code)</small></label>
+  <input class="form-input" id="sec-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required style="max-width:9rem"></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Save</button></div>
+</form>
+<p class="text-muted">A change here asks for a fresh code from your second factor, besides the admin page's step-up (a code is good once). Only what you changed is written; root's <code>sudo hearth account security</code> does the same without a code.<% if ($sec->{custom} && $sec->{updated_by}) { %> Last set by <%= $sec->{updated_by} %><%= $sec->{updated_at} ? ' on ' . when_text($sec->{updated_at}) : '' %>.<% } %></p>
+%   if ($sec->{custom}) {
+<form method="post" action="/admin/settings/security" class="search-row"><input type="hidden" name="default" value="all"><label class="form-label" for="sec-code2">Code</label><input class="form-input" id="sec-code2" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required style="max-width:9rem"><button type="submit" class="btn btn-sm">Back to the config file's and the defaults</button></form>
+%   }
+</div></section>
+% }
 % if (my $db = stash('dbuy')) {
 <section class="panel" id="domains-buy"><div class="panel__head"><h2 class="panel__title">Buying domains</h2></div><div class="panel__body">
 <p>The guard of <a href="/admin/domains#buy">Domains -> Buy a domain</a> (and <code>hearth domains buy</code>, the API's domains-buy): the most one order may cost, in dollars -- <strong>0 turns buying off</strong> -- and how many orders any 24 hours may hold. Set here, they hold for the whole realm and come before the config file's <code>features.domains.buy</code> on the domains nodes; Back to the config file's puts a number back to the config.</p>
@@ -3730,8 +3861,8 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <input class="form-input" id="email" name="email" type="email" required></div>
   <div class="form-row"><label class="form-label" for="name">Name <small>(optional)</small></label>
   <input class="form-input" id="name" name="name" type="text"></div>
-  <div class="form-row"><label class="form-label" for="password">Password <small>(10 characters or more)</small></label>
-  <input class="form-input" id="password" name="password" type="password" minlength="10" required autocomplete="new-password"></div>
+  <div class="form-row"><label class="form-label" for="password">Password <small>(<%= password_min %> characters or more)</small></label>
+  <input class="form-input" id="password" name="password" type="password" minlength="<%= password_min %>" required autocomplete="new-password"></div>
   <label class="check"><input type="checkbox" name="admin" value="1"> admin role</label>
   <div class="form-actions"><button type="submit" class="btn btn-primary">Add account</button></div>
 </form>
