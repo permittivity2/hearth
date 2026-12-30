@@ -1,3 +1,18 @@
+hearthd (0.129.0) unstable; urgency=medium
+
+  * registrar: a second driver, `porkbun` (`hearth registrar provider add
+    <name> --type porkbun`, the two key lines on stdin): domains, standing,
+    nameservers, glue, contacts, availability; every write carries an
+    Idempotency-Key reused across its retries. `provider add` takes the
+    per-type options; `hearth export | import` carries the two-line key.
+  * domains: `hearth domains buy <domain>` (dry run by default; a real
+    order needs --confirm and --cost, `features.domains.buy.max_usd` above
+    0, the price from the registrar's own answer, the domains vip holder);
+    the order's key is stored (identity/024) before the request leaves, so
+    a retry never orders twice. API `domains-buy`, hearth-cli
+    `admin domains buy`.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 29 Dec 2026 21:15:14 -0600
 hearthd (0.128.0) unstable; urgency=medium
 
   * edge: a pool can be shared sticky per client (`hash`, nginx consistent

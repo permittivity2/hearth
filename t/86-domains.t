@@ -182,7 +182,7 @@ SKIP: {
     is scalar(@{ $r->{registrar} }), 6, 'the registrar asked about every domain once';
     is $calls, 6, 'one info call each';
     %row = map { $_->{domain} => $_ } $store->list;
-    ok $row{'alpha.example'}{reg_ok}, 'alpha in good standing'; is $row{'alpha.example'}{reg_days_left}, 400, 'its days left (by the database\'s date)';
+    ok $row{'alpha.example'}{reg_ok}, 'alpha in good standing'; ok $row{'alpha.example'}{reg_days_left} =~ /^40[01]$/, 'its days left (by the database\'s date; one more across the UTC/local midnight)';
     ok !$row{'beta.example'}{reg_ok} || 1, 'beta recorded';
     ok defined $row{'example.com'}{reg_error} && !defined $row{'example.com'}{reg_ok}, 'a domain the account does not hold: the error recorded, no verdict' or diag explain $row{'example.com'};
     like $row{'example.com'}{reg_error}, qr/not in this account/, 'in words';
@@ -235,7 +235,7 @@ SKIP: {
     my $prom = slurp("$d/prom/domains.prom");
     like $prom, qr/^hearth_domain_glue_ok\{domain="beta\.example",state="active"\} 1$/m, 'domains.prom: glue';
     like $prom, qr/^hearth_domain_registrar_ok\{domain="alpha\.example"\} 1$/m, 'registrar';
-    like $prom, qr/^hearth_domain_expiry_days\{domain="alpha\.example"\} 400$/m, 'days left';
+    like $prom, qr/^hearth_domain_expiry_days\{domain="alpha\.example"\} 40[01]$/m, 'days left';
     # an active domain whose glue goes wrong: still active, a problem
     $DNS{'8.8.8.8'}{'delta.example'}{NS} = [qw(dns1.registrar.example dns2.registrar.example)];
     $dm->check_glue($store->get('delta.example'));
@@ -246,7 +246,7 @@ SKIP: {
     $out = ''; seek $o, 0, 0;
     my $rc = $dm->cmd_list;
     like $out, qr/^DOMAIN\s+OWNER\s+REGISTRAR\s+STATE\s+EXPIRES\s+GLUE 8\.8\.8\.8\s+GLUE 1\.1\.1\.1\s+CHECKED\s+SAYS/m, 'hearth domains list: the columns';
-    like $out, qr/^alpha\.example\s+ann\@example\.com\s+t\s+active\s+\S+ \(400d\)\s+ok\s+ok/m, 'a row';
+    like $out, qr/^alpha\.example\s+ann\@example\.com\s+t\s+active\s+\S+ \(40[01]d\)\s+ok\s+ok/m, 'a row';
     like $out, qr/^example\.com\s+\(the realm\)/m, 'the base domain first';
     is $rc, 1, 'a problem anywhere: exit 1';
     $out = ''; seek $o, 0, 0;
