@@ -1,3 +1,20 @@
+hearthd (0.137.0) unstable; urgency=medium
+
+  * app passwords are optional: the realm setting `app_passwords_enforce`
+    now defaults to `off`, so no account is asked to use them unless its
+    owner opts in on the account page (or `hearth-cli app-passwords
+    require`) or an administrator sets the realm to `second_factor` or
+    `all`. When a realm turns the requirement on, every account gets the
+    full grace period from that moment (the 0.136.0 migration's start
+    dates are cleared). No notice mail, banner or refusal while it is off.
+    schema identity/032.
+  * 0.136.0 (app passwords: one per device for mail, calendars, contacts
+    and files, scopes, a fresh code to make one, revoked by a lock or a
+    resetting password change, `hearth-cli app-passwords`, account page
+    block, schema identity/031) went to mailmasker.dev only; production
+    gets it with this release.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 30 Dec 2026 17:20:56 -0600
 hearthd (0.136.0) unstable; urgency=medium
 
   * app passwords: a password Hearth makes (xxxx-xxxx-xxxx-xxxx, shown
