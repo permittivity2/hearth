@@ -20,6 +20,12 @@ package Hearth::Identity::Security;
 #   notice_window_hours 6    the security notices (Hearth::Security::Notice): after the first notice mail, further events
 #                            within this many hours fold into one follow-up mail sent when it ends (1..48)
 #   notice_new_place   on    a notice for a sign-in from a new place (a network and a browser not seen in 30 days)
+#   app_passwords_enforce   second_factor   whose MAIN password IMAP, SMTP submission, CalDAV/CardDAV and WebDAV refuse, so
+#                            that only app passwords work there (Hearth::Identity::AppPasswords; identity 031): second_factor
+#                            = every account with a second factor, all = every account, off = none (an account may still
+#                            opt in itself)
+#   app_passwords_grace_days 14  the days the main password still works there after the requirement starts (0..90; 0 = none):
+#                            each use mails a notice, at most one a day
 #
 # and, read-only here, session_ids_hashed (`sudo hearth account sessions hash` turns it on). Changing any of them on the
 # page or over the API needs a fresh second-factor code (Hearth::Identity::StepUp, purpose settings.security); root's
@@ -43,6 +49,9 @@ use constant FIELDS => [
     # the security notices (Hearth::Security::Notice; identity 030)
     { key => 'notice_window_hours',    name => 'security_notice_window_hours', kind => 'int', default => 6, min => 1, max => 48 },
     { key => 'notice_new_place',       name => 'security_notice_new_place', kind => 'bool', default => 1 },
+    # app passwords (identity 031): the same names identity.app_password_state() reads
+    { key => 'app_passwords_enforce',    name => 'app_passwords_enforce',    kind => 'enum', default => 'second_factor', values => [qw(second_factor all off)] },
+    { key => 'app_passwords_grace_days', name => 'app_passwords_grace_days', kind => 'int',  default => 14, min => 0, max => 90 },
 ];
 my %BY_KEY = map { $_->{key} => $_ } @{ +FIELDS };
 sub field ($key) { return $BY_KEY{$key} }
@@ -56,6 +65,7 @@ use constant WORDS => {
     reset_revokes_browsers => 'a reset forgets trusted browsers', revoke_all_default => 'the password change\'s "also disconnect" box ticked by default',
     weak_check => 'easy passwords refused', min_length => 'the shortest password',
     notice_window_hours => 'the security notices\' window (hours)', notice_new_place => 'a notice for a sign-in from a new place',
+    app_passwords_enforce => 'whose main password mail, calendar and file programs refuse (second_factor, all, off)', app_passwords_grace_days => 'the days the main password still works there',
 };
 
 sub _login_cfg ($hearth) { my $f = ref $hearth eq 'HASH' && ref $hearth->{features} eq 'HASH' ? $hearth->{features}{login} : undef; return ref $f eq 'HASH' ? $f : {} }
@@ -72,6 +82,11 @@ sub parse ($key, $v) {
         return 1 if $t =~ /^(?:1|true|yes|on)$/;
         return 0 if $t =~ /^(?:0|false|no|off)$/;
         die "$key is true or false (or default)\n";
+    }
+    if ($f->{kind} eq 'enum') {
+        my $t = !ref $v ? lc($v =~ s/^\s+|\s+$//gr) =~ tr/-/_/r : '';
+        return $t if grep { $_ eq $t } @{ $f->{values} };
+        die "$key is one of " . join(', ', @{ $f->{values} }) . " (or default)\n";
     }
     die "$key is a whole number, $f->{min} to $f->{max} (or default)\n" unless !ref $v && "$v" =~ /^\s*(\d{1,7})\s*$/ && $1 >= $f->{min} && $1 <= $f->{max};
     return $1 + 0;
@@ -144,9 +159,9 @@ sub apply ($store, $hearth, $to, %o) {
     } or do { my $e = $@; eval { $dbh->rollback }; die Hearth::Util::errmsg($e) . "\n" };
     my $after = current($store, $hearth);
     for my $k (sort keys %$to) {
-        next if $before->{$k} == $after->{$k} && $before->{from}{$k} eq $after->{from}{$k};
+        next if "$before->{$k}" eq "$after->{$k}" && $before->{from}{$k} eq $after->{from}{$k};
         my $f = field($k);
-        my $show = sub ($v) { $f->{kind} eq 'bool' ? ($v ? JSON::PP::true : JSON::PP::false) : $v + 0 };
+        my $show = sub ($v) { $f->{kind} eq 'bool' ? ($v ? JSON::PP::true : JSON::PP::false) : $f->{kind} eq 'enum' ? "$v" : $v + 0 };
         eval { $store->audit($by->{account_id}, 'settings.changed', { name => $f->{name}, from => $show->($before->{$k}), to => $show->($after->{$k}),
                                                                        ($after->{from}{$k} ne 'realm' ? (default => JSON::PP::true) : ()),
                                                                        (defined $o{via} ? (via => $o{via}) : ()), (defined $by->{email} ? (by => $by->{email}) : ()) }) };
@@ -157,8 +172,8 @@ sub apply ($store, $hearth, $to, %o) {
 # the JSON the API answers (and `hearth account security --json` prints): the values flat, bools as JSON booleans
 sub json ($v) {
     my %out;
-    for my $f (@{ +FIELDS }) { $out{ $f->{key} } = $f->{kind} eq 'bool' ? ($v->{ $f->{key} } ? JSON::PP::true : JSON::PP::false) : $v->{ $f->{key} } + 0 }
-    my %defaults = map { $_->{key} => ($_->{kind} eq 'bool' ? ($_->{default} ? JSON::PP::true : JSON::PP::false) : $_->{default} + 0) } @{ +FIELDS };
+    for my $f (@{ +FIELDS }) { $out{ $f->{key} } = $f->{kind} eq 'bool' ? ($v->{ $f->{key} } ? JSON::PP::true : JSON::PP::false) : $f->{kind} eq 'enum' ? "$v->{ $f->{key} }" : $v->{ $f->{key} } + 0 }
+    my %defaults = map { $_->{key} => ($_->{kind} eq 'bool' ? ($_->{default} ? JSON::PP::true : JSON::PP::false) : $_->{kind} eq 'enum' ? $_->{default} : $_->{default} + 0) } @{ +FIELDS };
     return { %out, from => { %{ $v->{from} } }, defaults => \%defaults, bounds => { map { $_ => { min => $v->{bounds}{$_}{min} + 0, max => $v->{bounds}{$_}{max} + 0 } } keys %{ $v->{bounds} } },
              custom => ($v->{custom} ? JSON::PP::true : JSON::PP::false), updated_at => $v->{updated_at}, updated_by => (length($v->{updated_by} // '') ? $v->{updated_by} : undef),
              stored => ($v->{stored} ? JSON::PP::true : JSON::PP::false), session_ids_hashed => ($v->{session_ids_hashed} ? JSON::PP::true : JSON::PP::false) };
@@ -174,6 +189,8 @@ sub lines ($v) {
             'the password change\'s "also disconnect apps, tokens, browsers" ticked by default: ' . $yes->($v->{revoke_all_default}),
             "passwords: at least $v->{min_length} characters, easy ones refused: " . $yes->($v->{weak_check}),
             "security notices: further events within $v->{notice_window_hours} hours of a notice fold into one follow-up mail; a notice for a sign-in from a new place: " . $yes->($v->{notice_new_place}),
+            'app passwords required on mail, calendars, contacts and files (the main password refused there) for: ' . ({ second_factor => 'every account with a second factor', all => 'every account', off => 'no account but those that opt in' }->{ $v->{app_passwords_enforce} } // $v->{app_passwords_enforce})
+              . ($v->{app_passwords_enforce} eq 'off' ? '' : '; the main password still works there for ' . ($v->{app_passwords_grace_days} ? "$v->{app_passwords_grace_days} days" : 'no days') . ' after the requirement starts') . $src->('app_passwords_enforce'),
             'session ids stored hashed: ' . $yes->($v->{session_ids_hashed}) . ($v->{session_ids_hashed} ? '' : ' (sudo hearth account sessions hash, once every node runs 0.132 or later)'),
             ($v->{custom} && $v->{updated_by} ? ("last set by $v->{updated_by}" . ($v->{updated_at} ? " at $v->{updated_at}" : '')) : ()));
 }

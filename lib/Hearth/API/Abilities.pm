@@ -5,7 +5,7 @@ use JSON::PP ();
 
 # The contract of the API: every ability's record -- id, title, method, path, who, scope, summary, description,
 # parameters, example body and answer, status, notes -- in the order the reference shows them, with no code attached.
-# Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search, ::Chat, ::Devices and ::Admin register the routes from these records
+# Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search, ::Chat, ::Devices, ::AppPasswords and ::Admin register the routes from these records
 # at the API daemon's startup (Hearth::API::App's ability(), the one way a route is added), each binding the handler
 # named after the id: the ability `block-address` runs Hearth::API::Account::block_address. The login daemon loads this
 # module too, with no API running, for the account page's API section (docs/login.md): the abilities an account may
@@ -2018,6 +2018,75 @@ my @DEVICES = (
     },
 );
 
+# ---- app passwords (docs/login.md "App passwords"; Hearth::API::AppPasswords, schema identity 031): a password Hearth makes for
+# one mail program, calendar app or file manager each, shown once, that opens only mail (IMAP, sending), calendars and contacts
+# (CalDAV/CardDAV) and files (WebDAV) -- never a sign-in, the account page, an ability or OAuth. The `about` of these
+# parameters never says the word for a secret: hearth-cli asks at a prompt for any field whose words carry it.
+my $AP_ROW = '{"id": 7, "name": "Thunderbird on the laptop", "scopes": ["mail", "calendar", "contacts"], "device": {"uuid": "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d", "name": "Laptop"}, "created_at": "2026-12-30T10:00:00Z", "last_used_at": "2026-12-30T11:00:00Z", "last_used_addr": "192.0.2.10", "last_used_service": "mail", "revoked_at": null, "revoked_why": null}';
+my $AP_POLICY = '{"state": "grace", "required": true, "why": "second_factor", "since": "2026-12-30T10:00:00Z", "main_password_until": "2027-01-13T10:00:00Z", "opted_in": false, "words": "App passwords are required (the account has a second factor): your main password stops working for mail, calendars, contacts and files on 2027-01-13. Make an app password for each program before then."}';
+my $AP_CODE = 'With a second factor enrolled this asks for a FRESH code in `code` (the authenticator app\'s six digits, ten from a code mailed for this session, or a recovery code), checked by Hearth::Identity::StepUp (purpose app_passwords) and audited; without one no code is asked.';
+my @APP_PASSWORDS = (
+    {
+        id => 'app-passwords', title => 'List my app passwords', method => 'GET', path => '/app-passwords', who => 'signed-in', scope => 'read',
+        summary => 'The app passwords of the account -- name, services, device, made, last used and from where -- and the account\'s rule on its main password for mail, calendar, contacts and files programs. Never a secret.',
+        description => 'An app password opens only the services in `scopes`: mail (IMAP and SMTP submission), calendar and contacts (CalDAV/CardDAV at calendar.<base_domain>: one server serves both, so either opens it), files (WebDAV). It never signs in to a page, the API or OAuth. '
+                     . '`policy` says what the MAIN password may still do there: `state` off (it works, app passwords beside it), grace (it works until `main_password_until`, each use mails a notice, one a day), on (refused: only app passwords). `why`: opted_in (the account asked, app-passwords-require), second_factor (the realm requires app passwords of every account with a second factor -- the default), realm (of every account). Revoked ones are left out unless all=1 (kept 90 days).',
+        params => [ { name => 'all', in => 'query', about => '1: the revoked ones too, with revoked_at.', example => '1' } ],
+        response => '{"items": [' . $AP_ROW . '], "total": 1, "policy": ' . $AP_POLICY . '}',
+    },
+    {
+        id => 'app-password-create', title => 'Make an app password', method => 'POST', path => '/app-passwords', who => 'signed-in', scope => 'write', status => 201, mcp => 0,
+        summary => 'A new app password for one program: the answer carries it ONCE, in `password` (xxxx-xxxx-xxxx-xxxx); it is never shown again.',
+        description => 'Type it into the program as the password, with the account\'s address as the user name, dashes included. `scopes` limits it to some services (all four by default); `device` ties it to one of your devices: removing the device revokes it. 50 live ones per account at most. Audited, and a security notice is mailed. ' . $AP_CODE,
+        params => [ { name => 'name', in => 'body', required => 1, about => 'What it is for: the program or the device ("Thunderbird on the laptop"); up to 100 characters.', example => 'Thunderbird on the laptop' },
+                    { name => 'scopes', in => 'body', about => 'The services it opens, a list of mail, calendar, contacts, files (all four when left out).', example => '["mail", "calendar", "contacts"]' },
+                    { name => 'device', in => 'body', about => 'One of your devices (its uuid) it belongs to: removing that device revokes it.', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' },
+                    { name => 'code', in => 'body', type => 'code', about => 'A fresh second-factor code, when the account has a second factor. Asked for at the prompt by hearth-cli (--code).', example => '123456' } ],
+        body => '{"name": "Thunderbird on the laptop", "scopes": ["mail", "calendar", "contacts"], "code": "123456"}',
+        response => '{"password": "k7mp-2xqa-hv9r-tw4e", "id": 7, "name": "Thunderbird on the laptop", "scopes": ["mail", "calendar", "contacts"], "device": null, "created_at": "2026-12-30T10:00:00Z", "last_used_at": null, "last_used_addr": null, "last_used_service": null, "revoked_at": null, "revoked_why": null, "said": "Type it into the program as its password, with ann@example.com as the user name. It is not shown again."}',
+        notes => [ 'No name, an unknown service, a device that is not yours, or 50 live ones already: 400 before any code is looked at.', 'With a factor: no code 400, a wrong or used one 403, too many wrong codes in ten minutes 429.', 'An app\'s token (OAuth) may not make one: that is the person\'s, on the account page or with hearth-cli.' ],
+    },
+    {
+        id => 'app-password-rename', title => 'Rename an app password', method => 'PATCH', path => '/app-passwords/:id', who => 'signed-in', scope => 'write',
+        summary => 'A new name for one of the account\'s app passwords.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'Its id (app-passwords lists them).', example => '7' },
+                    { name => 'name', in => 'body', required => 1, about => 'The new name, up to 100 characters.', example => 'Thunderbird on the new laptop' } ],
+        response => $AP_ROW,
+        notes => [ 'An id that is not one of yours: 404; a revoked one: 400.' ],
+    },
+    {
+        id => 'app-password-revoke', title => 'Revoke an app password', method => 'DELETE', path => '/app-passwords/:id', who => 'signed-in', scope => 'write',
+        summary => 'One app password stops working at once, everywhere; the others and the main password are untouched.',
+        description => 'The program that held it is asked for a password at its next sign-in. The row is kept 90 days, marked revoked. Audited, and a security notice is mailed. Revoking a revoked one answers the same.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'Its id (app-passwords lists them).', example => '7' } ],
+        response => '{"id": 7, "name": "Thunderbird on the laptop", "scopes": ["mail", "calendar", "contacts"], "device": null, "created_at": "2026-12-30T10:00:00Z", "last_used_at": "2026-12-30T11:00:00Z", "last_used_addr": "192.0.2.10", "last_used_service": "mail", "revoked_at": "2026-12-30T12:00:00Z", "revoked_why": "revoked"}',
+        notes => [ 'An id that is not one of yours: 404.', 'An app\'s token (OAuth) may not revoke one.' ],
+    },
+    {
+        id => 'app-passwords-require', title => 'Require app passwords of my account', method => 'PUT', path => '/app-passwords/required', who => 'signed-in', scope => 'write', mcp => 0,
+        summary => 'Your own choice: true = mail, calendar, contacts and files programs take only app passwords from now on (the main one refused there at once); false = your choice withdrawn.',
+        description => 'Beside the realm\'s rule (app_passwords_enforce: by default every account with a second factor must use app passwords there, after a grace): withdrawing your own choice does not lift the realm\'s. The answer is the policy as app-passwords shows it. Make the app passwords first: a program still on the main password is refused at once. ' . $AP_CODE,
+        params => [ { name => 'required', in => 'body', required => 1, about => 'true or false.', example => 'true' },
+                    { name => 'code', in => 'body', type => 'code', about => 'A fresh second-factor code, when the account has a second factor. Asked for at the prompt by hearth-cli (--code).', example => '123456' } ],
+        body => '{"required": true, "code": "123456"}',
+        response => '{"state": "on", "required": true, "why": "opted_in", "since": "2026-12-30T10:00:00Z", "main_password_until": "2026-12-30T10:00:00Z", "opted_in": true, "words": "App passwords are required (you asked for it): mail programs, calendar and contact apps and file managers sign in with an app password; your main password no longer works there."}',
+    },
+    {
+        id => 'admin-app-passwords', title => 'List an account\'s app passwords', method => 'GET', path => '/admin/accounts/#id/app-passwords', who => 'admin',
+        summary => 'One account\'s app passwords (names, services, last used; never a secret) and its rule on the main password.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' },
+                    { name => 'all', in => 'query', about => '1: the revoked ones too.', example => '1' } ],
+        response => '{"email": "ann@example.com", "account_id": 12, "items": [' . $AP_ROW . '], "total": 1, "policy": ' . $AP_POLICY . '}',
+    },
+    {
+        id => 'admin-app-password-revoke', title => 'Revoke an account\'s app password', method => 'DELETE', path => '/admin/accounts/#id/app-passwords/:pid', who => 'admin',
+        summary => 'One app password of an account stops working at once (a lost laptop, a program that misbehaves). Audited on the account, and the person is mailed a notice.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' },
+                    { name => 'pid', in => 'path', required => 1, about => 'The app password\'s id (admin-app-passwords lists them).', example => '7' } ],
+        response => '{"email": "ann@example.com", "id": 7, "name": "Thunderbird on the laptop", "scopes": ["mail"], "device": null, "created_at": "2026-12-30T10:00:00Z", "last_used_at": null, "last_used_addr": null, "last_used_service": null, "revoked_at": "2026-12-30T12:00:00Z", "revoked_why": "revoked by an administrator"}',
+    },
+);
+
 my @ADMIN = (
 # ---- accounts -------------------------------------------------------------------------------------------------
     {
@@ -2633,8 +2702,9 @@ my @ADMIN = (
                      . '`client_failures` in `client_minutes` (10 in 15): failed sign-ins from one client address before it is refused; `account_failures` in `account_minutes` (50 in 15): for one account from every client -- the sign-in page, the API\'s sign-in and HTTP Basic (calendar and contacts sync, WebDAV) alike. '
                      . '`reset_revokes_tokens`, `reset_revokes_apps`, `reset_revokes_browsers` (all true): what a forgot-password reset takes besides every session. `revoke_all_default` (false): the account page\'s "Also disconnect apps ..." box ticked by default, and change-password\'s revoke_all when the body leaves it out. '
                      . '`weak_check` (true) and `min_length` (10): the password rules at every door where a password is chosen. `session_ids_hashed`: read-only here, `sudo hearth account sessions hash` turns it on. '
+                     . '`app_passwords_enforce` (second_factor; all, off): whose MAIN password IMAP, SMTP submission, CalDAV/CardDAV and WebDAV refuse so that only app passwords work there -- every account with a second factor, every account, or none but those that opt in; `app_passwords_grace_days` (14; 0 to 90): how long the main password still works there after the requirement starts, each use mailing a notice (docs/login.md "App passwords"). '
                      . '`from` says per setting where it comes from (`realm`: set here; `config`: features.login.max_failures or max_failures_account in the config file; `default`), with `defaults`, `bounds` (min and max of the numbers), `custom`, `updated_at`, `updated_by`, `stored` (false before identity 019: nothing can be set yet).',
-        response => '{"client_failures": 10, "client_minutes": 15, "account_failures": 50, "account_minutes": 15, "reset_revokes_tokens": true, "reset_revokes_apps": true, "reset_revokes_browsers": true, "revoke_all_default": false, "weak_check": true, "min_length": 10, "session_ids_hashed": false, "from": {"client_failures": "default", "client_minutes": "default", "account_failures": "default", "account_minutes": "default", "reset_revokes_tokens": "default", "reset_revokes_apps": "default", "reset_revokes_browsers": "default", "revoke_all_default": "default", "weak_check": "default", "min_length": "default"}, "defaults": {"client_failures": 10, "client_minutes": 15, "account_failures": 50, "account_minutes": 15, "reset_revokes_tokens": true, "reset_revokes_apps": true, "reset_revokes_browsers": true, "revoke_all_default": false, "weak_check": true, "min_length": 10}, "bounds": {"client_failures": {"min": 3, "max": 1000}, "client_minutes": {"min": 3, "max": 1440}, "account_failures": {"min": 3, "max": 100000}, "account_minutes": {"min": 3, "max": 1440}, "min_length": {"min": 8, "max": 128}}, "custom": false, "updated_at": null, "updated_by": null, "stored": true}',
+        response => '{"client_failures": 10, "client_minutes": 15, "account_failures": 50, "account_minutes": 15, "reset_revokes_tokens": true, "reset_revokes_apps": true, "reset_revokes_browsers": true, "revoke_all_default": false, "weak_check": true, "min_length": 10, "app_passwords_enforce": "second_factor", "app_passwords_grace_days": 14, "session_ids_hashed": false, "from": {"client_failures": "default", "client_minutes": "default", "account_failures": "default", "account_minutes": "default", "reset_revokes_tokens": "default", "reset_revokes_apps": "default", "reset_revokes_browsers": "default", "revoke_all_default": "default", "weak_check": "default", "min_length": "default"}, "defaults": {"client_failures": 10, "client_minutes": 15, "account_failures": 50, "account_minutes": 15, "reset_revokes_tokens": true, "reset_revokes_apps": true, "reset_revokes_browsers": true, "revoke_all_default": false, "weak_check": true, "min_length": 10}, "bounds": {"client_failures": {"min": 3, "max": 1000}, "client_minutes": {"min": 3, "max": 1440}, "account_failures": {"min": 3, "max": 100000}, "account_minutes": {"min": 3, "max": 1440}, "min_length": {"min": 8, "max": 128}}, "custom": false, "updated_at": null, "updated_by": null, "stored": true}',
     },
     {
         id => 'set-security-settings', title => 'Set the sign-in security settings', method => 'PUT', path => '/admin/settings/security', who => 'admin',
@@ -2653,6 +2723,8 @@ my @ADMIN = (
                     { name => 'revoke_all_default', in => 'body', about => 'The password change\'s "also disconnect" box ticked by default: true or false, or default.', example => 'false' },
                     { name => 'weak_check', in => 'body', about => 'Refuse easy passwords: true or false, or default.', example => 'true' },
                     { name => 'min_length', in => 'body', about => 'The shortest password a person may choose (8 to 128), or default.', example => '12' },
+                    { name => 'app_passwords_enforce', in => 'body', about => 'Whose main password mail, calendar and file programs refuse (only app passwords work there): second_factor (every account with a second factor), all, off -- or default.', example => 'second_factor' },
+                    { name => 'app_passwords_grace_days', in => 'body', about => 'Days the main password still works there after the requirement starts (0 to 90), or default.', example => '14' },
                     { name => 'code', in => 'body', required => 1, type => 'code', about => 'A fresh second-factor code: the authenticator app\'s six digits (or a recovery code, or a code mailed for this session). Asked for at the prompt by hearth-cli.', example => '123456' } ],
         body => '{"account_failures": 100, "min_length": 12, "code": "123456"}',
         response => '{"client_failures": 10, "client_minutes": 15, "account_failures": 100, "account_minutes": 15, "reset_revokes_tokens": true, "reset_revokes_apps": true, "reset_revokes_browsers": true, "revoke_all_default": false, "weak_check": true, "min_length": 12, "session_ids_hashed": false, "from": {"account_failures": "realm", "min_length": "realm"}, "custom": true, "updated_at": "2026-12-30T10:00:00Z", "updated_by": "admin@example.com", "stored": true, "said": "Saved: failed sign-ins per account 50 -> 100, the shortest password 10 -> 12."}',
@@ -2729,12 +2801,13 @@ sub search  { return map { complete($_) } @SEARCH }
 sub billing { return map { complete($_) } @BILLING }
 sub chat    { return map { complete($_) } @CHAT }
 sub devices { return map { complete($_) } @DEVICES }
+sub app_passwords { return map { complete($_) } @APP_PASSWORDS }
 sub admin   { return map { complete($_) } @ADMIN }
-sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), billing(), chat(), devices(), admin()) }
+sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), billing(), chat(), devices(), app_passwords(), admin()) }
 
 # what an app's token (OAuth, kind app) may never do: the auth group but check-token, the recovery address (set-account), and
 # what hands a leased domain away (remove, give, approve a request) -- Hearth::API::App refuses them, the reference says so
-use constant NOT_FOR_APPS_IDS => qw(set-account lock-account domains-remove domains-give domains-request-approve device-remove);
+use constant NOT_FOR_APPS_IDS => qw(set-account lock-account domains-remove domains-give domains-request-approve device-remove app-password-create app-password-revoke app-password-rename app-passwords-require);
 sub not_for_apps ($a) { return (($a->{path} // '') =~ m{^/auth(?:/|$)} && ($a->{id} // '') ne 'check-token') || (grep { $_ eq ($a->{id} // '') } NOT_FOR_APPS_IDS) ? 1 : 0 }
 sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
 sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }

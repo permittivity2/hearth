@@ -21,8 +21,13 @@ the account in `X-Remote-User` (lowercased, so the folder's name is one spelling
 ```
 Server / URL:   https://calendar.<base_domain>/
 Username:       your email address
-Password:       your account password
+Password:       an app password (calendar or contacts), or your account password where none is required
 ```
+
+An account with a second factor gives each calendar or contacts app an **app password** (the account page, *App
+passwords*; `docs/login.md` "App passwords"): the account password stops working here after a grace. nginx tells the
+login this is the calendar door (`X-Hearth-Service: calendar`), so an app password of scope calendar or contacts opens
+it -- one server serves both.
 
 Clients that do discovery (iOS, DAVx5, Thunderbird) find everything from that: `/.well-known/caldav`
 and `/.well-known/carddav` lead to the root, where Radicale answers for the account. A new account has

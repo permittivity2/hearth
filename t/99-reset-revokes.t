@@ -67,7 +67,7 @@ my $last_audit = sub ($id, $event) {
     ok $store->api_token_resolve($a->{personal}) && $store->api_token_resolve($a->{app}{token}), 'her personal and app tokens answer';
     my $keep = $store->session($a->{sessions}[2])->{session_id};
     my $r = $store->revoke_access($ann, keep => $keep, reason => 'change', via => 'page');
-    is_deeply $r, { sessions => 3, tokens => 1, apps => 1, browsers => 1 }, 'the counts: the other three sessions, the token, the app, the browser';
+    is_deeply $r, { sessions => 3, tokens => 1, app_passwords => 0, apps => 1, browsers => 1 }, 'the counts: the other three sessions, the token, the app, the browser';
     is_deeply $alive->($ann), { sessions => 1, tokens => 0, apps => 0, app_tokens => 0, codes => 0, browsers => 0, challenges => 0 }, 'all gone but the kept session';
     ok $store->session($a->{sessions}[2]), 'the kept session still answers';
     ok !$store->session($a->{sessions}[0]), 'another does not';
@@ -77,10 +77,10 @@ my $last_audit = sub ($id, $event) {
     ok !$store->api_token_resolve($a->{api}{token}), 'the API sign-in\'s token went with its session';
     ok !$store->trusted_browser($a->{browser}, $ann), 'the trusted browser is forgotten';
     is $n->("SELECT count(*) FROM identity.oauth_tokens WHERE account_id = ? AND client_id = 'hearth-webmail'", $ann), 0, 'webmail\'s token went with its session';
-    is_deeply $last_audit->($ann, 'access.revoked'), { sessions => 3, tokens => 1, apps => 1, browsers => 1, reason => 'change', via => 'page' }, 'audited with the counts';
+    is_deeply $last_audit->($ann, 'access.revoked'), { sessions => 3, tokens => 1, app_passwords => 0, apps => 1, browsers => 1, reason => 'change', via => 'page' }, 'audited with the counts';
     is_deeply $alive->($bob), { sessions => 4, tokens => 1, apps => 1, app_tokens => 2, codes => 1, browsers => 1, challenges => 1 }, 'bob\'s are untouched';
     ok $store->api_token_resolve($b->{personal}), 'bob\'s token still answers';
-    is_deeply $store->revoke_access($ann, keep => $keep), { sessions => 0, tokens => 0, apps => 0, browsers => 0 }, 'a second run: nothing to do';
+    is_deeply $store->revoke_access($ann, keep => $keep), { sessions => 0, tokens => 0, app_passwords => 0, apps => 0, browsers => 0 }, 'a second run: nothing to do';
     is Hearth::Identity::Store::revoked_words({ sessions => 2, tokens => 1, apps => 1, browsers => 0 }), '2 other sessions signed out, 1 personal API token revoked, 1 connected app disconnected', 'in words';
     is Hearth::Identity::Store::revoked_words({ sessions => 1, tokens => 0, apps => 2, browsers => 3 }, all => 1), '1 session signed out, 2 connected apps disconnected, 3 trusted browsers forgotten', 'in words, every session';
     is Hearth::Identity::Store::revoked_words({}), 'nothing else was signed in', 'and when nothing went';

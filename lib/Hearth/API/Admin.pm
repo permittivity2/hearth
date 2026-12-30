@@ -452,7 +452,7 @@ sub set_security_settings ($c) {
 # "Saved: failed sign-ins per account 50 -> 100, the shortest password 10 -> 12." (or "Nothing changed.")
 sub security_said ($before, $after, $to) {
     my $show = sub ($k, $x) { Hearth::Identity::Security::field($k)->{kind} eq 'bool' ? ($x ? 'on' : 'off') : $x };
-    my @w = map { Hearth::Identity::Security::WORDS->{$_} . ' ' . $show->($_, $before->{$_}) . ' -> ' . $show->($_, $after->{$_}) } grep { $before->{$_} != $after->{$_} } sort keys %$to;
+    my @w = map { Hearth::Identity::Security::WORDS->{$_} . ' ' . $show->($_, $before->{$_}) . ' -> ' . $show->($_, $after->{$_}) } grep { "$before->{$_}" ne "$after->{$_}" } sort keys %$to;
     return @w ? 'Saved: ' . join(', ', @w) . '.' : 'Nothing changed.';
 }
 

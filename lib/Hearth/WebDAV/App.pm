@@ -86,7 +86,9 @@ sub store ($self, @set) {
 has auth_check => sub ($self) {
     my $ua = Mojo::UserAgent->new(connect_timeout => 3, request_timeout => 8);
     return sub ($authorization) {
-        my $res = $ua->get($self->login_listen . '/auth' => { Authorization => $authorization })->result;
+        # X-Hearth-Service: files -- the login takes an app password of scope files here, and the account's rule on the main
+        # password (docs/login.md "App passwords")
+        my $res = $ua->get($self->login_listen . '/auth' => { Authorization => $authorization, 'X-Hearth-Service' => 'files' })->result;
         return { status => $res->code, headers => { map { $_ => $res->headers->header($_) } grep { defined $res->headers->header($_) } qw(X-Hearth-Account X-Hearth-Email X-Hearth-Roles Retry-After) } };
     };
 };

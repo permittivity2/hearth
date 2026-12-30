@@ -15,6 +15,11 @@ sudo hearth account passwd <email>                       new password (stdin); e
 sudo hearth account security [--set <name>=<value>]... [--default <name>]... [--json]
                                                          the realm's sign-in security settings, shown or set (docs/login.md
                                                          "Sign-in security settings"); no code asked of root
+sudo hearth account app-passwords <email> [ls] [--all] [--json]
+                                                         the account's app passwords (never a secret) and its rule on the main
+                                                         password for mail, calendar, contacts and files (docs/login.md "App passwords")
+sudo hearth account app-passwords <email> revoke <id>|--all   revoke one (or every one); audited, the person mailed
+sudo hearth account app-passwords <email> require on|off the account's own requirement (the main password refused there at once)
 sudo hearth account invite <email> [--name <n>] [--role <r>]... [--mail]   an account without a password + a one-time link (7 days) to set one
 sudo hearth account reset-link <email> [--mail]          a one-time link (2 hours) to set a new password; printed, or mailed with --mail
 sudo hearth account disable|enable <email>               disable ends its sessions (the admin page says Suspend)
@@ -156,6 +161,17 @@ one row per device an account signed in from: the device's own uuid, unique per 
 from where, removed when; `notify_seq`, the device's notification counter), `identity.sessions.device_id` and
 `identity.oauth_tokens.device_id` (SET NULL: a session or a session-less token belongs to a device), and
 `identity.notifications` (CASCADE from the account and the device; one row per notification and device, 28 days).
+
+`031_app_passwords.sql`: app passwords (`docs/login.md` "App passwords") -- `identity.app_passwords` (CASCADE; a name,
+the first four characters in the clear (`lookup`, unique among the account's live ones), the rest as a SHA-512 crypt
+hash, `scopes` of mail/calendar/contacts/files, the device it belongs to (SET NULL), made, last used with the address
+and the service, revoked and why; revoked rows deleted after 90 days), `identity.app_password_policy` (CASCADE; the
+owner's `opted_in` and `required_since`, when the requirement started: the grace runs from there), and the functions
+`identity.app_password_state(account)` (the rule: off, grace or on), `identity.main_password_allowed(account)`,
+`identity.app_password_main_used(login, service, client)` (the grace's notice, one a day) and
+`identity.app_password_lookup(login, first four, service, client)` (Dovecot's app-password passdb) -- the mail role may
+run the last three and reads no table of app passwords. The migration starts the grace for every account that has a
+confirmed second factor on the day it is applied.
 
 ## The audit log
 Every sign-in, failure, throttle, password change, role change, alias change and status change is a row in

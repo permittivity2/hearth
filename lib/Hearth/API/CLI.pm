@@ -130,6 +130,10 @@ my %NAMES = (
     'devices' => [qw(devices ls)], 'device' => [qw(devices show)], 'device-rename' => [qw(devices rename)], 'device-remove' => [qw(devices rm)], 'device-register' => undef,
     'notifications-check' => undef, 'notification-get' => [qw(notifications get)], 'notification-ack' => undef,
     'admin-devices' => [qw(admin accounts devices)], 'admin-notifications-send' => [qw(admin accounts notify)],
+    # app passwords (docs/login.md "App passwords"): create prints the password once; --code asks for a fresh code at the prompt
+    'app-passwords' => [qw(app-passwords ls)], 'app-password-create' => [qw(app-passwords create)], 'app-password-rename' => [qw(app-passwords rename)],
+    'app-password-revoke' => [qw(app-passwords revoke)], 'app-passwords-require' => [qw(app-passwords require)],
+    'admin-app-passwords' => [qw(admin accounts app-passwords)], 'admin-app-password-revoke' => [qw(admin accounts app-password-revoke)],
 );
 # abilities under these paths are hearth-cli built-ins of their own (2fa ..., the admin step-up): not generated
 my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token', '/auth/browsers', '/auth/recovery-address');

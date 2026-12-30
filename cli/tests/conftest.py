@@ -192,6 +192,7 @@ class FakeApi:
         self.imports = []     # the calendar imports: rows as the server answers them, with _email for whose they are
         # devices and notifications (docs/notifications.md): uuid -> {email, name, kind, revoked}; the notifications per device uuid
         self.devices = {}
+        self.app_passwords = {}      # id -> {email, name, scopes, revoked}
         self.notes_for = collections.defaultdict(list)
         self.mail = {4123: {"uid": 4123, "date": "2026-12-24T09:12:00Z", "from": "Ann Other <other@example.com>", "to": ["ann@example.com"], "subject": "The plan",
                             "flags": ["\\Seen"], "size": 48213, "has_attachments": True, "text": "Here is the plan.\n\nSee the attachment.\n",
@@ -421,6 +422,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer(403, {"error": "needs the admin role"})
         if path == "/api/v1/devices" or path.startswith("/api/v1/devices/") or path.startswith("/api/v1/notifications"):
             return self.devices(method, path, query, body, email, me)
+        if path == "/api/v1/app-passwords" or path.startswith("/api/v1/app-passwords/"):
+            return self.app_passwords(method, path, query, body, email)
         if method == "POST" and path == "/api/v1/auth/logout":
             del api.tokens[tok]
             return self.answer(200, {"ok": True})
@@ -539,6 +542,37 @@ class Handler(BaseHTTPRequestHandler):
         if api.step_up and path.startswith(("/api/v1/auth/second-factor", "/api/v1/auth/browsers", "/api/v1/auth/recovery-address")) or path == "/api/v1/auth/admin-token":
             return self.second_factor(method, path, body, me, email, query)
         return self.answer(404, {"error": "no such ability"})
+
+    def app_passwords(self, method, path, query, body, email):
+        """The app passwords as the server answers them (Hearth::API::AppPasswords), in memory: the password once, at create."""
+        api = self.api
+        def row(i):
+            r = api.app_passwords[i]
+            return {"id": i, "name": r["name"], "scopes": r["scopes"], "device": None, "created_at": "2026-12-30T10:00:00Z", "last_used_at": None,
+                    "last_used_addr": None, "last_used_service": None, "revoked_at": r["revoked"], "revoked_why": "revoked" if r["revoked"] else None}
+        policy = {"state": "grace", "required": True, "why": "second_factor", "since": "2026-12-30T10:00:00Z", "main_password_until": "2027-01-13T10:00:00Z",
+                  "opted_in": False, "words": "App passwords are required (the account has a second factor): ..."}
+        mine = [i for i, r in api.app_passwords.items() if r["email"] == email]
+        if method == "GET" and path == "/api/v1/app-passwords":
+            items = [row(i) for i in mine if not api.app_passwords[i]["revoked"]]
+            return self.answer(200, {"items": items, "total": len(items), "policy": policy})
+        if method == "POST" and path == "/api/v1/app-passwords":
+            if not body.get("name"):
+                return self.answer(400, {"error": "name is required"})
+            i = len(api.app_passwords) + 1
+            api.app_passwords[i] = {"email": email, "name": body["name"], "scopes": body.get("scopes") or ["mail", "calendar", "contacts", "files"], "revoked": None}
+            return self.answer(201, {"password": "k7mp-2xqa-hv9r-tw4e", **row(i), "said": "It is not shown again."})
+        if method == "PUT" and path == "/api/v1/app-passwords/required":
+            return self.answer(200, dict(policy, opted_in=bool(body.get("required")), state="on" if body.get("required") else "grace"))
+        m = re.fullmatch(r"/api/v1/app-passwords/(\d+)", path)
+        if m and int(m.group(1)) in mine:
+            i = int(m.group(1))
+            if method == "PATCH":
+                api.app_passwords[i]["name"] = body.get("name")
+            if method == "DELETE":
+                api.app_passwords[i]["revoked"] = "2026-12-30T12:00:00Z"
+            return self.answer(200, row(i))
+        return self.answer(404, {"error": "no such app password of yours"})
 
     # BEGIN pim-contacts-identities: the AI approvals as the server answers them (docs/ai.md "Your AI approvals")
     def devices(self, method, path, query, body, email, me):

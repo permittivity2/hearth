@@ -457,8 +457,9 @@ An administrator locked out of their app (the phone is gone, the codes with it) 
 `sudo hearth account 2fa reset <email>` on the administrator box removes the app and its codes (audited
 `second_factor.reset`, the person mailed), and they enrol again on the account page; `sudo hearth account 2fa status
 <email>` says what is enrolled, how many codes are left and the last step-ups. The admin page's account page shows the
-same line under *Who*. IMAP, SMTP, CalDAV and CardDAV clients send a password and nothing else: the factor does not
-reach them (app passwords, one per device, are their own item). The QR is drawn by `libimager-qrcode-perl`, which the
+same line under *Who*. IMAP, SMTP, CalDAV, CardDAV and WebDAV clients send a password and nothing else, so no factor
+can reach them: an account with a second factor gives those programs **app passwords** instead, and its main password
+stops working there after a grace ("App passwords" below). The QR is drawn by `libimager-qrcode-perl`, which the
 login feature installs; the arithmetic and the sealing are `libcryptx-perl`'s, a dependency of hearthd already.
 
 ### The code by mail, the sign-in's second step, the approve link, trusted browsers
@@ -625,8 +626,9 @@ end-session) stays twelve hex characters; a session's id there changes once, whe
 ## What a new password ends
 A new password signs out what the old one let in -- how much depends on who set it and why (security review
 2026-12-30, finding 2). Every case is one `access.revoked` audit row on the account with the counts (`sessions`,
-`tokens`, `apps`, `browsers`) and the reason, and the page or the answer says what went in words ("4 sessions signed
-out, 1 personal API token revoked, 1 connected app disconnected, 1 trusted browser forgotten"):
+`tokens`, `apps`, `browsers`, and since identity 031 `app_passwords`) and the reason, and the page or the answer says
+what went in words ("4 sessions signed out, 1 personal API token revoked, 1 connected app disconnected, 1 trusted
+browser forgotten"). **App passwords** ("App passwords") go wherever the personal API tokens go:
 
 | How the password was set | What goes |
 |---|---|
@@ -658,6 +660,8 @@ click. The events:
 | the account locked or unlocked, an unlock request turned down | "Locking an account" below |
 | suspended / active again | an administrator |
 | a new device | a device registered (docs/notifications.md "Devices"), or a removed one back, on an account that had another device or signed in more than 15 minutes before -- never the very first device of a new account (`Hearth::Identity::Devices::register` calls `Hearth::Security::Notice::new_device`) |
+| an app password made or revoked | its name and services ("App passwords"); one revoked because its device was removed says so |
+| the main password used by a mail, calendar or file program during the app passwords' grace | `app_password_needed`, at most one a day, with the service, the client and the date the main password stops working there (queued by `identity.app_password_main_used()`, from Dovecot's passdb or the login) |
 
 Every door is covered because the notices hang off the identity store's own audit rows (`Store::_audit` ->
 `from_audit`): whatever page, ability or verb made the change, the event is queued in `identity.security_events` with
@@ -744,6 +748,91 @@ too easy to guess: <why>`). Existing passwords are never checked again; `hearth 
 node) is not asked. Everything is local: no list is fetched and no password leaves the node. Roundcube's own
 password page (`identity.set_password()` in the database) still knows only the length.
 
+## App passwords
+Mail programs (IMAP and SMTP submission), calendar and contact apps (CalDAV and CardDAV at `calendar.<base_domain>`)
+and file managers (WebDAV at `webdav.<base_domain>` and `drive.<base_domain>/dav/`) sign in with an address and a
+password and nothing else: no second factor reaches them. Before 0.136.0 the account's main password opened all of
+them, so a stolen password was the mailbox, the files, the calendars and the contacts of an account whose sign-in was
+guarded by a factor (security review 2026-12-30, finding 3). An **app password** is a password Hearth makes for one
+such program (`Hearth::Identity::AppPasswords`, identity 031):
+
+- **made by Hearth, shown once**: four groups of four characters, `k7mp-2xqa-hv9r-tw4e`, 16 drawn by a CSPRNG from a
+  32-letter alphabet (no l, o, 0 or 1) -- 80 bits. Type it with the dashes (mail programs check it as typed; the
+  calendar and file doors also take it without dashes or in capitals). It is never shown again: lost, revoke it and
+  make another.
+- **kept as the account password is**: SHA-512 crypt, with its first four characters in the clear (`lookup`) so a
+  check finds the one candidate of the account and spends one hash on it -- a guess against an account without app
+  passwords costs no hash at all, and the four characters say nothing of the other twelve.
+- **named, scoped, tied to a device if you like**: a name ("Thunderbird on the laptop"), the services it opens --
+  `mail` (IMAP and submission), `calendar` and `contacts` (CalDAV/CardDAV: one server serves both at
+  `calendar.<base_domain>`, so either opens it), `files` (WebDAV) -- all four unless you untick some, and optionally one
+  of your devices (`docs/notifications.md` "Devices"): removing that device revokes it.
+- **never a sign-in**: an app password opens nothing but those services. The sign-in page, the account page, the admin
+  page, the API's sign-in, OAuth and every ability read the account password alone; an app password there is a wrong
+  password.
+- **revoked on its own**: one click on the account page, the API, hearth-cli, an administrator or root. Mail and
+  calendars refuse it at the next sign-in; WebDAV within a minute (the webdav daemon remembers an answer 60 seconds).
+  Revoked rows are kept 90 days, then deleted. **A lock revokes every one** ("Locking an account"), and so does whatever
+  revokes the personal API tokens -- a forgot-password reset while `reset_revokes_tokens` is on, a password change with
+  "Also disconnect apps ...", an administrator's sign-out-everywhere -- so an app password an intruder made does not
+  outlive the cleanup. A plain password change leaves them working.
+- **last used** (when, from which address, which service) is noted at most once a minute and listed beside it.
+- 50 live ones per account. Making one, revoking one and an administrator revoking one are audited
+  (`app_password.created|renamed|revoked`) and are **security notices** ("Security notices" above): the mail says which.
+
+**The rule on the main password.** `identity.app_password_state(account)` -- one SQL function, read by Dovecot's passdb
+and the login alike -- says whether the main password still opens those services:
+
+- **off**: it does, beside any app passwords. Every account without a second factor, by default.
+- **grace**: it does, until `main_password_until`; each use mails a notice, at most one a day (kind
+  `app_password_needed`: "The main password was used by a mail, calendar or file program ... make an app password for
+  each such program ... your main password stops working there on <date>"), and the account page shows a banner.
+  A wrong password queues nothing.
+- **on**: it is refused there -- IMAP and submission answer an authentication failure, the calendar and file doors
+  `401` with `{"error": "this account requires an app password here: the main password does not work for mail, calendar,
+  contacts or files programs -- make an app password on the account page (App passwords) and use it in this program"}`
+  and a journal line `sign-in refused for <address> from <client> (<service>): the account requires app passwords here`.
+  The main password is not even looked at, and the attempt counts as a failure for the throttle ("Brute force").
+
+When is it required? The realm's settings (Sign-in security, below): `app_passwords_enforce` = `second_factor` (the
+default: **every account with a confirmed second factor**, and so every administrator), `all` or `off`; and
+`app_passwords_grace_days` (14; 0 = none), the grace from the day the requirement started -- for the accounts that had
+a factor when 031 was applied, that day; for a factor enrolled later, its first use. Nobody is cut off without notice.
+An account may also **require them of itself** (the account page, `app-passwords-require`, `hearth-cli app-passwords
+require true`): that holds at once, no grace; withdrawing it does not lift the realm's rule. Root:
+`sudo hearth account app-passwords <email> require on|off`.
+
+**Which doors.** Dovecot's passdb (IMAP and SMTP submission, which authenticates through Dovecot): an app-password passdb
+first (`identity.app_password_lookup(user, the first four characters, 'mail', client)`, Dovecot checks the hash), then
+the main one with `AND identity.main_password_allowed(account)`, then -- only after the main password checked -- a note
+that queues the grace's notice (`identity.app_password_main_used`); the mail role may run those three functions and
+reads no table of app passwords. XOAUTH2 (webmail, search, the API, the phone apps) is untouched. The login's `/auth`
+over HTTP Basic: nginx's auth location of `calendar.<base_domain>` sends `X-Hearth-Service: calendar`, the webdav
+daemon sends `X-Hearth-Service: files`; there an app password of that scope opens, and the rule above applies. Every
+other site behind `auth: basic` sends an empty header (a client cannot claim one) and takes the main password alone,
+as before. A personal API token as the WebDAV password works as it did.
+
+**Setting up a program** (user name: your address; password: the app password, dashes included):
+
+- *Thunderbird*: Account Settings -> Server Settings (IMAP, `mail.<base_domain>`, 993, SSL/TLS, normal password) and the
+  Outgoing Server (587, STARTTLS, normal password): it asks for the password at the next connection -- give it the app
+  password and tick "Use Password Manager". Its calendars and address books (CalDAV/CardDAV,
+  `https://calendar.<base_domain>/`) take the same or another app password.
+- *iPhone / iPad*: Settings -> Mail -> Accounts -> Add Account -> Other -> Mail account (and CalDAV / CardDAV account,
+  server `calendar.<base_domain>`): the app password in Password.
+- *Android* (DAVx5 for calendars and contacts, K-9/Thunderbird for mail): the same.
+- *davfs2* (`docs/webdav.md`): `/etc/davfs2/secrets` (mode 0600) gets the line
+  `https://webdav.<base_domain>/ you@<base_domain> <the app password>`; mount as before.
+
+**Where.** The account page's **App passwords** block (make one with a name, the services and a device; shown once with a
+Copy button; the list with the last use; Revoke; "Refuse my main password there" -- a fresh code from the second factor
+for making one and for the switch when the account has one); the API (`app-passwords`, `app-password-create`,
+`app-password-rename`, `app-password-revoke`, `app-passwords-require`; the administrator's `admin-app-passwords`,
+`admin-app-password-revoke` -- never a secret, only `app-password-create`'s own answer carries it, once; an app's OAuth
+token may not make, rename or revoke one nor change the rule); hearth-cli `app-passwords ls|create|rename|revoke|require`
+(`--code` asks for the fresh code at the prompt); root `sudo hearth account app-passwords <email> [ls] [--all] |
+revoke <id>|--all | require on|off`.
+
 ## Verbs
 
 ```
@@ -760,7 +849,8 @@ sudo hearth login app remove <client_id>    the app goes with every consent and 
 ## Brute force
 Two counts of failed sign-ins, each over its own window (`Hearth::Identity::Throttle`), at every door that takes a
 password -- the sign-in page, the API's sign-in and HTTP Basic at `/auth` (calendar and contacts sync, `auth: basic`
-sites, WebDAV by password):
+sites, WebDAV by password; an app password there counts the same, and so does a main password refused because the
+account requires app passwords):
 
 - **per client address**: 10 failures in 15 minutes from one client and it is refused, whatever account it tries;
 - **per account**: 50 failures in 15 minutes for one account from every client together, and that account is
@@ -794,6 +884,8 @@ the config file (`Hearth::Identity::Security`):
 | `min_length` | 10 | the shortest password a person or an administrator may choose (8..128) |
 | `notice_window_hours` | 6 | the security notices: further events within this many hours of a notice mail fold into one follow-up ("Security notices"; 1..48) |
 | `notice_new_place` | on | a notice for a sign-in from a new place |
+| `app_passwords_enforce` | second_factor | whose MAIN password mail, calendar, contacts and files programs refuse, so only app passwords work there: `second_factor` (every account with a factor), `all`, `off` ("App passwords") |
+| `app_passwords_grace_days` | 14 | how long the main password still works there after the requirement starts, each use mailing a notice (0..90; 0 = none) |
 | `session_ids_hashed` | -- | read-only here: `sudo hearth account sessions hash` turns it on ("Sessions") |
 
 Three ways to change them, each audited `settings.changed` { name, from, to } on the account that did it:

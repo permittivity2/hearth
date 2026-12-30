@@ -495,6 +495,20 @@ jobs:
           curl -fsS -u ann@example.test:ci-password -X PROPFIND -H "Depth: 1" -H "Host: drive.example.com" http://127.0.0.1/dav/ | grep "page.txt" >/dev/null
           curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -X MKCOL -H "Host: drive.example.com" http://127.0.0.1/dav/Docs/ | grep 201 >/dev/null   # RFC 4918: a PUT into a missing folder is 409, so the folder first
           curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/page.txt -H "Host: drive.example.com" http://127.0.0.1/dav/Docs/dav.txt | grep 201 >/dev/null
+          # app passwords (identity 031; docs/login.md "App passwords"): ann has a second factor, so her main password above opens
+          # WebDAV only in its grace (the first use started it, and queued one notice); an app password of scope files -- made
+          # with a recovery code on the --code prompt, shown once, kept in a 0600 file -- opens the same door, the list never
+          # shows it, and revoked it opens nothing (asked of the login's /auth itself, as the webdav daemon asks it: the daemon
+          # remembers an answer 60 s)
+          python3 -c "import json; print(json.load(open('/tmp/enrol.json'))['recovery_codes'][1])" | hearth-cli -j app-passwords create "ci davfs2" --scopes files --code > /tmp/apppw.json
+          python3 -c "import json, os; d = json.load(open('/tmp/apppw.json')); fd = os.open('/tmp/apppw.netrc', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.write(fd, ('machine 127.0.0.1 login ann@example.test password ' + d['password'] + '\\n').encode()); os.close(fd); print(d['id'])" > /tmp/apppw.id
+          curl -fsS --netrc-file /tmp/apppw.netrc -X PROPFIND -H "Depth: 1" -H "Host: drive.example.com" http://127.0.0.1/dav/ | grep "page.txt" >/dev/null
+          hearth-cli -j app-passwords ls | python3 -c "import json, sys; d = json.load(sys.stdin); assert d['total'] == 1 and d['items'][0]['name'] == 'ci davfs2' and 'password' not in d['items'][0] and d['policy']['state'] == 'grace', d"
+          sudo hearth account app-passwords ann@example.test | grep "ci davfs2 · files" >/dev/null
+          curl -fsS --netrc-file /tmp/apppw.netrc -H "X-Hearth-Service: files" http://127.0.0.1:8081/auth | grep '"credential":"app_password"' >/dev/null
+          hearth-cli app-passwords revoke "$(cat /tmp/apppw.id)" >/dev/null
+          curl -sS --netrc-file /tmp/apppw.netrc -o /dev/null -w "%{http_code}\n" -H "X-Hearth-Service: files" http://127.0.0.1:8081/auth | grep 401 >/dev/null
+          rm -f /tmp/apppw.netrc /tmp/apppw.json
           curl -fsS -b /tmp/jar -H "Host: drive.example.com" http://127.0.0.1/f/Docs | grep "dav.txt" >/dev/null
           sudo hearth drive quota ann@example.test | grep "limit 100 GB (the default)" >/dev/null   # 100 GB (a terabyte from 0.87.0 until drive 009)
           sudo hearth drive quota ann@example.test 1M | grep "limit 1 MB (set for this account)" >/dev/null

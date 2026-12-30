@@ -121,6 +121,33 @@ sub lock_ready ($self) {
     return $self->{lock_ready} = $ok ? 1 : 0;
 }
 sub _not_locked ($self, $p = '') { return $self->lock_ready ? " AND ${p}locked_at IS NULL" : '' }
+# app passwords (identity 031, docs/login.md "App passwords"): IMAP and submission take an app password of scope mail
+# before the main password, and the main password only while the account's requirement is off or in its grace -- once the
+# mail role may run the three functions (granted below when they are there). Until then the passdb is the one it was.
+sub app_pw_table_ok ($self) { my ($ok) = eval { $self->dbh->selectrow_array("SELECT to_regprocedure('identity.app_password_lookup(text,text,text,text)') IS NOT NULL") }; return $ok ? 1 : 0 }
+sub app_pw_ready ($self) {
+    return $self->{app_pw_ready} if defined $self->{app_pw_ready};
+    my ($ok) = eval { $self->dbh->selectrow_array(<<'SQL') };
+SELECT has_function_privilege('mail', 'identity.app_password_lookup(text,text,text,text)', 'EXECUTE')
+   AND has_function_privilege('mail', 'identity.main_password_allowed(bigint)', 'EXECUTE')
+   AND has_function_privilege('mail', 'identity.app_password_main_used(text,text,text)', 'EXECUTE')
+SQL
+    return $self->{app_pw_ready} = $ok ? 1 : 0;
+}
+sub _main_allowed ($self, $p = '') { return $self->app_pw_ready ? " AND identity.main_password_allowed(${p}account_id)" : '' }
+# the two queries beside the main one, in each Dovecot's variables: the app password's (the first four characters of what
+# was typed find the one row; Dovecot checks the hash) and the grace's note (run only after the main password checked: one
+# security notice a day while the grace runs; it opens nothing by itself -- skip = unauthenticated, nopassword)
+sub app_pw_query ($self, $is24) {
+    my ($u, $pfx, $ip) = $is24 ? ('%{user}', '%{password | substr(0, 4)}', '%{remote_ip}') : ('%u', '%4w', '%r');
+    return "SELECT username AS user, password FROM identity.app_password_lookup('$u', '$pfx', 'mail', '$ip')";
+}
+sub app_pw_grace_query ($self, $is24) {
+    my ($u, $ip) = $is24 ? ('%{user}', '%{remote_ip}') : ('%u', '%r');
+    return "SELECT '$u' AS user, NULL AS password, 'Y' AS nopassword FROM identity.app_password_main_used('$u', 'mail', '$ip')";
+}
+sub dovecot_app_ext_path   ($self) { return $self->dovecot_dir . '/hearth-sql-app.conf.ext' }
+sub dovecot_grace_ext_path ($self) { return $self->dovecot_dir . '/hearth-sql-grace.conf.ext' }
 sub whathappened ($self) { return 'whathappened@' . lc $self->base_domain }
 # apply the mail schema's pending migrations when the database is reachable
 sub ensure_schema ($self) {
@@ -718,12 +745,32 @@ sub dovecot_sql_ext ($self, $pw) {
 driver = pgsql
 connect = host=$s->{host} port=$s->{port} dbname=$s->{name} user=mail password=$pw
 default_pass_scheme = SHA512-CRYPT
-password_query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'@{[ $self->_not_banned('a.') . $self->_not_locked('a.') ]}
+password_query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'@{[ $self->_not_banned('a.') . $self->_not_locked('a.') . $self->_main_allowed('a.') ]}
 user_query = $userdb
 iterate_query = $iterate
 EOT
 }
 
+# 2.3: the app passwords' passdb and the grace's note, each in a file of its own (a 2.3 sql passdb reads its query from its args)
+sub dovecot_sql_ext_extra ($self, $pw, $which) {
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    my $q = $which eq 'app' ? $self->app_pw_query(0) : $self->app_pw_grace_query(0);
+    return <<"EOT";
+# Managed by hearth (mail feature) -- do not edit. Dovecot 2.3 SQL passdb: @{[ $which eq 'app' ? 'app passwords (identity 031)' : 'the app passwords\' grace: a notice when the main password was used' ]}.
+driver = pgsql
+connect = host=$s->{host} port=$s->{port} dbname=$s->{name} user=mail password=$pw
+default_pass_scheme = SHA512-CRYPT
+password_query = $q
+EOT
+}
+# 2.3's passdb blocks: the app passwords first, the main password, the grace's note -- or the main one alone before identity 031
+sub dovecot_passdbs_23 ($self, $ext) {
+    my $mech = $self->oauth_on ? "  mechanisms = plain login\n" : '';
+    return "passdb {\n  driver = sql\n  args = $ext\n$mech}\n" unless $self->app_pw_ready;
+    return "passdb {\n  driver = sql\n  args = " . $self->dovecot_app_ext_path . "\n${mech}  result_success = return-ok\n  result_failure = continue\n  result_internalfail = continue\n}\n"
+         . "passdb {\n  driver = sql\n  args = $ext\n${mech}  result_success = continue-ok\n  result_failure = return-fail\n}\n"
+         . "passdb {\n  driver = sql\n  args = " . $self->dovecot_grace_ext_path . "\n${mech}  skip = unauthenticated\n  result_success = return-ok\n  result_failure = return-ok\n  result_internalfail = return-ok\n}\n";
+}
 sub dovecot_conf_23 ($self) {
     my $root = $self->mailbox_root;
     my $tls = $self->tls_dir;
@@ -734,11 +781,7 @@ sub dovecot_conf_23 ($self) {
     return <<"EOT" . $self->dovecot_extras(0);
 # Managed by hearth (mail feature) -- do not edit; change features.mail and run `hearth apply`.
 # Accounts are the mailboxes: passwords and users come from the identity schema (Dovecot 2.3 syntax).
-passdb {
-  driver = sql
-  args = $ext
-@{[ $self->oauth_on ? "  mechanisms = plain login\n}\npassdb {\n  driver = oauth2\n  mechanisms = xoauth2 oauthbearer\n  args = " . $self->dovecot_dir . "/hearth-oauth2.conf.ext\n" : '' ]}}
-userdb {
+${\ $self->dovecot_passdbs_23($ext) }@{[ $self->oauth_on ? "passdb {\n  driver = oauth2\n  mechanisms = xoauth2 oauthbearer\n  args = " . $self->dovecot_dir . "/hearth-oauth2.conf.ext\n}\n" : '' ]}userdb {
   driver = sql
   args = $ext
 }
@@ -847,6 +890,20 @@ namespace inbox {
 EOT
 }
 
+# 2.4: the app passwords' passdb before the main one, the grace's note after it (named blocks with driver = sql: their
+# settings are sql_query and the like); nothing before identity 031's grants
+sub app_pw_passdb_24 ($self) {
+    return '' unless $self->app_pw_ready;
+    return "# app passwords (identity 031): an app password of scope mail opens IMAP and submission; tried first\n"
+         . "passdb hearth_app {\n  driver = sql\n  default_password_scheme = SHA512-CRYPT\n  sql_query = " . $self->app_pw_query(1) . "\n"
+         . "  result_success = return-ok\n  result_failure = continue\n  result_internalfail = continue\n  mechanisms_filter = plain login\n}\n";
+}
+sub app_pw_grace_passdb_24 ($self) {
+    return '' unless $self->app_pw_ready;
+    return "# the main password checked while the account's app-password requirement is in its grace: a notice (one a day), nothing more\n"
+         . "passdb hearth_grace {\n  driver = sql\n  sql_query = " . $self->app_pw_grace_query(1) . "\n  skip = unauthenticated\n"
+         . "  result_success = return-ok\n  result_failure = return-ok\n  result_internalfail = return-ok\n  mechanisms_filter = plain login\n}\n";
+}
 sub dovecot_conf ($self, $pw) {
     return $self->dovecot_conf_23 unless $self->dovecot_is_24;
     my $s = Hearth::DB::Client::settings($self->config->load);
@@ -868,13 +925,13 @@ pgsql $s->{host} {
     password = $pw
   }
 }
-passdb sql {
+${\ $self->app_pw_passdb_24 }passdb sql {
   default_password_scheme = SHA512-CRYPT
-  query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%{user}') AND a.status = 'active'@{[ $self->_not_banned('a.') . $self->_not_locked('a.') ]}
-  result_success = return-ok
+  query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%{user}') AND a.status = 'active'@{[ $self->_not_banned('a.') . $self->_not_locked('a.') . $self->_main_allowed('a.') ]}
+  result_success = @{[ $self->app_pw_ready ? 'continue-ok' : 'return-ok' ]}
   result_failure = return-fail
 @{[ $self->oauth_on ? "  mechanisms_filter = plain login\n}\n# XOAUTH2: is the token live? Ask the login service\noauth2 {\n  introspection_url = " . $self->oauth_url . "/oauth/introspect\n  introspection_mode = auth\n  username_attribute = username\n  active_attribute = active\n  active_value = true\n}\npassdb oauth2 {\n  mechanisms_filter = xoauth2 oauthbearer\n" : '' ]}}
-userdb sql {
+${\ $self->app_pw_grace_passdb_24 }userdb sql {
   query = $userdb
   iterate_query = ${\ userdb_iterate_sql() }
 }
@@ -1088,9 +1145,10 @@ sub prepare ($self) {
                   . ($self->quota_table_ok ? "GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail.quotas TO mail;\n" : '')
                   . ($self->standing_table_ok ? "GRANT SELECT (standing) ON identity.accounts TO mail;\nGRANT SELECT (account_id, role) ON identity.account_roles TO mail;\nGRANT EXECUTE ON FUNCTION identity.send_check(text) TO mail;\n" : '')
                   . ($self->domains_table_ok ? "GRANT SELECT (domain, account_id, state, base, serves) ON identity.domains TO mail;\n" : '')
-                  . ($self->lock_table_ok ? "GRANT SELECT (locked_at) ON identity.accounts TO mail;\n" : '');
+                  . ($self->lock_table_ok ? "GRANT SELECT (locked_at) ON identity.accounts TO mail;\n" : '')
+                  . ($self->app_pw_table_ok ? "GRANT EXECUTE ON FUNCTION identity.app_password_lookup(text, text, text, text) TO mail;\nGRANT EXECUTE ON FUNCTION identity.main_password_allowed(bigint) TO mail;\nGRANT EXECUTE ON FUNCTION identity.app_password_main_used(text, text, text) TO mail;\n" : '');
         $db->superuser_sql($grants, $s->{name}) unless $self->dry_run;
-        delete $self->{lock_ready};      # asked again: the passdb's query names the column once the grant is there
+        delete @$self{qw(lock_ready app_pw_ready)};      # asked again: the passdb's query names the column once the grant is there
         # a grant that changed must reach Postfix's and Dovecot's open database connections:
         # their long-lived lookup processes kept failing after a new column was granted (seen
         # live as 451 "temporary lookup failure" until a reload)
@@ -1143,11 +1201,20 @@ sub prepare ($self) {
     my $ext = $self->dovecot_dir . '/hearth-sql.conf.ext';
     if (!$self->dovecot_is_24) {
         if ($self->_write_if_changed($ext, $self->dovecot_sql_ext($pw), 0640, 'dovecot')) { push @changed, "wrote $ext"; $self->{dovecot_changed} = 1 }
+        for my $x ([ app => $self->dovecot_app_ext_path ], [ grace => $self->dovecot_grace_ext_path ]) {
+            if ($self->app_pw_ready) { if ($self->_write_if_changed($x->[1], $self->dovecot_sql_ext_extra($pw, $x->[0]), 0640, 'dovecot')) { push @changed, "wrote $x->[1]"; $self->{dovecot_changed} = 1 } }
+            elsif (-e $x->[1]) { unlink $x->[1] unless $self->dry_run; push @changed, "removed $x->[1]"; $self->{dovecot_changed} = 1 }
+        }
         my $oext = $self->dovecot_dir . '/hearth-oauth2.conf.ext';
         if ($self->oauth_on) { if ($self->_write_if_changed($oext, $self->dovecot_oauth2_ext, 0640, 'dovecot')) { push @changed, "wrote $oext"; $self->{dovecot_changed} = 1 } }
         elsif (-e $oext) { unlink $oext unless $self->dry_run; push @changed, "removed $oext (XOAUTH2 off)"; $self->{dovecot_changed} = 1 }
     }
-    elsif (-e $ext) { unlink $ext unless $self->dry_run; push @changed, "removed $ext (2.3 leftover)"; $self->{dovecot_changed} = 1 }
+    else {
+        for my $old ($ext, $self->dovecot_app_ext_path, $self->dovecot_grace_ext_path) {
+            next unless -e $old;
+            unlink $old unless $self->dry_run; push @changed, "removed $old (2.3 leftover)"; $self->{dovecot_changed} = 1;
+        }
+    }
     my $auth = $self->dovecot_dir . '/conf.d/10-auth.conf';
     if (-f $auth && slurp($auth) =~ /^!include auth-system\.conf\.ext/m) {
         unless ($self->dry_run) { my $t = slurp($auth); $t =~ s/^!include auth-system\.conf\.ext/#!include auth-system.conf.ext   # hearth: accounts come from the identity schema, not the system/m; spew_atomic($auth, $t) }
@@ -1470,7 +1537,7 @@ sub forget ($self) {
     my @changed;
     my $dkim = $self->dkim_dir;
     for my $f ((map { $self->postfix_dir . "/hearth-$_.cf" } qw(mailbox alias blocked domain sender)), $self->sni_file,
-               $self->dovecot_dir . '/conf.d/90-hearth.conf', $self->dovecot_dir . '/hearth-sql.conf.ext',
+               $self->dovecot_dir . '/conf.d/90-hearth.conf', $self->dovecot_dir . '/hearth-sql.conf.ext', $self->dovecot_app_ext_path, $self->dovecot_grace_ext_path,
                (map { "$dkim/$_" } qw(KeyTable SigningTable TrustedHosts)), $self->grants_state_file, $self->storage_state_file) {
         next unless -e $f;
         unlink $f unless $self->dry_run;

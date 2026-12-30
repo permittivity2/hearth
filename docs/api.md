@@ -993,6 +993,26 @@ device's is 404). The device is `device` (its uuid) or, left out, the calling to
 `notifications ack [<device>] <uuid>` -- `login` names the profile's own device by itself (a uuid derived from a seed
 of the box's and the realm's base domain), and check/ack default to it.
 
+## App passwords
+
+`API: in (app-passwords, app-password-create, app-password-rename, app-password-revoke, app-passwords-require,
+admin-app-passwords, admin-app-password-revoke)` -- the contract is `docs/login.md` "App passwords". `GET /app-passwords`
+lists the account's (id, name, `scopes` of mail/calendar/contacts/files, `device` {uuid, name} or null, made, last used
+with the address and the service, revoked; `all=1` the revoked ones too) and `policy`: `state` off|grace|on, `required`,
+`why` (opted_in, second_factor, realm), `since`, `main_password_until`, `opted_in`, `words` (the sentence the account
+page shows). `POST /app-passwords {name, scopes, device}` answers 201 with the password ONCE in `password`
+(`xxxx-xxxx-xxxx-xxxx`) and `Cache-Control: no-store`; nothing else ever carries it, and no answer carries its hash.
+`PATCH /app-passwords/<id> {name}` renames, `DELETE /app-passwords/<id>` revokes, `PUT /app-passwords/required
+{required: true|false}` is the account's own requirement (the main password refused on those programs at once). With
+a second factor enrolled, create and required take a fresh code in `code` (`Hearth::Identity::StepUp`, purpose
+`app_passwords`: 400 without, 403 wrong, 429 too many). An app's token (OAuth) may not create, rename or revoke one nor
+change the requirement (listing is fine); create and required are no MCP tools. The administrator's: `GET
+/admin/accounts/<id>/app-passwords` and `DELETE /admin/accounts/<id>/app-passwords/<pid>` (never a secret). hearth-cli:
+`app-passwords ls`, `app-passwords create <name> [--scopes mail]... [--device <uuid>] [--code]`, `app-passwords rename
+<id> <name>`, `app-passwords revoke <id>`, `app-passwords require true|false [--code]`, `admin accounts app-passwords
+<id>`, `admin accounts app-password-revoke <id> <pid>`. An app password never signs in to the API: `sign-in` with one
+is a wrong password.
+
 ## The reference
 
 The records are the documentation, and the reference is **per login, behind the token**: every page

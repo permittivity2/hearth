@@ -7,7 +7,7 @@ use Hearth::Util ();
 # {uuid, name, kind} on the API's sign-in and its second step, device_uuid/device_name/device_kind on the OAuth token
 # exchange -- and the session (or the app's tokens) is tied to it. A device is a LABEL, never a credential: its uuid opens
 # nothing, and every ability that names one still needs the account's own token. Removing a device ends its sessions and
-# deletes its tokens at once (and, later, its app passwords: the hooks below); the device's own copy is told by a
+# deletes its tokens at once (and its app passwords: the hook below, Hearth::Identity::AppPasswords); the device's own copy is told by a
 # notification of kind device-control, which is only a hint.
 #
 # Functions, each taking the identity store (Hearth::Identity::Store) or a DBI handle:
@@ -23,7 +23,7 @@ use Hearth::Util ();
 #   link_session($s, $session_id, $device_id)  a session (and so its tokens) belongs to the device
 #   link_token($s, $token_hash, $device_id)    a session-less token (personal, an app's) belongs to the device
 #   touch($s, $device_id, $addr)               last_seen_at/addr, at most once a minute
-#   on_remove(sub ($dbh, $device) { ... })     a hook run inside remove's transaction (app passwords will hang here)
+#   on_remove(sub ($dbh, $device) { ... })     a hook run inside remove's transaction (app passwords hang here)
 #   row_out($row, $current_id)                 the row as the API answers it
 #   purge($s)                                  devices removed more than REMOVED_DAYS ago: deleted (their notifications go with them)
 
@@ -136,7 +136,7 @@ sub set_name ($s, $account_id, $uuid, $name, %o) {
 
 # the device removed: its sessions end (their tokens with them, the CASCADE), its session-less tokens and its notifications are
 # deleted, the hooks run
-# (app passwords, later), all in one transaction; the row stays, marked, for REMOVED_DAYS. Removing a removed device again
+# (its app passwords revoked: Hearth::Identity::AppPasswords), all in one transaction; the row stays, marked, for REMOVED_DAYS. Removing a removed device again
 # revokes whatever was tied to it since (nothing, unless it signed in again -- which brings it back) and answers the same.
 sub remove ($s, $account_id, $uuid, %o) {
     my $d = get($s, $account_id, $uuid) or return undef;
@@ -149,6 +149,7 @@ sub remove ($s, $account_id, $uuid, %o) {
         $n{sessions} = $dbh->do('DELETE FROM identity.sessions WHERE device_id = ?', undef, $d->{device_id}) + 0;
         $n{tokens}   = $dbh->do('DELETE FROM identity.oauth_tokens WHERE device_id = ?', undef, $d->{device_id}) + 0;
         $dbh->do('DELETE FROM identity.notifications WHERE device_id = ?', undef, $d->{device_id});      # nothing waits for a device that is gone
+        require Hearth::Identity::AppPasswords;       # its hook: the device's app passwords are revoked with it (identity 031)
         $_->($dbh, $d) for @REMOVE_HOOKS;
         _audit($s, $account_id, 'device.removed', { uuid => $d->{uuid}, name => $d->{name}, sessions => $n{sessions}, tokens => $n{tokens}, ($o{via} ? (via => $o{via}) : ()), ($o{by} ? (by => $o{by}) : ()) });
         $dbh->commit if $own;

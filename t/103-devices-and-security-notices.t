@@ -48,8 +48,8 @@ my $populate = sub ($h) {
     is $versions->($dbh), '28', 'a 0.134.0 database: identity at 028';
     my $id = $populate->($dbh);
     my @done = Hearth::DB::Schema->new(dbh => $dbh, dir => $src)->apply('identity');
-    is join(',', map { $_->{version} } @done), '29,30', '029 then 030 on the populated database';
-    is $versions->($dbh), '28,29,30', 'both recorded';
+    is join(',', map { $_->{version} } @done), '29,30,31', '029 then 030 (and 031, app passwords) on the populated database';
+    is $versions->($dbh), '28,29,30,31', 'all recorded';
     my ($tok) = $dbh->selectrow_array('SELECT count(*) FROM identity.oauth_tokens WHERE account_id = ? AND device_id IS NULL', undef, $id);
     is $tok, 1, 'the old token is kept, with no device';
     my ($la) = $dbh->selectrow_array('SELECT locked_at FROM identity.accounts WHERE account_id = ?', undef, $id);
@@ -70,7 +70,7 @@ my $populate = sub ($h) {
     $populate->($h);
     my @done = Hearth::DB::Schema->new(dbh => $h, dir => $src)->apply('identity');
     is join(',', map { $_->{version} } @done), '29', 'then 029 alone';
-    is $versions->($h), '28,29,30', 'both recorded';
+    is $versions->($h), '28,29,30,31', 'both recorded (and 031)';
     my ($ok) = $h->selectrow_array("SELECT to_regclass('identity.devices') IS NOT NULL AND to_regclass('identity.lock_tombstones') IS NOT NULL");
     ok $ok, 'the tables of both';
     $h->disconnect;

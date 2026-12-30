@@ -61,6 +61,12 @@ use Hearth::Login::Connect ();
 #   POST /account/sessions/clear    sign out everywhere else
 #   POST /account/recovery          recovery_email: another address a forgot-password link may go to (empty clears it)
 #   POST /account/tokens/revoke     id: revoke one of the account's personal API tokens
+#   POST /account/app-passwords/create   name, scopes (mail calendar contacts files), device, code (with a second factor): a
+#                                   new app password, shown once on the page that answers (docs/login.md "App passwords")
+#   POST /account/app-passwords/rename   id, name
+#   POST /account/app-passwords/revoke   id: that app password stops working at once
+#   POST /account/app-passwords/require  on=1|0, code (with a second factor): the account's own requirement (the main
+#                                   password refused on mail, calendar, contacts and files programs at once)
 #   POST /account/apps/revoke       client_id: disconnect an app the account allowed in through OAuth (Connected apps: its
 #                                   consent and every token of its go; docs/login.md "Apps and AI clients")
 #   POST /account/second-factor/totp      start enrolling an authenticator app (Security): the page then shows the QR, the key
@@ -371,6 +377,10 @@ sub startup ($self) {
     $act->post('/sessions/clear')->to('main#sessions_clear');
     $act->post('/recovery')->to('main#recovery_set');
     $act->post('/tokens/revoke')->to('main#token_revoke');
+    $act->post('/app-passwords/create')->to('main#app_password_create');
+    $act->post('/app-passwords/rename')->to('main#app_password_rename');
+    $act->post('/app-passwords/revoke')->to('main#app_password_revoke');
+    $act->post('/app-passwords/require')->to('main#app_passwords_require');
     $act->post('/apps/revoke')->to('main#app_revoke');
     $act->post('/invites/revoke')->to('invites#invite_revoke');
     $act->post('/second-factor/totp')->to('main#totp_enrol');
@@ -591,6 +601,7 @@ sub account ($c, %o) {
               code_out => (($ch && $ch->{status} eq 'sent') ? $ch : undef), any_factor => $any, required => ($s->{second_factor_required} ? 1 : 0), grace => $grace, limited => ($s->{enrol_only} ? 1 : 0),
               step_ups => \@step_ups, admin_factor => ((is_admin($s) && $c->app->admin_second_factor) ? 1 : 0), revoked_admin => \@revoked_admin,
               connect => $c->connect_data($s->{email}),     # ---- app connect ---- the "Get the app" block (undef: off)
+              new_app_password => $o{new_app_password},     # app passwords (identity 031): the one just made, shown once
               nav => $c->account_nav(\%d), nav_label => 'Your account', nav_anchors => 1);
     return $c->render('account', status => ($o{error} ? 400 : 200));
 }
@@ -612,7 +623,16 @@ sub account_data ($c) {
     my $st = $c->app->standing;
     my $sum = ($st && $st->table_ok) ? eval { $st->summary($s->{account_id}) } : undef;
     my $inv = $sum ? (eval { $st->invites_of($s->{account_id}) } // []) : [];
-    return (delivering => \@delivering, blocked => [ blocked_rows(@masked) ], domains => [ $c->domains_of ], sessions => \@sessions, tokens => $tokens, apps => $apps,
+    # app passwords (identity 031): the live ones, the rule on the main password, the devices one may be tied to; undef before 031
+    my $app_pw;
+    if ($c->app_passwords_ready) {
+        my $pol = eval { Hearth::Identity::AppPasswords::policy($store, $s->{account_id}) } // { state => 'off' };
+        $app_pw = { rows => [ eval { Hearth::Identity::AppPasswords::list($store, $s->{account_id}) } ], policy => $pol, words => Hearth::Identity::AppPasswords::policy_words($pol),
+                    opted_in => (eval { Hearth::Identity::AppPasswords::opted_in($store, $s->{account_id}) } ? 1 : 0),
+                    devices => [ eval { require Hearth::Identity::Devices; Hearth::Identity::Devices::ready($store) ? Hearth::Identity::Devices::list($store, $s->{account_id}) : () } ],
+                    factor => (eval { $store->has_factor($s->{account_id}) } ? 1 : 0) };
+    }
+    return (delivering => \@delivering, blocked => [ blocked_rows(@masked) ], domains => [ $c->domains_of ], sessions => \@sessions, tokens => $tokens, apps => $apps, app_pw => $app_pw,
             blocklink => (defined $footer ? { on => $footer } : undef), standing_sum => $sum, invite_rows => $inv,
             space => $c->space_rows($s->{account_id}));
 }
@@ -635,6 +655,7 @@ sub account_nav ($c, $d, $active = 'addresses') {
                { key => 'recovery',   href => $to->('recovery'),    label => 'Recovery address' },
                { key => 'sessions',   href => $to->('sessions'),    label => 'Sessions', badge => scalar @{ $d->{sessions} } },
                { key => 'tokens',     href => $to->('tokens'),      label => 'Tokens', badge => scalar @{ $d->{tokens} } },
+               ($d->{app_pw} ? { key => 'app-passwords', href => $to->('app-passwords'), label => 'App passwords', badge => scalar @{ $d->{app_pw}{rows} } } : ()),
                { key => 'apps',       href => $to->('apps'),        label => 'Connected apps', badge => scalar @{ $d->{apps} // [] } },
                # ---- app connect ----
                ($c->app->app_settings->{enabled} ? { key => 'app', href => $to->('app'), label => 'Get the app' } : ()),
@@ -833,6 +854,64 @@ sub token_revoke ($c) {
     my $ok = eval { $c->app->store->revoke_personal_token($s->{account_id}, $c->param('id') // '') };
     $c->flash(notice => $ok ? 'The token is revoked: whatever held it is out of the API now.' : 'No such token of yours: nothing to do.');
     return $c->redirect_to('/account');
+}
+
+# ---- app passwords (identity 031; docs/login.md "App passwords"; Hearth::Identity::AppPasswords) -----------------------------
+sub app_passwords_ready ($c) { my $st = $c->app->store; return ($st->can('dbh') && eval { require Hearth::Identity::AppPasswords; Hearth::Identity::AppPasswords::ready($st) }) ? 1 : 0 }
+use constant APP_PW_NOT_READY => 'App passwords are not in the realm\'s database yet: an administrator runs sudo hearth apply on an identity node.';
+# a fresh code from the second factor when the account has one: undef when it may go on, else the page's error words
+sub app_pw_code ($c, $s) {
+    my $store = $c->app->store;
+    return undef unless eval { $store->has_factor($s->{account_id}) };
+    return CODE_THROTTLED if $c->code_throttled($s);
+    my $code = $c->param('code') // '';
+    return 'That needs a fresh code from your second factor: the app\'s six digits, ten from a mailed code, or a recovery code.' unless length($code =~ s/\s+//gr);
+    my $how = $c->code_ok($s, $code);
+    return CODE_BROKEN if $how && $how eq 'error';
+    unless ($how) { $c->code_wrong($s); return CODE_WRONG }
+    eval { $store->audit($s->{account_id}, 'step_up.confirmed', { purpose => 'app_passwords', method => $how, via => 'page', client => $c->tx->remote_address }) };
+    return undef;
+}
+sub app_password_create ($c) {
+    my $s = $c->current;
+    return $c->account(error => APP_PW_NOT_READY) unless $c->app_passwords_ready;
+    my $store = $c->app->store;
+    my $name = $c->param('name') // '';
+    return $c->account(error => 'Give the app password a name: the program or the device it is for.') unless length Hearth::Identity::AppPasswords::clean_name($name);
+    my @sc = @{ $c->every_param('scopes') };
+    return $c->account(error => 'Tick at least one service it may open.') unless @sc;
+    my $scopes = eval { Hearth::Identity::AppPasswords::parse_scopes(\@sc) } or return $c->account(error => ucfirst(Hearth::Util::errmsg($@)) . '.');
+    my $dev = $c->param('device') // '';
+    if (defined(my $err = $c->app_pw_code($s))) { return $c->account(error => $err) }
+    my $r = eval { Hearth::Identity::AppPasswords::create($store, $s->{account_id}, name => $name, scopes => $scopes, (length $dev ? (device => $dev) : ()), via => 'page', client => $c->tx->remote_address) }
+        or return $c->account(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?\s*$//r) . '.');
+    $c->res->headers->cache_control('no-store');
+    return $c->account(new_app_password => $r, notice => "The app password \"$r->{row}{name}\" is made. Copy it into the program now: it is not shown again.");
+}
+sub app_password_rename ($c) {
+    my $s = $c->current;
+    return $c->account(error => APP_PW_NOT_READY) unless $c->app_passwords_ready;
+    my $r = eval { Hearth::Identity::AppPasswords::set_name($c->app->store, $s->{account_id}, $c->param('id') // '', $c->param('name') // '', via => 'page', client => $c->tx->remote_address) };
+    return $c->account(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?\s*$//r) . '.') if $@;
+    $c->flash(notice => $r ? 'Renamed.' : 'No such app password of yours: nothing to do.');
+    return $c->redirect_to('/account#app-passwords');
+}
+sub app_password_revoke ($c) {
+    my $s = $c->current;
+    return $c->account(error => APP_PW_NOT_READY) unless $c->app_passwords_ready;
+    my $r = eval { Hearth::Identity::AppPasswords::revoke($c->app->store, $s->{account_id}, $c->param('id') // '', via => 'page', client => $c->tx->remote_address) };
+    $c->flash(notice => $r ? "The app password \"$r->{name}\" is revoked: the program that held it is refused from now on." : 'No such app password of yours: nothing to do.');
+    return $c->redirect_to('/account#app-passwords');
+}
+sub app_passwords_require ($c) {
+    my $s = $c->current;
+    return $c->account(error => APP_PW_NOT_READY) unless $c->app_passwords_ready;
+    my $on = ($c->param('on') // '') eq '1' ? 1 : 0;
+    if (defined(my $err = $c->app_pw_code($s))) { return $c->account(error => $err) }
+    my $p = eval { Hearth::Identity::AppPasswords::set_opt_in($c->app->store, $s->{account_id}, $on, via => 'page', client => $c->tx->remote_address) }
+        or return $c->account(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?\s*$//r) . '.');
+    $c->flash(notice => Hearth::Identity::AppPasswords::policy_words($p));
+    return $c->redirect_to('/account#app-passwords');
 }
 
 # an app the account let in through OAuth (docs/login.md "Apps and AI clients"), disconnected: its consent and every token
@@ -1754,7 +1833,7 @@ sub admin_settings_security ($c) {
             next unless defined $v && length($v =~ s/^\s+|\s+$//gr);
             my $p = eval { Hearth::Identity::Security::parse($k, $v) };
             return $c->admin_settings(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?\s*$//r) . '.', status => 400) unless defined $p;
-            next if $p == $now->{$k};
+            next if "$p" eq "$now->{$k}";
             $given{$k} = $p;
         }
     }
@@ -2633,7 +2712,8 @@ sub auth ($c) {
     $h->header('X-Hearth-Roles' => $s->{roles} // '');
     $h->header('X-Remote-User' => lc $s->{email});      # one spelling for the stock apps behind it (Radicale's folder is named by it)
     $c->render(json => { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name},
-                         roles => [ grep { length } split /,/, $s->{roles} // '' ], via => ($s->{basic} ? 'basic' : $s->{api_token} ? 'token' : 'session') });
+                         roles => [ grep { length } split /,/, $s->{roles} // '' ], via => ($s->{basic} ? 'basic' : $s->{api_token} ? 'token' : 'session'),
+                         ($s->{basic} ? (credential => (defined $s->{app_password} ? 'app_password' : 'password')) : ()) });
 }
 
 sub basic_session ($c, $email, $pw) {
@@ -2651,22 +2731,56 @@ sub basic_session ($c, $email, $pw) {
     unless ($a && $a->{status} eq 'active') { Hearth::Identity::Password::check($pw, undef); return $c->_basic_fail($email, $client) }   # the same time as a wrong password
     # a locked account opens nothing (identity 030); not a failure of the password, so not counted
     if (defined $a->{locked_at}) { Hearth::Identity::Password::check($pw, undef); return undef }
+    my $cache = $c->app->{basic_cache} //= {};
+    my $now = time;
+    my $cached = sub ($key) { return ($cache->{$key} && $cache->{$key}{until} > $now && $cache->{$key}{account_id} == $a->{account_id}) ? 1 : 0 };
+    my $remember = sub ($key, @audit) {
+        return if $cached->($key);
+        delete @$cache{ grep { $cache->{$_}{until} <= $now } keys %$cache } if keys %$cache > 500;
+        $cache->{$key} = { account_id => $a->{account_id}, until => $now + 600 };
+        eval { $store->basic_ok($a->{account_id}, $client, @audit) };
+    };
+    my $who = sub (%more) { return { account_id => $a->{account_id}, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status},
+                                     roles => join(',', eval { $store->roles_of($a->{account_id}) }), basic => 1, %more } };
+    # App passwords (identity 031; docs/login.md "App passwords"): on a service door -- calendar.<bd> (CalDAV and CardDAV) and
+    # the webdav daemon (files), which say so in X-Hearth-Service -- an app password of that scope opens it, tried first (only
+    # text shaped like one, and only a live row with its first four characters costs a hash); then the account's rule on the
+    # main password: refused once the requirement holds and its grace is over, a notice a day while the grace runs. Any other
+    # site behind HTTP Basic takes the main password alone, as before.
+    my $svc = $c->req->headers->header('X-Hearth-Service') // '';
+    $svc = ($svc =~ /^(calendar|files)$/) ? $1 : undef;
+    my $grace;
+    if (defined $svc && $store->can('dbh') && eval { require Hearth::Identity::AppPasswords; Hearth::Identity::AppPasswords::ready($store) }) {
+        if (defined(my $typed = Hearth::Identity::AppPasswords::normalize($pw))) {
+            if (my $cand = eval { Hearth::Identity::AppPasswords::candidate($store, $a->{account_id}, $typed, $svc) }) {
+                my $key = Mojo::Util::sha1_sum(lc($a->{email}) . "\0app\0$cand->{id}\0" . $typed . "\0" . $cand->{secret_hash});
+                if ($cached->($key) || Hearth::Identity::Password::verify($typed, $cand->{secret_hash})) {
+                    eval { Hearth::Identity::AppPasswords::touch($store, $cand->{id}, $client, $svc) };
+                    $remember->($key, app_password => $cand->{id}, service => $svc);
+                    return $who->(app_password => $cand->{id} + 0);
+                }
+            }
+        }
+        my $pol = eval { Hearth::Identity::AppPasswords::policy($store, $a->{account_id}) } // { state => 'off' };
+        if ($pol->{state} eq 'on') {
+            # the main password is not even looked at: no hash spent, nothing said of whether it was right; counted as a failure
+            eval { $store->login_failed($email, $client) };
+            $c->app->log->warn('sign-in refused for ' . Hearth::Util::one_line($email) . " from $client ($svc): the account requires app passwords here; the main password is not taken");
+            $c->res->headers->www_authenticate('Basic realm="' . $c->app->base_domain . '"');
+            $c->render(json => { error => 'this account requires an app password here: the main password does not work for mail, calendar, contacts or files programs -- make an app password on the account page (App passwords) and use it in this program' }, status => 401);
+            return undef;
+        }
+        $grace = $pol->{state} eq 'grace' ? 1 : 0;
+    }
     # a good check is remembered ten minutes -- keyed by the stored hash too, so a password changed anywhere (a reset, the
     # account page, the admin, another node) ends it at the next request (security review 2026-12-30, #2)
     my $hash = $store->password_hash($a->{account_id});
-    my $cache = $c->app->{basic_cache} //= {};
     my $key = Mojo::Util::sha1_sum(lc($a->{email}) . "\0" . $pw . "\0" . ($hash // ''));
-    my $now = time;
-    my $ok = ($cache->{$key} && $cache->{$key}{until} > $now && $cache->{$key}{account_id} == $a->{account_id}) ? 1
-           : Hearth::Identity::Password::check($pw, $hash);
+    my $ok = $cached->($key) ? 1 : Hearth::Identity::Password::check($pw, $hash);
     return $c->_basic_fail($email, $client) unless $ok;
-    unless ($cache->{$key} && $cache->{$key}{until} > $now) {
-        delete @$cache{ grep { $cache->{$_}{until} <= $now } keys %$cache } if keys %$cache > 500;
-        $cache->{$key} = { account_id => $a->{account_id}, until => $now + 600 };
-        eval { $store->basic_ok($a->{account_id}, $client) };
-    }
-    return { account_id => $a->{account_id}, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status},
-             roles => join(',', eval { $store->roles_of($a->{account_id}) }), basic => 1 };
+    $remember->($key);
+    eval { Hearth::Identity::AppPasswords::main_used($store, $a->{email}, $svc, $client) } if $grace;     # one notice a day, by the database's own count
+    return $who->();
 }
 sub _basic_fail ($c, $email, $client) {
     eval { $c->app->store->login_failed($email, $client) };
@@ -3311,6 +3425,11 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 % if ($notice) {
 <p class="banner banner--ok notice"><%= $notice %></p>
 % }
+% if (my $ap = stash('app_pw')) {
+%   if ($ap->{policy}{state} eq 'grace' || ($ap->{policy}{state} eq 'on' && !@{ $ap->{rows} })) {
+<p class="banner banner--<%= $ap->{policy}{state} eq 'on' ? 'error' : 'warn' %>" id="app-passwords-banner"><%= $ap->{words} %> <a href="#app-passwords">App passwords</a></p>
+%   }
+% }
 <p class="lead"><strong><%= $s->{display_name} // $s->{email} %></strong> &lt;<%= $s->{email} %>&gt;<br>
 <small>roles: <%= $s->{roles} || 'none' %> · this session until <%= substr("$s->{expires_at}", 0, 16) %></small></p>
 
@@ -3574,6 +3693,66 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 <p class="text-muted">None. A token is made through the API itself, signed in with your password.</p>
 % }
 </div></section>
+
+% if (my $ap = stash('app_pw')) {
+%   my %svc = (mail => 'mail', calendar => 'calendars', contacts => 'contacts', files => 'files');
+<section class="panel" id="app-passwords"><div class="panel__head"><h2 class="panel__title">App passwords <small>(<%= scalar @{ $ap->{rows} } %>)</small></h2></div><div class="panel__body">
+<p>Mail programs (Thunderbird, Apple Mail, a phone's mail app), calendar and contact apps (CalDAV and CardDAV) and file managers (WebDAV, davfs2) sign in with a password alone -- no second factor reaches them. Give each one an app password of its own: made here, shown once, good only for the services you tick, never for this page or any sign-in, and revoked on its own when the laptop or phone is gone. The user name stays your address, <code><%= $s->{email} %></code>.</p>
+<p class="<%= $ap->{policy}{state} eq 'off' ? '' : 'banner banner--' . ($ap->{policy}{state} eq 'on' ? 'info' : 'warn') %>"><%= $ap->{words} %></p>
+%   if (my $n = stash('new_app_password')) {
+<h3>Your new app password: <%= $n->{row}{name} %></h3>
+<p>Type or paste it into the program as its password, dashes included. It is not shown again.</p>
+<div class="copyrow"><input class="form-input" type="text" readonly value="<%= $n->{password} %>" aria-label="The new app password" onfocus="this.select()" autocomplete="off" spellcheck="false" style="font-family:var(--font-mono,monospace)"><button type="button" class="btn btn-sm copy" data-copy="<%= $n->{password} %>">Copy</button></div>
+%   }
+%   if (@{ $ap->{rows} }) {
+<div class="rows">
+%     for my $k (@{ $ap->{rows} }) {
+  <div class="item on"><div class="who"><span class="addr"><%= $k->{name} %></span><small><%= join(', ', map { $svc{$_} // $_ } @{ $k->{scopes} }) %><%= defined $k->{device_name} ? " · device $k->{device_name}" : '' %> · made <%= substr("$k->{created_at}", 0, 10) %> · last used <%= $k->{last_used_at} ? substr("$k->{last_used_at}", 0, 16) . (defined $k->{last_used_addr} ? " from $k->{last_used_addr}" : '') . (defined $k->{last_used_service} ? " ($k->{last_used_service})" : '') : 'never' %></small></div>
+  <div class="acts"><form method="post" action="/account/app-passwords/revoke"><input type="hidden" name="id" value="<%= $k->{id} %>"><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div></div>
+%     }
+</div>
+%   } else {
+<p class="text-muted">None yet.</p>
+%   }
+<h3>Make one</h3>
+<form method="post" action="/account/app-passwords/create">
+  <div class="form-row"><label class="form-label" for="ap-name">What it is for</label>
+  <input class="form-input" id="ap-name" name="name" type="text" maxlength="100" placeholder="Thunderbird on the laptop" required autocomplete="off"></div>
+  <div class="form-row"><span class="form-label">It may open</span>
+%   for my $k (qw(mail calendar contacts files)) {
+  <label style="margin-right:var(--space-3)"><input type="checkbox" name="scopes" value="<%= $k %>" checked> <%= { mail => 'mail (IMAP, sending)', calendar => 'calendars', contacts => 'contacts', files => 'files (WebDAV)' }->{$k} %></label>
+%   }
+  </div>
+%   if (@{ $ap->{devices} }) {
+  <div class="form-row"><label class="form-label" for="ap-device">For the device <small>(optional: removing the device revokes it)</small></label>
+  <select class="form-input" id="ap-device" name="device" style="max-width:24rem"><option value="">none</option>
+%     for my $d (@{ $ap->{devices} }) {
+    <option value="<%= $d->{uuid} %>"><%= $d->{name} %> (<%= $d->{kind} %>)</option>
+%     }
+  </select></div>
+%   }
+%   if ($ap->{factor}) {
+  <div class="form-row"><label class="form-label" for="ap-code">A fresh code <small>(your authenticator app, a mailed code, or a recovery code)</small></label>
+  <input class="form-input" id="ap-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required style="max-width:9rem"></div>
+%   }
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Make an app password</button></div>
+</form>
+%   if (($ap->{policy}{why} // '') ne 'realm') {
+<h3>Require them</h3>
+%     if ($ap->{opted_in}) {
+<p>You asked that your main password be refused by these programs: only app passwords work there.</p>
+%     } else {
+<p>Refuse your main password in these programs from now on, so that only app passwords work there<%= ($ap->{policy}{why} // '') eq 'second_factor' ? ' -- at once, without waiting for the end of the grace' : '' %>. Make the app passwords first: a program still on the main password is refused at once.</p>
+%     }
+<form method="post" action="/account/app-passwords/require"><input type="hidden" name="on" value="<%= $ap->{opted_in} ? 0 : 1 %>">
+%     if ($ap->{factor}) {
+  <div class="form-row"><label class="form-label" for="ap-req-code">A fresh code</label><input class="form-input" id="ap-req-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required style="max-width:9rem"></div>
+%     }
+  <div class="form-actions"><button type="submit" class="btn<%= $ap->{opted_in} ? '' : ' btn-danger' %>"><%= $ap->{opted_in} ? 'Withdraw my choice' : 'Refuse my main password there' %></button></div>
+</form>
+%   }
+</div></section>
+% }
 
 <section class="panel" id="apps"><div class="panel__head"><h2 class="panel__title">Connected apps <small>(<%= scalar @{ $apps // [] } %>)</small></h2></div><div class="panel__body">
 <p>Apps and AI clients you allowed into your account on a consent page of this site (OAuth): each acts as you, within what you allowed, until you disconnect it here -- its tokens stop working at once, and it asks again the next time it wants in. An app never has your password and never the administrator's abilities. Your own Claude connects to <code>https://api.<%= app->base_domain %>/mcp</code> this way (<a href="/account/api">the API page</a> says how).</p>
@@ -4089,6 +4268,15 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <h3>Security notices</h3>
 <p class="text-muted">The mails an account gets when its password, recovery address, second factor, apps or tokens change, with a Lock link in each. The first goes at once; what follows within the window comes in one follow-up mail when it ends; at most four a day.</p>
   <%= $num->('notice_window_hours', 'The window, hours') %><%= $onoff->('notice_new_place', 'A notice for a sign-in from a new place') %>
+<h3>App passwords</h3>
+<p class="text-muted">Mail programs (IMAP, sending), calendar and contact apps and file managers (WebDAV) sign in with a password alone: no second factor reaches them. Where app passwords are required, those programs take only app passwords -- made on the account page, one per program, revocable on their own -- and the account's main password stops working there after the days of grace below; each use in the grace mails a notice (one a day). An account may also require them of itself.</p>
+  <div class="form-row"><label class="form-label" for="sec-app_passwords_enforce">Required of<small><%= $src->('app_passwords_enforce') %></small></label>
+  <select class="form-input" id="sec-app_passwords_enforce" name="app_passwords_enforce" style="max-width:24rem">
+%   for my $o ([ second_factor => 'every account with a second factor' ], [ all => 'every account' ], [ off => 'no account (each may choose)' ]) {
+    <option value="<%= $o->[0] %>"<%= ($sec->{app_passwords_enforce} // '') eq $o->[0] ? ' selected' : '' %>><%= $o->[1] %></option>
+%   }
+  </select></div>
+  <%= $num->('app_passwords_grace_days', 'Days the main password still works there') %>
 <p>Session ids stored hashed: <strong><%= $sec->{session_ids_hashed} ? 'yes' : 'no' %></strong><%= $sec->{session_ids_hashed} ? '' : ' -- turned on once by sudo hearth account sessions hash on an identity node, after every node runs 0.132 or later' %>.</p>
   <div class="form-row"><label class="form-label" for="sec-code">Code <small>(authenticator app, or a recovery code)</small></label>
   <input class="form-input" id="sec-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required style="max-width:9rem"></div>

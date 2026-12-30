@@ -88,6 +88,10 @@ sub verbs ($self) {
         { name => 'notifications', args => 'send <email> --kind <kind> [--payload <json>] [--device <uuid>]', summary => 'a notification to every live device of the account (or one): the kind\'s fields only, 4 KB of JSON at most; audited', code => 'cmd_notifications', root => 1 },
         { name => 'notifications', args => 'purge', summary => 'delete the expired notifications and the devices removed 90 days ago (hearth fleet requests run does it every minute)', code => 'cmd_notifications', root => 1 },
         # END devices and notifications
+        # app passwords (identity 031; docs/login.md "App passwords")
+        { name => 'app-passwords', args => '<email> [ls] [--all]', summary => 'the account\'s app passwords (name, services, device, made, last used and from where; never a secret) and its rule on the main password for mail, calendar, contacts and files programs; --all the revoked ones too', code => 'cmd_app_passwords', root => 1, read => 1 },
+        { name => 'app-passwords', args => '<email> revoke <id>|--all', summary => 'revoke one of the account\'s app passwords (or every one): the program holding it is refused from now on; audited, the person told by mail', code => 'cmd_app_passwords', root => 1 },
+        { name => 'app-passwords', args => '<email> require on|off', summary => 'the account\'s own requirement (as its owner sets it on the account page): on = its main password is refused at once on mail, calendar, contacts and files; off withdraws it (the realm\'s rule, app_passwords_enforce in hearth account security, still holds)', code => 'cmd_app_passwords', root => 1 },
     );
 }
 
@@ -969,6 +973,54 @@ sub minutely ($self) {
     return ("deleted $n->{notifications} expired notification" . ($n->{notifications} == 1 ? '' : 's') . " and $n->{devices} removed device" . ($n->{devices} == 1 ? '' : 's'));
 }
 # END devices and notifications
+
+# ---- app passwords (identity 031; docs/login.md "App passwords") -------------------------------------------------------------
+sub cmd_app_passwords ($self, @args) {
+    my $o = $self->getopts(\@args, 'all');
+    my $email = shift @args;
+    my $what = shift(@args) // 'ls';
+    my $usage = "usage: hearth account app-passwords <email> [ls] [--all] | <email> revoke <id>|--all | <email> require on|off\n";
+    die $usage unless defined $email && $what =~ /^(?:ls|revoke|require)$/;
+    require Hearth::Identity::AppPasswords;
+    my $store = $self->store;
+    die "identity: app passwords are not in the database yet (identity 031): sudo hearth apply on an identity node\n" unless Hearth::Identity::AppPasswords::ready($store);
+    my $a = $self->_find($email);
+    if ($what eq 'revoke') {
+        die $usage unless ($o->{all} && !@args) || (!$o->{all} && @args == 1);
+        if ($self->dry_run) { $self->say("identity: would revoke " . ($o->{all} ? 'every app password' : "the app password $args[0]") . " of $a->{email}"); return 0 }
+        if ($o->{all}) {
+            my $n = Hearth::Identity::AppPasswords::revoke_all($store, $a->{account_id}, why => 'revoked by an operator', via => 'cli', by => 'root');
+            $self->say("identity: $n app password" . ($n == 1 ? '' : 's') . " of $a->{email} revoked");
+            return 0;
+        }
+        my $r = Hearth::Identity::AppPasswords::revoke($store, $a->{account_id}, $args[0], why => 'revoked by an operator', via => 'cli', by => 'root') or die "identity: $a->{email} has no app password $args[0]\n";
+        if ($self->opt('json')) { $self->json(Hearth::Identity::AppPasswords::row_out($r)); return 0 }
+        $self->say("identity: the app password $r->{id} (\"$r->{name}\") of $a->{email} is revoked");
+        return 0;
+    }
+    if ($what eq 'require') {
+        my $v = lc(shift(@args) // '');
+        die $usage unless $v =~ /^(?:on|off)$/ && !@args;
+        if ($self->dry_run) { $self->say("identity: would turn the account's own app-password requirement $v for $a->{email}"); return 0 }
+        my $p = Hearth::Identity::AppPasswords::set_opt_in($store, $a->{account_id}, $v eq 'on', via => 'cli', by => 'root');
+        $self->say("identity: $a->{email}: " . Hearth::Identity::AppPasswords::policy_words($p));
+        return 0;
+    }
+    die $usage if @args;
+    my @rows = Hearth::Identity::AppPasswords::list($store, $a->{account_id}, all => $o->{all});
+    my $p = Hearth::Identity::AppPasswords::policy($store, $a->{account_id});
+    if ($self->opt('json')) {
+        $self->json({ email => $a->{email}, items => [ map { Hearth::Identity::AppPasswords::row_out($_) } @rows ],
+                      policy => { %{ Hearth::Identity::AppPasswords::policy_out($p, opted_in => Hearth::Identity::AppPasswords::opted_in($store, $a->{account_id})) }, words => Hearth::Identity::AppPasswords::policy_words($p) } });
+        return 0;
+    }
+    $self->say("$a->{email}: " . (@rows ? scalar(@rows) . ' app password' . (@rows == 1 ? '' : 's') : 'no app passwords'));
+    $self->say(map { sprintf('  %-4s %s · %s · made %s, last used %s%s%s%s', $_->{id}, $_->{name}, join(', ', @{ $_->{scopes} }), _short($_->{created_at}),
+                             defined $_->{last_used_at} ? _short($_->{last_used_at}) : 'never', defined $_->{last_used_addr} ? " from $_->{last_used_addr}" : '',
+                             defined $_->{device_name} ? " · device $_->{device_name}" : '', defined $_->{revoked_at} ? ' · REVOKED ' . _short($_->{revoked_at}) : '') } @rows);
+    $self->say('  ' . Hearth::Identity::AppPasswords::policy_words($p));
+    return 0;
+}
 
 sub _find ($self, $email) {
     die "identity: '$email' is not an email address\n" unless _email_ok($email);

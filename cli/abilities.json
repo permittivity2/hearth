@@ -5029,6 +5029,169 @@
       "who" : "admin"
     },
     {
+      "id" : "app-passwords",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "1: the revoked ones too, with revoked_at.",
+          "in" : "query",
+          "name" : "all",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/app-passwords",
+      "scope" : "read",
+      "summary" : "The app passwords of the account -- name, services, device, made, last used and from where -- and the account's rule on its main password for mail, calendar, contacts and files programs. Never a secret.",
+      "title" : "List my app passwords",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "app-password-create",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "What it is for: the program or the device (\"Thunderbird on the laptop\"); up to 100 characters.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        },
+        {
+          "about" : "The services it opens, a list of mail, calendar, contacts, files (all four when left out).",
+          "in" : "body",
+          "name" : "scopes",
+          "required" : false
+        },
+        {
+          "about" : "One of your devices (its uuid) it belongs to: removing that device revokes it.",
+          "in" : "body",
+          "name" : "device",
+          "required" : false
+        },
+        {
+          "about" : "A fresh second-factor code, when the account has a second factor. Asked for at the prompt by hearth-cli (--code).",
+          "in" : "body",
+          "name" : "code",
+          "required" : false,
+          "type" : "code"
+        }
+      ],
+      "path" : "/api/v1/app-passwords",
+      "scope" : "write",
+      "summary" : "A new app password for one program: the answer carries it ONCE, in `password` (xxxx-xxxx-xxxx-xxxx); it is never shown again.",
+      "title" : "Make an app password",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "app-password-rename",
+      "method" : "PATCH",
+      "params" : [
+        {
+          "about" : "Its id (app-passwords lists them).",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The new name, up to 100 characters.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/app-passwords/{id}",
+      "scope" : "write",
+      "summary" : "A new name for one of the account's app passwords.",
+      "title" : "Rename an app password",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "app-password-revoke",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "Its id (app-passwords lists them).",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/app-passwords/{id}",
+      "scope" : "write",
+      "summary" : "One app password stops working at once, everywhere; the others and the main password are untouched.",
+      "title" : "Revoke an app password",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "app-passwords-require",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "true or false.",
+          "in" : "body",
+          "name" : "required",
+          "required" : true
+        },
+        {
+          "about" : "A fresh second-factor code, when the account has a second factor. Asked for at the prompt by hearth-cli (--code).",
+          "in" : "body",
+          "name" : "code",
+          "required" : false,
+          "type" : "code"
+        }
+      ],
+      "path" : "/api/v1/app-passwords/required",
+      "scope" : "write",
+      "summary" : "Your own choice: true = mail, calendar, contacts and files programs take only app passwords from now on (the main one refused there at once); false = your choice withdrawn.",
+      "title" : "Require app passwords of my account",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "admin-app-passwords",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "1: the revoked ones too.",
+          "in" : "query",
+          "name" : "all",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/app-passwords",
+      "scope" : "admin",
+      "summary" : "One account's app passwords (names, services, last used; never a secret) and its rule on the main password.",
+      "title" : "List an account's app passwords",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-app-password-revoke",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The app password's id (admin-app-passwords lists them).",
+          "in" : "path",
+          "name" : "pid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/app-passwords/{pid}",
+      "scope" : "admin",
+      "summary" : "One app password of an account stops working at once (a lost laptop, a program that misbehaves). Audited on the account, and the person is mailed a notice.",
+      "title" : "Revoke an account's app password",
+      "who" : "admin"
+    },
+    {
       "id" : "list-accounts",
       "method" : "GET",
       "params" : [
@@ -6676,6 +6839,18 @@
           "about" : "The shortest password a person may choose (8 to 128), or default.",
           "in" : "body",
           "name" : "min_length",
+          "required" : false
+        },
+        {
+          "about" : "Whose main password mail, calendar and file programs refuse (only app passwords work there): second_factor (every account with a second factor), all, off -- or default.",
+          "in" : "body",
+          "name" : "app_passwords_enforce",
+          "required" : false
+        },
+        {
+          "about" : "Days the main password still works there after the requirement starts (0 to 90), or default.",
+          "in" : "body",
+          "name" : "app_passwords_grace_days",
           "required" : false
         },
         {

@@ -361,7 +361,8 @@ SQL
     return $n + 0;
 }
 sub login_throttled ($self, $email, $client) { $self->_audit(undef, 'login.throttled', { email => lc $email, client => $client }); 1 }
-sub basic_ok ($self, $id, $client) { $self->_audit($id, 'login.basic', { client => $client }); 1 }
+# a good HTTP Basic check (remembered ten minutes); %more says what opened it: app_password => <id>, service => (identity 031)
+sub basic_ok ($self, $id, $client, %more) { $self->_audit($id, 'login.basic', { client => $client, %more }); 1 }
 # an account's live sessions, newest first
 sub sessions_of ($self, $id) {
     return @{ $self->{dbh}->selectall_arrayref('SELECT session_id, created_at, expires_at, last_seen_at, client' . ($self->api_cols ? ', via, user_agent' : '') . ' FROM identity.sessions WHERE account_id = ? AND expires_at > now() ORDER BY last_seen_at DESC', { Slice => {} }, $id) };
@@ -390,6 +391,11 @@ sub revoke_access ($self, $id, %o) {
         $n{sessions} = $did->('DELETE FROM identity.sessions WHERE account_id = ? AND session_id <> ?', $id, $keep);
         my %on = map { $_ => ($o{$_} // 1) ? 1 : 0 } qw(tokens apps browsers);
         $n{tokens} = $did->("DELETE FROM identity.oauth_tokens WHERE account_id = ? AND kind = 'personal'", $id) if $on{tokens} && $self->api_cols;
+        # app passwords (identity 031) go with the personal tokens: credentials a program holds, made while signed in -- a lock,
+        # a reset (reset_revokes_tokens) or "also disconnect" must not leave one an intruder made behind
+        if ($on{tokens} && eval { require Hearth::Identity::AppPasswords; Hearth::Identity::AppPasswords::ready($dbh) }) {
+            $n{app_passwords} = $did->('UPDATE identity.app_passwords SET revoked_at = now(), revoked_why = ? WHERE account_id = ? AND revoked_at IS NULL', 'revoked with the account\'s ' . ($o{reason} // 'access'), $id);
+        }
         if ($on{apps} && $self->oauth_app_cols) {
             ($n{apps}) = $dbh->selectrow_array('SELECT count(*) FROM identity.oauth_consents WHERE account_id = ?', undef, $id);
             $n{apps} += 0;
@@ -414,7 +420,7 @@ sub revoke_access ($self, $id, %o) {
 sub revoked_words ($n, %o) {
     my $s = $o{all} ? 'session' : 'other session';
     my @w = map { my ($k, $one, $what) = @$_; my $v = $n->{$k} // 0; $v ? "$v $one" . ($v == 1 ? '' : 's') . " $what" : () }
-            [sessions => $s, 'signed out'], [tokens => 'personal API token', 'revoked'], [apps => 'connected app', 'disconnected'], [browsers => 'trusted browser', 'forgotten'];
+            [sessions => $s, 'signed out'], [tokens => 'personal API token', 'revoked'], [app_passwords => 'app password', 'revoked'], [apps => 'connected app', 'disconnected'], [browsers => 'trusted browser', 'forgotten'];
     return @w ? join(', ', @w) : 'nothing else was signed in';
 }
 sub count_sessions ($self) { my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.sessions WHERE expires_at > now()'); return $n + 0 }

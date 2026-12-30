@@ -112,6 +112,10 @@ like $t, qr/root \/srv\/wiki;\n\s+index index\.html index\.htm;\n\s+location \/ 
     is $byb{dav}{auth}, 'basic', 'auth basic kept as such';
     my $tb = $wa->render({ %{ $byb{dav} }, login_listen => 'http://127.0.0.1:8099', login_url => 'http://login.home.test/login', extra => "    location = /.well-known/caldav { return 301 /; }" });
     like $tb, qr/location = \/_hearth\/auth \{\n\s+internal;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8099\/auth;/, 'the subrequest goes to the login service\'s /auth';
+    # app passwords (identity 031): the auth location says which service a password is for -- a module's service word, else
+    # an empty one (nginx then sends none, so a client cannot claim one)
+    like $tb, qr/proxy_set_header X-Hearth-Service "";/, 'a basic site of no service: the header dropped';
+    like $wa->render({ %{ $byb{dav} }, service => 'calendar', login_listen => 'http://127.0.0.1:8099', login_url => 'http://login.home.test/login' }), qr/proxy_set_header X-Hearth-Service "calendar";/, 'calendar.<bd> names its service';
     unlike $tb, qr/error_page 401|hearth_signin/, 'a stranger gets the 401 straight from auth_request (with the login service\'s WWW-Authenticate), no redirect to the login page';
     like $tb, qr/auth_request_set \$hearth_roles \$upstream_http_x_hearth_roles;\n\s+proxy_pass http:\/\/127\.0\.0\.1:5232;/, 'and the request goes through once it passes';
     like $tb, qr/proxy_set_header X-Remote-User \$hearth_email;/, 'the app gets X-Remote-User';

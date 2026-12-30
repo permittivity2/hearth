@@ -34,7 +34,7 @@ my $run = sub (%o) { @sent = (); return Hearth::Security::Notice::run(dbh => $db
 my $to = sub ($m) { return $m->{to} };
 
 ok Hearth::Security::Notice::ready($store), 'identity 030: ready'; ok $store->lock_cols, 'the lock column';
-is_deeply [ Hearth::Security::Notice::kinds() ], [ sort qw(reset_requested reset_completed password_changed recovery_changed twofa_enrolled twofa_removed recovery_codes app_connected token_created new_place new_device locked unlocked unlock_denied suspended unsuspended) ], 'the kinds';
+is_deeply [ Hearth::Security::Notice::kinds() ], [ sort qw(reset_requested reset_completed password_changed recovery_changed twofa_enrolled twofa_removed recovery_codes app_connected token_created new_place new_device locked unlocked unlock_denied suspended unsuspended app_password_created app_password_revoked app_password_needed) ], 'the kinds';
 
 # ---- the places ----------------------------------------------------------------------------------------------------------
 is Hearth::Security::Notice::place_of('192.0.2.77'), '192.0.2.0/24', 'IPv4: the /24';

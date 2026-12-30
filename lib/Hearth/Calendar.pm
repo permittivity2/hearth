@@ -161,7 +161,7 @@ sub http_sites ($self) {
     }
 EOT
     # the metrics (/_hearth/metrics/calendar/ on the default server) are the web view daemon's: Radicale, the site's upstream, has none
-    return ({ name => 'calendar', host => 'calendar', proxy => $self->listen, metrics => $self->web->listen, auth => 'basic', extra => $extra });
+    return ({ name => 'calendar', host => 'calendar', proxy => $self->listen, metrics => $self->web->listen, auth => 'basic', service => 'calendar', extra => $extra });
 }
 sub firewall_ports ($self) { return () }      # loopback; nginx fronts it
 # the sites reached at the calendar vip (reported under vips[].hosts; the edge sends them there, docs/edge.md): this

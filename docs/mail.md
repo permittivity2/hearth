@@ -42,6 +42,13 @@ What runs:
   schema with a read-only `mail` database role (SELECT on a few columns of `identity.accounts` and
   `identity.credentials`), maildir storage owned by `vmail` -- on one node's disk, or on storage several mail
   nodes share ("Several mail nodes", below).
+  Since identity 031 the passdb is three (`docs/login.md` "App passwords"): an **app password** of scope mail first
+  (`identity.app_password_lookup()`, found by the first four characters of what was typed -- `%{password | substr(0,
+  4)}` in 2.4, `%4w` in 2.3, each in `hearth-sql-app.conf.ext` on 2.3 -- Dovecot checks the hash), then the account
+  password while the account's rule allows it (`AND identity.main_password_allowed(account_id)`; `continue-ok`), then a
+  note that runs only after the account password checked (`skip = unauthenticated`, `nopassword`) and queues the
+  grace's notice, one a day (`identity.app_password_main_used()`). The mail role may run those three functions; until
+  it may (the grants follow the migration at the next apply), the passdb is the single one it was. XOAUTH2 is untouched.
 - **TLS from day one**: a self-signed certificate for `mail.<base_domain>` is made on enable
   (`/etc/hearth/tls/mail.crt`). With the **certificates feature** enabled, Postfix and Dovecot serve its node
   certificate instead (`/etc/hearth/tls/node-fullchain.crt`: the Hearth CA's, or Let's Encrypt's) and are

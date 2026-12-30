@@ -166,7 +166,7 @@ sub sites ($self) {
                 # balance: how the edges share the site's pool of nodes (docs/edge.md "Balance"; reported in status_extra)
                 push @problems, "site $hs->{name}: balance must be round_robin, hash or least_conn" if defined $hs->{balance} && !defined Hearth::Edge::balance_mode($hs->{balance});
                 push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => (_auth($hs->{auth}) // 0),
-                           (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), (defined $hs->{role} ? (role => $hs->{role}) : ()), ($hs->{yield} ? (yield => 1) : ()),
+                           (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), (defined $hs->{role} ? (role => $hs->{role}) : ()), ($hs->{yield} ? (yield => 1) : ()), (defined $hs->{service} && $hs->{service} =~ /^[a-z]+$/ ? (service => $hs->{service}) : ()),
                            ($kind eq 'redirect' && exists $hs->{keep_path} && !$hs->{keep_path} ? (keep_path => 0) : ()),
                            (ref $hs->{proxy_headers} eq 'HASH' && $kind eq 'proxy' ? (proxy_headers => $hs->{proxy_headers}) : ()),
                            (defined $hs->{metrics} && $kind eq 'proxy' ? (metrics => $hs->{metrics} =~ s{/+$}{}r) : ()),
@@ -430,6 +430,10 @@ sub render ($self, $site) {
     # passes that header on to the client by itself -- no error_page needed)
     my $basic = ($site->{auth} // '') eq 'basic';
     my $role = defined $site->{role} ? "?role=$site->{role}" : '';   # a site for one role (role => 'admin'): the login answers 403 to everyone else
+    # which service a password is for (a module's service => 'calendar'): the login takes an app password of that scope there
+    # and applies the account's app-password rule (docs/login.md "App passwords"); empty for every other site -- nginx then
+    # sends no such header, so a client cannot claim one
+    my $svc = $site->{service} // '';
     my $auth_pre = !$site->{auth} ? '' : $basic ? <<"EOT" : <<"EOT";
     location = /_hearth/auth {
         internal;
@@ -437,6 +441,7 @@ sub render ($self, $site) {
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
         proxy_set_header X-Original-URI \$request_uri;
+        proxy_set_header X-Hearth-Service "$svc";
     }
 EOT
     location = /_hearth/auth {

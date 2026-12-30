@@ -64,6 +64,10 @@ my %KIND = (
     unlocked         => { words => 'The account was unlocked', urgent => 1 },
     unlock_denied    => { words => 'A request to unlock the account was turned down by an administrator' },
     suspended        => { words => 'The account was suspended by an administrator' },
+    # app passwords (identity 031; Hearth::Identity::AppPasswords)
+    app_password_created => { words => 'An app password was made' },
+    app_password_revoked => { words => 'An app password was revoked' },
+    app_password_needed  => { words => 'The main password was used by a mail, calendar or file program' },
     unsuspended      => { words => 'The account is active again' },
 );
 sub kinds () { return sort keys %KIND }
@@ -135,6 +139,8 @@ sub from_audit ($store, $id, $event, $d) {
     elsif ($event eq 'recovery_codes.renewed')  { $kind = 'recovery_codes' }
     elsif ($event eq 'app.connected')           { $kind = 'app_connected'; %info = (name => $d->{name} // $d->{client}, (defined $d->{scope} ? (scope => $d->{scope}) : ())) }
     elsif ($event eq 'token.created')           { $kind = 'token_created'; %info = (name => $d->{name}, scope => $d->{scope}, (defined $d->{days} ? (days => $d->{days}) : ())) }
+    elsif ($event eq 'app_password.created')    { $kind = 'app_password_created'; %info = (name => $d->{name}, (ref $d->{scopes} eq 'ARRAY' ? (scope => join(', ', @{ $d->{scopes} })) : ()), (defined $d->{device} ? (device => $d->{device}) : ())) }
+    elsif ($event eq 'app_password.revoked')    { $kind = 'app_password_revoked'; %info = (name => $d->{name}, (defined $d->{why} && $d->{why} ne 'revoked' ? (why => $d->{why}) : ())) }
     elsif ($event eq 'account.disabled')        { $kind = 'suspended' }
     elsif ($event eq 'account.active')          { $kind = 'unsuspended' }
     elsif ($event eq 'account.locked')          { $kind = 'locked'; %info = (map { defined $d->{$_} ? ($_ => $d->{$_}) : () } qw(how why)) }
@@ -211,6 +217,14 @@ sub words ($e) {
     elsif ($k eq 'app_connected' && defined $i->{name}) { $w .= ": $i->{name}" . (defined $i->{scope} ? " ($i->{scope})" : '') }
     elsif ($k eq 'token_created' && defined $i->{name}) { $w .= ": \"$i->{name}\"" . (defined $i->{scope} ? ", $i->{scope}" : '') . (defined $i->{days} ? ", good for $i->{days} days" : '') }
     elsif ($k eq 'new_device' && defined $i->{name}) { $w .= ": $i->{name}" }
+    elsif ($k =~ /^app_password_(created|revoked)$/ && defined $i->{name}) { $w .= ": \"$i->{name}\"" . (defined $i->{scope} ? " ($i->{scope})" : '') . (defined $i->{device} ? ", for the device $i->{device}" : '') . (defined $i->{why} ? " ($i->{why})" : '') }
+    elsif ($k eq 'app_password_needed') {
+        my $svc = { mail => 'mail (IMAP or sending)', calendar => 'calendars or contacts', files => 'files (WebDAV)' }->{ $i->{service} // '' };
+        $w .= " for $svc" if $svc;
+        $w .= " from $i->{client}" if defined $i->{client} && length $i->{client};
+        my $until = defined $i->{until} ? substr($i->{until}, 0, 10) : undef;
+        return $w . '. Make an app password for each such program on the account page (App passwords)' . (defined $until ? ": your main password stops working there on $until" : '') . ' (this notice comes at most once a day)';
+    }
     elsif ($k eq 'password_changed' && ($i->{via} // '') eq 'webmail') { $w .= ' in the webmail\'s settings' }
     elsif ($k eq 'locked') { $w .= { link => ' from the link in a notice mail', page => ' from the account page', api => ' over the API', admin => ' by an administrator', cli => ' by an operator' }->{ $i->{how} // '' } // ''; $w .= " ($i->{why})" if defined $i->{why} && length $i->{why} }
     elsif ($k eq 'unlocked') { $w .= { code => ' with a code mailed to the recovery address', admin => ' by an administrator', request => ' by an administrator, at your request', cli => ' by an operator' }->{ $i->{how} // '' } // '' }
@@ -221,7 +235,7 @@ sub words ($e) {
     return $w;
 }
 # a group of the same event: one line, with a count when it happened more than once
-sub group_key ($e) { my $i = $e->{info} // {}; return join "\0", $e->{kind}, map { $i->{$_} // '' } qw(client browser name address old by factor how) }
+sub group_key ($e) { my $i = $e->{info} // {}; return join "\0", $e->{kind}, map { $i->{$_} // '' } qw(client browser name address old by factor how service) }
 sub lines (@events) {
     my (%seen, @order);
     for my $e (@events) { my $k = group_key($e); push @order, $k unless $seen{$k}; push @{ $seen{$k} }, $e }
@@ -283,12 +297,13 @@ sub _run (%o) {
         else { next }                                                             # within the window: they wait for its end
         push @l, _send($store, $cfg, $a, $events, $kind, %o, now => $now);
     }
-    # housekeeping: what was mailed long ago, the places not seen for a year, dead tombstones and codes
+    # housekeeping: what was mailed long ago, the places not seen for a year, dead tombstones and codes, old revoked app passwords
     $dbh->do("DELETE FROM identity.security_events WHERE mailed_at IS NOT NULL AND mailed_at < now() - interval '90 days'");
     $dbh->do("DELETE FROM identity.security_mails WHERE sent_at < now() - interval '90 days'");
     $dbh->do("DELETE FROM identity.signin_places WHERE last_seen < now() - interval '400 days'");
     $dbh->do('DELETE FROM identity.lock_tombstones WHERE expires_at < now()');
     $dbh->do('DELETE FROM identity.unlock_codes WHERE expires_at < now()');
+    eval { require Hearth::Identity::AppPasswords; Hearth::Identity::AppPasswords::purge($dbh) };      # app passwords revoked 90 days ago (identity 031)
     return @l;
 }
 sub _mark ($dbh, $events, $mail_id) {
