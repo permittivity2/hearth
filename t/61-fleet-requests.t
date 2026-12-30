@@ -90,6 +90,15 @@ SKIP: {
     is $rq->expire(minutes => 60), 1, 'one expired'; is $rq->get($id5)->{state}, 'failed', 'failed'; is $rq->get($id5)->{result}, 'no node took it within an hour', 'with the reason';
     $dbh->do("UPDATE fleet.requests SET asked_at = now() - interval '61 minutes', state = 'queued', result = NULL WHERE request_id = ?", undef, $id5);
     is $rq->expire(minutes => 90), 0, 'a longer window: not yet'; is $rq->expire(minutes => 30), 1, 'a shorter one: expired'; is $rq->get($id5)->{result}, 'no node took it within 30 minutes', 'the window in the words';
+    # live_account: a purge-account is carried out only for an address that is no live account (the worker asks it first)
+    like $rq->live_account('ann@example.com'), qr/^unknown \(the accounts table could not be read/, 'no identity schema: unknown, so refused';
+    $schema->apply('identity');
+    $dbh->do("INSERT INTO identity.accounts (email, status) VALUES ('ann\@example.com', 'active'), ('gone\@example.com', 'deleted'), ('arch\@example.com', 'disabled')");
+    is $rq->live_account('Ann@Example.com'), 'active', 'a live account, any case: its status';
+    is $rq->live_account('arch@example.com'), 'disabled', 'a disabled one is still an account';
+    is $rq->live_account('gone@example.com'), undef, 'a deleted one: go ahead';
+    is $rq->live_account('never@example.com'), undef, 'no row at all: go ahead';
+    like $rq->live_account(undef), qr/^unknown/, 'no address: refused';
     # purge: finished rows older than the window
     is $rq->purge(days => 30), 0, 'nothing old enough';
     $dbh->do("UPDATE fleet.requests SET ended_at = now() - interval '31 days' WHERE request_id IN (?, ?)", undef, $id1, $id4);
@@ -140,9 +149,15 @@ our ($certs_serves, @ran) = (0);
     sub admin_requests ($self) { return ('bak.run' => { summary => 'back this node up now', code => 'request_run' }) }
     sub request_run ($self, $args) { push @main::ran, [ 'backup', $args ]; return ('archive node-a-20260101 made') }
 }
+{
+    package Hearth::Module::FakePur;        # a purge-account kind, served here
+    use parent 'Hearth::Module';
+    sub admin_requests ($self) { return ('pur.purge-account' => { summary => 'remove a deleted account', code => 'request_purge' }) }
+    sub request_purge ($self, $args) { push @main::ran, [ 'purge', $args->{email} ]; return ("removed the folder of $args->{email}") }
+}
 { package Hearth::Module::FakeMute; use parent 'Hearth::Module'; sub admin_facts ($self) { return { never => 1 } } sub admin_requests ($self) { return ('mute.x' => { code => 'x' }) } }
 { package Hearth::Module::FakeBroken; use parent 'Hearth::Module'; sub admin_facts ($self) { return 'not a hash' } }
-$INC{"Hearth/Module/Fake$_.pm"} = 1 for qw(Certs Bak Mute Broken);
+$INC{"Hearth/Module/Fake$_.pm"} = 1 for qw(Certs Bak Mute Broken Pur);
 {
     # the same methods as Hearth::Fleet::Requests, in memory; asked_at is a unix time, expire reads the clock
     package FakeRequests;
@@ -161,6 +176,7 @@ $INC{"Hearth/Module/Fake$_.pm"} = 1 for qw(Certs Bak Mute Broken);
     sub set_facts ($s, %o) { $s->{facts}{"$o{feature}\@$o{node}"} = { feature => $o{feature}, node => $o{node}, facts => $o{facts}, at => time }; 1 }
     sub facts ($s, %o) { return map { $s->{facts}{$_} } sort grep { !defined $o{feature} || $s->{facts}{$_}{feature} eq $o{feature} } keys %{ $s->{facts} } }
     sub drop_facts ($s, %o) { my %k = map { $_ => 1 } @{ $o{keep} }; my $n = 0; for (grep { $s->{facts}{$_}{node} eq $o{node} && !$k{ $s->{facts}{$_}{feature} } } keys %{ $s->{facts} }) { delete $s->{facts}{$_}; $n++ } return $n }
+    sub live_account ($s, $email) { return $s->{live}{ lc($email // '') } }
     sub in_flight ($s) { return scalar grep { $_->{state} =~ /^(?:queued|running)$/ } @{ $s->{rows} } }
 }
 my $fake = FakeRequests->new;
@@ -254,6 +270,18 @@ $fake->add(kind => 'mail.purge-account', args => {}, asked_by => 'cli', asked_at
 like $out, qr/^expired 1 request nobody took within an hour$/m, 'an old queued request expired' or diag $out;
 is $fake->get(5)->{state}, 'failed', 'failed'; is $fake->get(5)->{result}, 'no node took it within an hour', 'with the reason';
 is $fake->get(3)->{state}, 'queued', 'a fresh one for another node stays';
+# a purge-account of an address that is still an account: refused by the worker before the feature's method runs
+spew_atomic("$d/features/pur.yml", "name: pur\nsummary: p\nmodule: Hearth::Module::FakePur\n");
+spew_atomic("$d/config.d/pur.yml", "features:\n  pur:\n    enabled: true\n");
+$fake->{live} = { 'ann@home.test' => 'active' };
+my $pl = $fake->add(kind => 'pur.purge-account', args => { email => 'ann@home.test', account_id => 1 }, asked_by => 'cli');
+my $pg2 = $fake->add(kind => 'pur.purge-account', args => { email => 'gone@home.test', account_id => 2 }, asked_by => 'cli');
+@ran = ();
+($rc, $out, $err) = run("fleet", "requests", "run");
+is $fake->get($pl)->{state}, 'failed', 'a live account\'s purge: failed'; like $fake->get($pl)->{result}, qr/^refused: ann\@home\.test is still an account \(status active\): nothing removed/, '... with the reason' or diag explain $fake->get($pl);
+is $fake->get($pg2)->{state}, 'done', 'a deleted account\'s purge: done';
+is_deeply \@ran, [ [ 'purge', 'gone@home.test' ] ], 'the feature ran for the deleted address only';
+unlink "$d/config.d/pur.yml";
 # --quiet, --json, dry run
 ($rc, $out, $err) = run('fleet', 'requests', 'run', '--quiet');
 is $rc, 0, 'run --quiet ok'; is $out, '', '... says nothing';

@@ -93,9 +93,11 @@ use Hearth::Identity::Password;
             return $h ? { token_hash => $h, name => $self->{tokens}{$h}{name} } : undef;
         }
         # the page's session lookup
-        if ($sql =~ /FROM identity\.sessions s JOIN identity\.accounts a USING \(account_id\)\s+WHERE s\.session_id = \? AND s\.expires_at > now\(\) AND a\.status = 'active'/) {
-            my $s = $self->_live_session($b[0]) or return undef; my $a = $self->{accounts}{ $s->{account_id} }; return undef unless $a->{status} eq 'active';
-            return { session_id => $b[0], account_id => $s->{account_id}, expires_at => $s->{expires}, created_at => $s->{created}, last_seen_at => $s->{last_seen}, client => $s->{client},
+        # (the stored id is the cookie's or its 'sha256:' hash: the lookup binds both, Store::_sid_pair)
+        if ($sql =~ /FROM identity\.sessions s JOIN identity\.accounts a USING \(account_id\)\s+WHERE s\.session_id IN \(\?, \?\) AND s\.expires_at > now\(\) AND a\.status = 'active'/) {
+            my ($sid) = grep { $self->{sessions}{$_} } @b[0, 1]; $sid // return undef;
+            my $s = $self->_live_session($sid) or return undef; my $a = $self->{accounts}{ $s->{account_id} }; return undef unless $a->{status} eq 'active';
+            return { session_id => $sid, account_id => $s->{account_id}, expires_at => $s->{expires}, created_at => $s->{created}, last_seen_at => $s->{last_seen}, client => $s->{client},
                      email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, recovery_email => $a->{recovery_email}, roles => $self->_roles($s->{account_id}) };
         }
         die "unexpected selectrow_hashref: $sql";
@@ -123,7 +125,7 @@ use Hearth::Identity::Password;
         if ($sql =~ /^UPDATE identity\.oauth_tokens SET last_used_at = now\(\) WHERE token_hash = \? AND \(last_used_at IS NULL OR last_used_at < now\(\) - interval '1 minute'\)/) {
             my $t = $self->{tokens}{ $b[0] } or return '0E0'; return '0E0' if defined $t->{last_used} && $t->{last_used} >= $self->{now} - 60; $t->{last_used} = $self->{now}; $self->{touches}++; return 1;
         }
-        if ($sql =~ /^UPDATE identity\.sessions SET last_seen_at = now\(\) WHERE session_id = \? AND last_seen_at < now\(\) - interval '5 minutes'/) { my $s = $self->{sessions}{ $b[0] } or return '0E0'; return '0E0' unless $s->{last_seen} < $self->{now} - 300; $s->{last_seen} = $self->{now}; return 1 }
+        if ($sql =~ /^UPDATE identity\.sessions SET last_seen_at = now\(\) WHERE session_id IN \(\?, \?\) AND last_seen_at < now\(\) - interval '5 minutes'/) { my ($sid) = grep { $self->{sessions}{$_} } @b[0, 1]; my $s = defined $sid ? $self->{sessions}{$sid} : undef or return '0E0'; return '0E0' unless $s->{last_seen} < $self->{now} - 300; $s->{last_seen} = $self->{now}; return 1 }
         if ($sql =~ /^UPDATE identity\.oauth_tokens SET successor_hash = \?, rotated_at = now\(\) WHERE token_hash = \?/) { my $t = $self->{tokens}{ $b[1] } or return '0E0'; $t->{successor_hash} = $b[0]; $t->{rotated} = $self->{now}; return 1 }
         if ($sql =~ /^UPDATE identity\.oauth_tokens SET successor_hash = \? WHERE token_hash = \?/) { my $t = $self->{tokens}{ $b[1] } or return '0E0'; $t->{successor_hash} = $b[0]; return 1 }
         if ($sql =~ /^DELETE FROM identity\.sessions WHERE session_id = \?/) {

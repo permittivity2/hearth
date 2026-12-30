@@ -221,51 +221,97 @@ sub grant  ($self, $id, $role, %o) {
 sub revoke ($self, $id, $role, %o) { $self->{dbh}->do('DELETE FROM identity.account_roles WHERE account_id = ? AND role = ?', undef, $id, $role); $self->_audit($id, 'role.revoked', { role => $role, _via(%o) }); 1 }
 
 # ---- sessions (the login service) ----
+# A session's id at rest (docs/login.md "Sessions"): the cookie holds a random id; the row may hold the id itself (every
+# session made before, and every one made while the realm's setting session_ids_hashed is off) or 'sha256:' and the
+# hex SHA-256 of it, so a copy of the database (a dump, a backup, a reader of the table) holds nothing a browser can
+# present: a cookie is letters and digits only, never the colon. Every lookup by a cookie asks for both forms, so the
+# two live side by side; `hearth account sessions hash` turns the setting on (once every node of the realm runs this
+# version) and rewrites the plain rows in place. Every other method takes the row's own session_id, which matches the
+# second form of the pair.
+sub session_key ($id) { return 'sha256:' . sha256_hex($id // '') }
+sub _sid_pair ($id) { return (session_key($id), $id // '') }
+# whether new sessions are stored hashed: the realm's setting (identity 019), off until `hearth account sessions hash`
+sub sessions_hashed ($self) { return (($self->setting('session_ids_hashed') // '') eq '1') ? 1 : 0 }
 # via ('api') and user_agent (identity 010) are the API's: written only when given, so a page sign-in reads nothing
-# ahead of a migration
+# ahead of a migration. Answers the id as stored (the row's session_id: what a token or a challenge hangs from).
 sub create_session ($self, %s) {
     my $api = (defined $s{via} || defined $s{user_agent}) ? 1 : 0;
     # enrol_only (identity 014): the account must have a second factor, the grace has run, and it has none -- this session may
     # do nothing but enrol one (written only when asked for, so nothing is read ahead of the migration)
     my $limited = $s{enrol_only} ? 1 : 0;
+    my $stored = $self->sessions_hashed ? session_key($s{session_id}) : $s{session_id};
     $self->{dbh}->do('INSERT INTO identity.sessions (session_id, account_id, expires_at, client' . ($api ? ', via, user_agent' : '') . ($limited ? ', enrol_only' : '') . ') VALUES (?, ?, now() + make_interval(days => ?), ?' . ($api ? ', ?, ?' : '') . ($limited ? ', true' : '') . ')',
-        undef, $s{session_id}, $s{account_id}, $s{days} // 30, $s{client}, ($api ? ($s{via}, $s{user_agent}) : ()));
+        undef, $stored, $s{account_id}, $s{days} // 30, $s{client}, ($api ? ($s{via}, $s{user_agent}) : ()));
     # factor: how the sign-in proved the second factor (totp | mail | recovery), or 'trusted' when a trusted browser stood in for it
     $self->_audit($s{account_id}, 'login.ok', { client => $s{client}, (defined $s{via} ? (via => $s{via}) : ()), (defined $s{factor} ? (factor => $s{factor}) : ()), ($limited ? (enrol_only => 1) : ()) });
-    return 1;
+    return $stored;
 }
 # the enrolment-only session is through: a factor was confirmed on it
-sub clear_enrol_only ($self, $sid) { return $self->grace_cols ? $self->{dbh}->do('UPDATE identity.sessions SET enrol_only = false WHERE session_id = ? AND enrol_only', undef, $sid) + 0 : 0 }
+sub clear_enrol_only ($self, $sid) { return $self->grace_cols ? $self->{dbh}->do('UPDATE identity.sessions SET enrol_only = false WHERE session_id IN (?, ?) AND enrol_only', undef, _sid_pair($sid)) + 0 : 0 }
 # the session proved the second factor at its sign-in: its second_factor_at is now (the admin page's gate and the API's
 # step-up read it), no audit row of its own -- the login.ok row says how (factor => ...)
 sub session_proved ($self, $sid) {
-    return $self->{dbh}->do('UPDATE identity.sessions SET second_factor_at = now(), second_factor_until = now() + make_interval(secs => ?) WHERE session_id = ?', undef, $self->step_up_seconds, $sid) && 1 if $self->settings_cols;
-    $self->{dbh}->do('UPDATE identity.sessions SET second_factor_at = now() WHERE session_id = ?', undef, $sid); 1
+    return $self->{dbh}->do('UPDATE identity.sessions SET second_factor_at = now(), second_factor_until = now() + make_interval(secs => ?) WHERE session_id IN (?, ?)', undef, $self->step_up_seconds, _sid_pair($sid)) && 1 if $self->settings_cols;
+    $self->{dbh}->do('UPDATE identity.sessions SET second_factor_at = now() WHERE session_id IN (?, ?)', undef, _sid_pair($sid)); 1
 }
 # the live session with its account, or undef (expired, unknown, or the account is not active); second_factor_epoch
 # (identity 011) says when the session last proved the second factor, as unix seconds, undef when it never did;
-# second_factor_until_epoch (identity 019) when that proof runs out (step_up_live reads the two)
+# second_factor_until_epoch (identity 019) when that proof runs out (step_up_live reads the two). $id is the cookie's
+# value: a stored hash ('sha256:...') presented as a cookie never resolves
 sub session ($self, $id) {
+    return undef unless defined $id && length $id && $id !~ /:/;
     my $recovery = $self->api_cols ? 'a.recovery_email, ' : '';
     my $sf = $self->sf_cols ? 'extract(epoch FROM s.second_factor_at)::bigint AS second_factor_epoch, ' : '';
     $sf .= 'extract(epoch FROM s.second_factor_until)::bigint AS second_factor_until_epoch, ' if $sf && $self->settings_cols;
     my $mf = $self->mf_cols ? 'a.recovery_email_confirmed_at, a.second_factor_required, ' : '';
     my $gr = $self->grace_cols ? 's.enrol_only, a.second_factor_required_since, floor(extract(epoch FROM a.second_factor_required_since))::bigint AS second_factor_required_epoch, ' : '';
     my $sd = $self->standing_col ? 'a.standing, a.standing_reason, ' : '';
-    return $self->{dbh}->selectrow_hashref(<<"SQL", undef, $id);
+    return $self->{dbh}->selectrow_hashref(<<"SQL", undef, _sid_pair($id));
 SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf$mf$gr$sd
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.sessions s JOIN identity.accounts a USING (account_id)
- WHERE s.session_id = ? AND s.expires_at > now() AND a.status = 'active'
+ WHERE s.session_id IN (?, ?) AND s.expires_at > now() AND a.status = 'active'
+ LIMIT 1
 SQL
 }
-sub touch_session ($self, $id) { $self->{dbh}->do('UPDATE identity.sessions SET last_seen_at = now() WHERE session_id = ? AND last_seen_at < now() - interval \'5 minutes\'', undef, $id); 1 }
+sub touch_session ($self, $id) { $self->{dbh}->do('UPDATE identity.sessions SET last_seen_at = now() WHERE session_id IN (?, ?) AND last_seen_at < now() - interval \'5 minutes\'', undef, _sid_pair($id)); 1 }
 sub delete_session ($self, $id, %o) {
-    my $s = $self->{dbh}->selectrow_hashref('SELECT account_id FROM identity.sessions WHERE session_id = ?', undef, $id);
+    my $s = $self->{dbh}->selectrow_hashref('SELECT session_id, account_id FROM identity.sessions WHERE session_id IN (?, ?) LIMIT 1', undef, _sid_pair($id));
     return 0 unless $s;
-    $self->{dbh}->do('DELETE FROM identity.sessions WHERE session_id = ?', undef, $id);
+    $self->{dbh}->do('DELETE FROM identity.sessions WHERE session_id = ?', undef, $s->{session_id});
     $self->_audit($s->{account_id}, 'logout', { _via(%o) });
     return 1;
+}
+# `hearth account sessions hash`: new sessions are stored hashed from now on, and every live session still stored as
+# its plain id is rewritten as its hash -- in one transaction per session, the row copied under the new id, the tokens,
+# codes and second-factor challenges that hang from it moved over, the old row deleted (the foreign keys have no ON
+# UPDATE, so the id is never updated in place). Nobody is signed out: the cookie still finds its row. Expired rows are
+# deleted rather than rewritten. Answers { hashed, left, expired }.
+sub hash_sessions ($self) {
+    die "the realm's settings are not in the database yet (identity 019): sudo hearth apply on an identity node\n" unless $self->settings_cols;
+    my $dbh = $self->{dbh};
+    $dbh->do("INSERT INTO identity.settings (name, value, updated_at, updated_by) VALUES ('session_ids_hashed', '1', now(), 'hearth account sessions hash') ON CONFLICT (name) DO UPDATE SET value = '1', updated_at = now(), updated_by = EXCLUDED.updated_by");
+    my $expired = $dbh->do("DELETE FROM identity.sessions WHERE expires_at < now() AND session_id NOT LIKE 'sha256:%'") + 0;
+    my $plain = $dbh->selectcol_arrayref("SELECT session_id FROM identity.sessions WHERE session_id NOT LIKE 'sha256:%'");
+    my @cols = map { $_->[0] } @{ $dbh->selectall_arrayref("SELECT column_name FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'sessions' AND column_name <> 'session_id' ORDER BY ordinal_position") };
+    my $list = join ', ', map { qq{"$_"} } @cols;
+    my @children = grep { my $t = $_; scalar $dbh->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = ? AND column_name = 'session_id'", undef, $t) } qw(oauth_codes oauth_tokens second_factor_challenges);
+    my ($n, $left) = (0, 0);
+    for my $old (@$plain) {
+        my $new = session_key($old);
+        $dbh->begin_work;
+        my $ok = eval {
+            my $moved = $dbh->do("INSERT INTO identity.sessions (session_id, $list) SELECT ?, $list FROM identity.sessions WHERE session_id = ?", undef, $new, $old) + 0;
+            if ($moved) {
+                $dbh->do("UPDATE identity.$_ SET session_id = ? WHERE session_id = ?", undef, $new, $old) for @children;
+                $dbh->do('DELETE FROM identity.sessions WHERE session_id = ?', undef, $old);
+            }
+            $dbh->commit; $moved;
+        };
+        if (!defined $ok) { eval { $dbh->rollback }; $left++ } elsif ($ok) { $n++ }
+    }
+    $self->_audit(undef, 'sessions.hashed', { hashed => $n, left => $left, expired => $expired });
+    return { hashed => $n, left => $left, expired => $expired };
 }
 sub login_failed ($self, $email, $client) { $self->_audit(undef, 'login.failed', { email => lc $email, client => $client }); 1 }
 # failed sign-ins in the last N minutes for this address or from this client (the throttle)
@@ -622,7 +668,7 @@ sub api_session ($self, $a, %o) {
     my $dbh = $self->{dbh};
     $dbh->begin_work;
     eval {
-        $self->create_session(session_id => $sid, account_id => $a->{account_id}, days => $days, client => $o{ip}, via => 'api', user_agent => $o{ua}, factor => $o{factor});
+        $sid = $self->create_session(session_id => $sid, account_id => $a->{account_id}, days => $days, client => $o{ip}, via => 'api', user_agent => $o{ua}, factor => $o{factor});
         $self->session_proved($sid) if $o{proved};
         $self->create_oauth_token(token => $access,  kind => 'access',  client_id => API_CLIENT, session_id => $sid, account_id => $a->{account_id}, seconds => $secs, scope => $scope);
         $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => API_CLIENT, session_id => $sid, account_id => $a->{account_id}, seconds => $days * 86400, scope => $scope);

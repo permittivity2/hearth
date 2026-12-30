@@ -652,6 +652,7 @@ sub password ($c) {
     my ($cur, $new, $again) = map { $c->param($_) // '' } qw(current password password2);
     return $c->account(error => 'The current password is not right.') unless Hearth::Identity::Password::verify($cur, $store->password_hash($s->{account_id}));
     return $c->account(error => 'The new password must be at least 10 characters.') if length($new) < 10;
+    if (defined(my $why = Hearth::Identity::Password::weak_words($new, email => $s->{email}, name => $s->{display_name}, realm => $c->app->base_domain))) { return $c->account(error => $why) }
     return $c->account(error => 'The two copies of the new password differ.') if $new ne $again;
     $store->set_password($s->{account_id}, Hearth::Identity::Password::hash($new));
     $store->delete_other_sessions($s->{account_id}, $s->{session_id});
@@ -1765,6 +1766,7 @@ sub admin_add ($c) {
     return $c->admin_invite_page(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (defined(my $why = Hearth::Identity::Invites::reserved_refusal($email, Hearth::Identity::Invites::managed_domains($c->app->hearth)))) { return $c->admin_invite_page(error => $why) }
     return $c->admin_invite_page(error => 'The password must be at least 10 characters.') if length($pw) < 10;
+    if (defined(my $why = Hearth::Identity::Password::weak_words($pw, email => $email, name => $name, realm => $c->app->base_domain))) { return $c->admin_invite_page(error => $why) }
     return $c->admin_invite_page(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
     my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => Hearth::Identity::Password::hash($pw), roles => [ 'user', ($admin ? 'admin' : ()) ], admin_second_factor => $c->app->admin_second_factor) };
     return $c->admin_invite_page(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
@@ -1794,6 +1796,7 @@ sub admin_password ($c) {
     my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my $pw = $c->param('password') // '';
     return $c->admin_account_page($a, error => 'The new password must be at least 10 characters.') if length($pw) < 10;
+    if (defined(my $why = Hearth::Identity::Password::weak_words($pw, email => $a->{email}, name => $a->{display_name}, realm => $c->app->base_domain))) { return $c->admin_account_page($a, error => $why) }
     $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($pw));
     $store->delete_other_sessions($a->{account_id}, '');
     $c->flash(notice => "Password set for $a->{email}; their sessions were signed out.");
@@ -2148,6 +2151,7 @@ sub reset ($c) {
     my ($new, $again) = map { $c->param($_) // '' } qw(password password2);
     $c->stash(t => $t);
     return $c->render('reset', error => 'The password must be at least 10 characters.', status => 400) if length($new) < 10;
+    if (defined(my $why = Hearth::Identity::Password::weak_words($new, email => $t->{email}, name => $t->{display_name}, realm => $c->app->base_domain))) { return $c->render('reset', error => $why, status => 400) }
     return $c->render('reset', error => 'The two copies differ.', status => 400) if $new ne $again;
     return $c->render('expired', status => 410) unless $t->{status} eq 'active';
     $store->set_password($t->{account_id}, Hearth::Identity::Password::hash($new));

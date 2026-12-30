@@ -1146,8 +1146,15 @@ sub requests_run ($self) {
         my $row = $rq->claim(node => $host, kinds => [ sort keys %$served ]) or last;
         my (undef, $mod, $spec) = @{ $served->{ $row->{kind} } };
         my $code = $spec->{code};
-        my @lines = eval { $mod->$code($row->{args}) };
-        my $err = $@;
+        # a purge of an address that is still a live account is refused here, whoever queued it (Requests::live_account)
+        my $refused;
+        if ($row->{kind} =~ /\.purge-account$/ && $rq->can('live_account')) {
+            my $email = ref $row->{args} eq 'HASH' ? $row->{args}{email} : undef;
+            my $st = $rq->live_account($email);
+            $refused = 'refused: ' . ($email // 'no address') . " is still an account (status $st): nothing removed\n" if defined $st;
+        }
+        my @lines = $refused ? () : eval { $mod->$code($row->{args}) };
+        my $err = $refused // $@;
         my $result = $err ? errmsg($err) : join("\n", grep { defined && length } @lines);
         $rq->finish($row->{request_id}, ok => ($err ? 0 : 1), result => $result);
         push @done, { %$row, state => ($err ? 'failed' : 'done'), result => $result };

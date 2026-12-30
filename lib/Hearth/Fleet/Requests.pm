@@ -2,6 +2,7 @@ package Hearth::Fleet::Requests;
 use v5.36;
 use JSON::PP ();
 use Hearth::DB::Client;
+use Hearth::Util ();
 
 # The admin requests and the features' facts in the realm's database (docs/fleet.md, "Admin requests and
 # facts"; schema/fleet/002_requests.sql). One object per database handle, like Hearth::Fleet::Store: the
@@ -121,6 +122,18 @@ sub purge ($self, %o) {
     my $days = $o{days} // 30;
     my $n = $self->{dbh}->do("DELETE FROM fleet.requests WHERE state IN ('done', 'failed', 'cancelled') AND coalesce(ended_at, asked_at) < now() - make_interval(days => ?)", undef, $days + 0);
     return $n && $n > 0 ? $n + 0 : 0;
+}
+
+# A purge-account request names an address: it is carried out only when that address is no live account any more -- the
+# row gone or its status deleted (the delete walk sets that before it queues the purges). The worker asks this right
+# before it runs one, as root, so a row nobody should have queued (a live account, or one made again under the same
+# address since the delete) removes nothing. undef: no live account (go ahead); else the status that stands in the way,
+# or 'unknown' with the reason when the table cannot be read (refused then too).
+sub live_account ($self, $email) {
+    return 'unknown (no address given)' unless defined $email && !ref $email && length $email;
+    my ($st) = eval { $self->{dbh}->selectrow_array("SELECT status FROM identity.accounts WHERE lower(email) = lower(?) AND status <> 'deleted' LIMIT 1", undef, $email) };
+    return 'unknown (the accounts table could not be read: ' . Hearth::Util::errmsg($@) . ')' if $@;
+    return $st;
 }
 
 sub in_flight ($self) { my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM fleet.requests WHERE state IN ('queued', 'running')"); return $n + 0 }

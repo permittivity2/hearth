@@ -95,6 +95,7 @@ sub invite_accept ($c) {
     $dn =~ s/^\s+|\s+$//g;
     my %back = (name => $name, display_name => $dn, status => 400);
     return $c->invite_form(%back, error => 'The password must be at least 10 characters.') if length $pw < 10;
+    if (defined(my $why = Hearth::Identity::Password::weak_words($pw, email => "$name\@" . $c->app->base_domain, name => $dn, realm => $c->app->base_domain))) { return $c->invite_form(%back, error => $why) }
     return $c->invite_form(%back, error => 'The two passwords differ.') if $pw ne $pw2;
     return $c->invite_form(%back, error => 'The display name is up to 100 characters.') if length $dn > 100;
     my $id = eval { $st->accept_invite($c->param('token'), name => $name, display_name => $dn, password_hash => Hearth::Identity::Password::hash($pw), client => $c->tx->remote_address) };

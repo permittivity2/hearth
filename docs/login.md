@@ -597,6 +597,33 @@ features:
   (`X-Forwarded-Proto: https`).
 - Expired sessions are deleted daily by `hearth-identity-purge.timer` (the identity feature).
 
+## Sessions
+The cookie holds a random id of 48 letters and digits. The row in `identity.sessions` holds that id, or, once the realm
+has switched, `sha256:` and its hex SHA-256 -- so a copy of the database (a dump, a backup, anyone who reads the table)
+holds nothing a browser can present as a cookie: a cookie is letters and digits only, never the colon, and a stored
+hash presented as one finds nothing. Every lookup by a cookie (`Hearth::Identity::Store::session`, the apps' and the
+API's, `touch_session`, the sign-out) asks for both forms, so plain rows made before the switch keep working.
+
+The switch is one command, run once **every node of the realm runs this version** (an older node would not find a
+session made or rewritten after it): `sudo hearth account sessions hash`. It sets the realm's setting
+`session_ids_hashed` (new sessions are stored hashed from then on, on every node) and rewrites every live plain row
+in place -- the row copied under its hash, the OAuth codes and tokens and the second-factor challenges that hang from
+it moved over, the old row deleted, one transaction per session; expired plain rows are deleted. Nobody is signed out.
+A second run has nothing to do; `--dry-run` says what it would do. The API's session `id` (list-sessions,
+end-session) stays twelve hex characters; a session's id there changes once, when its row is rewritten.
+
+## Passwords
+A new password is 10 characters or more, and not one that is too easy to guess
+(`Hearth::Identity::Password::weak`): one of the commonest passwords, a common word or the person's own address,
+name or the realm's name with only digits or symbols around it (`Password123!`, `P@ssw0rd2026`, `ann2026!` for
+ann@..., `example2026` in example.com), or a run along the keyboard or a repeat (`1234567890`, `qwertyuiop`,
+`abababab12`). Asked at every door where a password is chosen -- the account page, a reset or invitation link, the
+admin page's invite and set-a-password, the API's change-password, accept-invitation, invite-accept and the admin's
+set-password -- which answers *That password is too easy to guess: <why>* (the API: 400, `the (new) password is
+too easy to guess: <why>`). Existing passwords are never checked again; `hearth account add|passwd` (root, on a
+node) is not asked. Everything is local: no list is fetched and no password leaves the node. Roundcube's own
+password page (`identity.set_password()` in the database) still knows only the length.
+
 ## Verbs
 
 ```

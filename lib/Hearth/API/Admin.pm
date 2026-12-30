@@ -398,6 +398,7 @@ sub set_password ($c) {
     }
     my $pw = ref $b->{password} ? '' : $b->{password} // '';
     return $c->api_error(400, 'the new password must be at least 10 characters (or ask for a reset_link)') if length($pw) < 10;
+    if (defined(my $why = Hearth::Identity::Password::weak($pw, email => $a->{email}, name => $a->{display_name}, realm => $c->app->base_domain))) { return $c->api_error(400, "the new password is too easy to guess: $why (or ask for a reset_link)") }
     $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($pw));
     $store->delete_other_sessions($a->{account_id}, '');
     $c->audit('password.set', account_id => $a->{account_id}, by => $me->{email});
