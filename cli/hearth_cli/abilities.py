@@ -134,6 +134,17 @@ NAMES = {
     "set-registrar-default": ("admin", "domains", "registrars", "default"), "set-registrar-cap": ("admin", "domains", "registrars", "cap"),
     "set-registrar-allow": ("admin", "domains", "registrars", "allow"), "set-registrar-deny": ("admin", "domains", "registrars", "deny"),
     "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"), "domain-restore": ("admin", "domains", "restore"), "domains-buy": ("admin", "domains", "buy"), "domains-buy-status": ("admin", "domains", "buy-status"),
+    # leasing domains (docs/domains.md "Leasing domains"): lease, renew, remove, give (an offer of the lease), offers, requests; the administrator's side
+    "domains-mine": ("domains", "list"), "domains-search": ("domains", "search"), "domains-offers": ("domains", "offers"), "domains-requests": ("domains", "requests"),
+    "domains-check": ("domains", "check"), "domains-check-status": ("domains", "check-status"), "domains-status": ("domains", "status"), "domains-lease": ("domains", "lease"), "domains-renew": ("domains", "renew"),
+    "domains-remove": ("domains", "remove"), "domains-give": ("domains", "give"),
+    "domains-offer-withdraw": ("domains", "offer", "withdraw"), "domains-offer-accept": ("domains", "offer", "accept"), "domains-offer-decline": ("domains", "offer", "decline"),
+    "domains-request": ("domains", "request", "ask"), "domains-request-withdraw": ("domains", "request", "withdraw"),
+    "domains-request-approve": ("domains", "request", "approve"), "domains-request-decline": ("domains", "request", "decline"),
+    "admin-domain-offers": ("admin", "domains", "offers"), "admin-domain-requests": ("admin", "domains", "requests"), "admin-domain-give": ("admin", "domains", "give"),
+    "admin-domain-revoke": ("admin", "domains", "revoke"), "admin-domain-request-answer": ("admin", "domains", "answer-request"),
+    "domains-account-settings": ("admin", "domains", "account-settings", "show"), "set-domains-account-settings": ("admin", "domains", "account-settings", "set"),
+    "domains-lease-settings": ("admin", "domains", "lease-settings", "show"), "set-domains-lease-settings": ("admin", "domains", "lease-settings", "set"),
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     "billing": ("billing", "show"), "invoices": ("billing", "invoices"), "billing-checkout": ("billing", "buy"), "billing-customers": ("admin", "billing", "customers"),
 }
@@ -166,7 +177,12 @@ GROUP_HELP = {
     ("billing",): "your plan: show it (subscriptions, what they give, the prices), invoices, buy (prints a link to Stripe's page, where you confirm; nothing is charged here)",
     ("admin", "billing"): "billing: the realm's Stripe customers",
     ("admin", "domains", "registrars"): "the registrar accounts: ls, show <name>, types (what each driver takes and can do), add <name> --type <type> (the key at the prompt), verify <name>, status <request_id>, default <name>|none, cap <name> --max-usd --days, allow and deny <name> all|none|default|<who>... (a change asks for a fresh code)",
-    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar, the id), status <domain> [--fresh], add, assign, set-glue and remove (--confirm <domain> --id <uuid>; remove is a tombstone, config domains too), restore; buy (a dry run gives a quote; buy-status shows it; the order sends --confirm, --cost and --quote-id), buy-settings (a change asks for a fresh code); registrars (the registrar accounts: their caps, who may buy, the default); mail (the mail domains' counts and DKIM keys)",
+    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar, the id), status <domain> [--fresh], add, assign, set-glue and remove (--confirm <domain> --id <uuid>; remove is a tombstone, config domains too), restore; buy (a dry run gives a quote; buy-status shows it; the order sends --confirm, --cost and --quote-id), buy-settings (a change asks for a fresh code); registrars (the registrar accounts: their caps, who may buy, the default); mail (the mail domains' counts and DKIM keys); the accounts' leases: offers, requests, give (a lease of a domain leased to nobody), revoke (end a lease), answer-request, account-settings (the pool, the limits), lease-settings (the longest term, the grace, the reminder)",
+    ("domains",): "the domains you lease from the realm (it registers them and stays the registrant; you lease their mail for a term): list (your personal <local>.<base domain> first), status, search <regex> (the realm's pool and yours), lease [--years N], renew [--years N], remove (end a lease), give <domain> <account> (offer your lease on), offers, offer accept|decline|withdraw, requests, request ask|approve|decline|withdraw; check <name> [tlds] (can the realm register a name for you)",
+    ("domains", "offer"): "an offer of a lease: accept or decline one made to you, withdraw one you made",
+    ("domains", "request"): "a request for a lease: ask for one, withdraw yours, approve or decline one for a lease you hold",
+    ("admin", "domains", "account-settings"): "the settings of leases for accounts: the pool (none | unassigned), max_leases, max_open_requests, offer_days, request_days",
+    ("admin", "domains", "lease-settings"): "the lease terms: lease_max_years (10), lease_grace_days (14), lease_reminder_days (30; 0 = none)",
 }
 
 # How a few commands take their arguments, where the record's rule (a required body field is a positional, the
@@ -198,13 +214,18 @@ ARGUMENTS = {
     # a change to a domain that cannot be taken back is confirmed with its name AND its id: --confirm <domain> --id <uuid>
     "domain-set-glue": [("to", "1")], "domain-remove": [],
     "set-registrar-default": [("name", "1")], "set-registrar-allow": [("who", "+")], "set-registrar-deny": [("who", "+")],
+    # domains of your own: the name to give to, the pattern, the name to check and its endings, the asker (when several ask)
+    "domains-search": [("q", "1")], "domains-check": [("name", "1"), ("tlds", "*")], "domains-give": [("to", "1")], "domains-remove": [],
+    "domains-request-approve": [("account", "?")], "domains-request-decline": [("account", "?")],
+    "admin-domain-give": [("to", "1")], "admin-domain-revoke": [], "admin-domain-request-answer": [("answer", "1")],
 }
 # fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
 LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "ids"), ("drive-zip", "ids"), ("drive-copy", "paths"), ("drive-copy", "ids"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc"),
                ("mail-draft-save", "to"), ("mail-draft-save", "cc"), ("mail-draft-save", "bcc"),
                ("contacts-create", "emails"), ("contacts-create", "tels"), ("contacts-create", "urls"), ("contacts-create", "labels"),
                ("contacts-update", "emails"), ("contacts-update", "tels"), ("contacts-update", "urls"), ("contacts-update", "labels"), ("contacts-label", "labels"),
-               ("set-registrar-allow", "who"), ("set-registrar-deny", "who")}
+               ("set-registrar-allow", "who"), ("set-registrar-deny", "who"),
+               ("domains-check", "tlds")}
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
 TEXT_FIELDS = ("text", "body", "content")
 # abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
@@ -216,7 +237,8 @@ MULTIPART = {"drive-upload", "calendar-import", "contacts-set-photo"}
 FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default"), ("set-second-factor-lifetime", "default"),
          ("set-send-limit-settings", "default"), ("set-send-limit", "default"), ("set-send-limit", "unlimited"),
          ("search", "ai"), ("domain-status", "fresh"), ("domain-add", "dry_run"), ("domain-remove", "force"), ("domain-remove", "restore_registrar_dns"), ("contacts-empty-trash", "confirm"), ("contacts-destroy", "confirm"), ("mail-identity-create", "default"), ("mail-identity-update", "default"),
-         ("mail-list", "unseen"), ("billing-checkout", "monthly"), ("change-password", "revoke_all")}
+         ("mail-list", "unseen"), ("billing-checkout", "monthly"), ("change-password", "revoke_all"),
+         ("domains-offers", "all"), ("domains-requests", "all")}
 # options of hearth-cli's own on a command, no field of the record's: (name, help) for a switch, (name, help, metavar) for one that
 # takes a value; `--wait` polls calendar-import-status until done, `--resume <upload_id>` goes on with an upload in parts that stopped
 EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],
@@ -246,6 +268,10 @@ TABLE_COLUMNS = {
     # ---- end contacts-merge ----
     "list-domains": ("domain", "accounts", "aliases", "blocked", "dkim_selector", "mail_host", "dmarc_policy"),
     "domains-list": ("domain", "owner", "registrar", "badge", "state", "level", "headline", "uuid"), "my-domains": ("domain", "state", "level", "headline"),
+    "domains-mine": ("domain", "kind", "lease_state", "level", "headline"), "domains-search": ("domain", "available", "yours"),
+    "domains-offers": ("offer_id", "domain", "from", "to", "state", "expires_at", "direction"), "domains-requests": ("request_id", "domain", "from", "to", "state", "expires_at", "direction"),
+    "admin-domain-offers": ("offer_id", "domain", "from", "to", "state", "expires_at"), "admin-domain-requests": ("request_id", "domain", "from", "to", "state", "expires_at"),
+    "domains-check-status": ("name", "available", "premium", "price", "error"),
     "list-apps": ("client_id", "name", "scope", "granted_at", "last_used_at", "tokens"),
     "invoices": ("number", "status", "total", "currency", "period_start", "period_end", "paid"),
     "billing-customers": ("account", "stripe_customer_id", "created_at", "live_subscriptions", "invoices", "paid_cents"),

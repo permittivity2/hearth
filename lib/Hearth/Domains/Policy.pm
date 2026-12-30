@@ -157,6 +157,19 @@ sub may_purchase ($store, $account, $registrar_account) {
              . ($r->{allow} eq 'none' ? 'it allows nobody but the administrators' . ($r->{from}{allow} eq 'default' ? ', the default' : '') : who_words($r->{allow})) . ')');
 }
 
+# may this account ask the realm to register a name through a registrar account (domains check, a lease of a name the
+# realm does not hold): -> ($may, $why, $registrar). No registrar named: the default registrar (candidates => [...] as
+# default_registrar takes them). An administrator always may, even when the realm has no registrar account to name.
+sub may_register ($store, $account, $registrar = undef, %o) {
+    my $dbh = _dbh($store) or return (0, 'the realm\'s database is not at hand', $registrar);
+    ($registrar) = default_registrar($dbh, candidates => $o{candidates}) unless defined $registrar && length $registrar;
+    my $a = _account($dbh, $account) or return (0, 'no such account', $registrar);
+    return (1, undef, $registrar) if ($a->{status} // '') eq 'active' && grep { $_ eq 'admin' } _roles($dbh, $a);
+    return (0, 'the realm has no default registrar account to ask through', undef) unless defined $registrar;
+    my ($ok, $why) = may_purchase($dbh, $a, $registrar);
+    return ($ok, $why, $registrar);
+}
+
 # ---- the default registrar --------------------------------------------------------------------------------------------
 sub _setting ($dbh, $name) {
     return undef unless settings_ok($dbh);
