@@ -459,6 +459,12 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/api/v1/admin/accounts":
             items = [{"account_id": a["id"], "email": e, "display_name": a["display_name"], "status": "active", "roles": a["roles"]} for e, a in api.accounts.items() if query.get("q", "") in e]
             return self.answer(200, {"items": items, "total": len(items), "counts": {"active": 2}})
+        if method == "GET" and path == "/api/v1/admin/managed-domains":
+            # the realm's domains: format=csv answers text/csv (the CLI prints it), else JSON
+            if query.get("format") == "csv":
+                return self.answer_bytes(b"domain,owner\r\nexample.org,ann@example.com\r\n", "domains-example.com.csv", "text/csv; charset=utf-8")
+            items = [{"domain": "example.org", "owner": "ann@example.com", "registrar": "main", "badge": None, "state": "active", "level": "ok", "headline": "ok"}]
+            return self.answer(200, {"items": items, "total": 7, "counts": {"active": 7}, **({"limit": int(query["limit"])} if "limit" in query else {})})
         if method == "GET" and path == "/api/v1/admin/fleet":
             return self.answer(200, {"nodes": [{"name": "node-a", "ok": True}], "generated_at": "2026-12-24T10:00:00Z", "by": email})
         if method == "POST" and path == "/api/v1/admin/requests":

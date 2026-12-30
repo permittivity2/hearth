@@ -97,7 +97,7 @@ my %NAMES = (
     'fleet-backups' => [qw(admin fleet backups)], 'fleet-mail' => [qw(admin fleet mail)], 'fleet-upgrades' => [qw(admin fleet upgrades)],
     'list-requests' => [qw(admin requests list)], 'add-request' => [qw(admin requests add)], 'cancel-request' => [qw(admin requests cancel)],
     'admin-activity' => [qw(admin activity)],
-    'second-factor-lifetime' => [qw(admin 2fa-lifetime show)], 'set-second-factor-lifetime' => [qw(admin 2fa-lifetime set)],
+    'second-factor-lifetime' => [qw(admin 2fa-lifetime show)], 'set-second-factor-lifetime' => [qw(admin 2fa-lifetime set)], 'domains-buy-settings' => [qw(admin domains buy-settings show)], 'set-domains-buy-settings' => [qw(admin domains buy-settings set)],
     # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     'list-domains' => [qw(admin domains mail)], 'show-domain' => [qw(admin domain)],
     'domains-list' => [qw(admin domains ls)], 'domain-status' => [qw(admin domains status)], 'my-domains' => [qw(account domains)],

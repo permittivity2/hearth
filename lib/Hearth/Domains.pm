@@ -67,6 +67,8 @@ sub verbs ($self) {
         { name => 'set-glue', args => '<domain> suite|registrar --confirm <domain>', summary => 'point the domain\'s nameservers at the realm (setCustom) or back at the registrar\'s own DNS (setDefault): the write is made by the node that holds the registrar account', code => 'cmd_set_glue', root => 1 },
         { name => 'remove', args => '<domain> --confirm <domain> [--force] [--restore-registrar-dns]', summary => 'take a domain out of the realm -- a config domain too (a tombstone overrules the config): mail refused at once, DKIM keys archived, out of its certificate bundle at the next renewal, the zone dropped once the registrar no longer sends the world here (--force: now); restorable for keep_days (14); mailboxes stay; no registrar call unless --restore-registrar-dns', code => 'cmd_remove', root => 1 },
         { name => 'buy', args => '<domain> [--registrar <name>] [--years 1] [--confirm <domain> --cost <usd>] [--mark-failed]', summary => 'buy a domain at a registrar account that registers by API: a dry run unless --confirm and --cost (the registrar\'s own price, typed again) are given; features.domains.buy.max_usd must allow it (0, the default: off); one order at a time on the domains vip holder; its Idempotency-Key is in the database before the order leaves, so a re-run never orders twice; audited', code => 'cmd_buy', root => 1 },
+        { name => 'buy-settings', summary => 'the purchase guard\'s two numbers: the ceiling of one order in dollars (0 = buying is off) and orders in any 24 hours -- the realm\'s settings where an administrator set them, else this node\'s features.domains.buy', code => 'cmd_buy_settings', root => 1, read => 1 },
+        { name => 'buy-settings', args => '[--max-usd <usd>|default] [--per-day <N>|default]', mcp_words => 'set', summary => 'set the realm\'s purchase guard (identity.settings, read by the node that buys in preference to its config file): --max-usd the ceiling of one order (0 = off), --per-day orders in any 24 hours; default = the config file\'s again; audited', code => 'cmd_buy_settings', root => 1 },
         { name => 'restore', args => '<domain>', summary => 'undo a removal within keep_days: the state it had, its mail, its zone, its DKIM keys and the addresses at it come back', code => 'cmd_restore', root => 1 },
     );
 }
@@ -502,7 +504,11 @@ sub holds_registrar ($self) { return $self->holder && scalar($self->provider_nam
 sub admin_facts ($self) {
     my $reg = $self->cli ? $self->cli->module_if_any('registrar') : undef;
     my $p = $reg ? $reg->providers_cfg : {};
-    return { registrars => [ map { { name => $_, type => (ref $p->{$_} eq 'HASH' ? $p->{$_}{type} // '' : '') } } $self->provider_names ],
+    require Hearth::Domains::Buy;
+    my $buy = Hearth::Domains::Buy::config_values(eval { $self->config->load } // {});
+    return { registrars => [ map { my $n = $_; { name => $n, type => (ref $p->{$n} eq 'HASH' ? $p->{$n}{type} // '' : ''), can_buy => ($self->provider_can_buy($n) ? JSON::PP::true : JSON::PP::false) } } $self->provider_names ],
+             # the config file's buy guard here (the realm's settings, where set, come first: Hearth::Domains::Buy::settings)
+             buy => { max_usd => Hearth::Domains::Buy::usd($buy->{max_cents}), per_day => $buy->{per_day} },
              (defined Hearth::VIP::of($self) ? (vip => Hearth::VIP::of($self), holder => ($self->holder ? JSON::PP::true : JSON::PP::false)) : ()) };
 }
 sub request_set_glue ($self, $args = {}) {
@@ -527,10 +533,18 @@ sub request_buy ($self, $args = {}) {
     my $x = $self->buy_ctx($args->{registrar}, by => $args->{asked_by} // 'the admin page');
     if (!$real) {
         my $q = Hearth::Domains::Buy::quote($x, $d, years => $args->{years} // 1);
-        return ("$d: a dry run -- nothing bought", @{ $q->{words} }, map { "cannot be bought: $_" } @{ $q->{problems} });
+        # the last line, when nothing stands in the way, is the one the admin page reads for its second step (Buy <d> for $X)
+        return ("$d: a dry run -- nothing bought", @{ $q->{words} }, (map { "cannot be bought: $_" } @{ $q->{problems} }),
+                (@{ $q->{problems} } ? () : ("ready to buy: $d for \$$q->{price} at $q->{registrar}")));
     }
     my $r = Hearth::Domains::Buy::buy($x, $d, confirm => $args->{confirm}, cost => $args->{cost}, years => $args->{years} // 1);
     return ($r->{said});
+}
+# whether a registrar account here registers domains by its API (Porkbun, the fake; Namecheap has no buy)
+sub provider_can_buy ($self, $name) {
+    my $p = eval { $self->provider($name) } or return 0;
+    require Hearth::Registrar::Provider;
+    return $p->can('buy') && $p->can('buy') != Hearth::Registrar::Provider->can('buy') ? 1 : 0;
 }
 # the context of a purchase here: the registrar account (named, or the only one), its provider, the audit
 sub buy_ctx ($self, $name = undef, %o) {
@@ -805,6 +819,35 @@ sub cmd_buy ($self, @args) {
     my $r = Hearth::Domains::Buy::buy($x, $args[0], confirm => $o->{confirm}, cost => $o->{cost}, years => $o->{years} // 1);
     if ($self->opt('json')) { $self->json($r); return 0 }
     $self->say("domains: $r->{said}");
+    return 0;
+}
+
+# the purchase guard's numbers (docs/domains.md "Buying a domain"): the realm's settings over this node's config file
+sub cmd_buy_settings ($self, @args) {
+    my $o = $self->getopts(\@args, 'max-usd=s', 'per-day=s');
+    die "usage: hearth domains buy-settings [--max-usd <usd>|default] [--per-day <N>|default]\n" if @args;
+    require Hearth::Domains::Buy;
+    my $dbh = $self->dbh;
+    my $cfg = $self->config->load;
+    if (defined $o->{'max-usd'} || defined $o->{'per-day'}) {
+        my %set = ((defined $o->{'max-usd'} ? (max_usd => $o->{'max-usd'}) : ()), (defined $o->{'per-day'} ? (per_day => $o->{'per-day'}) : ()));
+        if ($self->dry_run) {
+            Hearth::Domains::Buy::parse_max_usd($set{max_usd}) if exists $set{max_usd};
+            Hearth::Domains::Buy::parse_per_day($set{per_day}) if exists $set{per_day};
+            $self->say('domains: would set the purchase guard: ' . join(', ', map { "$_ $set{$_}" } sort keys %set));
+            return 0;
+        }
+        my $who = $ENV{SUDO_USER} // getpwuid($<) // 'root';
+        require Hearth::Identity::Store;
+        my $ids = Hearth::Identity::Store->new(dbh => $dbh);
+        Hearth::Domains::Buy::set_realm($dbh, $cfg, %set, by => { email => "$who (hearth domains)" }, via => 'cli', audit => sub ($id, $event, $d) { $ids->_audit($id, $event, $d) });
+    }
+    my $v = Hearth::Domains::Buy::settings_view($dbh, $cfg);
+    if ($self->opt('json')) { $self->json($v); return 0 }
+    $self->say('domains: buying is ' . ($v->{on} ? "on: at most \$$v->{max_usd} an order" : 'OFF (the ceiling is 0)') . ($v->{from}{max_usd} eq 'realm' ? ' (the realm\'s setting)' : ' (this node\'s config file)')
+               . "; at most $v->{per_day} order" . ($v->{per_day} == 1 ? '' : 's') . ' in any 24 hours' . ($v->{from}{per_day} eq 'realm' ? ' (the realm\'s setting)' : ' (the config file)'));
+    $self->say("  the config file here: max_usd $v->{config}{max_usd}, per_day $v->{config}{per_day}" . ($v->{custom} && defined $v->{updated_by} ? "; the realm's setting by $v->{updated_by}" . (defined $v->{updated_at} ? " at $v->{updated_at}" : '') : ''));
+    $self->say('  to set the realm\'s numbers the database needs identity 019: sudo hearth apply on an identity node') unless $v->{stored};
     return 0;
 }
 

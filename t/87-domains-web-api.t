@@ -89,7 +89,7 @@ my $probe = sub ($server, $name, $type) {
     require Hearth::API::Abilities;
     %idx = map { $_->{id} => $_ } Hearth::API::Abilities::all();
     is Hearth::API::CLI::usage($idx{'domain-status'}), 'hearth-cli admin domains status <domain> [--fresh]', 'hearth-cli admin domains status <domain> [--fresh]';
-    is Hearth::API::CLI::usage($idx{'domains-list'}), 'hearth-cli admin domains ls [--state <value>] [--owner <value>]', 'admin domains ls';
+    like Hearth::API::CLI::usage($idx{'domains-list'}), qr/^hearth-cli admin domains ls \[--state <value>\] \[--owner <value>\] \[--q <value>\]/, 'admin domains ls (the search and filters after; t/97)';
     is Hearth::API::CLI::usage($idx{'list-domains'}), 'hearth-cli admin domains mail [--check <value>]', 'the mail domains moved to admin domains mail';
 }
 

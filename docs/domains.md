@@ -22,6 +22,33 @@ What a row says:
 | expected | what the glue was compared with: the realm's nameservers (ns1/ns2.<base_domain>, `features.dns.nameservers`) at their public addresses (the i-th name at the i-th `features.dns.public_ip`, as the zone and the registrar's glue have them) |
 | registration | the registrar's word at its last ask: good standing (not expired, an ordinary status, owned by the account), the expiry and days left, transfer lock, auto-renew, WHOIS privacy, the nameservers it holds; or the error when it could not be asked |
 
+## The list: search, filters, sorting, CSV
+
+The admin page's Domains and the API's domains-list read the same list the same way (`Hearth::Domains::Query`), built
+for a realm of thousands of domains:
+
+| what | the page (`/admin/domains?...`) | the API (`domains-list`) |
+|---|---|---|
+| part of the name, any case | the search box (answers as you type; Enter without JavaScript) | `q` |
+| one state | State | `state` |
+| one level (ok, note, waiting, problem, not checked, removed) | Level | `level` |
+| one registrar account, or none (TEST, or not recorded) | Registrar account | `registrar` (`none`) |
+| one owner, or no user | Owner (an address, or `none`) | `owner` (address, id, `none`) |
+| registration runs out within N days (expired ones too) | Expires within | `expires_within_days` |
+| the glue at both resolvers ok, or not (never checked counts as not) | Nameservers | `glue` (`ok`, `bad`) |
+| sort by domain, owner, registrar, state, expires, checked | click a header, again for the other way | `sort` (`-` reverses) |
+| paging | 50, 100 or 250 a page, the total, First/Previous/Next/Last | `limit`, `offset`; `total` counts every match |
+| CSV | **Download CSV**: every match in the order shown, not one page | `format=csv` |
+
+The page keeps everything in the address (a link or a refresh shows the same list); without a sort the realm's own
+domain comes first, then by name. Without JavaScript it is a plain form (Show); with it the search box and the selects
+repaint the list in place. The removed domains stay in their own list under it (Restore), filtered the same way.
+
+The CSV (RFC 4180, CRLF, UTF-8) has the columns domain, owner, registrar, state, state_since, expires, days_left,
+glue_8.8.8.8, glue_1.1.1.1 (one per resolver the realm asks), auto_renew, locked, whois_privacy (yes/no, empty when the
+registrar has not said), level, headline. A cell that starts with `=`, `+`, `-`, `@` (or a tab or a carriage return) gets
+a `'` in front, so a spreadsheet never takes a domain's words for a formula.
+
 ## Enabling and importing
 
 ```sh
@@ -232,6 +259,14 @@ the registrar at once (refusing before any row is made) and tries the write righ
 At a registrar account that registers by API (Porkbun; the fake driver for tests -- Namecheap has no buy), the realm can
 buy a domain. It is money, so it is guarded at every step (`Hearth::Domains::Buy`):
 
+**On the admin page** (Domains -> Buy a domain, after the list; an administrator with the second factor): the domain and,
+where the realm holds several accounts that register by API, which one -> **Dry run** queues `domains.buy` without
+confirm; its page (`/admin/domains/buy?request=N`) repaints until the holder answers, then shows the registrar's words
+(available, the price, the TLD's requirements, how it is paid and the account's balance from the registrar's own dry run,
+the ceiling and the day's count). When nothing stands in the way (the dry run's last line `ready to buy: <d> for $X at
+<account>`), a second step **Buy <domain> for $X** asks for the domain typed again and queues the order with that price;
+the holder checks every guard again. The box says `Buying is off: set features.domains.buy.max_usd` while the ceiling is 0.
+
 ```sh
 sudo hearth domains buy newname.example --registrar pb                     # a DRY RUN (the default): nothing bought, nothing written
 sudo hearth domains buy newname.example --registrar pb --confirm newname.example --cost 9.73      # the order
@@ -239,7 +274,12 @@ hearth-cli admin domains buy newname.example [--registrar pb] [--confirm newname
 ```
 
 - **Off by default.** `features.domains.buy.max_usd` (0) is the ceiling of one order in dollars on the domains nodes;
-  0 means buying is off. `per_day` (1) orders in any 24 hours at most.
+  0 means buying is off. `per_day` (1) orders in any 24 hours at most. **The realm's settings come first**: an
+  administrator sets either number for the whole realm on the admin page (Settings -> Buying domains), over the API
+  (`set-domains-buy-settings`) or with `sudo hearth domains buy-settings --max-usd <usd> --per-day <N>` (identity.settings:
+  `domains_buy_max_usd`, `domains_buy_per_day`; audited `settings.changed`); the node that buys reads them before its config
+  file, and `default` puts one back to the config file's. A realm ceiling of 0 turns buying off wherever the config
+  allows it.
 - **The TLD first.** The registrar's registration requirements for the TLD are read (Porkbun
   `getRegistrationRequirements`): a TLD it registers only on its website (`.us`, for one) is refused at once, in a
   sentence; for the others the dry run says whether the registrant's address must be validated, whether WHOIS privacy

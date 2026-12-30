@@ -2,6 +2,7 @@ package Hearth::API::Admin;
 use v5.36;
 use Hearth::API::Abilities ();
 use JSON::PP ();
+use Mojo::Util ();
 use Hearth::Util ();
 use Hearth::Identity::Password ();
 use Hearth::Identity::Account ();
@@ -70,6 +71,8 @@ use Hearth::Domains::Store ();
 #   DELETE /api/v1/admin/oauth-clients/<client_id>    delete-oauth-client: the app goes, with every consent and token of its (409 for a realm client)
 #   GET    /api/v1/admin/settings/second-factor-lifetime   second-factor-lifetime: how long a step-up holds, in minutes (identity 019)
 #   PUT    /api/v1/admin/settings/second-factor-lifetime   set-second-factor-lifetime: {minutes: 5..1440} or {default: true}; new step-ups only
+#   GET    /api/v1/admin/settings/domains-buy         domains-buy-settings: the purchase guard (the realm's settings over the config file)
+#   PUT    /api/v1/admin/settings/domains-buy         set-domains-buy-settings: {max_usd?, per_day?} (a number or default); audited
 #
 # Without the fleet.requests table (nodes before 0.89.0) the requests abilities answer 503 with the page's sentence.
 
@@ -157,6 +160,40 @@ sub set_second_factor_lifetime ($c) {
     my $r = eval { $store->set_step_up_minutes($default ? undef : $m, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api') }
         or return $c->api_error(400, Hearth::Util::errmsg($@));
     return $c->render(json => { %{ lifetime_json($r) }, said => "A step-up now holds for $r->{minutes} minutes" . ($r->{custom} ? '.' : ' (the default).') });
+}
+
+# the domain purchase guard (Hearth::Domains::Buy): the realm's settings over the domains nodes' config file (their facts)
+sub buy_config_of ($app) { require Hearth::Domains::Buy; return Hearth::Domains::Buy::config_from_facts(facts($app), $app->hearth) }
+sub domains_buy_settings_json ($app, $dbh) {
+    my $v = Hearth::Domains::Buy::settings_view($dbh, $app->hearth, config => buy_config_of($app));
+    $v->{updated_by} = undef if defined $v->{updated_by} && !length $v->{updated_by};
+    return $v;
+}
+sub domains_buy_settings ($c) {
+    my $st = Hearth::API::Account::domains_store($c->app);
+    my $dbh = $st ? $st->dbh : (($c->app->identity->can('dbh') ? $c->app->identity->dbh : undef));
+    return $c->render(json => domains_buy_settings_json($c->app, $dbh));
+}
+sub set_domains_buy_settings ($c) {
+    my $me = $c->api_current;
+    my $app = $c->app;
+    my $st = Hearth::API::Account::domains_store($app);
+    my $dbh = $st ? $st->dbh : ($app->identity->can('dbh') ? $app->identity->dbh : undef);
+    my $b = body($c) // return;
+    my %set;
+    for my $k (qw(max_usd per_day)) {
+        next unless exists $b->{$k};
+        return $c->api_error(400, "$k is a single value") if ref $b->{$k} && !JSON::PP::is_bool($b->{$k});
+        $set{$k} = $b->{$k};
+    }
+    return $c->api_error(400, 'give max_usd and/or per_day (a number, or default)') unless %set;
+    require Hearth::Domains::Buy;
+    return $c->api_error(503, 'the realm\'s settings are not in the database yet (identity 019): sudo hearth apply on an identity node') unless $dbh && Hearth::Domains::Buy::settings_table_ok($dbh);
+    my $store = $app->identity;
+    eval { Hearth::Domains::Buy::set_realm($dbh, $app->hearth, %set, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api', audit => sub ($id, $event, $d) { $store->audit($id, $event, $d) }); 1 }
+        or return $c->api_error(400, Hearth::Util::errmsg($@));
+    my $v = domains_buy_settings_json($app, $dbh);
+    return $c->render(json => { %$v, said => ($v->{on} ? "Buying is on: at most \$$v->{max_usd} an order" : 'Buying is off (the ceiling is 0)') . ", $v->{per_day} order" . ($v->{per_day} == 1 ? '' : 's') . ' in any 24 hours.' });
 }
 
 # ---- accounts -------------------------------------------------------------------------------------------------
@@ -547,20 +584,33 @@ use constant NO_DOMAINS => 'the domains table is not in the realm\'s database ye
 sub domains_list ($c) {
     my $app = $c->app;
     my $st = Hearth::API::Account::domains_store($app) or return $c->api_error(503, NO_DOMAINS);
-    my $state = $c->param('state');
-    return $c->api_error(400, 'state is one of: ' . join(', ', Hearth::Domains::Store::STATES())) if defined $state && !grep { $_ eq $state } Hearth::Domains::Store::STATES();
+    require Hearth::Domains::Query;
+    # search, filters, sort and paging (Hearth::Domains::Query, the admin page's too); with none of them the answer is the
+    # one it always was: every row, the realm's own domain first, then by name
+    my %p = map { ($_ => scalar $c->param($_)) } qw(q state registrar level expires_within_days glue sort limit offset);
+    my ($q, @bad) = Hearth::Domains::Query::parse(\%p, api => 1);
+    return $c->api_error(400, join('; ', @bad)) if @bad;
+    my $fmt = $c->param('format') // 'json';
+    return $c->api_error(400, 'format is json or csv') unless $fmt =~ /^(?:json|csv)$/;
     my $owner = $c->param('owner');
-    my %o = (defined $state ? (state => $state) : ());
-    my $none = 0;
     if (defined $owner && length $owner) {
-        if (lc $owner eq 'none') { $none = 1 }
-        elsif ($owner =~ /^\d+$/) { $o{account_id} = $owner + 0 }
-        else { my $a = eval { $app->identity->find(lc $owner) } or return $c->api_error(404, 'no such account'); $o{account_id} = $a->{account_id} }
+        if (lc $owner eq 'none') { $q->{owner} = 'none' }
+        elsif ($owner =~ /^\d+$/) { $q->{owner} = $owner + 0 }
+        else { my $a = eval { $app->identity->find(lc $owner) } or return $c->api_error(404, 'no such account'); $q->{owner} = $a->{account_id} }
     }
-    my @rows = $st->list(%o);
-    @rows = grep { !defined $_->{account_id} && !$_->{base} } @rows if $none;
-    my %counts; $counts{ $_->{state} }++ for @rows;
-    return $c->render(json => { items => [ map { Hearth::Domains::Check::item($_) } @rows ], total => scalar @rows, counts => \%counts });
+    my @rows = $st->list(defined $q->{state} ? (state => $q->{state}) : ());
+    my $now = time;
+    my $res = Hearth::Domains::Query::run(\@rows, $q, now => $now);
+    if ($fmt eq 'csv') {
+        my $name = 'domains-' . ($app->base_domain =~ s/[^A-Za-z0-9.-]//gr) . '.csv';
+        $c->res->headers->content_disposition(qq{attachment; filename="$name"});
+        $c->res->headers->header('Cache-Control' => 'private, no-store');
+        $c->res->headers->content_type('text/csv; charset=utf-8');
+        return $c->render(data => Mojo::Util::encode('UTF-8', Hearth::Domains::Query::csv($res->{rows}, resolvers => [ Hearth::Domains::Query::resolvers_of(\@rows, resolvers_of($app)) ], now => $now)));
+    }
+    my %counts; $counts{ $_->{state} }++ for @{ $res->{all} };
+    return $c->render(json => { items => [ map { Hearth::Domains::Check::item($_, now => $now) } @{ $res->{rows} } ], total => $res->{total}, counts => \%counts,
+                                (defined $q->{limit} ? (limit => $q->{limit}) : ()), (defined $q->{offset} ? (offset => $q->{offset}) : ()) });
 }
 sub domain_status ($c) {
     my $app = $c->app;

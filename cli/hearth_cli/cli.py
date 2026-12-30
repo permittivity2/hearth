@@ -591,7 +591,8 @@ def run_ability(cmd, args, ctx):
     _, data, _ = ctx.session().call(method, path, who=cmd.ability.get("who") or "signed-in", json=body or None, params=query or None,
                                     accept="application/json, */*;q=0.5" if cmd.bytes or output else None)
     if isinstance(data, Bytes):
-        return save_bytes(data, output, ctx, fallback=_fallback_name(path, query))
+        # a list that answers text when asked for it (admin domains ls --format csv): to standard output, like a table
+        return save_bytes(data, output if cmd.bytes else "-", ctx, fallback=_fallback_name(path, query))
     ctx.emit(data, columns=cmd.columns)
     return 0
 

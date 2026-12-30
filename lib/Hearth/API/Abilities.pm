@@ -1941,9 +1941,20 @@ my @ADMIN = (
                      . '`registration` what the registrar said at its last ask (at most hourly): good standing, status, expiry and the days left, the transfer lock, auto-renew, WHOIS privacy, the nameservers it holds. '
                      . '`level` (ok, note, waiting, problem, unknown), `headline` and `words` say the same for a person, as the admin page\'s Domains does. Nothing is asked here: domain-status with `fresh=1` asks now.',
         params => [ { name => 'state', in => 'query', about => 'One state: added, glue-pending, active, removing, removed.', example => 'active' },
-                    { name => 'owner', in => 'query', about => 'One owner\'s domains: an address or an account id; `none` the domains with no user.', example => 'ann@example.com' } ],
+                    { name => 'owner', in => 'query', about => 'One owner\'s domains: an address or an account id; `none` the domains with no user.', example => 'ann@example.com' },
+                    { name => 'q', in => 'query', about => 'Part of the name, any case: the domains whose name contains it.', example => 'mask' },
+                    { name => 'registrar', in => 'query', about => 'One registrar account\'s domains (its name); `none` the ones with no registrar account (TEST ones among them).', example => 'main' },
+                    { name => 'level', in => 'query', about => 'One level: ok, note, waiting, problem, unknown, removed.', example => 'problem' },
+                    { name => 'expires_within_days', in => 'query', about => 'The domains whose registration runs out within this many days (the expired ones too).', example => '30' },
+                    { name => 'glue', in => 'query', about => '`ok`: both public resolvers send it to the realm; `bad`: not (or never checked).', example => 'bad' },
+                    { name => 'sort', in => 'query', about => 'domain, owner, registrar, state, expires or checked (the last glue check); a leading - sorts the other way. Left out: the realm\'s own domain first, then by name.', example => '-expires' },
+                    { name => 'limit', in => 'query', about => 'At most this many items (1 to 10000); `total` still counts every match. Left out: every one.', example => '100' },
+                    { name => 'offset', in => 'query', about => 'Skip this many matches first (paging with limit).', example => '100' },
+                    { name => 'format', in => 'query', about => '`csv`: the same rows as text/csv (RFC 4180; columns domain, owner, registrar, state, state_since, expires, days_left, glue_<resolver> per resolver, auto_renew, locked, whois_privacy, level, headline; a cell that starts with = + - @ gets a \' in front). Left out: JSON.', example => 'csv' } ],
         response => '{"items": [{"domain": "example.org", "base": false, "owner": "ann@example.com", "account_id": 12, "registrar": "main", "state": "active", "state_since": "2026-12-20T13:30:00Z", "active_since": "2026-12-20T13:30:00Z", "added_by": "import", "notes": "", "glue": {"ok": true, "checked_at": "2026-12-29T10:00:00Z", "resolvers": {"1.1.1.1": {"ok": true, "nameservers": ["ns1.example.com", "ns2.example.com"], "addresses": {"ns1.example.com": ["203.0.113.4"], "ns2.example.com": ["203.0.113.5"]}, "error": null, "problems": [], "checked_at": "2026-12-29T10:00:00Z"}, "8.8.8.8": {"ok": true, "nameservers": ["ns1.example.com", "ns2.example.com"], "addresses": {"ns1.example.com": ["203.0.113.4"], "ns2.example.com": ["203.0.113.5"]}, "error": null, "problems": [], "checked_at": "2026-12-29T10:00:00Z"}}, "expected": {"nameservers": ["ns1.example.com", "ns2.example.com"], "addresses": {"ns1.example.com": ["203.0.113.4"], "ns2.example.com": ["203.0.113.5"]}}}, "registration": {"ok": true, "checked_at": "2026-12-29T09:12:00Z", "status": "Ok", "expires": "2027-12-20", "days_left": 356, "locked": true, "auto_renew": true, "whois_privacy": true, "nameservers": ["ns1.example.com", "ns2.example.com"], "error": null}, "level": "ok", "headline": "ok", "words": ["example.org belongs to ann@example.com.", "It is registered through the registrar account \"main\"."], "problems": [], "warnings": []}], "total": 1, "counts": {"active": 1}}',
-        notes => [ 'The checks run on the nodes with the domains feature (hearth-domains-check.timer, every 5 minutes; the registrar only where its account is configured). A realm whose database has no domains table yet answers 503.' ],
+        notes => [ 'The checks run on the nodes with the domains feature (hearth-domains-check.timer, every 5 minutes; the registrar only where its account is configured). A realm whose database has no domains table yet answers 503.',
+                   'Search, filters, sort and paging are all optional and add up: with none, the answer is every row as it always was. `total` counts every match (before limit/offset), `counts` the matches per state; `limit` and `offset` come back in the answer when given. A value that cannot be read answers 400 with the reason.',
+                   'For an ad-hoc question jq over the whole list stays the way (`hearth-cli -j admin domains ls | jq ...`); the parameters are for paging a big realm and for the CSV.' ],
     },
     {
         id => 'domain-status', title => 'Show a domain\'s status', method => 'GET', path => '/admin/managed-domains/#domain', who => 'admin',
@@ -2067,6 +2078,24 @@ my @ADMIN = (
                     { name => 'default', in => 'body', required => 0, about => 'true: back to the default (minutes is then ignored).', example => 'false' } ],
         response => '{"minutes": 120, "default": 60, "min": 5, "max": 1440, "custom": true, "updated_at": "2026-12-28T10:00:00Z", "updated_by": "admin@example.com", "said": "A step-up now holds for 120 minutes."}',
         notes => [ 'Neither minutes nor default, or minutes out of bounds: 400 with the sentence. Before schema identity 019 is in the database: 503.' ],
+    },
+    {
+        id => 'domains-buy-settings', title => 'Show the domain purchase guard', method => 'GET', path => '/admin/settings/domains-buy', who => 'admin',
+        summary => 'The ceiling of one domain purchase in dollars (0: buying is off) and the orders allowed in any 24 hours: the realm\'s settings where an administrator set them, else the domains nodes\' config file.',
+        description => 'What Settings on the admin page shows under "Buying domains" and what domains-buy\'s guard uses: `max_usd` (dollars as a string, "0.00" = off) and `per_day`, `on` (max_usd above 0), `from` per number (`realm`: an administrator set it here; `config`: features.domains.buy in the config file), '
+                     . '`config` (the config file\'s numbers, as the domains nodes report them in their facts), `custom`, `updated_at`, `updated_by`, `stored` (false before identity 019: nothing can be set yet). The node that buys reads the realm\'s settings first and its own config file only for a number the realm has not set.',
+        response => '{"max_usd": "25.00", "per_day": 1, "on": true, "from": {"max_usd": "realm", "per_day": "config"}, "config": {"max_usd": "0.00", "per_day": 1}, "custom": true, "updated_at": "2026-12-29T10:00:00Z", "updated_by": "admin@example.com", "stored": true, "max_usd_max": 100000, "per_day_max": 1000}',
+    },
+    {
+        id => 'set-domains-buy-settings', title => 'Set the domain purchase guard', method => 'PUT', path => '/admin/settings/domains-buy', who => 'admin',
+        summary => 'Change the ceiling of one domain purchase (dollars; 0 turns buying off) and the orders allowed in any 24 hours, or put either back to the config file\'s.',
+        description => 'What the Save button under Settings -> Buying domains does. `max_usd`: dollars, 0 to 100000 with at most two decimals (0 = buying is off); `per_day`: 0 to 1000. A field left out stays as it is; `default` (the word) or null puts that number back to the domains nodes\' config file (features.domains.buy). '
+                     . 'Stored in the realm\'s settings (identity.settings), read by the node that buys before its config file. Every change is audited on your account (`settings.changed`, name domains_buy_max_usd or domains_buy_per_day, from and to). The answer is domains-buy-settings\' after the change, with `said`.',
+        params => [ { name => 'max_usd', in => 'body', about => 'The ceiling of one order in dollars (0 = off), or default.', example => '25' },
+                    { name => 'per_day', in => 'body', about => 'Orders in any 24 hours, or default.', example => '1' } ],
+        body => '{"max_usd": "25", "per_day": 1}',
+        response => '{"max_usd": "25.00", "per_day": 1, "on": true, "from": {"max_usd": "realm", "per_day": "realm"}, "config": {"max_usd": "0.00", "per_day": 1}, "custom": true, "updated_at": "2026-12-29T10:00:00Z", "updated_by": "admin@example.com", "stored": true, "max_usd_max": 100000, "per_day_max": 1000, "said": "Buying is on: at most $25.00 an order, 1 order in any 24 hours."}',
+        notes => [ 'Neither field, or a value out of bounds: 400 with the sentence. Before identity 019 is in the database: 503.' ],
     },
 # ---- the activity ------------------------------------------------------------------------------------------------
     {

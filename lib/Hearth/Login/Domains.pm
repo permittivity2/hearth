@@ -7,6 +7,9 @@ use POSIX ();
 use Hearth::Util ();
 use Hearth::Domains::Check ();
 use Hearth::Domains::Store ();
+use Hearth::Domains::Query ();
+use Mojo::URL ();
+use Mojo::ByteStream ();
 
 # The admin page's Domains (docs/domains.md, docs/login.md "The admin page"): every domain of the realm with its owner,
 # registrar, state, expiry and the glue per public resolver; one domain's status in words; Check now.
@@ -32,20 +35,66 @@ use constant NO_TABLE => 'The domains table is not in the realm\'s database yet:
 
 sub domains_store ($c) { return $c->app->domains }
 
+# the list asked for (Hearth::Domains::Query: the search, the filters, the sort, the page): the rows of the main table (the
+# page and every match), the removed ones (their own list, when no state is asked), the counts per level, the resolvers
+sub domains_query ($c) {
+    my $st = $c->domains_store;
+    my %p = map { ($_ => scalar $c->param($_)) } qw(q state registrar owner level expires glue sort dir per page);
+    my ($q, @bad) = Hearth::Domains::Query::parse(\%p);
+    my @rows = $st ? eval { $st->list(defined $q->{state} ? (state => $q->{state}) : ()) } : ();
+    my $now = time;
+    my @main = defined $q->{state} ? @rows : grep { !Hearth::Domains::Store::gone_state($_->{state}) } @rows;
+    my @gone = defined $q->{state} ? () : grep { Hearth::Domains::Store::gone_state($_->{state}) } @rows;
+    my $res = Hearth::Domains::Query::run(\@main, $q, now => $now);
+    # the page asked for may be past the end (a filter narrowed the list): the last page instead
+    if ($q->{page} > 1 && !@{ $res->{rows} } && $res->{total}) {
+        $q->{page} = int(($res->{total} - 1) / $q->{per}) + 1; $q->{offset} = ($q->{page} - 1) * $q->{per};
+        $res = Hearth::Domains::Query::run(\@main, $q, now => $now);
+    }
+    my $removed = Hearth::Domains::Query::run(\@gone, { %$q, limit => undef, offset => 0 }, now => $now)->{all};
+    my %n; $n{ $_->{w}{level} }++ for @{ $res->{all} };
+    my $r = $c->app->hearth->{features}{domains};
+    my @res = Hearth::Domains::Query::resolvers_of(\@rows, ref $r eq 'HASH' ? $r->{resolvers} : undef);
+    my %regs = map { ($_ => 1) } grep { length } map { $_->{registrar} // '' } @rows;
+    $regs{$_} = 1 for $c->registrar_choices;
+    return { q => $q, bad => \@bad, res => $res, removed => $removed, counts => \%n, resolvers => \@res, now => $now, registrars => [ sort keys %regs ], any => scalar(@rows) };
+}
+# a link to the list with the query changed (a header to sort by, a page, the CSV): the parameters as given, over the query's
+sub list_url ($c, $q, $path = '/admin/domains', %over) {
+    my $p = Hearth::Domains::Query::params($q, %over);
+    my $u = Mojo::URL->new($path); $u->query(map { ($_ => $p->{$_}) } sort keys %$p);
+    return $u->to_string;
+}
+# the header of a sortable column: a link that sorts by it (again: the other way), aria-sort on the current one
+sub sort_head ($c, $q, $key, $label) {
+    my $cur = ($q->{sort} // '') eq $key;
+    my $next = $cur && !$q->{desc} ? "-$key" : $key;
+    my $aria = $cur ? ($q->{desc} ? 'descending' : 'ascending') : undef;
+    my $href = Mojo::Util::xml_escape($c->list_url($q, '/admin/domains', sort => $next, page => undef));
+    return Mojo::ByteStream->new('<th class="sortable"' . (defined $aria ? qq{ aria-sort="$aria"} : '') . qq{><a href="$href" class="sort-link">} . Mojo::Util::xml_escape($label) . '</a></th>');
+}
+
 sub admin_domains ($c, %o) {
     my $st = $c->domains_store;
-    my $state = $c->param('state');
-    $state = undef unless defined $state && grep { $_ eq $state } Hearth::Domains::Store::STATES();
-    my @rows = $st ? eval { $st->list(defined $state ? (state => $state) : ()) } : ();
-    my $now = time;
-    my @all = map { { %$_, w => Hearth::Domains::Check::words($_, now => $now) } } @rows;
-    # the removed ones (their tombstones) in a list of their own with Restore, unless one state is asked for
-    my @items = defined $state ? @all : grep { !Hearth::Domains::Store::gone_state($_->{state}) } @all;
-    my @removed = defined $state ? () : grep { Hearth::Domains::Store::gone_state($_->{state}) } @all;
-    my %n; $n{ $_->{w}{level} }++ for @items;
-    my @res = sort keys %{ { map { %{ ref $_->{glue} eq 'HASH' ? $_->{glue}{resolvers} // {} : {} } } @rows } };
-    @res = (Hearth::Domains::Check::RESOLVERS) unless @res;
-    return $c->admin_render('admin_domains', active => 'domains', table_ok => ($st ? 1 : 0), can_022 => ($st && $st->has_022 ? 1 : 0), items => \@items, removed => \@removed, counts => \%n, state => $state, resolvers => \@res, now => $now, %o);
+    my $l = $c->domains_query;
+    my $q = $l->{q};
+    my %v = (table_ok => ($st ? 1 : 0), can_022 => ($st && $st->has_022 ? 1 : 0), items => $l->{res}{rows}, total => $l->{res}{total}, removed => $l->{removed}, counts => $l->{counts},
+             query => $q, bad => $l->{bad}, state => $q->{state}, resolvers => $l->{resolvers}, now => $l->{now}, registrars => $l->{registrars}, any => $l->{any});
+    # the results alone, for the page's own script (the search box repaints them as you type)
+    return $c->render('admin_domains_results', %v, %o) if $c->param('fragment');
+    return $c->admin_render('admin_domains', active => 'domains', buy => $c->buy_state, %v, %o);
+}
+# GET /admin/domains/csv: the list as the page has it (the search, the filters, the sort) -- every match, not one page
+sub admin_domains_csv ($c) {
+    my $st = $c->domains_store or return $c->admin_domains(error => NO_TABLE);
+    my $l = $c->domains_query;
+    my $name = 'domains-' . ($c->app->base_domain =~ s/[^A-Za-z0-9.-]//gr) . '-' . POSIX::strftime('%Y%m%d', gmtime) . '.csv';
+    my $h = $c->res->headers;
+    $h->content_type('text/csv; charset=utf-8');
+    $h->content_disposition(qq{attachment; filename="$name"});
+    $h->header('Cache-Control' => 'private, no-store');
+    $h->header('X-Content-Type-Options' => 'nosniff');
+    return $c->render(data => Mojo::Util::encode('UTF-8', Hearth::Domains::Query::csv($l->{res}{all}, resolvers => $l->{resolvers}, now => $l->{now})));
 }
 
 sub admin_domain ($c, %o) {
@@ -128,6 +177,55 @@ sub admin_domain_restore ($c) {
 # the registrar accounts the realm holds (the domains feature's facts), for the Add form
 sub registrar_choices ($c) { require Hearth::Domains::Manage; return Hearth::Domains::Manage::registrar_names({ facts => [ $c->facts ] }) }
 
+# ---- Buy a domain (docs/domains.md "Buying a domain"): queued as the fleet request domains.buy for the node that holds the
+# domains vip and the registrar account, behind every guard of Hearth::Domains::Buy. Step 1 is the dry run, shown in words
+# when that node has answered; step 2 the order, the domain typed again and the dry run's price.
+
+# what the Buy box needs: the guard's numbers (the realm's settings over the domains nodes' config), the registrar accounts
+# that register by API, whether the purchases table and the request queue are there
+sub buy_state ($c) {
+    require Hearth::Domains::Buy;
+    my $st = $c->domains_store;
+    my $dbh = $st ? $st->dbh : undef;
+    my @facts = $c->facts;
+    my $v = Hearth::Domains::Buy::settings_view($dbh, $c->app->hearth, config => Hearth::Domains::Buy::config_from_facts(\@facts, $c->app->hearth));
+    return { %$v, on => ($v->{on} ? 1 : 0), registrars => [ Hearth::Domains::Buy::buy_registrars(\@facts) ], table_ok => ($dbh && Hearth::Domains::Buy::table_ok($dbh) ? 1 : 0), queue_ok => ($c->app->requests ? 1 : 0) };
+}
+# POST /admin/domains/buy  domain, registrar [, confirm, cost]: the dry run (no confirm), or the order
+sub admin_domain_buy ($c) {
+    my $st = $c->domains_store or return $c->admin_domains(error => NO_TABLE);
+    my $b = $c->buy_state;
+    my %form = (domain => $c->param('domain') // '', registrar => $c->param('registrar') // '');
+    return $c->admin_domains(error => 'Buying is off: set features.domains.buy.max_usd (or the ceiling under Settings -> Buying domains).', buy_form => \%form, status => 400) unless $b->{on};
+    return $c->admin_domains(error => 'The purchases table is not in the realm\'s database yet (identity 024): sudo hearth apply on an identity node after the upgrade.', buy_form => \%form, status => 503) unless $b->{table_ok};
+    my $rq = $c->app->requests or return $c->admin_domains(error => 'The request queue is not set up on this realm.', buy_form => \%form, status => 503);
+    my $s = $c->current;
+    my $args = eval { Hearth::Domains::Buy::request_args(%form, confirm => scalar $c->param('confirm'), cost => scalar $c->param('cost'), by => $s->{email}) }
+        or return $c->admin_domains(error => ucfirst(Hearth::Util::errmsg($@)) . '.', buy_form => \%form, status => 400);
+    my $real = defined $args->{confirm} ? 1 : 0;
+    my $id = eval { $rq->add(kind => 'domains.buy', args => $args, target => undef, asked_by => $s->{email}) };
+    return $c->admin_domains(error => 'The request could not be queued: ' . Hearth::Util::errmsg($@), buy_form => \%form, status => 503) unless defined $id;
+    eval { $c->app->store->audit($s->{account_id}, 'domain.buy-asked', { domain => $args->{domain}, request_id => $id + 0, dry_run => ($real ? 0 : 1), ($real ? (cost => $args->{cost}) : ()), registrar => $args->{registrar}, via => 'page' }) };
+    $c->flash(notice => $real ? "The order of $args->{domain} at \$$args->{cost} is queued for the node that holds the registrar account (request $id): it is made there only if every guard holds."
+                              : "A dry run of buying $args->{domain} is queued for the node that holds the registrar account (request $id). Nothing is bought.");
+    return $c->redirect_to('/admin/domains/buy?request=' . ($id + 0));
+}
+# GET /admin/domains/buy?request=N: the request's state and words; a dry run that found nothing in the way offers step 2
+sub admin_domain_buy_show ($c) {
+    my $rq = $c->app->requests or return $c->admin_domains(error => 'The request queue is not set up on this realm.');
+    my $id = $c->param('request') // '';
+    my $r = $id =~ /^\d{1,12}$/ ? eval { $rq->get($id) } : undef;
+    return $c->admin_domains(error => 'No such purchase request.', status => 404) unless $r && $r->{kind} eq 'domains.buy';
+    require Hearth::Domains::Buy;
+    my $a = ref $r->{args} eq 'HASH' ? $r->{args} : {};
+    my $real = defined $a->{confirm} ? 1 : 0;
+    my $ready = !$real && $r->{state} eq 'done' ? Hearth::Domains::Buy::ready_line($r->{result}) : undef;
+    my $live = ($r->{state} eq 'queued' || $r->{state} eq 'running') ? 1 : 0;
+    my %v = (req => $r, args => $a, real => $real, ready => $ready, live => $live, buy => $c->buy_state);
+    return $c->render('admin_domain_buy_status', %v) if $c->param('fragment');
+    return $c->admin_render('admin_domain_buy', active => 'domains', %v);
+}
+
 # where Check now goes back to: the table, or the domain's own page
 sub _back ($c, $d) { my $b = $c->param('back') // ''; return $b eq 'show' ? '/admin/domains/show?domain=' . Mojo::Util::url_escape($d) : '/admin/domains' }
 
@@ -196,25 +294,82 @@ __DATA__
 %   }
 </div></details>
 % }
-<form method="get" action="/admin/domains" class="search-row" role="search">
-  <select class="form-select" name="state" aria-label="Which state">
+% my $q = $query;
+% my %lv = (ok => 'ok', note => 'note', waiting => 'waiting', problem => 'problem', unknown => 'not checked', removed => 'removed');
+<form method="get" action="/admin/domains" class="filters" role="search" data-live="#domains-results">
+  <div class="form-row filters__q"><label class="form-label" for="dq">Search by name</label><input class="form-input" id="dq" name="q" type="search" value="<%= $q->{q} // '' %>" placeholder="part of a domain name, any case" autocomplete="off" spellcheck="false" maxlength="253"></div>
+  <div class="form-row"><label class="form-label" for="dstate">State</label><select class="form-select" id="dstate" name="state">
     <option value="">every state</option>
 %   for my $x (Hearth::Domains::Store::STATES()) {
-    <option value="<%= $x %>"<%= ($state // '') eq $x ? ' selected' : '' %>><%= $x %></option>
+    <option value="<%= $x %>"<%= ($q->{state} // '') eq $x ? ' selected' : '' %>><%= $x %></option>
 %   }
-  </select>
-  <button type="submit" class="btn">Show</button>
-  <span class="text-muted"><%= scalar @$items %> domain<%= @$items == 1 ? '' : 's' %><% for my $l (qw(problem waiting note ok)) { next unless $counts->{$l}; %> · <%= $counts->{$l} %> <%= $l %><% } %></span>
+  </select></div>
+  <div class="form-row"><label class="form-label" for="dlevel">Level</label><select class="form-select" id="dlevel" name="level">
+    <option value="">any level</option>
+%   for my $x (Hearth::Domains::Query::LEVELS()) {
+    <option value="<%= $x %>"<%= ($q->{level} // '') eq $x ? ' selected' : '' %>><%= $lv{$x} %></option>
+%   }
+  </select></div>
+  <div class="form-row"><label class="form-label" for="dreg">Registrar account</label><select class="form-select" id="dreg" name="registrar">
+    <option value="">any registrar</option>
+%   for my $x (@$registrars) {
+    <option value="<%= $x %>"<%= lc($q->{registrar} // '') eq lc $x ? ' selected' : '' %>><%= $x %></option>
+%   }
+    <option value="none"<%= lc($q->{registrar} // '') eq 'none' ? ' selected' : '' %>>none (TEST or not recorded)</option>
+  </select></div>
+  <div class="form-row"><label class="form-label" for="dglue">Nameservers</label><select class="form-select" id="dglue" name="glue">
+    <option value="">either</option>
+    <option value="ok"<%= ($q->{glue} // '') eq 'ok' ? ' selected' : '' %>>glue ok</option>
+    <option value="bad"<%= ($q->{glue} // '') eq 'bad' ? ' selected' : '' %>>glue not ok</option>
+  </select></div>
+  <div class="form-row"><label class="form-label" for="downer">Owner</label><div class="suggest"><input class="form-input" id="downer" name="owner" type="text" value="<%= $q->{owner} // '' %>" placeholder="an address, or none" autocomplete="off" spellcheck="false" data-suggest="/admin/accounts/suggest" data-suggest-key="email"></div></div>
+  <div class="form-row"><label class="form-label" for="dexp">Expires within (days)</label><input class="form-input" id="dexp" name="expires" type="number" min="0" max="99999" step="1" value="<%= $q->{expires_within_days} // '' %>" placeholder="any"></div>
+  <div class="form-row"><label class="form-label" for="dper">Per page</label><select class="form-select" id="dper" name="per">
+%   for my $n (Hearth::Domains::Query::PAGE_SIZES()) {
+    <option value="<%= $n %>"<%= $q->{per} == $n ? ' selected' : '' %>><%= $n %></option>
+%   }
+  </select></div>
+% if (defined $q->{sort}) {
+  <input type="hidden" name="sort" value="<%= ($q->{desc} ? '-' : '') . $q->{sort} %>">
+% }
+  <div class="filters__actions"><button type="submit" class="btn btn-primary">Show</button> <a class="btn btn-ghost" href="/admin/domains">Clear</a></div>
 </form>
+% for my $e (@$bad) {
+<p class="banner banner--warn">Left out of the filter: <%= $e %>.</p>
+% }
+%= include 'admin_domains_results'
+%= include 'admin_domains_buy'
+% }
+</div>
+
+@@ admin_domains_results.html.ep
+%# the list's results: the count, the CSV download, the table of this page, the pager, the removed ones -- the page's own
+%# script repaints this block as the search box is typed in (GET /admin/domains?fragment=1 with the same query)
+% my %pill = (ok => 'pill--ok', note => 'pill--warn', waiting => 'pill--warn', problem => 'pill--error', unknown => '', removed => '');
+% my $q = $query;
+% my $from = $total ? $q->{offset} + 1 : 0;
+% my $to = $q->{offset} + scalar @$items;
+% my $pages = $total ? int(($total - 1) / $q->{per}) + 1 : 1;
+<div id="domains-results">
+<div class="listbar">
+<span class="text-muted"><%= $total %> domain<%= $total == 1 ? '' : 's' %><% for my $l (qw(problem waiting note ok unknown)) { next unless $counts->{$l}; %> · <%= $counts->{$l} %> <%= $l eq 'unknown' ? 'not checked' : $l %><% } %><%= $total > @$items ? " -- showing $from to $to" : '' %></span>
+% if ($total) {
+<a class="btn btn-sm" href="<%= $c->list_url($q, '/admin/domains/csv', page => undef, per => undef) %>" download>Download CSV</a>
+% }
+</div>
 <section class="panel" id="domains"><div class="panel__body">
 %   if (!@$items) {
+%     if ($any) {
+<p class="text-muted">No domain matches<%= defined $q->{q} ? " \"$q->{q}\"" : '' %> with these filters. <a href="/admin/domains">Clear them</a>.</p>
+%     } else {
 <p class="text-muted">No domains recorded<%= defined $state ? " in the state $state" : '' %>. <code>sudo hearth domains import</code> on a node with the domains feature makes the rows for the domains the realm serves.</p>
+%     }
 %   } else {
-<div class="table-wrap"><table class="table table--compact"><thead><tr><th>Domain</th><th>Owner</th><th>Registrar</th><th>State</th><th>Expires</th>
+<div class="table-wrap"><table class="table table--compact"><thead><tr><%= $c->sort_head($q, 'domain', 'Domain') %><%= $c->sort_head($q, 'owner', 'Owner') %><%= $c->sort_head($q, 'registrar', 'Registrar') %><%= $c->sort_head($q, 'state', 'State') %><%= $c->sort_head($q, 'expires', 'Expires') %>
 %     for my $res (@$resolvers) {
 <th>Glue <%= $res %></th>
 %     }
-<th>Says</th><th></th></tr></thead><tbody>
+<%= $c->sort_head($q, 'checked', 'Checked') %><th>Says</th><th></th></tr></thead><tbody>
 %     for my $r (@$items) {
 %       my $w = $r->{w};
 <tr class="domain domain--<%= $w->{level} %>">
@@ -225,14 +380,25 @@ __DATA__
 <td><% if (defined $r->{reg_expires}) { %><%= $r->{reg_expires} %><small class="sub"><%= defined $r->{reg_days_left} ? ($r->{reg_days_left} < 0 ? 'expired' : "$r->{reg_days_left} days left") : '' %><%= defined $r->{reg_auto_renew} ? ($r->{reg_auto_renew} ? ', auto-renew' : ', no auto-renew') : '' %></small><% } else { %>–<% } %></td>
 %       for my $res (@$resolvers) {
 %         my $x = ref $r->{glue} eq 'HASH' ? $r->{glue}{resolvers}{$res} : undef;
-<td><% if ($x) { %><span class="pill <%= $x->{ok} ? 'pill--ok' : 'pill--error' %>"><%= $x->{ok} ? 'ok' : 'no' %></span><small class="sub"><%= Hearth::Domains::Check::ago($x->{at}, $now) %></small><% } else { %><span class="text-muted">not checked</span><% } %></td>
+<td><% if ($x) { %><span class="pill <%= $x->{ok} ? 'pill--ok' : 'pill--error' %>"><%= $x->{ok} ? 'ok' : 'no' %></span><% } else { %><span class="text-muted">not checked</span><% } %></td>
 %       }
+<td><%= defined $r->{glue_checked_epoch} ? Hearth::Domains::Check::ago($r->{glue_checked_epoch}, $now) : '–' %></td>
 <td><span class="pill <%= $pill{ $w->{level} } %>"><%= $w->{headline} %></span></td>
 <td><form method="post" action="/admin/domains/check"><input type="hidden" name="domain" value="<%= $r->{domain} %>"><button type="submit" class="btn btn-sm">Check now</button></form><% if (!$r->{base} && !Hearth::Domains::Store::gone_state($r->{state})) { %> <a class="btn btn-sm btn-danger" href="/admin/domains/show?domain=<%= Mojo::Util::url_escape($r->{domain}) %>#remove">Remove</a><% } %></td>
 </tr>
 %     }
 </tbody></table></div>
 %   }
+% if ($pages > 1) {
+<nav class="pager" aria-label="Pages">
+<span class="pager__range"><%= $from %>–<%= $to %> of <%= $total %></span>
+<a class="btn btn-sm<%= $q->{page} > 1 ? '' : ' is-disabled' %>" href="<%= $c->list_url($q, '/admin/domains', page => 1) %>">First</a>
+<a class="btn btn-sm<%= $q->{page} > 1 ? '' : ' is-disabled' %>" href="<%= $c->list_url($q, '/admin/domains', page => $q->{page} - 1) %>" rel="prev">Previous</a>
+<span class="text-muted">page <%= $q->{page} %> of <%= $pages %></span>
+<a class="btn btn-sm<%= $q->{page} < $pages ? '' : ' is-disabled' %>" href="<%= $c->list_url($q, '/admin/domains', page => $q->{page} + 1) %>" rel="next">Next</a>
+<a class="btn btn-sm<%= $q->{page} < $pages ? '' : ' is-disabled' %>" href="<%= $c->list_url($q, '/admin/domains', page => $pages) %>">Last</a>
+</nav>
+% }
 </div></section>
 %   if (@{ stash('removed') // [] }) {
 <section class="panel" id="removed"><div class="panel__head"><h2 class="panel__title">Removed</h2></div><div class="panel__body">
@@ -249,6 +415,85 @@ __DATA__
 </tbody></table></div>
 </div></section>
 %   }
+</div>
+
+@@ admin_domains_buy.html.ep
+%# Buy a domain: step 1 asks for a dry run (the node that holds the registrar account answers it in words); step 2 is on
+%# the request's page once the dry run found nothing in the way. Off, the box says why.
+% my $bf = stash('buy_form') // {};
+<section class="panel" id="buy"><div class="panel__head"><h2 class="panel__title">Buy a domain</h2></div><div class="panel__body">
+% if (!$buy->{on}) {
+<p class="banner banner--info">Buying is off: set features.domains.buy.max_usd (on the domains nodes' config), or the ceiling under <a href="/admin/settings#domains-buy">Settings -> Buying domains</a>.</p>
+% } elsif (!@{ $buy->{registrars} }) {
+<p class="text-muted">No registrar account of the realm registers domains by its API (Porkbun does; Namecheap does not): buy it at the registrar's site, then Add a domain above.</p>
+% } elsif (!$buy->{table_ok}) {
+<p class="banner banner--info">The purchases table is not in the realm's database yet (identity 024): <code>sudo hearth apply</code> on an identity node after the upgrade.</p>
+% } else {
+<p>Money is spent here, so it goes in two steps. First a <strong>dry run</strong>: the node that holds the registrar account asks the registrar whether the name is available, its price, whether the TLD can be registered by API, how it would be paid and the account's balance -- nothing is bought. Then, if nothing is in the way, <strong>Buy &lt;domain&gt; for $X</strong>, with the domain typed again. At most <strong>$<%= $buy->{max_usd} %></strong> an order and <strong><%= $buy->{per_day} %></strong> order<%= $buy->{per_day} == 1 ? '' : 's' %> in any 24 hours (<a href="/admin/settings#domains-buy">Settings</a>).</p>
+<form method="post" action="/admin/domains/buy">
+  <div class="form-row"><label class="form-label" for="buy-domain">Domain</label><input class="form-input" id="buy-domain" name="domain" type="text" placeholder="newname.example" value="<%= $bf->{domain} // '' %>" autocomplete="off" spellcheck="false" required></div>
+%   if (@{ $buy->{registrars} } > 1) {
+  <div class="form-row"><label class="form-label" for="buy-registrar">Registrar account</label><select class="form-select" id="buy-registrar" name="registrar">
+%     for my $n (@{ $buy->{registrars} }) {
+    <option value="<%= $n %>"<%= ($bf->{registrar} // '') eq $n ? ' selected' : '' %>><%= $n %></option>
+%     }
+  </select></div>
+%   } else {
+  <input type="hidden" name="registrar" value="<%= $buy->{registrars}[0] %>">
+  <p class="text-muted">At the registrar account "<%= $buy->{registrars}[0] %>".</p>
+%   }
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Dry run: what would it cost?</button></div>
+</form>
+<p class="text-muted">A domain bought is not served yet: Add a domain brings it into the realm. Hearth never renews or tops up anything.</p>
+% }
+</div></section>
+
+@@ admin_domain_buy.html.ep
+%# one purchase request (domains.buy): its state and words; a dry run with nothing in the way offers the order
+% layout 'hearth', title => 'Buy ' . ($args->{domain} // 'a domain'), app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
+<p><a href="/admin/domains#buy">&larr; Domains</a></p>
+<h1><%= $real ? 'Buying' : 'Dry run:' %> <%= $args->{domain} %></h1>
+%= include 'admin_banners'
+%= include 'admin_domain_buy_status'
+</div>
+
+@@ admin_domain_buy_status.html.ep
+%# repainted every 5 s while the node has not answered (fragment=1)
+<div id="buy-status"<%== $live ? ' data-src="/admin/domains/buy?request=' . ($req->{request_id} + 0) . '&amp;fragment=1" data-every="5"' : '' %>>
+<section class="panel"><div class="panel__head"><h2 class="panel__title"><%= $real ? 'The order' : 'What the registrar says' %></h2><span class="state--<%= $req->{state} %>"><%= $req->{state} %></span></div><div class="panel__body">
+<p class="text-muted">Request <%= $req->{request_id} %>, asked by <%= $req->{asked_by} %> <%= when_text($req->{asked_at}) %><%= defined $args->{registrar} ? " at the registrar account \"$args->{registrar}\"" : '' %><%= $real ? " for \$$args->{cost}" : ' -- nothing is bought' %>.</p>
+% if ($live) {
+<p>Waiting for the node that holds the registrar account (it takes requests every minute)<%= $req->{state} eq 'running' ? ': it is asking the registrar now' : '' %>. This updates by itself.</p>
+% } elsif ($req->{state} eq 'cancelled') {
+<p>Cancelled.</p>
+% } else {
+%   for my $l (grep { !/^ready to buy: / } split /\n/, $req->{result} // '') {
+%     if ($l =~ /^cannot be bought: (.*)$/) {
+<p class="banner banner--error">Cannot be bought: <%= $1 %></p>
+%     } elsif ($l =~ /^\s+(.*)$/) {
+<p class="text-muted" style="margin-left:1.5rem"><%= $1 %></p>
+%     } else {
+<p<%== $req->{state} eq 'failed' ? ' class="banner banner--error"' : '' %>><%= $l %></p>
+%     }
+%   }
+% }
+</div></section>
+% if ($ready && !$live) {
+<section class="panel danger-zone" id="order"><div class="panel__head"><h2 class="panel__title">Buy <%= $ready->{domain} %> for $<%= $ready->{price} %></h2></div><div class="panel__body">
+%   if (!$buy->{on}) {
+<p class="banner banner--info">Buying is off: set features.domains.buy.max_usd (or the ceiling under <a href="/admin/settings#domains-buy">Settings</a>).</p>
+%   } else {
+<p>This spends <strong>$<%= $ready->{price} %></strong> at the registrar account "<%= $ready->{registrar} %>". The node that holds it checks every guard again first (the price must still be $<%= $ready->{price} %>, under the ceiling of $<%= $buy->{max_usd} %>, the day's count) and makes the order only within 15 minutes of this click. An order whose answer is lost is never sent twice.</p>
+<form method="post" action="/admin/domains/buy">
+  <input type="hidden" name="domain" value="<%= $ready->{domain} %>"><input type="hidden" name="registrar" value="<%= $ready->{registrar} %>"><input type="hidden" name="cost" value="<%= $ready->{price} %>">
+  <div class="form-row"><label class="form-label" for="buy-confirm">Type the domain again to confirm</label><input class="form-input" id="buy-confirm" name="confirm" type="text" placeholder="<%= $ready->{domain} %>" autocomplete="off" spellcheck="false" required></div>
+  <div class="form-actions"><button type="submit" class="btn btn-danger">Buy <%= $ready->{domain} %> for $<%= $ready->{price} %></button></div>
+</form>
+%   }
+</div></section>
+% } elsif ($real && $req->{state} eq 'done') {
+<p><a class="btn btn-primary" href="/admin/domains?q=<%= Mojo::Util::url_escape($args->{domain}) %>#add">Next: Add <%= $args->{domain} %> to the realm</a></p>
 % }
 </div>
 

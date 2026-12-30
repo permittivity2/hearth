@@ -424,6 +424,8 @@ sub startup ($self) {
     $adm->get('/settings')->to('main#admin_settings');
     $adm->get('/domains')->to('domains#admin_domains');
     $adm->get('/domains/show')->to('domains#admin_domain');
+    $adm->get('/domains/csv')->to('domains#admin_domains_csv');
+    $adm->get('/domains/buy')->to('domains#admin_domain_buy_show');
     $adm->get('/activity')->to('main#admin_activity');
     $adm->get('/requests')->to('main#admin_requests');
     my $aact = $adm->under('/')->to('main#same_origin');
@@ -447,6 +449,8 @@ sub startup ($self) {
     $aact->post('/domains/glue')->to('domains#admin_domain_glue');
     $aact->post('/domains/remove')->to('domains#admin_domain_remove');
     $aact->post('/domains/restore')->to('domains#admin_domain_restore');
+    $aact->post('/domains/buy')->to('domains#admin_domain_buy');
+    $aact->post('/settings/domains-buy')->to('main#admin_settings_domains_buy');
     $aact->post('/requests')->to('main#admin_request_add');
     $aact->post('/requests/cancel')->to('main#admin_request_cancel');
     # the words templates need: a stamp (unix seconds, or a database string) as "2026-12-23 10:40", a status in words
@@ -1583,7 +1587,45 @@ sub admin_settings ($c, %o) {
                                                           min => Hearth::Identity::Store::STEP_UP_MINUTES_MIN, max => Hearth::Identity::Store::STEP_UP_MINUTES_MAX, stored => 0 };
     my $s = $c->current;
     my $left = defined $s->{second_factor_until_epoch} ? $s->{second_factor_until_epoch} - time : undef;
-    return $c->admin_render('admin_settings', active => 'settings', sf => $st, sf_left => $left, factor_on => ($c->app->admin_second_factor ? 1 : 0), %o);
+    return $c->admin_render('admin_settings', active => 'settings', sf => $st, sf_left => $left, factor_on => ($c->app->admin_second_factor ? 1 : 0), dbuy => $c->domains_buy_view, %o);
+}
+# the domain purchase guard (Hearth::Domains::Buy; docs/domains.md "Buying a domain"): the realm's settings over the domains
+# nodes' config file (their facts); undef where the realm has no domains feature in sight (no table, no facts)
+sub domains_buy_view ($c) {
+    require Hearth::Domains::Buy;
+    my $dst = $c->app->domains;
+    my @facts = $c->facts('domains');
+    return undef unless $dst || @facts;
+    my $dbh = $dst ? $dst->dbh : ($c->app->store->can('dbh') ? $c->app->store->dbh : undef);
+    return Hearth::Domains::Buy::settings_view($dbh, $c->app->hearth, config => Hearth::Domains::Buy::config_from_facts(\@facts, $c->app->hearth));
+}
+# POST /admin/settings/domains-buy: max_usd, per_day (a number, or default=max_usd|per_day|both for the config's); audited
+sub admin_settings_domains_buy ($c) {
+    require Hearth::Domains::Buy;
+    my $s = $c->current;
+    my $dst = $c->app->domains;
+    my $dbh = $dst ? $dst->dbh : ($c->app->store->can('dbh') ? $c->app->store->dbh : undef);
+    my $def = $c->param('default') // '';
+    my %set = $def eq 'both' ? (max_usd => undef, per_day => undef) : $def eq 'max_usd' ? (max_usd => undef) : $def eq 'per_day' ? (per_day => undef)
+            : (max_usd => scalar($c->param('max_usd')) // '', per_day => scalar($c->param('per_day')) // '');
+    # an empty box leaves its number as it is (Save with one box filled changes that one)
+    # and a box left at the config file's number stays the config file's (Save changes only what was changed)
+    if (!length $def) {
+        my $now = $c->domains_buy_view // {};
+        for my $k (qw(max_usd per_day)) {
+            my $v = $set{$k} =~ s/^\s+|\s+$//gr;
+            my $same = $k eq 'max_usd' ? ((Hearth::Domains::Buy::usd_to_cents($v) // -1) == (Hearth::Domains::Buy::usd_to_cents($now->{max_usd}) // -2)) : ($v =~ /^\d+$/ && $v == ($now->{per_day} // -1));
+            delete $set{$k} if !length $v || ($same && ($now->{from}{$k} // '') eq 'config');
+        }
+        return $c->admin_settings(notice => 'Nothing changed.') if !%set && ($c->param('max_usd') // '') ne '';
+    }
+    return $c->admin_settings(error => 'Give a ceiling in dollars or a number of orders a day.', status => 400) unless %set;
+    my $store = $c->app->store;
+    my $v = eval { Hearth::Domains::Buy::set_realm($dbh, $c->app->hearth, %set, by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page', audit => sub ($id, $event, $d) { $store->audit($id, $event, $d) }) }
+        or return $c->admin_settings(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?$//r) . '.', status => 400);
+    $c->app->log->info('domain purchase guard set by ' . Hearth::Util::one_line($s->{email}) . ": max_usd $v->{max_usd}, per_day $v->{per_day}");
+    $c->flash(notice => ($v->{on} ? "Buying domains is on: at most \$$v->{max_usd} an order" : 'Buying domains is off (the ceiling is 0)') . ", $v->{per_day} order" . ($v->{per_day} == 1 ? '' : 's') . ' in any 24 hours.');
+    return $c->redirect_to('/admin/settings#domains-buy');
 }
 # POST /admin/settings/second-factor: minutes (5..1440) or default=1; new step-ups only, the ones made keep their expiry
 sub admin_settings_second_factor ($c) {
@@ -2409,6 +2451,12 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .state--queued{color:var(--info)}.state--running{color:var(--warning)}.state--done{color:var(--success)}.state--failed{color:var(--error)}.state--cancelled{color:var(--text-muted)}
 .result{white-space:pre-wrap;font-size:var(--app-xs);color:var(--text-secondary);max-width:32rem;overflow-wrap:anywhere}
 .table small.sub{display:block;color:var(--text-muted);font-size:var(--app-xs)}
+/* the admin page's Domains: the filters in a grid that folds to one column on a phone, the sortable headers as links, the pager */
+.filters{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:var(--space-2) var(--space-3);align-items:end;margin-bottom:var(--space-3)}.filters .form-row{margin:0}
+.filters .form-label{font-size:var(--app-xs)}.filters .filters__q{grid-column:1/-1}.filters .form-select,.filters .form-input{width:100%}.filters__actions{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center}
+.table th.sortable a.sort-link{color:inherit;text-decoration:none}.table th.sortable a.sort-link:hover{text-decoration:underline}
+.pager{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);margin:var(--space-3) 0}.pager__range{color:var(--text-secondary);margin-right:var(--space-2)}.pager .is-disabled{opacity:.45;pointer-events:none}
+.listbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2);margin-bottom:var(--space-2)}.listbar .text-muted{font-size:var(--app-sm)}
 @media (max-width:860px){.kv{grid-template-columns:1fr}.kv dt{margin-top:var(--space-2)}}
 .sessions{list-style:none;color:var(--text-secondary);font-size:var(--app-sm)}.sessions li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.sessions li:first-child{border-top:none;padding-top:0}
 /* the second factor: the QR on a white card (an app's camera wants contrast), the key in groups, the recovery codes as a block to copy */
@@ -2505,6 +2553,15 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
 var rows=l.querySelectorAll('.item[data-a]'),none=l.querySelector('.nomatch');
 
 i.addEventListener('input',function(){var q=i.value.trim().toLowerCase(),n=0;for(var j=0;j<rows.length;j++){var hit=!q||rows[j].getAttribute('data-a').indexOf(q)>-1;rows[j].hidden=!hit;if(hit)n++}if(none)none.hidden=n>0})})(boxes[k])}})();
+/* a list that answers as you type: form[data-live="#id"] -- a pause after typing in its search box, or a change of one of its
+   selects, fetches the form's address with its fields and fragment=1 and swaps the block #id for the answer's; the address
+   bar follows (a link or a refresh keeps the list). The form is a plain GET form without this: Enter or Show still works. */
+(function(){var fs=document.querySelectorAll('form[data-live]');for(var k=0;k<fs.length;k++){(function(f){var id=f.getAttribute('data-live').replace(/^#/,''),timer=0,seq=0;
+function go(){var p=new URLSearchParams(new FormData(f));var keep=[];p.forEach(function(v,n){if(v!=='')keep.push([n,v])});var q=new URLSearchParams(keep);var url=f.getAttribute('action')+(keep.length?'?'+q.toString():'');
+var mine=++seq;q.set('fragment','1');fetch(f.getAttribute('action')+'?'+q.toString(),{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok)throw 0;return r.text()}).then(function(h){if(mine!==seq)return;var t=document.createElement('div');t.innerHTML=h;var n=t.querySelector('#'+id),o=document.getElementById(id);if(n&&o){o.replaceWith(n);try{history.replaceState(null,'',url)}catch(e){}}}).catch(function(){})}
+var box=f.querySelector('input[type=search]');if(box)box.addEventListener('input',function(){clearTimeout(timer);timer=setTimeout(go,300)});
+var sel=f.querySelectorAll('select');for(var j=0;j<sel.length;j++)sel[j].addEventListener('change',function(){var pg=f.querySelector('input[name=page]');if(pg)pg.value='';go()});
+})(fs[k])}})();
 /* a block that repaints itself: [data-src][data-every] (the requests table, every 15 s) is fetched and replaced by the same markup */
 (function(){var els=document.querySelectorAll('[data-src][data-every]');for(var k=0;k<els.length;k++){(function(id,src,every){if(!id)return;setInterval(function(){var f=document.getElementById(id);if(!f)return;
 fetch(src,{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok)throw 0;return r.text()}).then(function(h){var t=document.createElement('div');t.innerHTML=h;var n=t.querySelector('#'+id);if(n)f.replaceWith(n)}).catch(function(){})},every*1000)})(els[k].id,els[k].getAttribute('data-src'),+els[k].getAttribute('data-every')||15)}})();
@@ -3569,6 +3626,25 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <form method="post" action="/admin/settings/second-factor"><input type="hidden" name="default" value="1"><button type="submit" class="btn btn-sm">Back to the default (<%= $sf->{default} %> minutes)</button></form>
 % }
 </div></section>
+% if (my $db = stash('dbuy')) {
+<section class="panel" id="domains-buy"><div class="panel__head"><h2 class="panel__title">Buying domains</h2></div><div class="panel__body">
+<p>The guard of <a href="/admin/domains#buy">Domains -> Buy a domain</a> (and <code>hearth domains buy</code>, the API's domains-buy): the most one order may cost, in dollars -- <strong>0 turns buying off</strong> -- and how many orders any 24 hours may hold. Set here, they hold for the whole realm and come before the config file's <code>features.domains.buy</code> on the domains nodes; Back to the config file's puts a number back to the config.</p>
+%   unless ($db->{stored}) {
+<p class="banner banner--info">The realm's settings are not in the database yet (identity 019): run <code>sudo hearth apply</code> on an identity node. Until then the config file's numbers hold.</p>
+%   }
+<p>Now: <strong><%= $db->{on} ? "at most \$$db->{max_usd} an order" : 'buying is off' %></strong> (<%= $db->{from}{max_usd} eq 'realm' ? 'set here' : 'the config file' %>), <strong><%= $db->{per_day} %> order<%= $db->{per_day} == 1 ? '' : 's' %> in any 24 hours</strong> (<%= $db->{from}{per_day} eq 'realm' ? 'set here' : 'the config file' %>)<% if ($db->{custom} && $db->{updated_by}) { %>; set by <%= $db->{updated_by} %><%= $db->{updated_at} ? ' on ' . when_text($db->{updated_at}) : '' %><% } %>. The config file says $<%= $db->{config}{max_usd} %> and <%= $db->{config}{per_day} %>.</p>
+<form method="post" action="/admin/settings/domains-buy" class="search-row">
+  <label class="form-label" for="db-max">Ceiling of one order, $ <small>(0 = off)</small></label>
+  <input class="form-input" id="db-max" name="max_usd" type="text" inputmode="decimal" pattern="\$?[0-9]{1,6}(\.[0-9]{1,2})?" value="<%= $db->{max_usd} %>" style="max-width:9rem">
+  <label class="form-label" for="db-pd">Orders in any 24 hours</label>
+  <input class="form-input" id="db-pd" name="per_day" type="number" min="0" max="<%= $db->{per_day_max} %>" step="1" value="<%= $db->{per_day} %>" style="max-width:7rem">
+  <button type="submit" class="btn btn-primary">Save</button>
+</form>
+%   if ($db->{custom}) {
+<form method="post" action="/admin/settings/domains-buy"><input type="hidden" name="default" value="both"><button type="submit" class="btn btn-sm">Back to the config file's ($<%= $db->{config}{max_usd} %>, <%= $db->{config}{per_day} %> a day)</button></form>
+%   }
+</div></section>
+% }
 </div>
 
 @@ admin_invite.html.ep

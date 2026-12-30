@@ -148,6 +148,8 @@ jobs:
           hearth-cli admin status | grep "minutes left" >/dev/null
           hearth-cli admin accounts show ann@example.test | grep -E "^roles\s+admin" >/dev/null
           hearth-cli -j admin domains ls | grep '"items"' >/dev/null      # the realm's domains (identity 021; docs/domains.md): none yet
+          hearth-cli admin domains ls --format csv | head -1 | grep "^domain,owner,registrar,state,state_since,expires,days_left,glue_8.8.8.8,glue_1.1.1.1," >/dev/null     # the CSV (to stdout)
+          hearth-cli -j admin domains ls --q nothing-like-this --limit 5 | grep '"total": 0' >/dev/null     # the search and paging
           hearth-cli -j account domains | grep '"items"' >/dev/null       # an account's own domains (my-domains)
           hearth-cli -j admin domains add other.example --registrar none --dry-run | grep '"steps"' >/dev/null      # domain-add's plan (identity 022): nothing written
           hearth-cli logout >/dev/null
@@ -177,6 +179,8 @@ jobs:
           sudo hearth domains list | grep -E "^example\.com\s+\(the realm\)\s+-\s+added" >/dev/null
           sudo hearth domains status example.com | grep "example.com is the realm's own domain" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin/domains | grep "<h1>Domains</h1>" >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" "http://127.0.0.1/admin/domains?q=EXAMPLE&sort=-domain" | grep 'aria-sort="descending"' >/dev/null      # the list: search + sort
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" "http://127.0.0.1/admin/domains/csv?q=example" | grep -E "^example\.com,,,added," >/dev/null       # Download CSV
           # stage 2/3 (docs/domains.md): a domain added by hand (no registrar call), its zone from the table, no user, removed by force
           sudo hearth domains add other.example --registrar none --dry-run | grep "adding other.example would:" >/dev/null
           sudo hearth domains add other.example --registrar none | grep "other.example is added" >/dev/null
@@ -218,6 +222,10 @@ jobs:
           { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.70 2>&1 || true; } | grep "price for bought.example is \$9.73 now" >/dev/null
           sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 | grep "bought.example is bought: order fake-1" >/dev/null
           sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 | grep "was bought already: order fake-1" >/dev/null
+          # the realm's purchase guard (identity.settings) comes before the config file: a realm ceiling of 0 turns buying off
+          sudo hearth domains buy-settings --max-usd 0 --per-day 2 | grep "buying is OFF (the ceiling is 0) (the realm's setting); at most 2 orders" >/dev/null
+          { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 2>&1 || true; } | grep "buying is switched off" >/dev/null
+          sudo hearth domains buy-settings --max-usd default --per-day default | grep "at most \$20.00 an order (this node's config file)" >/dev/null
           test "$(sudo grep -c '"call" : "buy"' /var/lib/hearth/registrar-fake.json)" = 1                      # one order recorded at the registrar
           sudo hearth registrar provider remove fk >/dev/null
           sudo rm /etc/hearth/config.d/ci-buy.yml /var/lib/hearth/registrar-fake.json

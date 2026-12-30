@@ -123,6 +123,7 @@ NAMES = {
     "list-requests": ("admin", "requests", "list"), "add-request": ("admin", "requests", "add"), "cancel-request": ("admin", "requests", "cancel"),
     "admin-activity": ("admin", "activity"),
     "second-factor-lifetime": ("admin", "2fa-lifetime", "show"), "set-second-factor-lifetime": ("admin", "2fa-lifetime", "set"),
+    "domains-buy-settings": ("admin", "domains", "buy-settings", "show"), "set-domains-buy-settings": ("admin", "domains", "buy-settings", "set"),
     # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     "list-domains": ("admin", "domains", "mail"), "show-domain": ("admin", "domain"),
     "domains-list": ("admin", "domains", "ls"), "domain-status": ("admin", "domains", "status"), "my-domains": ("account", "domains"),

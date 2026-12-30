@@ -271,6 +271,12 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   `PUT` the same path (`set-second-factor-lifetime`) with `{"minutes": 120}` or `{"default": true}` changes it for the
   step-ups after it -- the admin page's and the admin token's; the ones made before keep their expiry. The admin page's
   Settings is the same setting (`docs/login.md`, "The second factor").
+- **The domain purchase guard.** `GET /admin/settings/domains-buy` (`domains-buy-settings`) answers the ceiling of one
+  domain purchase (`max_usd`, dollars as a string, "0.00" = off), `per_day`, `on`, `from` per number (`realm` or
+  `config`), `config` (the domains nodes' config file, from their facts), `custom`, `updated_at`, `updated_by`, `stored`;
+  `PUT` the same path (`set-domains-buy-settings`) with `{"max_usd": "25", "per_day": 1}` (either alone; `"default"` puts
+  one back to the config file's) -- audited `settings.changed`. The node that buys reads these before its config file.
+  `hearth-cli admin domains buy-settings show|set`; on a node `sudo hearth domains buy-settings [--max-usd] [--per-day]`.
 - **Mail out while limited.** An account in good standing has no limit on mail out. `GET /admin/send-limit`
   (`send-limit-settings`) answers the realm's number of recipients a day for a LIMITED account (`per_day`, `default` 20,
   `min` 0, `max` 100000, `custom`, `updated_at`, `updated_by`, `editable`); `PUT` the same path
@@ -835,6 +841,17 @@ once, records the answer (a pending domain whose delegation arrived becomes acti
 `domains.check` for the registrar's half: the API holds no registrar key, a node with the domains feature and the
 registrar account takes it within a minute (`request_id`; list-requests shows the result). A signed-in account's
 `GET /account/domains` (my-domains) lists the domains it owns, the same rows.
+
+domains-list takes optional query parameters that add up (Hearth::Domains::Query, the admin page's list too): `q` (part
+of the name, any case), `state`, `owner` (an address, an id, `none`), `registrar` (an account, `none`), `level` (ok, note,
+waiting, problem, unknown, removed), `expires_within_days`, `glue` (`ok` | `bad`), `sort` (domain, owner, registrar,
+state, expires, checked; a leading `-` reverses), `limit` (1-10000) and `offset`, and `format=csv` (text/csv, RFC 4180:
+domain, owner, registrar, state, state_since, expires, days_left, glue_<resolver> per resolver, auto_renew, locked,
+whois_privacy, level, headline; a cell starting with = + - @ gets a `'` in front). With none of them the answer is the
+one it always was. `total` counts every match before `limit`/`offset`, `counts` the matches per state; `limit` and
+`offset` come back when given. Paging and the CSV are what they are for; an ad-hoc question stays a jq over `-j`:
+`hearth-cli admin domains ls --registrar pb --sort=-expires --limit 50`, `hearth-cli admin domains ls --format csv >
+domains.csv` (a text answer goes to standard output), `hearth-cli -j admin domains ls | jq ...`.
 
 The changes (docs/domains.md "Adding a domain" and after), each on the admin token and audited:
 

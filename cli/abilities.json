@@ -4940,6 +4940,60 @@
           "in" : "query",
           "name" : "owner",
           "required" : false
+        },
+        {
+          "about" : "Part of the name, any case: the domains whose name contains it.",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        },
+        {
+          "about" : "One registrar account's domains (its name); `none` the ones with no registrar account (TEST ones among them).",
+          "in" : "query",
+          "name" : "registrar",
+          "required" : false
+        },
+        {
+          "about" : "One level: ok, note, waiting, problem, unknown, removed.",
+          "in" : "query",
+          "name" : "level",
+          "required" : false
+        },
+        {
+          "about" : "The domains whose registration runs out within this many days (the expired ones too).",
+          "in" : "query",
+          "name" : "expires_within_days",
+          "required" : false
+        },
+        {
+          "about" : "`ok`: both public resolvers send it to the realm; `bad`: not (or never checked).",
+          "in" : "query",
+          "name" : "glue",
+          "required" : false
+        },
+        {
+          "about" : "domain, owner, registrar, state, expires or checked (the last glue check); a leading - sorts the other way. Left out: the realm's own domain first, then by name.",
+          "in" : "query",
+          "name" : "sort",
+          "required" : false
+        },
+        {
+          "about" : "At most this many items (1 to 10000); `total` still counts every match. Left out: every one.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "Skip this many matches first (paging with limit).",
+          "in" : "query",
+          "name" : "offset",
+          "required" : false
+        },
+        {
+          "about" : "`csv`: the same rows as text/csv (RFC 4180; columns domain, owner, registrar, state, state_since, expires, days_left, glue_<resolver> per resolver, auto_renew, locked, whois_privacy, level, headline; a cell that starts with = + - @ gets a ' in front). Left out: JSON.",
+          "in" : "query",
+          "name" : "format",
+          "required" : false
         }
       ],
       "path" : "/api/v1/admin/managed-domains",
@@ -5209,6 +5263,39 @@
       "scope" : "admin",
       "summary" : "Change how long a step-up holds, in minutes (5 to 1440), or back to the default (60).",
       "title" : "Set the second factor's lifetime",
+      "who" : "admin"
+    },
+    {
+      "id" : "domains-buy-settings",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/settings/domains-buy",
+      "scope" : "admin",
+      "summary" : "The ceiling of one domain purchase in dollars (0: buying is off) and the orders allowed in any 24 hours: the realm's settings where an administrator set them, else the domains nodes' config file.",
+      "title" : "Show the domain purchase guard",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-domains-buy-settings",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The ceiling of one order in dollars (0 = off), or default.",
+          "in" : "body",
+          "name" : "max_usd",
+          "required" : false
+        },
+        {
+          "about" : "Orders in any 24 hours, or default.",
+          "in" : "body",
+          "name" : "per_day",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/settings/domains-buy",
+      "scope" : "admin",
+      "summary" : "Change the ceiling of one domain purchase (dollars; 0 turns buying off) and the orders allowed in any 24 hours, or put either back to the config file's.",
+      "title" : "Set the domain purchase guard",
       "who" : "admin"
     },
     {

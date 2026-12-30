@@ -669,6 +669,10 @@ every account: that list grows for ever; it is searched.
 - **Settings** (`/admin/settings`) -- the realm's settings an administrator changes (identity 019): the **second
   factor's lifetime** in minutes (5 to 1440, 60 by default) with Save and *Back to the default*; it says who set it
   and when, and how long your own step-up still holds (above, "The second factor").
+  Under it, where the realm has the domains feature, **Buying domains**: the ceiling of one domain purchase in dollars
+  (0 = buying is off) and the orders allowed in any 24 hours, stored for the realm and read by the node that buys
+  before its config file (`features.domains.buy`); *Back to the config file's* undoes both; audited (docs/domains.md
+  "Buying a domain").
 - **Features** (`/admin/features`) -- one card per feature of the realm (the overview's columns): how many
   nodes run it, how many are ok / problem / down, the first problem line, and a headline from the facts the
   nodes report (the soonest certificate expiry, the oldest last backup, the mail queue, the hearthd versions). Four
@@ -690,7 +694,12 @@ every account: that list grows for ever; it is searched.
   per public resolver (ok or no, and when it was checked) and a headline in words; a **Check now** button per row asks
   the resolvers at once from the login node and queues `domains.check` for the registrar's half. A domain's own page
   (`/admin/domains/show?domain=`) says its status in plain words, what each resolver named and at which addresses, and
-  the recent registrar checks with their results.
+  the recent registrar checks with their results. The list scales to thousands of rows: a search box (part of the
+  name, any case, answering as you type), filters (state, level, registrar account incl. none, owner incl. none,
+  expiring within N days, glue ok or not), headers that sort (click again for the other way), 50/100/250 a page with
+  the total, and **Download CSV** of every match in the order shown -- all in the address bar, so a link or a refresh
+  keeps it, and all of it works without JavaScript. Under the list, **Buy a domain** (off until a ceiling is set):
+  a dry run in words first, then *Buy <domain> for $X* with the domain typed again (docs/domains.md "Buying a domain").
 - **Activity** (`/admin/activity`) -- the identity audit log, newest first, in words ("signed in", "sign-in
   failed", "password set", "suspended", "archived", "deleted", "removed for good", "role granted: admin", "address
   blocked shop@ann.example.com via page", "footer link in mail turned off", "a mail could not be sent (reset)"...),

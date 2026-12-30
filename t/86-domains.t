@@ -217,7 +217,11 @@ SKIP: {
                                           providers => sub ($n) { $prov{$n} }, facts => $facts, now => $now, holder => 1);
         ok !exists $holder->run_check->{skipped}, 'the holder runs it';
         ok $holder->serves_requests && $holder->holds_registrar, 'and takes the requests';
-        is_deeply $holder->admin_facts, { registrars => [ { name => 't', type => '' } ], vip => '198.51.100.243', holder => JSON::PP::true }, 'the facts: the vip and who holds it';
+        my $af = $holder->admin_facts;
+        is_deeply [ map { { name => $_->{name}, type => $_->{type} } } @{ $af->{registrars} } ], [ { name => 't', type => '' } ], 'the facts: the registrar accounts';
+        ok exists $af->{registrars}[0]{can_buy}, 'each says whether it registers by API';
+        is_deeply { map { ($_ => $af->{$_}) } qw(vip holder) }, { vip => '198.51.100.243', holder => JSON::PP::true }, 'the facts: the vip and who holds it';
+        is_deeply $af->{buy}, { max_usd => '0.00', per_day => 1 }, 'and the config file\'s purchase guard';
         ok $dm->serves_requests, 'no vip: a pool of one serves';
         # a member without an account another member has: the doctor says so, with the way to carry it
         my $f2 = [ @$facts, { feature => 'domains', node => 'dom-b', at => time, facts => { registrars => [ { name => 't', type => 'namecheap' }, { name => 'other', type => 'namecheap' } ] } } ];

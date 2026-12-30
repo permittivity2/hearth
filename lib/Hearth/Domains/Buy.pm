@@ -33,12 +33,134 @@ use Hearth::Util ();
 use constant LOCK => 'hearth.domains.buy';
 use constant REPLAY_SECONDS => 24 * 3600;     # the registrar replays an Idempotency-Key's answer this long
 
-sub settings ($cfg) {
-    my $f = ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{domains} eq 'HASH' && ref $cfg->{features}{domains}{buy} eq 'HASH' ? $cfg->{features}{domains}{buy} : {};
+# The guard's two numbers: the realm's settings (identity.settings, the admin page's Settings, the API's
+# domains-buy-settings, `hearth domains buy-settings`) where an administrator set them, else the config file's
+# features.domains.buy (max_usd 0 = off, per_day 1). { max_cents, per_day, from => { max_usd => realm|config, per_day => ... } }
+use constant MAX_USD_MAX => 100000;      # a ceiling above this is a typo
+use constant PER_DAY_MAX => 1000;
+use constant SETTING_MAX => 'domains_buy_max_usd';
+use constant SETTING_PER_DAY => 'domains_buy_per_day';
+sub config_values ($cfg) {
+    my $f = ref $cfg eq 'HASH' && ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{domains} eq 'HASH' && ref $cfg->{features}{domains}{buy} eq 'HASH' ? $cfg->{features}{domains}{buy} : {};
     my $max = $f->{max_usd};
     my $cents = defined $max && !ref $max && $max =~ /^\s*(\d+)(?:\.(\d{1,2}))?\s*$/ ? $1 * 100 + (defined $2 ? ($2 . ('0' x (2 - length $2))) + 0 : 0) : 0;
     my $pd = $f->{per_day};
     return { max_cents => $cents, per_day => (defined $pd && !ref $pd && $pd =~ /^\d+$/ ? $pd + 0 : 1) };
+}
+# the realm's own values (identity.settings), each undef when not set (or before identity 019); updated_at/_by beside them
+sub realm_values ($dbh) {
+    my %v = (max_cents => undef, per_day => undef);
+    return \%v unless $dbh;
+    my $rows = eval { $dbh->selectall_arrayref(q{SELECT name, value, updated_by, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at FROM identity.settings WHERE name IN (?, ?)}, { Slice => {} }, SETTING_MAX, SETTING_PER_DAY) } // [];
+    for my $r (@$rows) {
+        if ($r->{name} eq SETTING_MAX) { my $c = usd_to_cents($r->{value}); next unless defined $c; $v{max_cents} = $c }
+        else { next unless ($r->{value} // '') =~ /^\d{1,4}$/; $v{per_day} = $r->{value} + 0 }
+        $v{updated_at} = $r->{updated_at} if !defined $v{updated_at} || $r->{updated_at} gt $v{updated_at};
+        $v{updated_by} = $r->{updated_by} if length($r->{updated_by} // '');
+    }
+    return \%v;
+}
+sub settings ($cfg, $dbh = undef) {
+    my $c = config_values($cfg);
+    my $r = realm_values($dbh);
+    return { max_cents => $r->{max_cents} // $c->{max_cents}, per_day => $r->{per_day} // $c->{per_day},
+             from => { max_usd => (defined $r->{max_cents} ? 'realm' : 'config'), per_day => (defined $r->{per_day} ? 'realm' : 'config') } };
+}
+# a value as typed: max_usd dollars (0 to 100000, two decimals at most), per_day 0 to 1000; '' / 'default' / undef = the
+# config's again (answers undef); dies with the sentence
+sub parse_max_usd ($v) {
+    $v = '' unless defined $v; $v =~ s/^\s+|\s+$//g;
+    return undef if !length $v || lc $v eq 'default';
+    my $c = usd_to_cents($v);
+    die 'the ceiling is dollars, 0 to ' . MAX_USD_MAX . " (e.g. 25 or 12.50; 0 = buying is off), or default for the config file's\n" unless defined $c && $c <= MAX_USD_MAX * 100;
+    return $c;
+}
+sub parse_per_day ($v) {
+    $v = '' unless defined $v; $v =~ s/^\s+|\s+$//g;
+    return undef if !length $v || lc $v eq 'default';
+    die 'orders a day is a whole number, 0 to ' . PER_DAY_MAX . " (0 = none), or default for the config file's\n" unless $v =~ /^\d{1,4}$/ && $v <= PER_DAY_MAX;
+    return $v + 0;
+}
+# the config file's numbers as the domains nodes report them (their facts' `buy`: the vip holder's first -- it is the node
+# that buys), else the asking node's own config; for a login or API node that has no domains block of its own
+sub config_from_facts ($facts, $cfg = {}) {
+    my @rows = grep { ($_->{feature} // '') eq 'domains' && ref $_->{facts} eq 'HASH' && ref $_->{facts}{buy} eq 'HASH' } @{ $facts // [] };
+    my ($r) = ((grep { $_->{facts}{holder} } @rows), @rows);
+    return config_values($cfg) unless $r;
+    my $b = $r->{facts}{buy};
+    return { max_cents => usd_to_cents($b->{max_usd}) // 0, per_day => (($b->{per_day} // '') =~ /^\d+$/ ? $b->{per_day} + 0 : 1) };
+}
+# the registrar accounts that register by API, from the domains nodes' facts (can_buy; a node before it said so: by type)
+sub buy_registrars ($facts) {
+    my %n;
+    for my $row (grep { ($_->{feature} // '') eq 'domains' } @{ $facts // [] }) {
+        for my $r (grep { ref $_ eq 'HASH' && defined $_->{name} } @{ (ref $row->{facts} eq 'HASH' ? $row->{facts}{registrars} : undef) // [] }) {
+            my $ok = exists $r->{can_buy} ? ($r->{can_buy} ? 1 : 0) : (($r->{type} // '') =~ /^(?:porkbun|fake)$/ ? 1 : 0);
+            $n{ $r->{name} } = 1 if $ok;
+        }
+    }
+    return sort keys %n;
+}
+# the fleet request domains.buy's arguments from what an administrator typed (the API's domains-buy and the admin page's
+# Buy a domain); dies with the sentence. A real order needs confirm (the domain again) and cost (the dry run's price).
+sub request_args (%o) {
+    my $d = lc(($o{domain} // '') =~ s/^\s+|\s+$|\.$//gr);
+    die "'$d' is not a domain name\n" unless Hearth::Util::valid_domain($d) && $d =~ /\./;
+    my ($confirm, $cost) = map { defined $_ && length($_ =~ s/^\s+|\s+$//gr) ? $_ : undef } @o{qw(confirm cost)};
+    die "confirm and cost go together: the domain and the registrar's price typed again (leave both out for a dry run)\n" if defined($confirm) xor defined($cost);
+    my $real = defined $confirm ? 1 : 0;
+    if ($real) {
+        die "type the domain's name, $d, to confirm the purchase\n" unless lc($confirm =~ s/^\s+|\s+$//gr) eq $d;
+        die "cost is the price in dollars as the dry run said it (e.g. 9.73)\n" unless defined usd_to_cents($cost);
+    }
+    return { domain => $d, years => 1, asked_by => $o{by}, asked_at => $o{now} // time, (defined $o{registrar} && length $o{registrar} ? (registrar => "$o{registrar}") : ()),
+             ($real ? (confirm => "$confirm", cost => usd(usd_to_cents($cost))) : ()) };
+}
+# the result of a domains.buy dry run, read back: the line request_buy ends with when nothing stands in the way
+sub ready_line ($result) {
+    return undef unless defined $result;
+    my ($d, $p, $r) = $result =~ /^ready to buy: (\S+) for \$(\d+\.\d\d) at (\S+)$/m or return undef;
+    return { domain => $d, price => $p, registrar => $r };
+}
+sub settings_table_ok ($dbh) { my ($ok) = eval { $dbh->selectrow_array("SELECT to_regclass('identity.settings') IS NOT NULL") }; return $ok ? 1 : 0 }
+# Set the realm's values: max_usd => / per_day => (a key left out stays as it is; undef, '' or 'default' = the config
+# file's again). by => { account_id, email }, via => page|api|cli, audit => sub ($account_id, $event, \%details) (the
+# identity store's). Each change is audited settings.changed { name, from, to }. Answers settings_view after it.
+sub set_realm ($dbh, $cfg, %o) {
+    die "the realm's settings are not in the database yet (identity 019): sudo hearth apply on an identity node\n" unless settings_table_ok($dbh);
+    my %to;
+    $to{max} = parse_max_usd($o{max_usd}) if exists $o{max_usd};
+    $to{pd} = parse_per_day($o{per_day}) if exists $o{per_day};
+    die "nothing to set: max_usd and/or per_day\n" unless %to;
+    my $before = settings($cfg, $dbh);
+    my $by = ref $o{by} eq 'HASH' ? $o{by} : {};
+    my $who = $by->{email} // $o{via} // '';
+    for my $k (sort keys %to) {
+        my ($name, $val) = $k eq 'max' ? (SETTING_MAX, defined $to{max} ? usd($to{max}) : undef) : (SETTING_PER_DAY, $to{pd});
+        if (defined $val) { $dbh->do('INSERT INTO identity.settings (name, value, updated_at, updated_by) VALUES (?, ?, now(), ?) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = EXCLUDED.updated_by', undef, $name, $val, $who) }
+        else { $dbh->do('DELETE FROM identity.settings WHERE name = ?', undef, $name) }
+    }
+    my $after = settings($cfg, $dbh);
+    if ($o{audit}) {
+        for my $k (sort keys %to) {
+            my ($name, $from, $now, $src) = $k eq 'max' ? (SETTING_MAX, usd($before->{max_cents}), usd($after->{max_cents}), $after->{from}{max_usd}) : (SETTING_PER_DAY, $before->{per_day}, $after->{per_day}, $after->{from}{per_day});
+            $o{audit}->($by->{account_id}, 'settings.changed', { name => $name, from => $from, to => $now, ($src eq 'config' ? (default => JSON::PP::true) : ()), ($o{via} ? (via => $o{via}) : ()), (defined $by->{email} ? (by => $by->{email}) : ()) });
+        }
+    }
+    return settings_view($dbh, $cfg);
+}
+# the two numbers for the page, the API and the CLI: { max_usd ("25.00"), per_day, on, from {..}, config {max_usd, per_day},
+# custom, updated_at, updated_by, stored }. cfg is the asking node's config: on a login or API node the config's fallback is
+# the domains nodes' (their facts, config => {...} given by the caller) -- the purchase reads its own node's.
+sub settings_view ($dbh, $cfg, %o) {
+    my $c = $o{config} // config_values($cfg);
+    my $r = $dbh ? realm_values($dbh) : { };
+    my $max = $r->{max_cents} // $c->{max_cents};
+    return { max_usd => usd($max), per_day => $r->{per_day} // $c->{per_day}, on => ($max > 0 ? JSON::PP::true : JSON::PP::false),
+             from => { max_usd => (defined $r->{max_cents} ? 'realm' : 'config'), per_day => (defined $r->{per_day} ? 'realm' : 'config') },
+             config => { max_usd => usd($c->{max_cents}), per_day => $c->{per_day} },
+             custom => ((defined $r->{max_cents} || defined $r->{per_day}) ? JSON::PP::true : JSON::PP::false), updated_at => $r->{updated_at}, updated_by => $r->{updated_by},
+             stored => ($dbh && settings_table_ok($dbh) ? JSON::PP::true : JSON::PP::false), max_usd_max => MAX_USD_MAX, per_day_max => PER_DAY_MAX };
 }
 
 sub table_ok ($dbh) { my ($ok) = eval { $dbh->selectrow_array("SELECT to_regclass('identity.domain_purchases') IS NOT NULL") }; return $ok ? 1 : 0 }
@@ -114,13 +236,13 @@ sub requirement_words ($r) {
 
 # what is wrong with buying $d at the registrar's word $a (empty: fine)
 sub refusals ($x, $d, $a) {
-    my $s = settings($x->{cfg});
+    my $s = settings($x->{cfg}, $x->{dbh});
     my @p;
     push @p, "$d is not available at the registrar" unless $a->{available};
     push @p, "$d is a premium name: the registrar's API does not register those (buy it at the registrar's site if at all)" if $a->{premium};
     push @p, "the registrar gave no price for $d" unless defined $a->{price_cents} && $a->{price_cents} > 0;
-    push @p, 'buying is switched off: features.domains.buy.max_usd is 0 (set it, e.g. 25, in a config drop-in on the domains nodes)' unless $s->{max_cents} > 0;
-    push @p, "the price, \$" . usd($a->{price_cents}) . ", is over the ceiling features.domains.buy.max_usd (\$" . usd($s->{max_cents}) . ')'
+    push @p, 'buying is switched off: features.domains.buy.max_usd is 0 (set the ceiling on the admin page\'s Settings, or e.g. 25 in a config drop-in on the domains nodes)' unless $s->{max_cents} > 0;
+    push @p, "the price, \$" . usd($a->{price_cents}) . ", is over the ceiling " . ($s->{from}{max_usd} eq 'realm' ? "the realm's setting" : 'features.domains.buy.max_usd') . " (\$" . usd($s->{max_cents}) . ')'
         if $s->{max_cents} > 0 && defined $a->{price_cents} && $a->{price_cents} > $s->{max_cents};
     return @p;
 }
@@ -134,7 +256,7 @@ sub quote ($x, $domain, %o) {
     my $d = _check_domain($domain);
     my $p = _need_buy($x);
     my $years = $o{years} // 1;
-    my $s = settings($x->{cfg});
+    my $s = settings($x->{cfg}, $x->{dbh});
     my $open = table_ok($x->{dbh}) ? (open_row($x->{dbh}, $d) // ordered_row($x->{dbh}, $d)) : undef;
     my $req = requirements($p, $d);
     die "domains: $req->{refused}\n" if $req && $req->{refused};
@@ -153,7 +275,7 @@ sub quote ($x, $domain, %o) {
                . (join('', map { defined $ans->{$_} && !ref $ans->{$_} ? "; $_: $ans->{$_}" : '' } qw(payWith paymentMethod message)) ) . (defined $dry->{request_id} ? " (request $dry->{request_id})" : '') . '.';
     }
     push @w, requirement_words($req) if $req;
-    push @w, 'Ceiling: ' . ($s->{max_cents} ? "\$" . usd($s->{max_cents}) . ' an order' : 'none set -- buying is off (features.domains.buy.max_usd)') . "; at most $s->{per_day} order" . ($s->{per_day} == 1 ? '' : 's') . ' in any 24 hours.';
+    push @w, 'Ceiling: ' . ($s->{max_cents} ? "\$" . usd($s->{max_cents}) . ' an order' . ($s->{from}{max_usd} eq 'realm' ? ' (the realm\'s setting)' : '') : 'none set -- buying is off (features.domains.buy.max_usd)') . "; at most $s->{per_day} order" . ($s->{per_day} == 1 ? '' : 's') . ' in any 24 hours.';
     push @w, "An earlier order of $d is " . ($open->{state} eq 'ordered' ? "done: order $open->{order_id} on $open->{sent_at}" : "unresolved since $open->{sent_at}: running the order again sends the same key and gets its first answer") . '.' if $open;
     push @w, "To buy it: sudo hearth domains buy $d --registrar $x->{registrar} --confirm $d --cost " . usd($a->{price_cents}) unless @p;
     return { domain => $d, registrar => $x->{registrar}, years => $years, available => ($a->{available} ? 1 : 0), premium => ($a->{premium} ? 1 : 0), price_cents => $a->{price_cents}, price => usd($a->{price_cents}),
@@ -169,9 +291,9 @@ sub buy ($x, $domain, %o) {
     my $years = $o{years} // 1;
     die "domains: type the domain's name, $d, to confirm the purchase (--confirm $d)\n" unless lc(($o{confirm} // '') =~ s/^\s+|\s+$//gr) eq $d;
     my $typed = usd_to_cents($o{cost}) // die "domains: --cost is the price in dollars as the dry run said it (e.g. 9.73)\n";
-    my $s = settings($x->{cfg});
-    die "domains: buying is switched off: features.domains.buy.max_usd is 0 (set it, e.g. 25, in a config drop-in on the domains nodes)\n" unless $s->{max_cents} > 0;
-    die "domains: \$" . usd($typed) . " is over the ceiling features.domains.buy.max_usd (\$" . usd($s->{max_cents}) . ")\n" if $typed > $s->{max_cents};
+    my $s = settings($x->{cfg}, $x->{dbh});
+    die "domains: buying is switched off: features.domains.buy.max_usd is 0 (set the ceiling on the admin page's Settings, or e.g. 25 in a config drop-in on the domains nodes)\n" unless $s->{max_cents} > 0;
+    die "domains: \$" . usd($typed) . " is over the ceiling " . ($s->{from}{max_usd} eq 'realm' ? "the realm's setting" : 'features.domains.buy.max_usd') . " (\$" . usd($s->{max_cents}) . ")\n" if $typed > $s->{max_cents};
     my ($got) = $dbh->selectrow_array('SELECT pg_try_advisory_lock(hashtext(?))', undef, LOCK);
     die "domains: another purchase is being made right now (one at a time): try again in a minute\n" unless $got;
     my $r = eval { _buy_locked($x, $p, $d, $typed, $years, $s) };
@@ -199,7 +321,7 @@ sub _buy_locked ($x, $p, $d, $typed, $years, $s) {
         return _send($x, $p, $row, resent => 1);
     }
     my $n = _count_today($x, $d);
-    die "domains: $n order" . ($n == 1 ? '' : 's') . " in the last 24 hours already (features.domains.buy.per_day is $s->{per_day})\n" if $n >= $s->{per_day};
+    die "domains: $n order" . ($n == 1 ? '' : 's') . " in the last 24 hours already (" . ($s->{from}{per_day} eq 'realm' ? 'the realm\'s setting' : 'features.domains.buy.per_day') . " is $s->{per_day})\n" if $n >= $s->{per_day};
     # the TLD first: one the registrar registers only on its website is refused before anything else
     my $req = requirements($p, $d);
     die "domains: $req->{refused}\n" if $req && $req->{refused};

@@ -46,3 +46,24 @@ def test_the_words_say_realm_not_suite():
     help_text = abilities.group_help(("admin", "domains"))
     assert "realm" in help_text and "suite" not in help_text
     assert "restore" in help_text
+
+
+def test_ls_takes_the_search_filters_and_paging(admin_signed_in, run, secrets):
+    """`admin domains ls` carries domains-list's query parameters as options (the search, the filters, sort, paging) and
+    prints the table with the total under it."""
+    secrets.append("123456")
+    code, out, err = run("admin", "domains", "ls", "--q", "exam", "--level", "problem", "--glue", "bad", "--sort=-expires", "--limit", "50", "--offset", "100")
+    assert code == 0, err
+    method, path, _, _, query = [r for r in admin_signed_in.log if r[1] == "/api/v1/admin/managed-domains"][-1]
+    assert method == "GET"
+    assert query == {"q": "exam", "level": "problem", "glue": "bad", "sort": "-expires", "limit": "50", "offset": "100"}
+    assert "example.org" in out and "total 7" in out
+
+
+def test_ls_format_csv_prints_the_csv(admin_signed_in, run, secrets):
+    """--format csv: the server answers text/csv; it goes to standard output like a table (no file is written)."""
+    secrets.append("123456")
+    code, out, err = run("admin", "domains", "ls", "--format", "csv", "--registrar", "none")
+    assert code == 0, err
+    assert out == "domain,owner\r\nexample.org,ann@example.com\r\n"
+    assert [r for r in admin_signed_in.log if r[1] == "/api/v1/admin/managed-domains"][-1][4] == {"format": "csv", "registrar": "none"}
