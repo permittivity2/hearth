@@ -35,6 +35,9 @@ sudo hearth account standing <email>                     standing (good, limited
 sudo hearth account limit|ban <email> --reason <words> [--not-abuse]   limit or ban; for abuse the tree above loses points
 sudo hearth account reinstate <email> --reason <words>   good standing again, the points given back
 sudo hearth account credit run [--day <date>] | rules [<name> <value>]   the daily job; the score's constants
+sudo hearth account devices <email> [--all] | rm <email> <uuid>   the account's devices (docs/notifications.md); rm ends its sessions and tokens
+sudo hearth account notifications ls [<email>] [--device <uuid>] [--last <n>] | kinds | purge
+sudo hearth account notifications send <email> --kind <kind> [--payload <json>] [--device <uuid>]   a notification to its devices (audited)
 ```
 
 A new account may not take a reserved name at a domain of the realm (`whathappened`, `postmaster`, `abuse`, `admin`,
@@ -142,6 +145,12 @@ kind `admin` (the API's one-hour admin token); personal tokens of scope admin ar
 tree, SET NULL), `standing` with `standing_at` and `standing_reason`, `identity.invites` (CASCADE; one live or accepted
 invite per similar-address key), `identity.standing_events` (CASCADE), `identity.scs_events` (CASCADE; the score's log),
 `identity.scs_rules` (the constants), `identity.perks`, `identity.send_counts` (CASCADE) and `identity.send_check(text)`.
+
+`029_devices_and_notifications.sql`: devices and notifications (`docs/notifications.md`) -- `identity.devices` (CASCADE;
+one row per device an account signed in from: the device's own uuid, unique per account, a name, a kind, last seen and
+from where, removed when; `notify_seq`, the device's notification counter), `identity.sessions.device_id` and
+`identity.oauth_tokens.device_id` (SET NULL: a session or a session-less token belongs to a device), and
+`identity.notifications` (CASCADE from the account and the device; one row per notification and device, 28 days).
 
 ## The audit log
 Every sign-in, failure, throttle, password change, role change, alias change and status change is a row in

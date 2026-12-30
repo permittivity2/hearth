@@ -95,7 +95,7 @@ def manpage(version, index=None):
     out += section("SYNOPSIS")
     out += ".B hearth\\-cli\n[\\fB\\-j\\fR] [\\fB\\-p\\fR \\fI<bd>\\fR] \\fIcommand\\fR [\\fIarguments\\fR]\n.br\n"
     out += ".B hearth\\-cli login\n[\\fB\\-\\-profile\\fR \\fI<bd>\\fR] [\\fB\\-\\-api\\fR \\fI<url>\\fR] [\\fB\\-\\-ca\\fR \\fI<file>\\fR] \\fI<email>\\fR\n.br\n"
-    out += ".B hearth\\-cli\n\\fBlogout\\fR | \\fBwhoami\\fR | \\fBupdate\\fR | \\fBprofile\\fR \\fIlist\\fR|\\fIuse\\fR|\\fIremove\\fR | \\fBadmin status\\fR | \\fB2fa\\fR \\fIstatus\\fR|\\fIenrol\\fR|\\fIconfirm\\fR|\\fIdisable\\fR | \\fBcontacts merge-all\\fR | \\fBcontacts ai-consent\\fR\n.br\n"
+    out += ".B hearth\\-cli\n\\fBlogout\\fR | \\fBwhoami\\fR | \\fBupdate\\fR | \\fBprofile\\fR \\fIlist\\fR|\\fIuse\\fR|\\fIremove\\fR | \\fBadmin status\\fR | \\fB2fa\\fR \\fIstatus\\fR|\\fIenrol\\fR|\\fIconfirm\\fR|\\fIdisable\\fR | \\fBcontacts merge-all\\fR | \\fBcontacts ai-consent\\fR | \\fBdevices register\\fR | \\fBnotifications\\fR \\fIcheck\\fR|\\fIack\\fR\n.br\n"
     out += ".B hearth\\-cli\n\\fI<group>\\fR \\fI<command>\\fR [\\fI<arguments>\\fR] [\\fB\\-\\-\\fR\\fI<field>\\fR \\fI<value>\\fR ...] [\\fB\\-\\-body\\fR \\fI<json>\\fR] [\\fB\\-\\-body\\-file\\fR \\fI<path>\\fR] [\\fB\\-o\\fR \\fI<file>\\fR]\n"
     out += section("DESCRIPTION")
     out += para("hearth-cli talks to the API of a Hearth realm, https://api.<base domain>/api/v1: what a script or a person at a terminal does instead of a browser page. "
@@ -173,6 +173,10 @@ def manpage(version, index=None):
     out += item(bold("hearth-cli contacts merge-all") + " [" + bold("--tier") + " " + italic("sure|likely") + "] [" + bold("--yes") + "]", "Merge & fix's best effort: every pair of the tier (sure by default) merged in order, the older card kept each time; the pairs are shown and a yes asked for unless --yes. The AI's pairs are never merged in bulk.")
     out += item(bold("hearth-cli contacts ai-consent") + " [" + bold("--agree") + "|" + bold("--withdraw") + "]", "The contacts' AI notice (what Merge & fix's Ask the AI sends, and to whom): printed, then a yes asked for; --agree skips the question, --withdraw takes the agreement back.")
     # ---- end contacts-merge ----
+    # devices and notifications (docs/notifications.md): this profile's own device by itself
+    out += item(bold("hearth-cli devices register") + " [" + bold("--name") + " " + italic("<name>") + "]", "Make this box (this profile) a device of the account and tie the token in use to it; hearth-cli login does it by itself. The device's uuid is HMAC-SHA256 of a random seed kept in ~/.config/hearth-cli/device-seed (mode 0600) with the realm's base domain, kept in the profile: two realms see unrelated uuids.")
+    out += item(bold("hearth-cli notifications check") + " [" + italic("<device-uuid>") + "] [" + bold("--after") + " " + italic("<cursor>") + "] [" + bold("--wait") + " " + italic("<seconds>") + "]", "The notifications waiting for a device (this profile's own when none is named), one line each, and the new cursor to give back with --after next time; --wait (up to 50) holds the call until something comes.")
+    out += item(bold("hearth-cli notifications ack") + " [" + italic("<device-uuid>") + "] " + italic("<uuid>"), "Acknowledge a notification for a device (this profile's own when none is named).")
     # the abilities that are a command of their own at the top of the tree (search)
     for c in cmds:
         if c.group == ():

@@ -13,6 +13,7 @@ use Hearth::API::Contacts;
 use Hearth::API::Search;
 use Hearth::API::Billing;
 use Hearth::API::Chat;
+use Hearth::API::Devices;
 use Hearth::API::Admin;
 use Hearth::API::Relay;
 use Hearth::API::Reference ();
@@ -34,8 +35,8 @@ use Hearth::Util ();
 #                            account may use (no admin ability for a plain account); path as the reference shows it, a placeholder
 #                            in braces (/api/v1/blocks/{address}); params [{name,in,required,about}], enough to build the call.
 #                            hearth-cli reads it right after signing in and builds its command tree from it (index_record below).
-#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search, ::Billing and
-#                            ::Admin register theirs at startup, in that order, from the records of Hearth::API::Abilities (the contract;
+#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search, ::Billing, ::Chat, ::Devices
+#                            and ::Admin register theirs at startup, in that order, from the records of Hearth::API::Abilities (the contract;
 #                            the handlers are named after the ids); the mail ones speak IMAP and submission as the person
 #                            (Hearth::Mail::Client); the drive, notes, calendar, contacts and search ones are relayed to the apps' own
 #                            routes on a node that runs the feature (Hearth::API::Relay, `relay` below) with the caller's token
@@ -166,6 +167,8 @@ sub startup ($self) {
         my $me = defined $raw ? eval { $self->identity->api_token_resolve($raw) } : undef;
         $c->app->log->error("api: the token could not be checked: $@") if $@;
         $me = undef unless ref $me eq 'HASH' && defined $me->{account_id};
+        # the device the token belongs to (identity 029): seen now, from this address -- at most a write a minute
+        if ($me && defined $me->{device_id}) { require Hearth::Identity::Devices; eval { Hearth::Identity::Devices::touch($self->identity, $me->{device_id}, $c->tx->remote_address) } }
         $stash->{current} = $me;      # Hearth::App's `current` sees the same person -- and never a cookie
         return $stash->{api_current} = $me;
     });
@@ -262,6 +265,7 @@ sub startup ($self) {
     Hearth::API::Search->register($self);
     Hearth::API::Billing->register($self);
     Hearth::API::Chat->register($self);
+    Hearth::API::Devices->register($self);
     Hearth::API::Admin->register($self);
     # the reference: the files as `hearth api docs` wrote them, and the HTML view for a browser (docs, html_index, html_page)
     $r->get('/')->to('main#front');

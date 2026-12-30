@@ -14,6 +14,7 @@ use Hearth::Identity::TOTP ();
 use Hearth::Identity::FactorMail ();
 use Hearth::Util ();
 use Hearth::App::Metrics ();
+use Hearth::API::Devices ();
 
 # The door of the API (docs/api.md, "Tokens"): sign in and hold a token, refresh it, sign out, see what the
 # token is, change the password, the sessions and the personal tokens, accept an invitation. The records are
@@ -27,6 +28,9 @@ use Hearth::App::Metrics ();
 #                                                                   429 + Retry-After: 900 when the sign-in throttle is up (the page's);
 #                                                                   or Authorization: Basic base64(email:password) with no body, the
 #                                                                   standard form (the header wins; 400 when it is not that) -- here only
+#                                                                   `device` {uuid, name, kind} in the body (optional, identity 029): the
+#                                                                   session and its tokens belong to that device (Hearth::API::Devices); the
+#                                                                   answer adds `device`, or `device_error` when it could not be made
 #   POST   /api/v1/auth/refresh            refresh-token           {refresh_token} -> a new pair; `recovered: true` when the token was
 #                                                                   spent in the last five minutes and its answer lost; 401 otherwise
 #   POST   /api/v1/auth/logout             sign-out                 the token's session ends, and every token of it; a personal token
@@ -161,6 +165,9 @@ sub sign_in ($c) {
     else { my $b = body($c) or return; ($email, $pw) = (str($b, 'email'), str($b, 'password')) }
     $email =~ s/^\s+|\s+$//g;
     return $c->api_error(400, 'email and password are required') unless length $email && length $pw;
+    # the device the client names (identity 029; docs/notifications.md "Devices"): checked before anything else, registered once
+    # a session is minted
+    my (undef, $dev_in) = Hearth::API::Devices::device_in($c) or return;
     my $store = $c->app->identity;
     my $client = client($c);
     # the sign-in page's throttle (Hearth::Identity::Throttle): too many failures lately from this client, or for this
@@ -200,7 +207,8 @@ sub sign_in ($c) {
             return $c->render(json => { error => 'needs a second factor', how => '/auth/login/second-factor', attempt => $ch->{attempt}, methods => \@kinds,
                                         (defined $mf ? (mail_to => Hearth::Identity::Store::mask_address($mf->{address})) : ()), expires_in => Hearth::Identity::Store::MAIL_CODE_MINUTES * 60 }, status => 403);
         }
-        return $c->render(json => signed_in($store->api_session($a, %session, factor => 'trusted')));
+        my ($dev, $dev_err) = Hearth::API::Devices::register_for($c, $a->{account_id}, $dev_in);
+        return $c->render(json => signed_in($store->api_session($a, %session, factor => 'trusted', device_id => ($dev ? $dev->{device_id} : undef)), Hearth::API::Devices::signed_in_more($dev, $dev_err)));
     }
     # no factor on an account that must have one (identity 014): within the grace the token comes with a word about it; past
     # the grace no token at all -- the factor is set up on the account page, the one place such an account may still go
@@ -211,7 +219,8 @@ sub sign_in ($c) {
         $c->res->headers->cache_control('no-store');
         return $c->render(json => { error => 'set up a second factor first', how => 'https://account.' . $c->app->base_domain . '/#security', grace_ended_at => iso_time($g->{ends_epoch}) }, status => 403);
     }
-    return $c->render(json => signed_in($store->api_session($a, %session), ($g ? (second_factor => grace_item($g)) : ())));
+    my ($dev, $dev_err) = Hearth::API::Devices::register_for($c, $a->{account_id}, $dev_in);
+    return $c->render(json => signed_in($store->api_session($a, %session, device_id => ($dev ? $dev->{device_id} : undef)), ($g ? (second_factor => grace_item($g)) : ()), Hearth::API::Devices::signed_in_more($dev, $dev_err)));
 }
 # the days of grace to enrol (features.login.second_factor_grace_days, 7)
 sub grace_days ($c) { return Hearth::Identity::Admin::grace_days($c->app->hearth) }
@@ -226,6 +235,7 @@ sub signed_in ($in, %more) {
 # POST /auth/login/second-factor: the attempt the sign-in answered with, and what settles it
 sub sign_in_second_factor ($c) {
     my $b = body($c) or return;
+    my (undef, $dev_in) = Hearth::API::Devices::device_in($c) or return;
     my $store = $c->app->identity;
     my $ch = eval { $store->challenge_by_attempt(str($b, 'attempt')) };
     return $c->api_error(410, 'this sign-in attempt is over: sign in again') unless $ch && $ch->{kind} eq 'login' && $ch->{status} =~ /^(?:open|sent|approved)$/;
@@ -258,8 +268,10 @@ sub sign_in_second_factor ($c) {
         my $raw = $store->trust_browser($a->{account_id}, client => client($c), user_agent => user_agent($c), via => 'api');
         %more = (browser_token => $raw, browser_expires_at => iso_time(time + Hearth::Identity::Store::TRUSTED_BROWSER_DAYS * 86400));
     }
-    my $in = $store->api_session($a, ip => client($c), ua => user_agent($c), token_seconds => token_seconds($c), session_days => int(feature($c, 'login', 'session_days', 30)) || 30, factor => $how, proved => 1);
-    return $c->render(json => signed_in($in, %more));
+    my ($dev, $dev_err) = Hearth::API::Devices::register_for($c, $a->{account_id}, $dev_in);
+    my $in = $store->api_session($a, ip => client($c), ua => user_agent($c), token_seconds => token_seconds($c), session_days => int(feature($c, 'login', 'session_days', 30)) || 30, factor => $how, proved => 1,
+                                 device_id => ($dev ? $dev->{device_id} : undef));
+    return $c->render(json => signed_in($in, %more, Hearth::API::Devices::signed_in_more($dev, $dev_err)));
 }
 
 sub refresh_token ($c) {

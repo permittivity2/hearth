@@ -5,14 +5,14 @@ use JSON::PP ();
 
 # The contract of the API: every ability's record -- id, title, method, path, who, scope, summary, description,
 # parameters, example body and answer, status, notes -- in the order the reference shows them, with no code attached.
-# Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search, ::Chat and ::Admin register the routes from these records
+# Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search, ::Chat, ::Devices and ::Admin register the routes from these records
 # at the API daemon's startup (Hearth::API::App's ability(), the one way a route is added), each binding the handler
 # named after the id: the ability `block-address` runs Hearth::API::Account::block_address. The login daemon loads this
 # module too, with no API running, for the account page's API section (docs/login.md): the abilities an account may
 # use, each with its page from Hearth::API::Reference. Nothing here touches a database.
 #
-#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, drive, notes, calendar, contacts, search, billing, chat, admin
-#   Hearth::API::Abilities::auth|account|mail|drive|notes|calendar|contacts|search|billing|chat|admin()  one module's records
+#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, drive, notes, calendar, contacts, search, billing, chat, devices, admin
+#   Hearth::API::Abilities::auth|account|mail|drive|notes|calendar|contacts|search|billing|chat|devices|admin()  one module's records
 #   Hearth::API::Abilities::visible(@roles)       the records an account with these roles may use: every one for an
 #                                                 administrator, the user ones (who anyone | signed-in) for everyone else
 #   Hearth::API::Abilities::is_admin(@roles)      does the list hold the admin role
@@ -46,7 +46,8 @@ my @AUTH = (
                      . 'the header wins. Basic is base64, not secrecy: TLS protects it, as it protects the body.',
         params => [ { name => 'email', in => 'body', required => 1, about => 'The address of the account (or both in the Basic header, with no body).', example => 'you@example.com' },
                     { name => 'password', in => 'body', required => 1, about => 'Its password.', example => '...' },
-                    { name => 'browser', in => 'body', required => 0, about => 'The `browser_token` a sign-in with `trust: true` answered (sign-in-second-factor): this device is trusted and the second factor is not asked.', example => '...' } ],
+                    { name => 'browser', in => 'body', required => 0, about => 'The `browser_token` a sign-in with `trust: true` answered (sign-in-second-factor): this device is trusted and the second factor is not asked.', example => '...' },
+                    { name => 'device', in => 'body', required => 0, about => 'Optional: this device, as it names itself -- {uuid (made by the device, kept by it), name, kind: cli, android, ios, web or other}. The session and its tokens then belong to the device (devices, device-remove); the answer adds `device`. A device that cannot be made (the account has 100) adds `device_error` and the sign-in goes on without one.', example => { uuid => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d', name => 'Pixel 9', kind => 'android' } } ],
         response => '{"token": "...", "refresh_token": "...", "expires_in": 86400, "token_type": "Bearer", "account_id": 12, "email": "you@example.com", "roles": ["user"], "scope": "write"}',
         notes => [ 'An account with a second factor (an authenticator app, or a code by mail) on a device that is not trusted answers 403 `{"error": "needs a second factor", "how": "/auth/login/second-factor", "attempt": "...", "methods": ["totp"], "expires_in": 600}` instead of a token: finish with sign-in-second-factor.',
                    'An account that must have a second factor (an administrator on a realm that asks its administrators for one -- the default -- or an account an operator marked with `hearth account 2fa require`) and has none yet gets its token with a word beside it while the grace runs: `"second_factor": {"required": true, "enrolled": [], "grace_ends_at": "2027-01-01T10:00:00Z", "days_left": 6}` (features.login.second_factor_grace_days, 7 by default). Once the grace has run the sign-in answers 403 `{"error": "set up a second factor first", "how": "https://account.example.com/#security", "grace_ended_at": "2027-01-01T10:00:00Z"}` and mints nothing: the factor is set up on the account page, in a browser.',
@@ -179,7 +180,8 @@ my @AUTH = (
                     { name => 'code', in => 'body', required => 0, about => 'The authenticator app\'s six digits, or the ten digits of the mailed code.', example => '492039' },
                     { name => 'recovery_code', in => 'body', required => 0, about => 'One of the recovery codes instead, used once.', example => 'K7PQ2-XM4HC' },
                     { name => 'send', in => 'body', required => 0, about => '`mail`: mail a code and an approve link to the recovery address, then poll or send the code.', example => 'mail' },
-                    { name => 'trust', in => 'body', required => 0, about => 'true: trust this device for 30 days (the answer carries `browser_token`).', example => JSON::PP::true } ],
+                    { name => 'trust', in => 'body', required => 0, about => 'true: trust this device for 30 days (the answer carries `browser_token`).', example => JSON::PP::true },
+                    { name => 'device', in => 'body', required => 0, about => 'Optional: this device (the first step does not keep it: send it here), as it names itself -- {uuid (made by the device, kept by it), name, kind: cli, android, ios, web or other}. The session and its tokens then belong to the device (devices, device-remove); the answer adds `device`. A device that cannot be made (the account has 100) adds `device_error` and the sign-in goes on without one.', example => { uuid => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d', name => 'Pixel 9', kind => 'android' } } ],
         response => '{"token": "...", "refresh_token": "...", "expires_in": 86400, "token_type": "Bearer", "account_id": 12, "email": "you@example.com", "roles": ["user"], "scope": "write", "browser_token": "...", "browser_expires_at": "2027-01-24T10:00:00Z"}',
         notes => [ 'A code was mailed: 202 `{"sent": true, "to": "a***@example.net", "expires_in": 600}`; waiting for the mail\'s approval: 202 `{"waiting": true, "status": "sent", "expires_in": 540}`.',
                    'A wrong code answers 401 `{"error": "that code is not right"}` (five wrong in ten minutes: 429 with `Retry-After: 600`); an attempt that is spent, refused from the mail, or older than ten minutes answers 410 `{"error": "this sign-in attempt is over: sign in again"}`.',
@@ -1873,6 +1875,103 @@ my @CHAT = (
     },
 );
 
+# ---- devices and notifications (docs/notifications.md; Hearth::API::Devices, schema identity 029): the account's devices --
+# every phone app, terminal and browser that named itself at the sign-in -- and the notifications waiting for each. A device's
+# uuid is a label the device made, never a credential. The notification abilities are for the device itself (no MCP tool:
+# an AI client is not a device and has nothing to be woken for).
+my $DEV_ROW = '{"uuid": "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d", "name": "Pixel 9", "kind": "android", "created_at": "2026-12-30T10:00:00Z", "last_seen_at": "2026-12-30T11:00:00Z", "last_seen_addr": "192.0.2.10", "revoked_at": null, "push": false, "current": true}';
+my $WHICH_DEVICE = 'The device it acts for: `device` (its uuid) -- one of your devices, not removed, else 404 -- or, left out, the device the calling token belongs to (the sign-in named it, or device-register tied the token to it); neither answers 400.';
+my $NOTE_ITEM = '{"uuid": "8b1d2c3e-4f50-4a61-9b72-83c4d5e6f708", "kind": "security", "seq": 42, "created_at": "2026-12-30T11:00:00Z", "expires_at": "2027-01-27T11:00:00Z", "summary": "A new sign-in from 192.0.2.10", "needs_ack": true, "delivered_at": "2026-12-30T11:00:05Z", "acked_at": null}';
+my @DEVICES = (
+    {
+        id => 'devices', title => 'List my devices', method => 'GET', path => '/devices', who => 'signed-in', scope => 'read',
+        summary => 'The phones, terminals and browsers that signed in to the account and named themselves: name, kind, when made and last seen, from where.',
+        description => 'A device is made the first time a client signs in with `device` {uuid, name, kind} (sign-in, sign-in-second-factor, the OAuth token exchange, hearth-cli login), or calls device-register. `current` marks the device the calling token belongs to. `push` says whether a push address is on file (none yet: push comes later). Removed devices are left out unless all=1; they are kept 90 days, then forgotten.',
+        params => [ { name => 'all', in => 'query', about => '1: the removed devices too, with revoked_at.', example => '1' } ],
+        response => '{"items": [' . $DEV_ROW . '], "total": 1}',
+    },
+    {
+        id => 'device-register', title => 'Register this device', method => 'POST', path => '/devices', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'Name the device the call comes from: made (201) or found and touched (200), and the calling token tied to it.',
+        description => 'What a client that already holds a token (a personal token, an app\'s, a sign-in from before devices) does once to become a device. The uuid is made by the device and kept by it; the same uuid on another account or realm is another device. A device the person renamed keeps its name: the one sent here is only a suggestion for a new device. A removed device that registers again is back. The calling token belongs to the device from now on (a sign-in token through its session, every token of it): removing the device revokes it.',
+        params => [ { name => 'uuid', in => 'body', required => 1, about => 'The device\'s own uuid (8-4-4-4-12 hexadecimal digits).', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' },
+                    { name => 'name', in => 'body', about => 'A name to suggest: a host name, "Pixel 9"; up to 100 characters.', example => 'Pixel 9' },
+                    { name => 'kind', in => 'body', about => 'cli, android, ios, web or other.', example => 'android' } ],
+        response => '{"uuid": "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d", "name": "Pixel 9", "kind": "android", "created_at": "2026-12-30T10:00:00Z", "last_seen_at": "2026-12-30T10:00:00Z", "last_seen_addr": "192.0.2.10", "revoked_at": null, "push": false, "current": true, "linked": true, "new": true}',
+        notes => [ 'An account has 100 live devices at most: past that 409 (remove one first).' ],
+    },
+    {
+        id => 'device', title => 'Show a device', method => 'GET', path => '/devices/:uuid', who => 'signed-in', scope => 'read',
+        summary => 'One of the account\'s devices by its uuid, removed ones too.',
+        params => [ { name => 'uuid', in => 'path', required => 1, about => 'The device\'s uuid.', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' } ],
+        response => $DEV_ROW,
+        notes => [ 'A uuid that is not one of your devices answers 404, whoever\'s it is.' ],
+    },
+    {
+        id => 'device-rename', title => 'Rename a device', method => 'PATCH', path => '/devices/:uuid', who => 'signed-in', scope => 'write',
+        summary => 'Your own name for one of the account\'s devices.',
+        params => [ { name => 'uuid', in => 'path', required => 1, about => 'The device\'s uuid.', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' },
+                    { name => 'name', in => 'body', required => 1, about => 'The new name, up to 100 characters.', example => 'Work phone' } ],
+        response => '{"uuid": "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d", "name": "Work phone", "kind": "android", "created_at": "2026-12-30T10:00:00Z", "last_seen_at": "2026-12-30T11:00:00Z", "last_seen_addr": "192.0.2.10", "revoked_at": null, "push": false, "current": false}',
+    },
+    {
+        id => 'device-remove', title => 'Remove a device', method => 'DELETE', path => '/devices/:uuid', who => 'signed-in', scope => 'write',
+        summary => 'Take a device off the account: its sessions end and its tokens stop working at once.',
+        description => 'Every sign-in session the device made (and every token of it), every personal or app token tied to it, and its notifications go; the row stays 90 days, marked removed. Signing in from the device again (with the password and the second factor) brings it back. What holds is the server\'s revocation: a lost phone cannot call with tokens that are gone.',
+        params => [ { name => 'uuid', in => 'path', required => 1, about => 'The device\'s uuid.', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' } ],
+        response => '{"uuid": "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d", "name": "Pixel 9", "kind": "android", "created_at": "2026-12-30T10:00:00Z", "last_seen_at": "2026-12-30T11:00:00Z", "last_seen_addr": "192.0.2.10", "revoked_at": "2026-12-30T12:00:00Z", "push": false, "current": false, "revoked": {"sessions": 1, "tokens": 0}}',
+        notes => [ 'Removing the device the call comes from signs the call\'s own token out with it.', 'An app\'s token (OAuth) may not remove a device: that is the person\'s, on the account page or with hearth-cli.' ],
+    },
+    {
+        id => 'notifications-check', title => 'Check for notifications', method => 'GET', path => '/notifications', who => 'signed-in', scope => 'read', mcp => 0,
+        summary => 'What came for this device after the cursor: one line each, and the new cursor; with wait, held until something comes.',
+        description => 'The device\'s poll. Each item: `uuid`, `kind` (security, mail, chat, device-control, system), `seq` (the device\'s own counter), `created_at`, `expires_at` (28 days on), `summary` (one line), `needs_ack` (true: send notification-ack once it is handled), `delivered_at`, `acked_at`. Send back the `cursor` as `after` next time: nothing is ever skipped or repeated across calls. notification-get has the payload. '
+                     . 'With nothing new and no wait the answer is the empty page (cheap: one indexed look) with an ETag; sending that ETag back in If-None-Match answers 304 with no body while nothing came. wait=1..50 holds the request until something comes or the seconds run out (the long poll; the empty page then). ' . $WHICH_DEVICE,
+        params => [ { name => 'device', in => 'query', about => 'The device\'s uuid (left out: the token\'s device).', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' },
+                    { name => 'after', in => 'query', about => 'The cursor of the last answer; left out: from the start (everything not expired).', example => '41' },
+                    { name => 'wait', in => 'query', about => 'Seconds to hold the request while nothing is there, 0 to 50 (0: answer at once).', example => '30' },
+                    { name => 'limit', in => 'query', about => 'Items per answer, 1 to 500 (100 by default); `more` says there are further ones.', example => '100' } ],
+        response => '{"items": [' . $NOTE_ITEM . '], "cursor": "42", "more": false}',
+        notes => [ 'A server holds a limited number of waiting requests (500 per API daemon); past that 503 with Retry-After: 5.', 'Notifications are hints to wake a device, never the content itself: a chat wake-up names the conversation, never a message.' ],
+    },
+    {
+        id => 'notification-get', title => 'Read a notification', method => 'GET', path => '/notifications/:uuid', who => 'signed-in', scope => 'read', mcp => 0,
+        summary => 'One notification of this device with its payload.',
+        description => 'The item as notifications-check gives it, with `payload`: the fields its kind carries (docs/notifications.md "Kinds"). ' . $WHICH_DEVICE,
+        params => [ { name => 'uuid', in => 'path', required => 1, about => 'The notification\'s uuid.', example => '8b1d2c3e-4f50-4a61-9b72-83c4d5e6f708' },
+                    { name => 'device', in => 'query', about => 'The device\'s uuid (left out: the token\'s device).', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' } ],
+        response => '{"uuid": "8b1d2c3e-4f50-4a61-9b72-83c4d5e6f708", "kind": "security", "seq": 42, "created_at": "2026-12-30T11:00:00Z", "expires_at": "2027-01-27T11:00:00Z", "summary": "A new sign-in from 192.0.2.10", "needs_ack": true, "delivered_at": "2026-12-30T11:00:05Z", "acked_at": null, "payload": {"event": "login.new-place", "title": "A new sign-in from 192.0.2.10", "client": "192.0.2.10"}}',
+        notes => [ 'A notification that is not this device\'s (another device\'s, another account\'s, expired) answers 404.' ],
+    },
+    {
+        id => 'notification-ack', title => 'Acknowledge a notification', method => 'POST', path => '/notifications/:uuid/ack', who => 'signed-in', scope => 'write', mcp => 0,
+        summary => 'This device has the notification and handled it: acked_at is set (the first time; again is fine).',
+        description => $WHICH_DEVICE,
+        params => [ { name => 'uuid', in => 'path', required => 1, about => 'The notification\'s uuid.', example => '8b1d2c3e-4f50-4a61-9b72-83c4d5e6f708' },
+                    { name => 'device', in => 'body', about => 'The device\'s uuid (left out: the token\'s device).', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' } ],
+        response => '{"uuid": "8b1d2c3e-4f50-4a61-9b72-83c4d5e6f708", "acked_at": "2026-12-30T11:01:00Z", "ok": true}',
+        notes => [ 'A notification that is not this device\'s answers 404: one device never acknowledges another\'s.' ],
+    },
+    {
+        id => 'admin-devices', title => 'List an account\'s devices', method => 'GET', path => '/admin/accounts/#id/devices', who => 'admin',
+        summary => 'The devices one account signed in from: name, kind, when made and last seen, from where.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' },
+                    { name => 'all', in => 'query', about => '1: the removed devices too.', example => '1' } ],
+        response => '{"email": "ann@example.com", "account_id": 12, "items": [{"uuid": "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d", "name": "Pixel 9", "kind": "android", "created_at": "2026-12-30T10:00:00Z", "last_seen_at": "2026-12-30T11:00:00Z", "last_seen_addr": "192.0.2.10", "revoked_at": null, "push": false, "current": false}], "total": 1}',
+    },
+    {
+        id => 'admin-notifications-send', title => 'Send a notification to an account', method => 'POST', path => '/admin/accounts/#id/notifications', who => 'admin', status => 201,
+        summary => 'A notification to every live device of an account, or to one of them.',
+        description => 'The kind must be one the realm knows (security, mail, chat, device-control, system) and the payload only the fields that kind takes, 4 KB of JSON at most (docs/notifications.md "Kinds"). Every device the account has now gets it; one registered later does not. `devices` says how many (0: the account has none). Audited.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' },
+                    { name => 'kind', in => 'body', required => 1, about => 'security, mail, chat, device-control or system.', example => 'system' },
+                    { name => 'payload', in => 'body', about => 'The fields of the kind, as an object.', example => '{"title": "Maintenance tonight at 22:00"}' },
+                    { name => 'device', in => 'body', about => 'One device\'s uuid; left out: every live device of the account.', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' } ],
+        response => '{"uuid": "8b1d2c3e-4f50-4a61-9b72-83c4d5e6f708", "kind": "system", "devices": 2, "email": "ann@example.com"}',
+        notes => [ 'An unknown kind, a field the kind does not take, or a payload over 4 KB answers 400; a device that is not the account\'s 404.' ],
+    },
+);
+
 my @ADMIN = (
 # ---- accounts -------------------------------------------------------------------------------------------------
     {
@@ -2552,12 +2651,13 @@ sub contacts { return map { complete($_) } @CONTACTS }
 sub search  { return map { complete($_) } @SEARCH }
 sub billing { return map { complete($_) } @BILLING }
 sub chat    { return map { complete($_) } @CHAT }
+sub devices { return map { complete($_) } @DEVICES }
 sub admin   { return map { complete($_) } @ADMIN }
-sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), billing(), chat(), admin()) }
+sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), billing(), chat(), devices(), admin()) }
 
 # what an app's token (OAuth, kind app) may never do: the auth group but check-token, the recovery address (set-account), and
 # what hands a leased domain away (remove, give, approve a request) -- Hearth::API::App refuses them, the reference says so
-use constant NOT_FOR_APPS_IDS => qw(set-account domains-remove domains-give domains-request-approve);
+use constant NOT_FOR_APPS_IDS => qw(set-account domains-remove domains-give domains-request-approve device-remove);
 sub not_for_apps ($a) { return (($a->{path} // '') =~ m{^/auth(?:/|$)} && ($a->{id} // '') ne 'check-token') || (grep { $_ eq ($a->{id} // '') } NOT_FOR_APPS_IDS) ? 1 : 0 }
 sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
 sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }

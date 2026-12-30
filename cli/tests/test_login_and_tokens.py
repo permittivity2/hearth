@@ -8,6 +8,11 @@ import stat
 from hearth_cli import cli, store
 
 
+def _nodev(body):
+    """A sign-in's body without the device it names (every sign-in sends it: docs/notifications.md)."""
+    return {k: v for k, v in body.items() if k != "device"}
+
+
 def test_login_sends_basic_and_keeps_the_tokens_private(api, run, secrets):
     secrets.append("ann-password-1")
     code, out, err = run("login", "--api", api.url, "ann@example.com")
@@ -16,13 +21,14 @@ def test_login_sends_basic_and_keeps_the_tokens_private(api, run, secrets):
     # the password went as HTTP Basic, nothing on the command line, nothing on stdout
     method, path, headers, body, _ = next(r for r in api.log if r[1] == "/api/v1/auth/login")
     assert headers["Authorization"] == "Basic " + base64.b64encode(b"ann@example.com:ann-password-1").decode()
-    assert body == {}
+    # the body names this box as a device of the realm: its uuid derived from the box's seed and the realm (docs/notifications.md)
+    assert set(body) == {"device"} and body["device"]["kind"] == "cli" and body["device"]["uuid"] == store.device_uuid("example.com")
     assert "ann-password-1" not in out and "xxxx" not in out
     assert secrets.prompts == ["password for ann@example.com: "]
     # the profile, named after the base domain, with the API's address; the tokens apart, 0600
     cfg = store.load_config()
     assert cfg["current"] == "example.com"
-    assert cfg["profiles"]["example.com"] == {"api": api.url, "email": "ann@example.com", "ca": None}
+    assert cfg["profiles"]["example.com"] == {"api": api.url, "email": "ann@example.com", "ca": None, "device_uuid": body["device"]["uuid"]}
     tokens = store.load_tokens("example.com")
     assert tokens["token"].startswith("session-") and tokens["refresh_token"].startswith("refresh-")
     for path in (store.config_dir() / "config.yml", store.tokens_path("example.com")):
@@ -170,9 +176,9 @@ def test_login_with_an_authenticator_asks_for_the_code(api, run, secrets):
     assert code == 0, err
     assert secrets.prompts == ["password for ann@example.com: ", "authenticator code, or a recovery code: "]
     first = next(r for r in api.log if r[1] == "/api/v1/auth/login")
-    assert first[3] == {}, "no trusted-device token yet"
+    assert _nodev(first[3]) == {}, "no trusted-device token yet"
     step = next(r for r in api.log if r[1] == "/api/v1/auth/login/second-factor")
-    assert step[3] == {"attempt": step[3]["attempt"], "code": "123456"} and step[3]["attempt"].startswith("attempt-")
+    assert step[3] == {"attempt": step[3]["attempt"], "code": "123456", "device": first[3]["device"]} and step[3]["attempt"].startswith("attempt-")
     assert store.load_tokens("example.com")["token"].startswith("session-") and "signed in as ann@example.com" in out
     assert store.load_browser("example.com") is None
     # a wrong code is the server's words, and nothing is kept
@@ -217,7 +223,7 @@ def test_login_mail_waits_for_the_approval_and_trusts_the_device(api, run, secre
     code, out, err = run("login", "--api", api.url, "ann@example.com")
     assert code == 0, err
     first = next(r for r in api.log[n:] if r[1] == "/api/v1/auth/login")
-    assert first[3] == {"browser": browser}
+    assert _nodev(first[3]) == {"browser": browser}
     assert not any(r[1] == "/api/v1/auth/login/second-factor" for r in api.log[n:]), "no second step on a trusted device"
     assert secrets.prompts[-1] == "password for ann@example.com: "
     # 2fa browsers marks this device; forget --all drops the token here too

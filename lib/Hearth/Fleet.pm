@@ -1138,6 +1138,13 @@ sub requests_run ($self) {
         push @followed, $@ ? "$name: could not follow the domains table: " . errmsg($@) : map { "$name: $_" } @l;
     }
     $self->journal("follow: $_") for @followed;
+    # a feature's own housekeeping once a minute (identity: the expired notifications, docs/notifications.md): lines for the journal
+    for my $e (@mods) {
+        my ($name, $mod) = @$e;
+        next unless $mod->can('minutely');
+        my @l = eval { $mod->minutely };
+        $self->journal($@ ? "$name: its minute's housekeeping failed: " . errmsg($@) : map { "$name: $_" } @l);
+    }
     my $expired = $rq->expire(minutes => EXPIRE_MINUTES);
     my ($served, $left) = $self->request_kinds;
     my @done;

@@ -17,8 +17,12 @@ cache as it moves every program's. A file is written to a temporary name beside 
 reader never sees half of one; the mode is set on the open, so the umask cannot widen it.
 """
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
+import socket
 import time
 from pathlib import Path
 
@@ -88,7 +92,8 @@ def profile(name):
 
 def set_profile(name, api, email, ca=None, make_current=True):
     data = load_config()
-    data["profiles"][name] = {"api": api.rstrip("/"), "email": email, "ca": ca}
+    kept = {k: v for k, v in (data["profiles"].get(name) or {}).items() if k == "device_uuid"}   # the profile's device stays its own
+    data["profiles"][name] = {"api": api.rstrip("/"), "email": email, "ca": ca, **kept}
     if make_current or not data["current"]:
         data["current"] = name
     save_config(data)
@@ -250,3 +255,63 @@ def save_index(name, index, cli_version=None):
     with open(tmp, "w") as f:
         json.dump(entry, f)
     os.replace(tmp, path)
+
+
+# ---- this box as a device of the realm (docs/notifications.md "Devices") -----------------------------------------------
+# A profile is one device of its realm: hearth-cli login sends {uuid, name, kind: cli} and the realm ties the session to it
+# (`hearth-cli devices ls` lists it, `devices rm` ends it). The uuid is made here, once per profile, and kept in the profile
+# as device_uuid: HMAC-SHA256 of a random seed this box keeps (~/.config/hearth-cli/device-seed, mode 0600, made on first
+# use) with the realm's base domain, cut to 128 bits and marked as a version-8 (custom) UUID. Two realms see two unrelated
+# uuids for the same box, and the same realm sees the same uuid after a logout or a profile removed and made again. The
+# server takes any uuid: the derivation is this client's choice. A device's uuid is a label, never a credential.
+
+def device_seed():
+    """The box's random seed (64 hexadecimal digits), made on first use."""
+    path = config_dir() / "device-seed"
+    try:
+        text = path.read_text().strip()
+        if len(text) >= 32:
+            return text
+    except OSError:
+        pass
+    text = secrets.token_hex(32)
+    _write_private(path, text + "\n")
+    return text
+
+
+def derive_device_uuid(seed, realm):
+    """The uuid of this box at a realm: HMAC-SHA256(seed, base domain), 128 bits, version 8, the RFC 9562 variant."""
+    b = bytearray(hmac.new(seed.encode(), realm.strip().lower().encode(), hashlib.sha256).digest()[:16])
+    b[6] = (b[6] & 0x0F) | 0x80
+    b[8] = (b[8] & 0x3F) | 0x80
+    h = b.hex()
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+def device_uuid(name):
+    """The profile's device uuid: kept in the profile once made (derived from the seed and the profile's name, the realm's
+    base domain). None for no profile name."""
+    if not name:
+        return None
+    data = load_config()
+    entry = data["profiles"].get(name)
+    if entry and entry.get("device_uuid"):
+        return entry["device_uuid"]
+    uuid = derive_device_uuid(device_seed(), name)
+    if entry is not None:
+        entry["device_uuid"] = uuid
+        save_config(data)
+    return uuid
+
+
+def device_name():
+    """The name a new device suggests: this box's host name (the person may rename it on the server)."""
+    try:
+        return (socket.gethostname() or "a terminal").split(".")[0][:100]
+    except OSError:
+        return "a terminal"
+
+
+def device_for(name):
+    """What the sign-in sends as `device` for this profile: {uuid, name, kind: cli}."""
+    return {"uuid": device_uuid(name), "name": device_name(), "kind": "cli"}

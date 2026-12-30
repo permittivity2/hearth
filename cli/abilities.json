@@ -21,6 +21,12 @@
           "in" : "body",
           "name" : "browser",
           "required" : false
+        },
+        {
+          "about" : "Optional: this device, as it names itself -- {uuid (made by the device, kept by it), name, kind: cli, android, ios, web or other}. The session and its tokens then belong to the device (devices, device-remove); the answer adds `device`. A device that cannot be made (the account has 100) adds `device_error` and the sign-in goes on without one.",
+          "in" : "body",
+          "name" : "device",
+          "required" : false
         }
       ],
       "path" : "/api/v1/auth/login",
@@ -270,6 +276,12 @@
           "about" : "true: trust this device for 30 days (the answer carries `browser_token`).",
           "in" : "body",
           "name" : "trust",
+          "required" : false
+        },
+        {
+          "about" : "Optional: this device (the first step does not keep it: send it here), as it names itself -- {uuid (made by the device, kept by it), name, kind: cli, android, ios, web or other}. The session and its tokens then belong to the device (devices, device-remove); the answer adds `device`. A device that cannot be made (the account has 100) adds `device_error` and the sign-in goes on without one.",
+          "in" : "body",
+          "name" : "device",
           "required" : false
         }
       ],
@@ -4663,6 +4675,248 @@
       "summary" : "Say this device has everything up to the cursor: what every device has, the server may delete.",
       "title" : "Acknowledge messages",
       "who" : "signed-in"
+    },
+    {
+      "id" : "devices",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "1: the removed devices too, with revoked_at.",
+          "in" : "query",
+          "name" : "all",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/devices",
+      "scope" : "read",
+      "summary" : "The phones, terminals and browsers that signed in to the account and named themselves: name, kind, when made and last seen, from where.",
+      "title" : "List my devices",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "device-register",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The device's own uuid (8-4-4-4-12 hexadecimal digits).",
+          "in" : "body",
+          "name" : "uuid",
+          "required" : true
+        },
+        {
+          "about" : "A name to suggest: a host name, \"Pixel 9\"; up to 100 characters.",
+          "in" : "body",
+          "name" : "name",
+          "required" : false
+        },
+        {
+          "about" : "cli, android, ios, web or other.",
+          "in" : "body",
+          "name" : "kind",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/devices",
+      "scope" : "write",
+      "summary" : "Name the device the call comes from: made (201) or found and touched (200), and the calling token tied to it.",
+      "title" : "Register this device",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "device",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The device's uuid.",
+          "in" : "path",
+          "name" : "uuid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/devices/{uuid}",
+      "scope" : "read",
+      "summary" : "One of the account's devices by its uuid, removed ones too.",
+      "title" : "Show a device",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "device-rename",
+      "method" : "PATCH",
+      "params" : [
+        {
+          "about" : "The device's uuid.",
+          "in" : "path",
+          "name" : "uuid",
+          "required" : true
+        },
+        {
+          "about" : "The new name, up to 100 characters.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/devices/{uuid}",
+      "scope" : "write",
+      "summary" : "Your own name for one of the account's devices.",
+      "title" : "Rename a device",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "device-remove",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The device's uuid.",
+          "in" : "path",
+          "name" : "uuid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/devices/{uuid}",
+      "scope" : "write",
+      "summary" : "Take a device off the account: its sessions end and its tokens stop working at once.",
+      "title" : "Remove a device",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notifications-check",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The device's uuid (left out: the token's device).",
+          "in" : "query",
+          "name" : "device",
+          "required" : false
+        },
+        {
+          "about" : "The cursor of the last answer; left out: from the start (everything not expired).",
+          "in" : "query",
+          "name" : "after",
+          "required" : false
+        },
+        {
+          "about" : "Seconds to hold the request while nothing is there, 0 to 50 (0: answer at once).",
+          "in" : "query",
+          "name" : "wait",
+          "required" : false
+        },
+        {
+          "about" : "Items per answer, 1 to 500 (100 by default); `more` says there are further ones.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/notifications",
+      "scope" : "read",
+      "summary" : "What came for this device after the cursor: one line each, and the new cursor; with wait, held until something comes.",
+      "title" : "Check for notifications",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notification-get",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The notification's uuid.",
+          "in" : "path",
+          "name" : "uuid",
+          "required" : true
+        },
+        {
+          "about" : "The device's uuid (left out: the token's device).",
+          "in" : "query",
+          "name" : "device",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/notifications/{uuid}",
+      "scope" : "read",
+      "summary" : "One notification of this device with its payload.",
+      "title" : "Read a notification",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notification-ack",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The notification's uuid.",
+          "in" : "path",
+          "name" : "uuid",
+          "required" : true
+        },
+        {
+          "about" : "The device's uuid (left out: the token's device).",
+          "in" : "body",
+          "name" : "device",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/notifications/{uuid}/ack",
+      "scope" : "write",
+      "summary" : "This device has the notification and handled it: acked_at is set (the first time; again is fine).",
+      "title" : "Acknowledge a notification",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "admin-devices",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "1: the removed devices too.",
+          "in" : "query",
+          "name" : "all",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/devices",
+      "scope" : "admin",
+      "summary" : "The devices one account signed in from: name, kind, when made and last seen, from where.",
+      "title" : "List an account's devices",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-notifications-send",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "security, mail, chat, device-control or system.",
+          "in" : "body",
+          "name" : "kind",
+          "required" : true
+        },
+        {
+          "about" : "The fields of the kind, as an object.",
+          "in" : "body",
+          "name" : "payload",
+          "required" : false
+        },
+        {
+          "about" : "One device's uuid; left out: every live device of the account.",
+          "in" : "body",
+          "name" : "device",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/notifications",
+      "scope" : "admin",
+      "summary" : "A notification to every live device of an account, or to one of them.",
+      "title" : "Send a notification to an account",
+      "who" : "admin"
     },
     {
       "id" : "list-accounts",

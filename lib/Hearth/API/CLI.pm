@@ -121,6 +121,10 @@ my %NAMES = (
     'domains-lease-settings' => [qw(admin domains lease-settings show)], 'set-domains-lease-settings' => [qw(admin domains lease-settings set)],
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     'billing' => [qw(billing show)], 'invoices' => [qw(billing invoices)], 'billing-checkout' => [qw(billing buy)], 'billing-customers' => [qw(admin billing customers)],
+    # devices and notifications (docs/notifications.md): `devices register`, `notifications check` and `notifications ack` are built-ins
+    'devices' => [qw(devices ls)], 'device' => [qw(devices show)], 'device-rename' => [qw(devices rename)], 'device-remove' => [qw(devices rm)], 'device-register' => undef,
+    'notifications-check' => undef, 'notification-get' => [qw(notifications get)], 'notification-ack' => undef,
+    'admin-devices' => [qw(admin accounts devices)], 'admin-notifications-send' => [qw(admin accounts notify)],
 );
 # abilities under these paths are hearth-cli built-ins of their own (2fa ..., the admin step-up): not generated
 my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token', '/auth/browsers', '/auth/recovery-address');
@@ -217,6 +221,10 @@ my %BUILTIN = (
     'new-recovery-codes' => 'hearth-cli 2fa recovery-codes', 'confirm-recovery-address' => 'hearth-cli 2fa confirm-address',
     'registrar-add' => 'hearth-cli admin domains registrars add pb --type porkbun   # the key is asked for at the prompt (porkbun: the API key, then the secret API key), never an argument',
     'list-browsers' => 'hearth-cli 2fa browsers', 'forget-browser' => 'hearth-cli 2fa forget <id>', 'forget-browsers' => 'hearth-cli 2fa forget --all',
+    # devices and notifications: the profile's own device by itself (hearth-cli login names it; docs/notifications.md)
+    'device-register' => 'hearth-cli devices register [--name laptop]   # this profile\'s own device (hearth-cli login registers it by itself)',
+    'notifications-check' => 'hearth-cli notifications check [<device-uuid>] [--after 41] [--wait 30]   # this profile\'s device when none is named; prints the new cursor',
+    'notification-ack' => 'hearth-cli notifications ack [<device-uuid>] 8b1d2c3e-4f50-4a61-9b72-83c4d5e6f708',
 );
 # a hand-written example where the generated one would mislead (the upload's positionals are local files, not form parts)
 my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg',

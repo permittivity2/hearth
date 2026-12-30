@@ -194,7 +194,7 @@ def cmd_login(args, ctx):
     password = read_secret(f"password for {email}: ")
     session = Session(profile, api, ca=ca, say=say_err, sleep=SLEEP)
     try:
-        body = session.sign_in(email, password, browser=store.load_browser(profile))
+        body = session.sign_in(email, password, browser=store.load_browser(profile), device=store.device_for(profile))
     except NeedsSecondFactor as need:
         body = second_step(session, email, need, want_mail=args.mail, trust=args.trust)
     except ApiError as e:
@@ -207,6 +207,7 @@ def cmd_login(args, ctx):
             raise ApiError(403, f"{e.message}: open {e.body['how']} in a browser and set one up (the grace to enrol ended {e.body.get('grace_ended_at') or 'already'}); then sign in again") from e
         raise
     store.set_profile(profile, api, email, ca)
+    store.device_uuid(profile)      # kept in the profile from now on (the same as the sign-in sent)
     fetched = None
     try:
         store.save_index(profile, fetch_index(session), __version__)
@@ -218,6 +219,8 @@ def cmd_login(args, ctx):
     ctx.say(f"signed in as {email} on {profile} ({api}); roles: {', '.join(roles) or 'user'}; {index_words}. The token lasts a day and is refreshed by itself.",
             {"ok": True, "email": email, "profile": profile, "api": api, "roles": roles, "scope": body.get("scope"), "abilities": fetched if isinstance(fetched, int) else None,
              **({"second_factor": body["second_factor"]} if body.get("second_factor") else {})})
+    if body.get("device_error"):
+        say_err(f"note: this box was not registered as a device of the account ({body['device_error']}); hearth-cli devices ls, then rm one")
     # the server's word beside the token: the account must have a second factor and has none -- the grace, while it runs
     sf = body.get("second_factor") or {}
     if sf.get("required") and not sf.get("enrolled"):
@@ -610,6 +613,64 @@ def cmd_registrar_add(args, ctx):
 
 
 # the header section of one message as it was received (mail-headers): printed as text, --json the whole answer
+# ---- devices and notifications (docs/notifications.md): this profile's own device by itself ---------------------------------
+
+def _own_device(ctx, given=None):
+    """The device a command acts for: the uuid given, else this profile's own."""
+    return given or store.device_uuid(ctx.profile)
+
+
+def cmd_devices_register(args, ctx):
+    """POST /devices with this profile's device: made or touched, and the token tied to it (a profile signed in before
+    devices, or one using a token it was handed)."""
+    dev = store.device_for(ctx.profile)
+    if args.name:
+        dev["name"] = args.name
+    _, body, _ = ctx.session().call("POST", "/api/v1/devices", json=dev)
+    ctx.say(f"this box is the device {body.get('name')} ({body.get('uuid')}) of the account" + (" (new)" if body.get("new") else ""), body)
+    return 0
+
+
+def _wait_seconds(text):
+    """--wait: a whole number of seconds, 0 to 50 (what the server holds a call at most)."""
+    try:
+        n = int(text)
+    except ValueError:
+        n = -1
+    if not 0 <= n <= 50:
+        raise argparse.ArgumentTypeError("0 to 50 seconds")
+    return n
+
+
+def cmd_notifications_check(args, ctx):
+    """GET /notifications for a device after a cursor; --wait holds the call until something comes (up to 50 seconds)."""
+    params = {"device": _own_device(ctx, args.device)}
+    if args.after is not None:
+        params["after"] = args.after
+    if args.limit is not None:
+        params["limit"] = args.limit
+    session = ctx.session()
+    if args.wait:
+        params["wait"] = args.wait
+        session.client.timeout = max(session.client.timeout, int(args.wait) + 15)   # the server holds the call that long
+    _, body, _ = session.call("GET", "/api/v1/notifications", params=params)
+    if ctx.json:
+        ctx.emit(body)
+        return 0
+    items = body.get("items") or []
+    if items:
+        ctx.emit(items, columns=("seq", "uuid", "kind", "created_at", "summary", "needs_ack", "acked_at"))
+    print(f"cursor: {body.get('cursor')}" + ("  (more: check again with --after it)" if body.get("more") else "") + ("" if items else "  (nothing new)"))
+    return 0
+
+
+def cmd_notifications_ack(args, ctx):
+    """POST /notifications/<uuid>/ack for a device (this profile's own when none is named)."""
+    _, body, _ = ctx.session().call("POST", f"/api/v1/notifications/{args.uuid}/ack", json={"device": _own_device(ctx, args.device)})
+    ctx.say(f"acknowledged {body.get('uuid')} at {body.get('acked_at')}", body)
+    return 0
+
+
 def cmd_mail_headers(args, ctx):
     if not str(args.uid).isdigit():
         raise UsageError("mail headers: the uid is a whole number")
@@ -1228,6 +1289,28 @@ def build_parser(index=None, profile_names=None):
         p.add_argument("--state-file", dest="r_state_file", metavar="<path>", help="fake (tests): the JSON file under /var/lib/hearth/")
         p.add_argument("--wait", action="store_true", help="wait (up to two and a half minutes) for the node's words: the account added, the check, what it can do")
         p.set_defaults(func=cmd_registrar_add)
+    # devices and notifications: this profile's own device unless another is named
+    if ("devices",) in parsers and "device-register" in ids:
+        p = parsers[("devices",)].add_parser("register", help="make this box (this profile) a device of the account and tie the token to it; hearth-cli login does it by itself",
+                                             description="Register this profile's own device (its uuid is derived from a seed this box keeps and the realm's base domain; docs/notifications.md) and tie the token in use to it: removing the device then ends the token.")
+        p.add_argument("--name", metavar="<name>", help="a name to suggest for a new device (default: this box's host name); an existing device keeps its name")
+        p.set_defaults(func=cmd_devices_register)
+    if "notifications-check" in ids:
+        if ("notifications",) not in parsers:
+            q = sub.add_parser("notifications", help=abilities.group_help(("notifications",)))
+            parsers[("notifications",)] = q.add_subparsers(dest="notifications_command", metavar="<command>", required=True)
+        p = parsers[("notifications",)].add_parser("check", help="what came for a device after a cursor (this profile's device unless one is named); --wait holds the call until something comes",
+                                                   description="The notifications waiting for a device (notifications-check), one line each, and the new cursor: give it back with --after next time. --wait <seconds> (up to 50) holds the call until something comes.")
+        p.add_argument("device", nargs="?", metavar="<device-uuid>", help="the device's uuid (default: this profile's own)")
+        p.add_argument("--after", metavar="<cursor>", help="the cursor of the last check (default: from the start)")
+        p.add_argument("--wait", type=_wait_seconds, metavar="<seconds>", help="hold the call up to this many seconds (0-50) while nothing is there")
+        p.add_argument("--limit", type=int, metavar="<n>", help="at most this many (1-500)")
+        p.set_defaults(func=cmd_notifications_check)
+    if "notification-ack" in ids and ("notifications",) in parsers:
+        p = parsers[("notifications",)].add_parser("ack", help="acknowledge a notification for a device (this profile's own unless one is named)")
+        p.add_argument("device", nargs="?", metavar="<device-uuid>", help="the device's uuid (default: this profile's own)")
+        p.add_argument("uuid", metavar="<uuid>", help="the notification's uuid")
+        p.set_defaults(func=cmd_notifications_ack)
     if ("mail",) in parsers and "mail-headers" in ids:
         p = parsers[("mail",)].add_parser("headers", help="print one message's header section as it was received (--json: with headers_list)",
                                            description="The header section of one message, as the mail server stores it: folded lines kept, encoded words as written. Read without marking the message read.")

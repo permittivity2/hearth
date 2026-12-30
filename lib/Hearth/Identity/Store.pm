@@ -75,6 +75,13 @@ sub settings_cols ($self) {
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'sessions' AND column_name = 'second_factor_until'") };
     return $self->{settings_cols} = $ok ? 1 : 0;
 }
+# ...and identity.devices with sessions.device_id and oauth_tokens.device_id since identity 029 (Hearth::Identity::Devices).
+# Checked once per handle.
+sub devices_col ($self) {
+    return $self->{devices_col} if defined $self->{devices_col};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'oauth_tokens' AND column_name = 'device_id'") };
+    return $self->{devices_col} = $ok ? 1 : 0;
+}
 # an account's standing by its id: good, limited or banned ('good' before identity 015, or for no such row) -- the share
 # links ask it, a limited or banned owner's links are paused
 sub standing_of ($self, $id) {
@@ -239,9 +246,11 @@ sub create_session ($self, %s) {
     # enrol_only (identity 014): the account must have a second factor, the grace has run, and it has none -- this session may
     # do nothing but enrol one (written only when asked for, so nothing is read ahead of the migration)
     my $limited = $s{enrol_only} ? 1 : 0;
+    # device_id (identity 029): the device the client named at the sign-in -- written only when given
+    my $dev = defined $s{device_id} ? 1 : 0;
     my $stored = $self->sessions_hashed ? session_key($s{session_id}) : $s{session_id};
-    $self->{dbh}->do('INSERT INTO identity.sessions (session_id, account_id, expires_at, client' . ($api ? ', via, user_agent' : '') . ($limited ? ', enrol_only' : '') . ') VALUES (?, ?, now() + make_interval(days => ?), ?' . ($api ? ', ?, ?' : '') . ($limited ? ', true' : '') . ')',
-        undef, $stored, $s{account_id}, $s{days} // 30, $s{client}, ($api ? ($s{via}, $s{user_agent}) : ()));
+    $self->{dbh}->do('INSERT INTO identity.sessions (session_id, account_id, expires_at, client' . ($api ? ', via, user_agent' : '') . ($limited ? ', enrol_only' : '') . ($dev ? ', device_id' : '') . ') VALUES (?, ?, now() + make_interval(days => ?), ?' . ($api ? ', ?, ?' : '') . ($limited ? ', true' : '') . ($dev ? ', ?' : '') . ')',
+        undef, $stored, $s{account_id}, $s{days} // 30, $s{client}, ($api ? ($s{via}, $s{user_agent}) : ()), ($dev ? ($s{device_id}) : ()));
     # factor: how the sign-in proved the second factor (totp | mail | recovery), or 'trusted' when a trusted browser stood in for it
     $self->_audit($s{account_id}, 'login.ok', { client => $s{client}, (defined $s{via} ? (via => $s{via}) : ()), (defined $s{factor} ? (factor => $s{factor}) : ()), ($limited ? (enrol_only => 1) : ()) });
     return $stored;
@@ -623,10 +632,12 @@ sub take_oauth_code ($self, $raw) {
 }
 # scope (identity 010) is the API's: named only when given, so the login's and the search daemon's tokens read
 # nothing ahead of a migration (the column's default, write, is what they get)
+# device_id (identity 029) the same: named only when given -- a session-less token (an app's) tied to the device it was made for
 sub create_oauth_token ($self, %t) {
     my $scoped = defined $t{scope} ? 1 : 0;
-    $self->{dbh}->do('INSERT INTO identity.oauth_tokens (token_hash, kind, client_id, session_id, account_id, expires_at' . ($scoped ? ', scope' : '') . ') VALUES (?, ?, ?, ?, ?, now() + make_interval(secs => ?)' . ($scoped ? ', ?' : '') . ')',
-        undef, sha256_hex($t{token}), $t{kind}, $t{client_id}, $t{session_id}, $t{account_id}, $t{seconds} + 0, ($scoped ? ($t{scope}) : ()));
+    my $dev = defined $t{device_id} ? 1 : 0;
+    $self->{dbh}->do('INSERT INTO identity.oauth_tokens (token_hash, kind, client_id, session_id, account_id, expires_at' . ($scoped ? ', scope' : '') . ($dev ? ', device_id' : '') . ') VALUES (?, ?, ?, ?, ?, now() + make_interval(secs => ?)' . ($scoped ? ', ?' : '') . ($dev ? ', ?' : '') . ')',
+        undef, sha256_hex($t{token}), $t{kind}, $t{client_id}, $t{session_id}, $t{account_id}, $t{seconds} + 0, ($scoped ? ($t{scope}) : ()), ($dev ? ($t{device_id}) : ()));
     return 1;
 }
 # a live token of that kind with its account: the token, its session and the account must all be good. A token with no
@@ -672,6 +683,8 @@ use constant SECOND_FACTOR_TRIES => 5;        # wrong codes per account in ten m
 sub api_token_resolve ($self, $raw) {
     return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
     my $sd = $self->standing_col ? 'a.standing, a.standing_reason, ' : '';
+    # the device the token belongs to (identity 029): its own, else its session's; undef before the migration or for none
+    $sd .= 'coalesce(t.device_id, s.device_id) AS device_id, ' if $self->devices_col;
     my $t = $self->{dbh}->selectrow_hashref(<<"SQL", undef, sha256_hex($raw), API_CLIENT) or return undef;
 SELECT t.token_hash, t.kind, t.scope, t.name, t.session_id, t.account_id, t.expires_at, t.client_id, c.name AS client_name, a.email, a.display_name, a.status, $sd
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
@@ -716,7 +729,8 @@ sub check_credentials ($self, $email, $password) {
 }
 # the session and the first pair for an account whose password (and second factor, when it has one) checked: what
 # api_login answers. factor => how the second factor was proved (the login.ok row says it), proved => 1 sets the
-# session's second_factor_at (a sign-in that proved the factor is fresh for the admin step-up's hour)
+# session's second_factor_at (a sign-in that proved the factor is fresh for the admin step-up's hour), device_id => the
+# device the client named (identity 029: the session and every token of it belong to it)
 sub api_session ($self, $a, %o) {
     my ($secs, $days) = (int($o{token_seconds} // 86400) || 86400, int($o{session_days} // 30) || 30);
     my ($sid, $access, $refresh) = (_random(48), _random(48), _random(48));
@@ -725,7 +739,7 @@ sub api_session ($self, $a, %o) {
     my $dbh = $self->{dbh};
     $dbh->begin_work;
     eval {
-        $sid = $self->create_session(session_id => $sid, account_id => $a->{account_id}, days => $days, client => $o{ip}, via => 'api', user_agent => $o{ua}, factor => $o{factor});
+        $sid = $self->create_session(session_id => $sid, account_id => $a->{account_id}, days => $days, client => $o{ip}, via => 'api', user_agent => $o{ua}, factor => $o{factor}, (defined $o{device_id} ? (device_id => $o{device_id}) : ()));
         $self->session_proved($sid) if $o{proved};
         $self->create_oauth_token(token => $access,  kind => 'access',  client_id => API_CLIENT, session_id => $sid, account_id => $a->{account_id}, seconds => $secs, scope => $scope);
         $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => API_CLIENT, session_id => $sid, account_id => $a->{account_id}, seconds => $days * 86400, scope => $scope);
@@ -1494,8 +1508,9 @@ sub issue_app_tokens ($self, %o) {
     my $dbh = $self->{dbh};
     $dbh->begin_work;
     eval {
-        $self->create_oauth_token(token => $access, kind => 'app', client_id => $o{client_id}, session_id => undef, account_id => $o{account_id}, seconds => $secs, scope => $scope);
-        $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => $o{client_id}, session_id => undef, account_id => $o{account_id}, seconds => $days * 86400, scope => $scope) if defined $refresh;
+        my @dev = defined $o{device_id} ? (device_id => $o{device_id}) : ();     # the device the app named at the exchange (identity 029)
+        $self->create_oauth_token(token => $access, kind => 'app', client_id => $o{client_id}, session_id => undef, account_id => $o{account_id}, seconds => $secs, scope => $scope, @dev);
+        $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => $o{client_id}, session_id => undef, account_id => $o{account_id}, seconds => $days * 86400, scope => $scope, @dev) if defined $refresh;
         $dbh->commit;
         1;
     } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
@@ -1511,8 +1526,9 @@ sub app_refresh ($self, $raw, $client_id, %o) {
     my $dbh = $self->{dbh};
     $dbh->begin_work;
     my $out = eval {
-        my $t = $dbh->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), $client_id);
-SELECT t.token_hash, t.account_id, t.successor_hash, t.scope,
+        my $dv = $self->devices_col ? ', t.device_id' : '';                # the new pair stays the device's (identity 029)
+        my $t = $dbh->selectrow_hashref(<<"SQL", undef, sha256_hex($raw), $client_id);
+SELECT t.token_hash, t.account_id, t.successor_hash, t.scope$dv,
        (t.rotated_at IS NOT NULL AND t.rotated_at > now() - interval '300 seconds') AS in_grace
   FROM identity.oauth_tokens t JOIN identity.accounts a ON a.account_id = t.account_id
   JOIN identity.oauth_consents k ON k.account_id = t.account_id AND k.client_id = t.client_id
@@ -1528,8 +1544,9 @@ SQL
         }
         my ($access, $refresh) = (_random(48), _random(48));
         my $scope = $t->{scope} // 'write';
-        $self->create_oauth_token(token => $access,  kind => 'app',     client_id => $client_id, session_id => undef, account_id => $t->{account_id}, seconds => $secs, scope => $scope);
-        $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => $client_id, session_id => undef, account_id => $t->{account_id}, seconds => $days * 86400, scope => $scope);
+        my @dev = defined $t->{device_id} ? (device_id => $t->{device_id}) : ();
+        $self->create_oauth_token(token => $access,  kind => 'app',     client_id => $client_id, session_id => undef, account_id => $t->{account_id}, seconds => $secs, scope => $scope, @dev);
+        $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => $client_id, session_id => undef, account_id => $t->{account_id}, seconds => $days * 86400, scope => $scope, @dev);
         if ($recovered) {
             $dbh->do('UPDATE identity.oauth_tokens SET successor_hash = ?, rotated_at = now() WHERE token_hash = ?', undef, sha256_hex($refresh), $t->{successor_hash});
             $dbh->do('UPDATE identity.oauth_tokens SET successor_hash = ? WHERE token_hash = ?', undef, sha256_hex($refresh), $t->{token_hash});

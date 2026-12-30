@@ -969,6 +969,30 @@ The answer is that node's. With no such node in the fleet overview the answers a
 the webhook 404). So billing may run on a pool of its own (`hearth enable api billing` on each member) while the
 realm's other API nodes keep answering for it. `features.api.balance: hash` keeps one client on one API node at the edges.
 
+## Devices and notifications
+
+`API: in (devices, device-register, device, device-rename, device-remove, notifications-check, notification-get,
+notification-ack, admin-devices, admin-notifications-send)` -- the whole contract is `docs/notifications.md`. A client
+names itself at the sign-in: `device` `{uuid, name, kind}` in the body of sign-in and sign-in-second-factor (on the
+step that mints the token), or `device_uuid`, `device_name`, `device_kind` beside the code at the login's OAuth token
+endpoint; the session (and every token of it), or the app's tokens and their refreshes, belong to that device, and the
+answer adds `device` (or `device_error` when it could not be made: the sign-in goes on). `GET /devices` lists the
+account's devices (`current` marks the caller's), `POST /devices` makes this one (and ties the calling token to it: a
+personal token, or a sign-in from before devices), `PATCH /devices/<uuid>` renames, `DELETE /devices/<uuid>` removes:
+its sessions end and its tokens are deleted at once (not for an app's token). A device's uuid is a label the device
+made, never a credential.
+
+`GET /notifications?device=&after=&wait=&limit=` (notifications-check) answers what came for the device after the
+cursor, one line each (`uuid`, `kind`, `seq`, `summary`, `needs_ack`, the stamps), with the new `cursor` to send back
+as `after`; an empty answer carries an ETag, and `If-None-Match` with it answers 304 while nothing came; `wait=1..50`
+holds the call until something comes (the long poll; 503 + Retry-After: 5 past 500 waiting calls on one daemon).
+`GET /notifications/<uuid>` has the payload, `POST /notifications/<uuid>/ack` acknowledges it (idempotent; another
+device's is 404). The device is `device` (its uuid) or, left out, the calling token's. The administrator's:
+`GET /admin/accounts/<id>/devices` and `POST /admin/accounts/<id>/notifications {kind, payload, device}`. hearth-cli:
+`devices ls|show|rename|rm|register`, `notifications check [<device>] [--after] [--wait]`, `notifications get <uuid>`,
+`notifications ack [<device>] <uuid>` -- `login` names the profile's own device by itself (a uuid derived from a seed
+of the box's and the realm's base domain), and check/ack default to it.
+
 ## The reference
 
 The records are the documentation, and the reference is **per login, behind the token**: every page

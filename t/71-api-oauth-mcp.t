@@ -484,8 +484,9 @@ $A->post_ok('/mcp' => { %mcp_h, Authorization => "Bearer $APPW" } => json => $rp
     is $by{'list-apps'}{path}, '/auth/apps'; is $by{'list-apps'}{scope}, 'read'; is $by{'revoke-app'}{method}, 'DELETE'; is $by{'revoke-app'}{path}, '/auth/apps/:client_id';
     is $by{'oauth-clients'}{who}, 'admin'; is $by{'delete-oauth-client'}{path}, '/admin/oauth-clients/:client_id';
     ok(exists $by{'registrar-add'}{mcp} && !$by{'registrar-add'}{mcp}, 'registrar-add is no MCP tool: a registrar key never goes through an AI client');
-    ok((grep { exists $_->{mcp} && !$_->{mcp} && $_->{id} !~ /^chat-/ && $_->{id} ne 'registrar-add' } values %by) == 12, 'twelve records are marked as no MCP tool (bytes in or out: the drive file, upload, a part of an upload and zip, the mail attachment and one MIME part, the notes export, the contacts vcard, import and photo both ways, the calendar import)');
+    ok((grep { exists $_->{mcp} && !$_->{mcp} && $_->{id} !~ /^(?:chat-|notification)/ && $_->{id} ne 'registrar-add' } values %by) == 12, 'twelve records are marked as no MCP tool (bytes in or out: the drive file, upload, a part of an upload and zip, the mail attachment and one MIME part, the notes export, the contacts vcard, import and photo both ways, the calendar import)');
     ok((grep { /^chat-/ && $by{$_}{mcp} // 1 } keys %by) == 0, 'and every chat ability (docs/chat.md: no MCP, no AI path)');
+    ok((grep { /^notification/ && $by{$_}{mcp} // 1 } keys %by) == 0, 'and every notification ability (docs/notifications.md: an AI client is not a device)');
     ok !Hearth::API::App::not_for_apps($by{'check-token'}), 'check-token is for apps'; ok Hearth::API::App::not_for_apps($by{'create-token'}); ok Hearth::API::App::not_for_apps($by{'set-account'}); ok !Hearth::API::App::not_for_apps($by{'account'});
     my $f = Hearth::API::Reference->new(abilities => [ values %by ], base_domain => 'example.com')->files;
     like $f->{'apps-and-ai-clients.md'}, qr/^# Apps and AI clients: OAuth 2\.1 and the MCP server at api\.example\.com/, 'the page';
