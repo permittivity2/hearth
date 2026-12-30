@@ -1,5 +1,5 @@
-"""Domains of your own (docs/domains.md "Domains of your own"): `hearth-cli domains ...` sends what the abilities say -- the
-domain in the path, `give <domain> <to>`, `remove --confirm`, `offer accept|decline|withdraw`, `request ask|approve|decline|withdraw`,
+"""Leasing domains (docs/domains.md "Leasing domains"): `hearth-cli domains ...` sends what the abilities say -- the
+domain in the path, `lease --years`, `renew --years`, `give <domain> <to>`, `remove --confirm`, `offer accept|decline|withdraw`, `request ask|approve|decline|withdraw`,
 `search <regex>` as the query, `check <name> [tlds...]` as a list -- and the administrator's `admin domains offers|requests|give|
 revoke|answer-request|account-settings`."""
 
@@ -19,8 +19,10 @@ def test_list_search_status(signed_in, run):
 
 
 def test_lease_remove_give(signed_in, run):
-    run("domains", "lease", "example.org")
-    assert _last(signed_in, "POST")[1] == "/api/v1/domains/example.org/lease"
+    run("domains", "lease", "example.org", "--years", "2")
+    assert _last(signed_in, "POST")[1:4:2] == ("/api/v1/domains/example.org/lease", {"years": 2})
+    run("domains", "renew", "example.org")
+    assert _last(signed_in, "POST")[1:4:2] == ("/api/v1/domains/example.org/renew", {})
     run("domains", "remove", "example.org", "--confirm", "example.org")
     assert _last(signed_in, "DELETE")[1:4:2] == ("/api/v1/domains/example.org", {"confirm": "example.org"})
     run("domains", "give", "example.org", "ann@example.com", "--note", "yours")
@@ -68,5 +70,7 @@ def test_admin_side(admin_signed_in, run, secrets):
     assert _last(admin_signed_in, "POST", "/managed-domains")[1:4:2] == ("/api/v1/admin/managed-domains/example.org/revoke", {"confirm": "example.org"})
     run("admin", "domains", "answer-request", "9", "approve")
     assert _last(admin_signed_in, "POST", "/domain-requests")[1:4:2] == ("/api/v1/admin/domain-requests/9", {"answer": "approve"})
+    run("admin", "domains", "lease-settings", "set", "--lease-grace-days", "30")
+    assert _last(admin_signed_in, "PUT", "/settings/domains-lease")[1:4:2] == ("/api/v1/admin/settings/domains-lease", {"lease_grace_days": 30})
     run("admin", "domains", "account-settings", "set", "--pool", "unassigned")
     assert _last(admin_signed_in, "PUT", "/settings/domains-account")[1:4:2] == ("/api/v1/admin/settings/domains-account", {"pool": "unassigned"})

@@ -129,9 +129,9 @@ NAMES = {
     "list-domains": ("admin", "domains", "mail"), "show-domain": ("admin", "domain"),
     "domains-list": ("admin", "domains", "ls"), "domain-status": ("admin", "domains", "status"), "my-domains": ("account", "domains"),
     "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"), "domain-restore": ("admin", "domains", "restore"), "domains-buy": ("admin", "domains", "buy"), "domains-buy-status": ("admin", "domains", "buy-status"),
-    # domains of your own (docs/domains.md "Domains of your own"): lease, remove, give (an offer), offers, requests; the administrator's side
+    # leasing domains (docs/domains.md "Leasing domains"): lease, renew, remove, give (an offer of the lease), offers, requests; the administrator's side
     "domains-mine": ("domains", "list"), "domains-search": ("domains", "search"), "domains-offers": ("domains", "offers"), "domains-requests": ("domains", "requests"),
-    "domains-check": ("domains", "check"), "domains-check-status": ("domains", "check-status"), "domains-status": ("domains", "status"), "domains-lease": ("domains", "lease"),
+    "domains-check": ("domains", "check"), "domains-check-status": ("domains", "check-status"), "domains-status": ("domains", "status"), "domains-lease": ("domains", "lease"), "domains-renew": ("domains", "renew"),
     "domains-remove": ("domains", "remove"), "domains-give": ("domains", "give"),
     "domains-offer-withdraw": ("domains", "offer", "withdraw"), "domains-offer-accept": ("domains", "offer", "accept"), "domains-offer-decline": ("domains", "offer", "decline"),
     "domains-request": ("domains", "request", "ask"), "domains-request-withdraw": ("domains", "request", "withdraw"),
@@ -139,6 +139,7 @@ NAMES = {
     "admin-domain-offers": ("admin", "domains", "offers"), "admin-domain-requests": ("admin", "domains", "requests"), "admin-domain-give": ("admin", "domains", "give"),
     "admin-domain-revoke": ("admin", "domains", "revoke"), "admin-domain-request-answer": ("admin", "domains", "answer-request"),
     "domains-account-settings": ("admin", "domains", "account-settings", "show"), "set-domains-account-settings": ("admin", "domains", "account-settings", "set"),
+    "domains-lease-settings": ("admin", "domains", "lease-settings", "show"), "set-domains-lease-settings": ("admin", "domains", "lease-settings", "set"),
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     "billing": ("billing", "show"), "invoices": ("billing", "invoices"), "billing-checkout": ("billing", "buy"), "billing-customers": ("admin", "billing", "customers"),
 }
@@ -170,11 +171,12 @@ GROUP_HELP = {
     ("admin", "requests"): "the requests the admin page's buttons make: list, add, cancel",
     ("billing",): "your plan: show it (subscriptions, what they give, the prices), invoices, buy (prints a link to Stripe's page, where you confirm; nothing is charged here)",
     ("admin", "billing"): "billing: the realm's Stripe customers",
-    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar, the id), status <domain> [--fresh], add, assign, set-glue and remove (--confirm <domain> --id <uuid>; remove is a tombstone, config domains too), restore; buy (a dry run gives a quote; buy-status shows it; the order sends --confirm, --cost and --quote-id), buy-settings (a change asks for a fresh code); mail (the mail domains' counts and DKIM keys); the accounts' side: offers, requests, give (a domain with no owner), revoke, answer-request, account-settings (the pool, the limits)",
-    ("domains",): "domains of your own: list (your own <local>.<base domain> first), status, search <regex> (the realm's pool and yours), lease, remove, give <domain> <account> (an offer), offers, offer accept|decline|withdraw, requests, request ask|approve|decline|withdraw; check <name> [tlds] for accounts allowed to buy",
-    ("domains", "offer"): "an offer of a domain: accept or decline one made to you, withdraw one you made",
-    ("domains", "request"): "a request for a domain: ask for one, withdraw yours, approve or decline one for a domain you hold",
-    ("admin", "domains", "account-settings"): "the settings of domains for accounts: the pool (none | unassigned), max_leases, max_open_requests, offer_days, request_days",
+    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar, the id), status <domain> [--fresh], add, assign, set-glue and remove (--confirm <domain> --id <uuid>; remove is a tombstone, config domains too), restore; buy (a dry run gives a quote; buy-status shows it; the order sends --confirm, --cost and --quote-id), buy-settings (a change asks for a fresh code); mail (the mail domains' counts and DKIM keys); the accounts' leases: offers, requests, give (a lease of a domain leased to nobody), revoke (end a lease), answer-request, account-settings (the pool, the limits), lease-settings (the longest term, the grace, the reminder)",
+    ("domains",): "the domains you lease from the realm (it registers them and stays the registrant; you lease their mail for a term): list (your personal <local>.<base domain> first), status, search <regex> (the realm's pool and yours), lease [--years N], renew [--years N], remove (end a lease), give <domain> <account> (offer your lease on), offers, offer accept|decline|withdraw, requests, request ask|approve|decline|withdraw; check <name> [tlds] (can the realm register a name for you)",
+    ("domains", "offer"): "an offer of a lease: accept or decline one made to you, withdraw one you made",
+    ("domains", "request"): "a request for a lease: ask for one, withdraw yours, approve or decline one for a lease you hold",
+    ("admin", "domains", "account-settings"): "the settings of leases for accounts: the pool (none | unassigned), max_leases, max_open_requests, offer_days, request_days",
+    ("admin", "domains", "lease-settings"): "the lease terms: lease_max_years (10), lease_grace_days (14), lease_reminder_days (30; 0 = none)",
 }
 
 # How a few commands take their arguments, where the record's rule (a required body field is a positional, the
@@ -258,7 +260,7 @@ TABLE_COLUMNS = {
     # ---- end contacts-merge ----
     "list-domains": ("domain", "accounts", "aliases", "blocked", "dkim_selector", "mail_host", "dmarc_policy"),
     "domains-list": ("domain", "owner", "registrar", "badge", "state", "level", "headline", "uuid"), "my-domains": ("domain", "state", "level", "headline"),
-    "domains-mine": ("domain", "kind", "state", "level", "headline"), "domains-search": ("domain", "available", "yours"),
+    "domains-mine": ("domain", "kind", "lease_state", "level", "headline"), "domains-search": ("domain", "available", "yours"),
     "domains-offers": ("offer_id", "domain", "from", "to", "state", "expires_at", "direction"), "domains-requests": ("request_id", "domain", "from", "to", "state", "expires_at", "direction"),
     "admin-domain-offers": ("offer_id", "domain", "from", "to", "state", "expires_at"), "admin-domain-requests": ("request_id", "domain", "from", "to", "state", "expires_at"),
     "domains-check-status": ("name", "available", "premium", "price", "error"),

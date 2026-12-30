@@ -103,9 +103,9 @@ my %NAMES = (
     'list-domains' => [qw(admin domains mail)], 'show-domain' => [qw(admin domain)],
     'domains-list' => [qw(admin domains ls)], 'domain-status' => [qw(admin domains status)], 'my-domains' => [qw(account domains)],
     'domain-add' => [qw(admin domains add)], 'domain-assign' => [qw(admin domains assign)], 'domain-set-glue' => [qw(admin domains set-glue)], 'domain-remove' => [qw(admin domains remove)], 'domain-restore' => [qw(admin domains restore)], 'domains-buy' => [qw(admin domains buy)], 'domains-buy-status' => [qw(admin domains buy-status)],
-    # domains of your own (docs/domains.md "Domains of your own"): lease, remove, give (an offer), offers, requests; the administrator's side
+    # leasing domains (docs/domains.md "Leasing domains"): lease, renew, remove, give (an offer of the lease), offers, requests; the administrator's side
     'domains-mine' => [qw(domains list)], 'domains-search' => [qw(domains search)], 'domains-offers' => [qw(domains offers)], 'domains-requests' => [qw(domains requests)],
-    'domains-check' => [qw(domains check)], 'domains-check-status' => [qw(domains check-status)], 'domains-status' => [qw(domains status)], 'domains-lease' => [qw(domains lease)],
+    'domains-check' => [qw(domains check)], 'domains-check-status' => [qw(domains check-status)], 'domains-status' => [qw(domains status)], 'domains-lease' => [qw(domains lease)], 'domains-renew' => [qw(domains renew)],
     'domains-remove' => [qw(domains remove)], 'domains-give' => [qw(domains give)],
     'domains-offer-withdraw' => [qw(domains offer withdraw)], 'domains-offer-accept' => [qw(domains offer accept)], 'domains-offer-decline' => [qw(domains offer decline)],
     'domains-request' => [qw(domains request ask)], 'domains-request-withdraw' => [qw(domains request withdraw)],
@@ -113,6 +113,7 @@ my %NAMES = (
     'admin-domain-offers' => [qw(admin domains offers)], 'admin-domain-requests' => [qw(admin domains requests)], 'admin-domain-give' => [qw(admin domains give)],
     'admin-domain-revoke' => [qw(admin domains revoke)], 'admin-domain-request-answer' => [qw(admin domains answer-request)],
     'domains-account-settings' => [qw(admin domains account-settings show)], 'set-domains-account-settings' => [qw(admin domains account-settings set)],
+    'domains-lease-settings' => [qw(admin domains lease-settings show)], 'set-domains-lease-settings' => [qw(admin domains lease-settings set)],
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     'billing' => [qw(billing show)], 'invoices' => [qw(billing invoices)], 'billing-checkout' => [qw(billing buy)], 'billing-customers' => [qw(admin billing customers)],
 );

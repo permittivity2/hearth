@@ -265,7 +265,31 @@ sub _iso () { return POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime) }
 
 # every minute (Hearth::Fleet requests_run, hearth-fleet-requests.timer): the pending writes this node can make
 sub follow_domains ($self) {
-    return () unless $self->holder;          # a pool: the vip holder makes the registrar writes
+    return () unless $self->holder;          # a pool: the vip holder makes the registrar writes (and runs the leases' clock)
+    return ($self->follow_leases, $self->follow_glue);
+}
+# the leases' clock (docs/domains.md "Leasing domains"): the reminder before a lease runs out, the end of one whose grace is
+# over -- once a minute from `hearth fleet requests run` here, one node at a time (an advisory lock); every API call that
+# reads or changes a lease runs the same sweep first, so a realm without this feature still ends them when next asked
+use constant LEASE_LOCK => 'hearth.domains.leases';
+sub follow_leases ($self) {
+    require Hearth::Domains::Account;
+    my $store = eval { $self->store } or return ();
+    return () unless $store->table_ok && Hearth::Domains::Account::tables_ok($store->dbh);
+    my $dbh = $self->dbh;
+    my ($got) = $dbh->selectrow_array('SELECT pg_try_advisory_lock(hashtext(?))', undef, LEASE_LOCK);
+    return () unless $got;
+    my @l = eval {
+        require Hearth::Identity::Store; require Hearth::Mailer;
+        my $cfg = $self->config->load;
+        Hearth::Domains::Account::sweep({ store => $store, identity => Hearth::Identity::Store->new(dbh => $dbh), cfg => $cfg, by => 'the lease clock', via => 'timer',
+                                          mailer => $self->{mailer} // Hearth::Mailer->for_suite($cfg) });
+    };
+    my $e = $@;
+    $dbh->selectrow_array('SELECT pg_advisory_unlock(hashtext(?))', undef, LEASE_LOCK);
+    return $e ? ('leases: ' . errmsg($e)) : map { "leases: $_" } @l;
+}
+sub follow_glue ($self) {
     my $store = eval { $self->store } or return ();
     return () unless $store->table_ok && $store->has_022;
     my @rows = grep { $self->can_advance($_) } $store->pending_rows or return ();
@@ -494,7 +518,7 @@ sub import_domains ($self, %o) {
 
 sub admin_requests ($self) {
     return ('domains.buy' => { summary => 'buy a domain (the admin ability domains-buy): a dry run unless confirm and cost are given -- on the domains vip holder that holds the registrar account, behind every guard of hearth domains buy', code => 'request_buy', serves => 'holds_registrar' },
-            'domains.available' => { summary => 'whether a registrar has names free to register, and at what price (the account ability domains-check): a read at the registrar account, never an order -- on a node that holds the registrar account', code => 'request_available', serves => 'holds_registrar' },
+            'domains.available' => { summary => 'whether the realm could register names for a lease: the registrar\'s word on whether they are free and at what price (the account ability domains-check) -- a read at the registrar account, never a registration -- on a node that holds the registrar account', code => 'request_available', serves => 'holds_registrar' },
             'domains.check' => { summary => 'check one domain now: its glue at the public resolvers and its standing at the registrar (where the account is configured on the node)', code => 'request_check' },
             'domains.set-glue' => { summary => 'the registrar write a domain waits for: its nameservers to the realm (setCustom, once the realm answers for it) or back to the registrar (setDefault) -- on a node that holds the registrar account', code => 'request_set_glue', serves => 'holds_registrar' });
 }

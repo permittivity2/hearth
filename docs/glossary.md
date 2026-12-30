@@ -24,6 +24,20 @@ The realm's own domain: the one its sites hang under (`login.<base domain>`, `ma
 `drive.<base domain>`) and the one that names the realm. Every account's address is under it
 (`ann@example.com`), and every account owns `<local>.<base domain>` for its masked addresses.
 
+## registrant
+Whoever a domain is registered to at its registrar. **The realm (its operator) is always the registrant** of every domain
+it registers -- for a term of a year up to ten, at its own registrar account -- and a domain is never registered in an end
+user's name. Hearth says **register** for what the realm does at a registrar; it never says an account buys, owns or
+purchases a domain.
+
+## lease
+What an account has of a domain the realm registered: a part of what the domain does -- its mail, its catch-all, every
+address and masked address at it -- for a term of whole years (`hearth-cli domains lease|renew`), free for now. A lease
+carries no registrar action, no DNS of the account's own, no transfer and no nameserver or glue control. The account
+holding a lease is the domain's **holder**; when the lease ends (removed, expired after its grace, revoked) the domain goes
+back to the realm and mail to it is refused. Not to be confused with an account's **personal domain**
+(`<local>.<base domain>`), which is every account's for as long as the account is (docs/domains.md "Leasing domains").
+
 ## node
 One machine (a container or a virtual machine) running `hearthd`. A node belongs to one realm.
 
