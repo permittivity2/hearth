@@ -1,3 +1,19 @@
+hearthd (0.130.0) unstable; urgency=medium
+
+  * domains page: a long list of domains is searchable (part of a name),
+    filterable (state, level, registrar, owner, expiring soon, glue),
+    sortable by header, paged, and downloadable as CSV (whole filter);
+    the same as API query parameters (`q`, `registrar`, `level`,
+    `expires_within_days`, `glue`, `sort`, `limit`, `offset`,
+    `format=csv`) and `hearth-cli admin domains ls --format csv`.
+    With no parameters the answers are as before.
+  * domains: a Buy box on the admin page (a dry run in words, then a second
+    step that needs the name typed again); the purchase ceiling and the
+    per-day count are realm settings (Settings page, `hearth domains
+    buy-settings`, abilities `domains-buy-settings` and
+    `set-domains-buy-settings`); buying stays off until a ceiling is set.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 30 Dec 2026 00:02:47 -0600
 hearthd (0.129.0) unstable; urgency=medium
 
   * registrar: a second driver, `porkbun` (`hearth registrar provider add
