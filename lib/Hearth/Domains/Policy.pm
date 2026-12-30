@@ -16,19 +16,21 @@ use JSON::PP ();
 #     the defaults hold. The reason is a sentence for a person.
 #
 # The spend cap of an account (cap(), cap_refusal()): max_cents in any window_days days, counting the orders the purchases
-# table holds at that account (sent or ordered) in the window. 0 = no limit. Not set: the DEFAULT cap, $0.01 in a day --
-# buying there stays off -- except for the default registrar, whose cap not set is the realm's older guard, so a realm
-# that set one before this release goes on as it was: identity.settings domains_buy_max_usd (the admin page's Settings,
-# set-domains-buy-settings), else features.domains.buy.max_usd in the config file -- a number above 0 is its cap per day,
-# 0 means off (the default cap).
+# table holds at that account (sent or ordered) in the window. 0 = no limit. Not set: the DEFAULT cap, $100 in any 7 days --
+# a catch for a runaway, not the gate (the gate is who may buy: allow/deny, every ordinary account refused by default, and
+# the purchase's own steps) -- except for the default registrar while the realm's older guard is SET, so a realm that set
+# one goes on as it was: identity.settings domains_buy_max_usd (the admin page's Settings, set-domains-buy-settings), else
+# features.domains.buy.max_usd in the config file -- a number above 0 is its cap per day, 0 means off. The older guard
+# not set anywhere: the default cap holds at the default registrar too. (Before 0.135 the default cap was $0.01 a day, off.)
 #
 # The default registrar: identity.settings domains_default_registrar where an administrator set it, else the only
 # account that registers by API (the candidates the caller knows: the domains nodes' facts, or the node's own accounts).
 #
 # Every change here is audited by the caller's audit sub as settings.changed { name, from, to, registrar }.
 
-use constant DEFAULT_CAP_CENTS => 1;           # $0.01: nothing costs that little, so buying stays off
-use constant DEFAULT_DAYS      => 1;
+use constant DEFAULT_CAP_CENTS => 10000;       # $100 ...
+use constant DEFAULT_CAP_DAYS  => 7;           # ... in any 7 days: a runaway's catch, never the gate
+use constant DEFAULT_DAYS      => 1;           # the window of a cap set without days
 use constant MAX_DAYS          => 3650;
 use constant MAX_USD_MAX       => 100000;      # a cap above this is a typo
 use constant SETTING_DEFAULT   => 'domains_default_registrar';
@@ -208,15 +210,17 @@ sub usd_to_cents ($v) {
     return $1 * 100 + (defined $2 ? ($2 . ('0' x (2 - length $2))) + 0 : 0);
 }
 sub usd ($cents) { return defined $cents ? sprintf('%d.%02d', int($cents / 100), $cents % 100) : '?' }
-# the realm's older guard (Hearth::Domains::Buy's ceiling): (cents, 'realm'|'config'); config => { max_cents } when the caller
-# read the config from the domains nodes' facts, else cfg's features.domains.buy.max_usd
+# the realm's older guard (Hearth::Domains::Buy's ceiling): (cents, 'realm'|'config', set); config => { max_cents, max_set } when
+# the caller read the config from the domains nodes' facts, else cfg's features.domains.buy.max_usd. set: whether it was SET --
+# the realm's row, or the key in the config file (a domains node before 0.135 does not say: there a number above 0 counts as
+# set, 0 as not) -- an unset guard gives way to the default cap
 sub legacy_cents ($dbh, $cfg, %o) {
     my $v = $dbh ? _setting($dbh, SETTING_LEGACY) : undef;
     my $c = defined $v ? usd_to_cents($v) : undef;
-    return ($c, 'realm') if defined $c;
-    if (ref $o{config} eq 'HASH' && defined $o{config}{max_cents}) { return ($o{config}{max_cents} + 0, 'config') }
+    return ($c, 'realm', 1) if defined $c;
+    if (ref $o{config} eq 'HASH' && defined $o{config}{max_cents}) { my $n = $o{config}{max_cents} + 0; return ($n, 'config', (exists $o{config}{max_set} ? ($o{config}{max_set} ? 1 : 0) : ($n > 0 ? 1 : 0))) }
     my $f = ref $cfg eq 'HASH' && ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{domains} eq 'HASH' && ref $cfg->{features}{domains}{buy} eq 'HASH' ? $cfg->{features}{domains}{buy} : {};
-    return (usd_to_cents($f->{max_usd}) // 0, 'config');
+    return (usd_to_cents($f->{max_usd}) // 0, 'config', (defined $f->{max_usd} ? 1 : 0));
 }
 # the cap that holds at an account: { registrar, max_cents, days, unlimited, off, from => registrar|realm|config|default,
 # is_default, default => (the default registrar's name) }. candidates => [...] (for the default registrar); config => {...}
@@ -231,11 +235,12 @@ sub cap ($dbh, $cfg, $registrar, %o) {
                  updated_at => $r->{updated_at}, updated_by => $r->{updated_by} };
     }
     if ($is_default) {
-        my ($cents, $from) = legacy_cents($dbh, $cfg, config => $o{config});
+        my ($cents, $from, $set) = legacy_cents($dbh, $cfg, config => $o{config});
         return { %c, max_cents => $cents, days => DEFAULT_DAYS, unlimited => 0, off => 0, from => $from } if $cents > 0;
-        return { %c, max_cents => DEFAULT_CAP_CENTS, days => DEFAULT_DAYS, unlimited => 0, off => 1, from => 'default', legacy => $from };
+        # the older guard set to 0: off, as it always meant
+        return { %c, max_cents => 0, days => DEFAULT_DAYS, unlimited => 0, off => 1, from => $from, legacy => $from } if $set;
     }
-    return { %c, max_cents => DEFAULT_CAP_CENTS, days => DEFAULT_DAYS, unlimited => 0, off => 1, from => 'default' };
+    return { %c, max_cents => DEFAULT_CAP_CENTS, days => DEFAULT_CAP_DAYS, unlimited => 0, off => 0, from => 'default' };
 }
 # what the orders at the account cost in the last $days days (sent or ordered; except => a domain left out: its own order
 # sent again is no new spend)
@@ -250,29 +255,29 @@ sub spent_cents ($dbh, $registrar, $days, %o) {
 sub days_words ($d) { return $d == 1 ? 'a day' : "$d days" }
 sub cap_words ($c) {
     return 'no cap (no limit)' if $c->{unlimited};
-    return 'the default cap, $0.01 a day: buying there is off' if $c->{off};
-    return '$' . usd($c->{max_cents}) . ' in any ' . ($c->{days} == 1 ? 'day' : "$c->{days} days");
+    return 'off: the older guard (max_usd) is 0' if $c->{off};
+    return '$' . usd($c->{max_cents}) . ' in any ' . ($c->{days} == 1 ? 'day' : "$c->{days} days") . ($c->{from} eq 'default' ? ' (the default cap)' : '');
 }
 # the cap's verdict on spending $price at the account now: undef (fine) or the sentence. The default registrar's older
 # guard keeps the words it always had (features.domains.buy.max_usd, "the ceiling").
 sub cap_refusal ($dbh, $cfg, $registrar, $price, %o) {
     my $c = $o{cap} // cap($dbh, $cfg, $registrar, %o);
     if ($c->{off}) {
-        return 'buying is switched off: features.domains.buy.max_usd is 0 (set the ceiling on the admin page\'s Settings, or e.g. 25 in a config drop-in on the domains nodes; '
-             . "or a cap of the registrar account's own: hearth domains registrars cap $registrar --max-usd 25 --days 1)" if $c->{is_default};
-        return "buying is switched off at the registrar account $registrar: it has the default cap, \$0.01 a day (an administrator sets one: hearth-cli admin domains registrars cap $registrar --max-usd 25 --days 1"
-             . (defined $c->{default} ? "; the default registrar for buying is $c->{default}" : '') . ')';
+        my $what = ($c->{from} // '') eq 'realm' ? "the realm's setting (the admin page's Settings)" : 'features.domains.buy.max_usd';
+        return "buying is switched off: $what is 0 (set the ceiling on the admin page\'s Settings, or e.g. 25 in a config drop-in on the domains nodes; "
+             . "or a cap of the registrar account's own: hearth domains registrars cap $registrar --max-usd 25 --days 1)";
     }
     return undef if $c->{unlimited} || !defined $price;
     my $spent = spent_cents($dbh, $registrar, $c->{days}, except => $o{except});
     return undef if $spent + $price <= $c->{max_cents};
-    if ($c->{from} ne 'registrar') {
+    if ($c->{from} eq 'realm' || $c->{from} eq 'config') {
         my $what = $c->{from} eq 'realm' ? "the realm's setting" : 'features.domains.buy.max_usd';
         return ($o{typed} ? "\$" . usd($price) . " is over the ceiling $what" : "the price, \$" . usd($price) . ", is over the ceiling $what") . ' ($' . usd($c->{max_cents}) . ')' unless $spent;
         return "the price, \$" . usd($price) . ", with \$" . usd($spent) . " spent at $registrar in the last day, is over the ceiling $what (\$" . usd($c->{max_cents}) . ' a day)';
     }
     return "the price, \$" . usd($price) . ($spent ? ", with \$" . usd($spent) . " spent at $registrar in the last " . ($c->{days} == 1 ? 'day' : "$c->{days} days") : '')
-         . ", is over the cap of the registrar account $registrar (\$" . usd($c->{max_cents}) . ' in any ' . ($c->{days} == 1 ? 'day' : "$c->{days} days") . ')';
+         . ', is over the ' . ($c->{from} eq 'default' ? 'default ' : '') . "cap of the registrar account $registrar (\$" . usd($c->{max_cents}) . ' in any ' . ($c->{days} == 1 ? 'day' : "$c->{days} days") . ')'
+         . ($c->{from} eq 'default' ? " -- an administrator sets one of its own: hearth-cli admin domains registrars cap $registrar --max-usd <dollars> --days <days>" : '');
 }
 
 sub _upsert ($dbh, $name, $who, %set) {
@@ -292,7 +297,7 @@ sub parse_cap (%o) {
         if (!length $v || lc $v eq 'default') { $to{max_cents} = undef }
         else {
             my $c = usd_to_cents($v);
-            die 'the cap is dollars, 0 to ' . MAX_USD_MAX . " (e.g. 25 or 12.50; 0 = no limit), or default (\$0.01 a day: off)\n" unless defined $c && $c <= MAX_USD_MAX * 100;
+            die 'the cap is dollars, 0 to ' . MAX_USD_MAX . " (e.g. 25 or 12.50; 0 = no limit), or default (\$" . usd(DEFAULT_CAP_CENTS) . ' in any ' . DEFAULT_CAP_DAYS . " days)\n" unless defined $c && $c <= MAX_USD_MAX * 100;
             $to{max_cents} = $c;
         }
     }

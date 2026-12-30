@@ -18,9 +18,10 @@ use Hearth::Domains::Policy ();
 #   buy($x, $domain, confirm => $typed, cost => '9.73', quote => $quote_id, years => 1)
 #                                     the real order, refused unless every guard holds:
 #     1. the registrar account's cap (Hearth::Domains::Policy, identity 027): what it may spend in any window of days -- the
-#        price with the window's orders at that account at or under it. Not set: $0.01 a day (off), but for the default
-#        registrar, whose cap not set is the realm's older guard (identity.settings domains_buy_max_usd, else
-#        features.domains.buy.max_usd: 0, the default, means off; a number above 0 is its cap per day); the buyer
+#        price with the window's orders at that account at or under it. Not set: the default cap, $100 in any 7 days (a
+#        runaway's catch; before 0.135 $0.01 a day, off), but for the default registrar while the realm's older guard is
+#        SET (identity.settings domains_buy_max_usd, else features.domains.buy.max_usd: a number above 0 is its cap per day,
+#        0 means off); the buyer
 #        (x->{buyer}, an account) may buy there (Policy::may_purchase: an administrator always);
 #     2. the domain typed again (confirm), the dry run's quote (quote: for this domain, at this registrar account, not used,
 #        not expired -- it is spent by the order, never twice) and the price typed in dollars (cost) EQUAL to the quote's
@@ -57,7 +58,8 @@ sub config_values ($cfg) {
     my $max = $f->{max_usd};
     my $cents = defined $max && !ref $max && $max =~ /^\s*(\d+)(?:\.(\d{1,2}))?\s*$/ ? $1 * 100 + (defined $2 ? ($2 . ('0' x (2 - length $2))) + 0 : 0) : 0;
     my $pd = $f->{per_day};
-    return { max_cents => $cents, per_day => (defined $pd && !ref $pd && $pd =~ /^\d+$/ ? $pd + 0 : 1) };
+    # max_set: whether the config file names max_usd at all (Hearth::Domains::Policy: an unset older guard gives way to the default cap)
+    return { max_cents => $cents, max_set => (defined $max ? 1 : 0), per_day => (defined $pd && !ref $pd && $pd =~ /^\d+$/ ? $pd + 0 : 1) };
 }
 # the realm's own values (identity.settings), each undef when not set (or before identity 019); updated_at/_by beside them
 sub realm_values ($dbh) {
@@ -100,7 +102,8 @@ sub config_from_facts ($facts, $cfg = {}) {
     my ($r) = ((grep { $_->{facts}{holder} } @rows), @rows);
     return config_values($cfg) unless $r;
     my $b = $r->{facts}{buy};
-    return { max_cents => usd_to_cents($b->{max_usd}) // 0, per_day => (($b->{per_day} // '') =~ /^\d+$/ ? $b->{per_day} + 0 : 1) };
+    my $cents = usd_to_cents($b->{max_usd}) // 0;
+    return { max_cents => $cents, (exists $b->{max_set} ? (max_set => ($b->{max_set} ? 1 : 0)) : ()), per_day => (($b->{per_day} // '') =~ /^\d+$/ ? $b->{per_day} + 0 : 1) };
 }
 # the registrar accounts that register by API, from the domains nodes' facts (can_buy; a node before it said so: by type)
 sub buy_registrars ($facts) {
@@ -192,9 +195,12 @@ sub settings_view ($dbh, $cfg, %o) {
     my $cap = defined $def ? Hearth::Domains::Policy::cap($dbh, $cfg, $def, default => $def, config => $c) : undef;
     my $own = $cap && $cap->{from} eq 'registrar' ? 1 : 0;
     $max = $cap->{unlimited} ? 0 : $cap->{max_cents} if $own;
-    my $on = $own ? 1 : $max > 0 ? 1 : 0;
+    # the older guard not set: the default cap holds at the default registrar ($100 in any 7 days)
+    my $dflt = ($cap && !$own && $cap->{from} eq 'default' && !$cap->{off}) ? 1 : 0;
+    $max = $cap->{max_cents} if $dflt;
+    my $on = ($own || $dflt) ? 1 : $max > 0 ? 1 : 0;
     return { max_usd => usd($max), per_day => $r->{per_day} // $c->{per_day}, on => ($on ? JSON::PP::true : JSON::PP::false),
-             registrar => $def, registrar_from => $def_from, days => ($own ? $cap->{days} : 1), unlimited => (($own && $cap->{unlimited}) ? JSON::PP::true : JSON::PP::false),
+             registrar => $def, registrar_from => $def_from, days => (($own || $dflt) ? $cap->{days} : 1), unlimited => (($own && $cap->{unlimited}) ? JSON::PP::true : JSON::PP::false),
              cap_from => ($cap ? $cap->{from} : ($max > 0 ? (defined $r->{max_cents} ? 'realm' : 'config') : 'default')),
              from => { max_usd => (($own || defined $r->{max_cents}) ? 'realm' : 'config'), per_day => (defined $r->{per_day} ? 'realm' : 'config') },
              config => { max_usd => usd($c->{max_cents}), per_day => $c->{per_day} },
@@ -360,7 +366,7 @@ sub quote ($x, $domain, %o) {
     }
     push @w, requirement_words($req) if $req;
     my $cap = cap_of($x);
-    push @w, "Cap at $x->{registrar}: " . ($cap->{off} ? 'none set -- buying is off' . ($cap->{is_default} ? ' (features.domains.buy.max_usd, or a cap of its own)' : ' (it has the default cap, $0.01 a day)')
+    push @w, "Cap at $x->{registrar}: " . ($cap->{off} ? 'buying is off (the older guard, ' . ($cap->{from} eq 'realm' ? 'the realm\'s setting' : 'features.domains.buy.max_usd') . ', is 0; or give the account a cap of its own)'
                                           : Hearth::Domains::Policy::cap_words($cap) . ($cap->{from} eq 'realm' ? ' (the realm\'s setting)' : $cap->{from} eq 'config' ? ' (features.domains.buy.max_usd)' : ''))
            . "; at most $s->{per_day} order" . ($s->{per_day} == 1 ? '' : 's') . ' in any 24 hours.';
     push @w, "An earlier order of $d is " . ($open->{state} eq 'ordered' ? "done: order $open->{order_id} on $open->{sent_at}" : "unresolved since $open->{sent_at}: running the order again sends the same key and gets its first answer") . '.' if $open;

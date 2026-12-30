@@ -66,6 +66,18 @@ them (`docs/edge.md`).
 A person (or a service) that signs in to the realm, with an address under the base domain. An **admin** is an
 account with the admin role; admin actions need a second factor.
 
+## lock
+What an account (or its owner, from a security notice mail, in one click) does when someone else may be in: a **locked**
+account cannot sign in anywhere and sends nothing, everything that was signed in is signed out -- but mail TO it still
+arrives. Its owner unlocks it with a code mailed to the confirmed recovery address or by asking the administrators; a
+locked administrator's account is unlocked by another administrator or with `sudo hearth account unlock` on an operator
+node (docs/login.md "Locking an account").
+
+## suspend
+An administrator's harsh stop (status `disabled`, the admin page's Suspend, `hearth account disable`): no sign-in AND no
+mail in or out, until unsuspended. Not the same as a **lock**, which keeps the mailbox taking mail and which the owner can
+undo. **Archive** is a suspension meant to stay, out of the day-to-day lists.
+
 ## ability
 One thing the API can do, at `api.<base domain>/api/v1/...`; the reference lists the abilities the signed-in
 account may use (`docs/api.md`). hearth-cli turns each ability into a command and keeps one profile per realm.

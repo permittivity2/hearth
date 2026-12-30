@@ -19,6 +19,9 @@ sudo hearth account invite <email> [--name <n>] [--role <r>]... [--mail]   an ac
 sudo hearth account reset-link <email> [--mail]          a one-time link (2 hours) to set a new password; printed, or mailed with --mail
 sudo hearth account disable|enable <email>               disable ends its sessions (the admin page says Suspend)
 sudo hearth account archive|restore <email>              set aside for good unless restored: locked like disable, out of the lists, everything kept
+sudo hearth account lock <email> [--why <words>]         LOCK (not suspend): everything signed in goes, no sign-in, nothing sent; mail still arrives (docs/login.md "Locking an account")
+sudo hearth account unlock <email>                       unlock it -- the one way back for a locked administrator besides another administrator
+sudo hearth account unlock-requests [--all] | approve|deny <id> [--note <words>]   the locked accounts' requests to be unlocked, and the answer to one
 sudo hearth account role <email> grant|revoke <role>
 sudo hearth account roles
 sudo hearth account deprovision <email> [--purge] [--dry-run]
@@ -90,8 +93,10 @@ kept as it is, and `restore` brings it back whole; it is for someone who has lef
 again. **deleted** is what `deprovision` leaves (below). The page shows an account's status and the stamp of its
 last change (`disabled_at`, `archived_at`, `deleted_at`).
 
-Standing (good, limited, banned) is apart from the status: `docs/invites.md`. Suspend stays the lock that stops
-sign-in altogether.
+Standing (good, limited, banned) is apart from the status: `docs/invites.md`. Suspend stays the stop of sign-in and
+mail altogether. The **lock** (identity 030, `locked_at`) is apart from the status too: no sign-in and nothing sent, but
+mail still arrives, and its owner can set it off from a security notice mail and undo it (`docs/login.md` "Locking an
+account"; `docs/glossary.md`).
 
 ## Deprovisioning
 

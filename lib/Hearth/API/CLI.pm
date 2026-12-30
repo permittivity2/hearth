@@ -35,6 +35,11 @@ my %NAMES = (
     'list-apps' => [qw(apps ls)], 'revoke-app' => [qw(apps revoke)],
     'oauth-clients' => [qw(admin oauth-clients)], 'delete-oauth-client' => [qw(admin revoke-oauth-client)],
     'accept-invitation' => [qw(invitation accept)],
+    # the lock (docs/login.md "Locking an account"): lock your own account; a notice mail's link; the ways back for a locked one
+    'lock-account' => [qw(lock)], 'lock-by-link' => [qw(unlock lock-link)],
+    'unlock-send-code' => [qw(unlock code)], 'unlock-with-code' => [qw(unlock with-code)], 'unlock-request' => [qw(unlock request)],
+    'admin-lock-account' => [qw(admin accounts lock)], 'admin-unlock-account' => [qw(admin accounts unlock)],
+    'admin-unlock-requests' => [qw(admin accounts unlock-requests)], 'admin-unlock-request-answer' => [qw(admin accounts unlock-request)],
     'account' => [qw(account show)], 'set-account' => [qw(account set)], 'activity' => [qw(account activity)],
     'my-addresses' => [qw(addresses list)],
     'blocked-list' => [qw(blocks list)], 'block-address' => [qw(blocks add)], 'unblock-address' => [qw(blocks remove)],

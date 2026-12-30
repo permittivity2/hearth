@@ -17,6 +17,9 @@ package Hearth::Identity::Security;
 #                            change-password revoke_all when the body does not say)
 #   weak_check         on    refuse common, derived and keyboard passwords (Hearth::Identity::Password::weak)
 #   min_length         10    the shortest password a person or an administrator may choose (8..128)
+#   notice_window_hours 6    the security notices (Hearth::Security::Notice): after the first notice mail, further events
+#                            within this many hours fold into one follow-up mail sent when it ends (1..48)
+#   notice_new_place   on    a notice for a sign-in from a new place (a network and a browser not seen in 30 days)
 #
 # and, read-only here, session_ids_hashed (`sudo hearth account sessions hash` turns it on). Changing any of them on the
 # page or over the API needs a fresh second-factor code (Hearth::Identity::StepUp, purpose settings.security); root's
@@ -37,6 +40,9 @@ use constant FIELDS => [
     { key => 'revoke_all_default',     name => 'password_change_revoke_all', kind => 'bool', default => 0 },
     { key => 'weak_check',             name => 'password_weak_check',      kind => 'bool', default => 1 },
     { key => 'min_length',             name => 'password_min_length',      kind => 'int',  default => 10, min => 8, max => 128 },
+    # the security notices (Hearth::Security::Notice; identity 030)
+    { key => 'notice_window_hours',    name => 'security_notice_window_hours', kind => 'int', default => 6, min => 1, max => 48 },
+    { key => 'notice_new_place',       name => 'security_notice_new_place', kind => 'bool', default => 1 },
 ];
 my %BY_KEY = map { $_->{key} => $_ } @{ +FIELDS };
 sub field ($key) { return $BY_KEY{$key} }
@@ -49,6 +55,7 @@ use constant WORDS => {
     reset_revokes_tokens => 'a reset revokes personal API tokens', reset_revokes_apps => 'a reset disconnects apps',
     reset_revokes_browsers => 'a reset forgets trusted browsers', revoke_all_default => 'the password change\'s "also disconnect" box ticked by default',
     weak_check => 'easy passwords refused', min_length => 'the shortest password',
+    notice_window_hours => 'the security notices\' window (hours)', notice_new_place => 'a notice for a sign-in from a new place',
 };
 
 sub _login_cfg ($hearth) { my $f = ref $hearth eq 'HASH' && ref $hearth->{features} eq 'HASH' ? $hearth->{features}{login} : undef; return ref $f eq 'HASH' ? $f : {} }
@@ -166,6 +173,7 @@ sub lines ($v) {
             'a forgot-password reset also revokes: personal API tokens ' . $yes->($v->{reset_revokes_tokens}) . ', apps ' . $yes->($v->{reset_revokes_apps}) . ', trusted browsers ' . $yes->($v->{reset_revokes_browsers}),
             'the password change\'s "also disconnect apps, tokens, browsers" ticked by default: ' . $yes->($v->{revoke_all_default}),
             "passwords: at least $v->{min_length} characters, easy ones refused: " . $yes->($v->{weak_check}),
+            "security notices: further events within $v->{notice_window_hours} hours of a notice fold into one follow-up mail; a notice for a sign-in from a new place: " . $yes->($v->{notice_new_place}),
             'session ids stored hashed: ' . $yes->($v->{session_ids_hashed}) . ($v->{session_ids_hashed} ? '' : ' (sudo hearth account sessions hash, once every node runs 0.132 or later)'),
             ($v->{custom} && $v->{updated_by} ? ("last set by $v->{updated_by}" . ($v->{updated_at} ? " at $v->{updated_at}" : '')) : ()));
 }

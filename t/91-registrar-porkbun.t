@@ -269,7 +269,7 @@ SKIP: {
 
     # the ceiling: 0 (the default) means off -- refused before the registrar is asked anything
     @REQ = ();
-    like exception(sub { Hearth::Domains::Buy::buy({ %$x, cfg => { features => {} } }, 'newname.example', confirm => 'newname.example', cost => '4.43') }), qr/buying is switched off: features\.domains\.buy\.max_usd is 0/, 'ceiling 0: off';
+    like exception(sub { Hearth::Domains::Buy::buy({ %$x, cfg => { features => { domains => { buy => { max_usd => 0 } } } } }, 'newname.example', confirm => 'newname.example', cost => '4.43') }), qr/buying is switched off: features\.domains\.buy\.max_usd is 0/, 'ceiling 0: off';
     is scalar @REQ, 0, 'and nothing asked';
     like exception(sub { Hearth::Domains::Buy::buy({ %$x, cfg => { features => { domains => { buy => { max_usd => 3 } } } } }, 'newname.example', confirm => 'newname.example', cost => '4.43') }), qr/\$4\.43 is over the ceiling .*\$3\.00/, 'over the ceiling';
     like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'other.example', cost => '4.43') }), qr/type the domain's name, newname\.example, to confirm/, 'confirm must be the domain';
@@ -297,7 +297,7 @@ SKIP: {
     like exception(sub { Hearth::Domains::Buy::buy($x, 'myname.us', confirm => 'myname.us', cost => '4.43', quote => $Q->('myname.us')) }), qr/\.us can only be registered on the registrar's website/, 'buy for .us: refused early';
     ok !(grep { $_->{path} =~ m{^domain/(?:create|checkDomain)/} } @REQ), 'nothing but the requirements asked';
     is $dbh->selectrow_array('SELECT count(*) FROM identity.domain_purchases'), 0, 'no row';
-    $q = Hearth::Domains::Buy::quote({ %$x, cfg => { features => {} } }, 'newname.example');
+    $q = Hearth::Domains::Buy::quote({ %$x, cfg => { features => { domains => { buy => { max_usd => 0 } } } } }, 'newname.example');
     like "@{ $q->{problems} }", qr/buying is switched off/, 'quote with ceiling 0: says buying is off';
 
     # the order, after a lost answer: the key is in the database BEFORE the order leaves, and a re-run sends the same key

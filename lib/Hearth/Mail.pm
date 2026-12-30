@@ -111,6 +111,16 @@ SQL
 # is identity 015 in the database (the column and the function): the grants above are made once it is
 sub standing_table_ok ($self) { my ($ok) = eval { $self->dbh->selectrow_array("SELECT to_regprocedure('identity.send_check(text)') IS NOT NULL") }; return $ok ? 1 : 0 }
 sub _not_banned ($self, $p = '') { return $self->standing_ready ? " AND ${p}standing <> 'banned'" : '' }
+# the lock (identity 030, docs/login.md "Locking an account"): a locked account's password opens no mailbox and no submission --
+# once the mail role may read accounts.locked_at (granted below when the column is there); mail TO it is still delivered (the
+# userdb and the delivery lookups do not ask it)
+sub lock_table_ok ($self) { my ($ok) = eval { $self->dbh->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'locked_at'") }; return $ok ? 1 : 0 }
+sub lock_ready ($self) {
+    return $self->{lock_ready} if defined $self->{lock_ready};
+    my ($ok) = eval { $self->dbh->selectrow_array("SELECT has_column_privilege('mail', 'identity.accounts', 'locked_at', 'SELECT')") };
+    return $self->{lock_ready} = $ok ? 1 : 0;
+}
+sub _not_locked ($self, $p = '') { return $self->lock_ready ? " AND ${p}locked_at IS NULL" : '' }
 sub whathappened ($self) { return 'whathappened@' . lc $self->base_domain }
 # apply the mail schema's pending migrations when the database is reachable
 sub ensure_schema ($self) {
@@ -708,7 +718,7 @@ sub dovecot_sql_ext ($self, $pw) {
 driver = pgsql
 connect = host=$s->{host} port=$s->{port} dbname=$s->{name} user=mail password=$pw
 default_pass_scheme = SHA512-CRYPT
-password_query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'@{[ $self->_not_banned('a.') ]}
+password_query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'@{[ $self->_not_banned('a.') . $self->_not_locked('a.') ]}
 user_query = $userdb
 iterate_query = $iterate
 EOT
@@ -860,7 +870,7 @@ pgsql $s->{host} {
 }
 passdb sql {
   default_password_scheme = SHA512-CRYPT
-  query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%{user}') AND a.status = 'active'@{[ $self->_not_banned('a.') ]}
+  query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%{user}') AND a.status = 'active'@{[ $self->_not_banned('a.') . $self->_not_locked('a.') ]}
   result_success = return-ok
   result_failure = return-fail
 @{[ $self->oauth_on ? "  mechanisms_filter = plain login\n}\n# XOAUTH2: is the token live? Ask the login service\noauth2 {\n  introspection_url = " . $self->oauth_url . "/oauth/introspect\n  introspection_mode = auth\n  username_attribute = username\n  active_attribute = active\n  active_value = true\n}\npassdb oauth2 {\n  mechanisms_filter = xoauth2 oauthbearer\n" : '' ]}}
@@ -1077,8 +1087,10 @@ sub prepare ($self) {
         my $grants = "GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\nGRANT SELECT (alias_id, address, account_id, forward_to, enabled) ON identity.aliases TO mail;\n"
                   . ($self->quota_table_ok ? "GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail.quotas TO mail;\n" : '')
                   . ($self->standing_table_ok ? "GRANT SELECT (standing) ON identity.accounts TO mail;\nGRANT SELECT (account_id, role) ON identity.account_roles TO mail;\nGRANT EXECUTE ON FUNCTION identity.send_check(text) TO mail;\n" : '')
-                  . ($self->domains_table_ok ? "GRANT SELECT (domain, account_id, state, base, serves) ON identity.domains TO mail;\n" : '');
+                  . ($self->domains_table_ok ? "GRANT SELECT (domain, account_id, state, base, serves) ON identity.domains TO mail;\n" : '')
+                  . ($self->lock_table_ok ? "GRANT SELECT (locked_at) ON identity.accounts TO mail;\n" : '');
         $db->superuser_sql($grants, $s->{name}) unless $self->dry_run;
+        delete $self->{lock_ready};      # asked again: the passdb's query names the column once the grant is there
         # a grant that changed must reach Postfix's and Dovecot's open database connections:
         # their long-lived lookup processes kept failing after a new column was granted (seen
         # live as 451 "temporary lookup failure" until a reload)

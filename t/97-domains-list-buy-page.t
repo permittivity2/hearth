@@ -258,7 +258,7 @@ $RQ->set_facts(feature => 'dns', node => 'dns-a', facts => { nameservers => [qw(
     is scalar(@l), 61, 'every match, not one page'; like $l[1], qr/^site300\.example,bob\@example\.com,pb,/, 'in the sort asked for';
     # the Buy box: on (the realm's ceiling) with a registrar that buys
     $dbh->do(q{DELETE FROM identity.settings WHERE name LIKE 'domains_buy_%'});
-    $RQ->set_facts(feature => 'domains', node => 'ops-a', facts => { registrars => [ { name => 'pb', type => 'porkbun', can_buy => JSON::PP::true }, { name => 'main', type => 'namecheap', can_buy => JSON::PP::false } ], buy => { max_usd => '0.00', per_day => 1 } });
+    $RQ->set_facts(feature => 'domains', node => 'ops-a', facts => { registrars => [ { name => 'pb', type => 'porkbun', can_buy => JSON::PP::true }, { name => 'main', type => 'namecheap', can_buy => JSON::PP::false } ], buy => { max_usd => '0.00', max_set => JSON::PP::true, per_day => 1 } });
     $t->get_ok('/admin/domains' => $ck)->status_is(200)->content_like(qr/Buying is off: set features\.domains\.buy\.max_usd/, 'off: the sentence')->element_exists_not('form[action="/admin/domains/buy"]');
     $t->post_ok('/admin/domains/buy' => $P => form => { domain => 'new.example' })->status_is(400)->content_like(qr/Buying is off/);
     # Settings -> Buying domains

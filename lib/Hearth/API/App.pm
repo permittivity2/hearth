@@ -158,6 +158,13 @@ sub startup ($self) {
         if    ($t =~ /^not_found(?:\.|$)/) { delete $args->{template}; @$args{qw(json status)} = ({ error => 'no such ability' }, 404) }
         elsif ($t =~ /^exception(?:\.|$)/) { delete $args->{template}; @$args{qw(json status)} = ({ error => 'something went wrong on the server' }, 500) }
     });
+    # the security notices say from where and by whom (Hearth::Security::Notice::$CONTEXT): this request's, around each action
+    $self->hook(around_action => sub ($next, $c, $action, $last) {
+        require Hearth::Security::Notice;
+        local $Hearth::Security::Notice::CONTEXT = { client => $c->tx->remote_address, ua => scalar $c->req->headers->user_agent, via => 'api',
+                                                     actor => sub { my $m = $c->stash->{api_current}; ref $m eq 'HASH' ? $m->{email} : undef } };
+        return $next->();
+    });
     # the token (Authorization: Bearer <token>, nothing else), resolved once per request
     $self->helper(api_current => sub ($c) {
         my $stash = $c->stash;
@@ -166,6 +173,8 @@ sub startup ($self) {
         my $me = defined $raw ? eval { $self->identity->api_token_resolve($raw) } : undef;
         $c->app->log->error("api: the token could not be checked: $@") if $@;
         $me = undef unless ref $me eq 'HASH' && defined $me->{account_id};
+        # a credential the account's lock revoked (identity 030): no one is signed in, but the guards say why (api_locked)
+        $stash->{api_locked} = eval { $self->identity->lock_tombstone($raw) } if !$me && defined $raw && $self->identity->can('lock_tombstone');
         $stash->{current} = $me;      # Hearth::App's `current` sees the same person -- and never a cookie
         return $stash->{api_current} = $me;
     });
@@ -193,6 +202,14 @@ sub startup ($self) {
     });
     $self->helper(need => sub ($c, $scope = 'read') {
         my $me = $c->api_current;
+        # a locked account (identity 030) hears that it is locked and how to unlock it -- an administrator's, the one line that
+        # says where (Hearth::Identity::Lock::api_answer), and nothing else
+        if (!$me && ref(my $la = $c->stash->{api_locked}) eq 'HASH') {
+            $c->res->headers->cache_control('no-store');
+            require Hearth::Identity::Lock;
+            $c->render(json => Hearth::Identity::Lock::api_answer($self->identity, $self->hearth, $la), status => 403);
+            return undef;
+        }
         unless ($me) {
             # a credential that was sent and opened nothing: one journal line (the badips feature's rules read it, docs/badips.md),
             # the daemon's counter (hearth_api_refused_total: the ApiTokenRefusals alert) and an audit row -- token.refused, with

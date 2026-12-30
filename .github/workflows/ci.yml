@@ -222,11 +222,13 @@ jobs:
           sudo hearth dns refresh | grep "dropped zone cfgzone.example" >/dev/null
           ! sudo hearth dns zones | grep -q "cfgzone.example"
           sudo rm /etc/hearth/config.d/ci-cfgzone.yml
-          # buying a domain (docs/domains.md "Buying a domain") through the fake driver: off by default, a dry run, the order once -- never twice
+          # buying a domain (docs/domains.md "Buying a domain") through the fake driver: the default cap ($100 in any 7 days, 0.135), off with max_usd 0, a dry run, the order once -- never twice
           echo '{"domains": {}, "available": {"bought.example": {"price": "9.73"}, "gold.example": {"price": "900.00", "premium": true}}}' | sudo tee /var/lib/hearth/registrar-fake.json >/dev/null
           sudo hearth enable registrar
           sudo hearth registrar provider add fk --type fake --state-file /var/lib/hearth/registrar-fake.json | grep "account fk added (fake" >/dev/null
           sudo hearth domains buy bought.example --registrar fk | grep "a dry run -- nothing is bought" >/dev/null
+          sudo hearth domains registrars show fk | grep '^  cap: \$100.00 in any 7 days (the default cap)' >/dev/null     # nothing set: the default cap
+          echo "features: { domains: { buy: { max_usd: 0 } } }" | sudo tee /etc/hearth/config.d/ci-buy.yml >/dev/null
           { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 --quote 00000000-0000-4000-8000-000000000000 2>&1 || true; } | grep "buying is switched off" >/dev/null     # max_usd 0: off
           echo "features: { domains: { buy: { max_usd: 20 } } }" | sudo tee /etc/hearth/config.d/ci-buy.yml >/dev/null
           { sudo hearth domains buy gold.example --registrar fk 2>&1 || true; } | grep "gold.example is a premium name" >/dev/null

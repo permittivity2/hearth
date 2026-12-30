@@ -406,7 +406,10 @@ class Session:
             return None
         try:
             _, body, _ = self.client.request("POST", "/api/v1/auth/refresh", json={"refresh_token": rt})
-        except ApiError:
+        except ApiError as e:
+            # a locked account (hearthd 0.135): the answer says why and how to unlock it -- that, not "signed out"
+            if isinstance(e.body, dict) and e.body.get("locked"):
+                raise
             return None
         if not body.get("token"):
             return None

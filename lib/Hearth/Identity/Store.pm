@@ -19,6 +19,7 @@ sub find ($self, $email) {
         . ($self->mf_cols ? ', recovery_email_confirmed_at, second_factor_required' : '')
         . ($self->grace_cols ? ', second_factor_required_since, floor(extract(epoch FROM second_factor_required_since))::bigint AS second_factor_required_epoch' : '')
         . ($self->standing_col ? ', standing, standing_reason, standing_at, invited_by' : '')
+        . ($self->lock_cols ? ', locked_at, locked_why' : '')
         . ' FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email);
 }
 # ...and by id (the API names an account by its id in admin paths)
@@ -75,6 +76,14 @@ sub settings_cols ($self) {
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'sessions' AND column_name = 'second_factor_until'") };
     return $self->{settings_cols} = $ok ? 1 : 0;
 }
+# ...and accounts.locked_at (the lock; Hearth::Identity::Lock) with the security notices' tables since identity 030. Checked
+# once per handle. Every door that signs someone in asks it: a locked account opens nothing
+sub lock_cols ($self) {
+    return $self->{lock_cols} if defined $self->{lock_cols};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'locked_at'") };
+    return $self->{lock_cols} = $ok ? 1 : 0;
+}
+sub _not_locked ($self, $p = 'a.') { return $self->lock_cols ? " AND ${p}locked_at IS NULL" : '' }
 # an account's standing by its id: good, limited or banned ('good' before identity 015, or for no such row) -- the share
 # links ask it, a limited or banned owner's links are paused
 sub standing_of ($self, $id) {
@@ -270,7 +279,7 @@ sub session ($self, $id) {
 SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf$mf$gr$sd
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.sessions s JOIN identity.accounts a USING (account_id)
- WHERE s.session_id IN (?, ?) AND s.expires_at > now() AND a.status = 'active'
+ WHERE s.session_id IN (?, ?) AND s.expires_at > now() AND a.status = 'active'@{[ $self->_not_locked ]}
  LIMIT 1
 SQL
 }
@@ -635,7 +644,7 @@ sub create_oauth_token ($self, %t) {
 sub oauth_token ($self, $raw, $kind) {
     return undef unless defined $raw && length $raw;
     # a banned account's tokens open nothing (docs/invites.md): Roundcube's and Dovecot's XOAUTH2 ask through here
-    my $sd = $self->standing_col ? " AND a.standing <> 'banned'" : '';
+    my $sd = ($self->standing_col ? " AND a.standing <> 'banned'" : '') . $self->_not_locked;
     return $self->{dbh}->selectrow_hashref(<<"SQL", undef, sha256_hex($raw), $kind);
 SELECT t.token_hash, t.kind, t.client_id, t.session_id, t.account_id, extract(epoch FROM t.expires_at)::bigint AS expires, a.email, a.display_name
   FROM identity.oauth_tokens t JOIN identity.accounts a ON a.account_id = t.account_id LEFT JOIN identity.sessions s ON s.session_id = t.session_id
@@ -669,9 +678,10 @@ use constant SECOND_FACTOR_TRIES => 5;        # wrong codes per account in ten m
 # scope, token_hash, session_id (undef for personal and app), name (a personal token's; an app's is its client's name),
 # client_id, expires_at }. Says when the token was last used, at most once a minute (every call would be a write
 # otherwise); a session token keeps its session's last_seen_at too, an app token its consent's last_used_at.
-sub api_token_resolve ($self, $raw) {
+sub api_token_resolve ($self, $raw, %o) {
     return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
     my $sd = $self->standing_col ? 'a.standing, a.standing_reason, ' : '';
+    $sd .= '(a.locked_at IS NOT NULL) AS locked, ' if $self->lock_cols;
     my $t = $self->{dbh}->selectrow_hashref(<<"SQL", undef, sha256_hex($raw), API_CLIENT) or return undef;
 SELECT t.token_hash, t.kind, t.scope, t.name, t.session_id, t.account_id, t.expires_at, t.client_id, c.name AS client_name, a.email, a.display_name, a.status, $sd
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
@@ -682,6 +692,9 @@ SELECT t.token_hash, t.kind, t.scope, t.name, t.session_id, t.account_id, t.expi
    AND (t.kind IN ('personal', 'app') OR (s.session_id IS NOT NULL AND s.expires_at > now()))
 SQL
     return undef unless ($t->{status} // '') eq 'active';
+    # a locked account's token opens nothing (identity 030); locked => 1 (the API's own resolver) answers it marked, so the
+    # API can say why
+    if ($t->{locked}) { return undef unless $o{locked}; $t->{locked} = 1 } else { delete $t->{locked} }
     $t->{kind} = $t->{kind} eq 'access' ? 'session' : $t->{kind};
     $t->{roles} = [ grep { length } split /,/, $t->{roles} // '' ];
     $t->{name} = delete $t->{client_name} if $t->{kind} eq 'app';
@@ -706,13 +719,23 @@ sub api_login ($self, $email, $password, %o) {
 }
 # the address and password of an active account: its row, or undef (the API's sign-in checks them before it decides
 # whether the second factor stands between the password and the session: Hearth::API::Auth)
-sub check_credentials ($self, $email, $password) {
+# A locked account (identity 030) answers undef too -- unless locked => 1: then its row, with locked_at set, when the password
+# is right (the API's sign-in tells it why and how to unlock, never a stranger)
+sub check_credentials ($self, $email, $password, %o) {
     require Hearth::Identity::Password;
     my $a = (defined $email && $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/) ? $self->find($email) : undef;
     # an unknown address or an inactive account costs the same check as a wrong password (security review 2026-12-30, #10)
     unless ($a && $a->{status} eq 'active') { Hearth::Identity::Password::check($password, undef); return undef }
     return undef unless Hearth::Identity::Password::check($password, $self->password_hash($a->{account_id}));
+    return undef if defined $a->{locked_at} && !$o{locked};
     return $a;
+}
+# a credential the lock revoked (identity.lock_tombstones), presented again while its account is still locked: the account's
+# row (what the API answers it: the locked words), else undef
+sub lock_tombstone ($self, $raw) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/ && $self->lock_cols;
+    my ($id) = eval { $self->{dbh}->selectrow_array(q{SELECT t.account_id FROM identity.lock_tombstones t JOIN identity.accounts a USING (account_id) WHERE t.token_hash = ? AND t.expires_at > now() AND a.locked_at IS NOT NULL AND a.status = 'active'}, undef, sha256_hex($raw)) };
+    return defined $id ? $self->find_by_id($id) : undef;
 }
 # the session and the first pair for an account whose password (and second factor, when it has one) checked: what
 # api_login answers. factor => how the second factor was proved (the login.ok row says it), proved => 1 sets the
@@ -754,12 +777,12 @@ sub api_refresh ($self, $raw, %o) {
     my $dbh = $self->{dbh};
     $dbh->begin_work;
     my $out = eval {
-        my $t = $dbh->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), API_CLIENT);
+        my $t = $dbh->selectrow_hashref(<<"SQL", undef, sha256_hex($raw), API_CLIENT);
 SELECT t.token_hash, t.session_id, t.account_id, t.successor_hash, t.scope,
        (t.rotated_at IS NOT NULL AND t.rotated_at > now() - interval '300 seconds') AS in_grace,
        greatest(extract(epoch FROM s.expires_at - now())::bigint, 60) AS session_left
   FROM identity.oauth_tokens t JOIN identity.sessions s USING (session_id) JOIN identity.accounts a ON a.account_id = t.account_id
- WHERE t.token_hash = ? AND t.client_id = ? AND t.kind = 'refresh' AND t.expires_at > now() AND s.expires_at > now() AND a.status = 'active'
+ WHERE t.token_hash = ? AND t.client_id = ? AND t.kind = 'refresh' AND t.expires_at > now() AND s.expires_at > now() AND a.status = 'active'@{[ $self->_not_locked ]}
    FOR UPDATE OF t
 SQL
         return { none => 1 } unless $t;
@@ -836,6 +859,8 @@ sub set_recovery_email ($self, $id, $email) {
     $email = undef if defined $email && !length $email;
     die "a recovery address looks like name\@domain\n" if defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (defined $email) { my ($own) = $self->{dbh}->selectrow_array('SELECT lower(email) FROM identity.accounts WHERE account_id = ?', undef, $id); die "the recovery address must be another address than the account's own\n" if defined $own && $own eq $email }
+    # the address it replaces, and whether that one was confirmed: the security notice goes there too (Hearth::Security::Notice)
+    my $was = $self->lock_cols ? eval { $self->recovery_address($id) } : undef;
     $self->{dbh}->do('UPDATE identity.accounts SET recovery_email = ?, updated_at = now() WHERE account_id = ?', undef, $email, $id);
     # another address is not confirmed yet (identity 013): its confirmation and the mail factor built on the old one go, and so
     # does a confirmation link still in the mail
@@ -845,7 +870,7 @@ sub set_recovery_email ($self, $id, $email) {
         my $gone = $self->{dbh}->do("DELETE FROM identity.second_factors WHERE account_id = ? AND kind = 'mail'", undef, $id);
         $self->_audit($id, 'second_factor.removed', { kind => 'mail', reason => 'the recovery address changed' }) if $gone && $gone ne '0E0';
     }
-    $self->_audit($id, defined $email ? 'recovery.set' : 'recovery.cleared', { (defined $email ? (address => $email) : ()) });
+    $self->_audit($id, defined $email ? 'recovery.set' : 'recovery.cleared', { (defined $email ? (address => $email) : ()), ($was ? (old => $was->{address}, old_confirmed => ($was->{confirmed} ? 1 : 0)) : ()) });
     return 1;
 }
 
@@ -1511,12 +1536,12 @@ sub app_refresh ($self, $raw, $client_id, %o) {
     my $dbh = $self->{dbh};
     $dbh->begin_work;
     my $out = eval {
-        my $t = $dbh->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), $client_id);
+        my $t = $dbh->selectrow_hashref(<<"SQL", undef, sha256_hex($raw), $client_id);
 SELECT t.token_hash, t.account_id, t.successor_hash, t.scope,
        (t.rotated_at IS NOT NULL AND t.rotated_at > now() - interval '300 seconds') AS in_grace
   FROM identity.oauth_tokens t JOIN identity.accounts a ON a.account_id = t.account_id
   JOIN identity.oauth_consents k ON k.account_id = t.account_id AND k.client_id = t.client_id
- WHERE t.token_hash = ? AND t.client_id = ? AND t.kind = 'refresh' AND t.session_id IS NULL AND t.expires_at > now() AND a.status = 'active'
+ WHERE t.token_hash = ? AND t.client_id = ? AND t.kind = 'refresh' AND t.session_id IS NULL AND t.expires_at > now() AND a.status = 'active'@{[ $self->_not_locked ]}
    FOR UPDATE OF t
 SQL
         return { none => 1 } unless $t;
@@ -1657,7 +1682,11 @@ SQL
 # records its own through this
 sub audit ($self, $id, $event, $details = {}) { $self->_audit($id, $event, $details); 1 }
 sub _audit ($self, $id, $event, $details) {
-    $self->{dbh}->do('INSERT INTO identity.audit (account_id, event, details) VALUES (?, ?, ?::jsonb)', undef, $id, $event, JSON::PP->new->canonical->encode($details));
+    my $r = $self->{dbh}->do('INSERT INTO identity.audit (account_id, event, details) VALUES (?, ?, ?::jsonb)', undef, $id, $event, JSON::PP->new->canonical->encode($details));
+    # the audit rows that are security notices queue one (Hearth::Security::Notice::from_audit: identity 030) -- every door
+    # that changes something of an account comes through here, so none is missed
+    if (defined $id && $self->lock_cols) { require Hearth::Security::Notice; eval { Hearth::Security::Notice::from_audit($self, $id, $event, $details); 1 } }
+    return $r;
 }
 sub _q ($ident) { return '"' . ($ident =~ s/"/""/gr) . '"' }
 sub _clean ($e) { $e = "$e"; $e =~ s/\s+/ /g; $e =~ s/\s*at \S+ line \d+\.?\s*$//; $e =~ s/^DBD::Pg::\S+ failed: //; return $e }

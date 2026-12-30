@@ -5,8 +5,9 @@
 #     everyone else; deny wins over allow; lists by address and by id; an account that is not active; before 027;
 #   - parse_who: all, none, default, lists (words or arrays), refusals;
 #   - the default registrar: the realm's choice, else the only candidate;
-#   - the cap: not set = $0.01 a day (off); the default registrar's not set = the older guard (the realm's setting, else
-#     the config file's max_usd; 0 = off); a cap of its own (0 = no limit); spent in the window counts sent and ordered
+#   - the cap: not set = the default cap, $100 in any 7 days (a runaway's catch; before 0.135 $0.01 a day, off); the default
+#     registrar's not set = the older guard where SET (the realm's setting, else the config file's max_usd; 0 = off), else
+#     the default cap too; a cap of its own (0 = no limit); spent in the window counts sent and ordered
 #     orders at that account only; the words a refusal has.
 use v5.36;
 use Test::More;
@@ -108,12 +109,17 @@ my $P = 'Hearth::Domains::Policy';
 
 # ---- the cap --------------------------------------------------------------------------------------------------------------------
 {
-    my $cfg0 = { features => {} };
+    my $cfg0 = { features => { domains => { buy => { max_usd => 0 } } } };      # the older guard SET to 0: off at the default registrar
+    my $cfgnone = { features => {} };                                           # not set anywhere
     my $cfg20 = { features => { domains => { buy => { max_usd => 20 } } } };
     my $cap = sub ($cfg, $name, @o) { Hearth::Domains::Policy::cap($dbh, $cfg, $name, candidates => ['pb'], @o) };
     my $c = $cap->($cfg0, 'fk');
-    is $c->{max_cents}, 1, 'not set: $0.01'; is $c->{days}, 1; ok $c->{off}, 'off'; is $c->{from}, 'default';
-    like Hearth::Domains::Policy::cap_refusal($dbh, $cfg0, 'fk', 973, cap => $c), qr/buying is switched off at the registrar account fk: it has the default cap, \$0\.01 a day/, 'a registrar not the default: off, in words';
+    is $c->{max_cents}, 10000, 'not set: $100'; is $c->{days}, 7, 'in any 7 days'; ok !$c->{off}, 'on: a catch, not the gate'; is $c->{from}, 'default';
+    is Hearth::Domains::Policy::cap_refusal($dbh, $cfg0, 'fk', 973, cap => $c), undef, 'a registrar not the default: $9.73 within the default cap';
+    like Hearth::Domains::Policy::cap_refusal($dbh, $cfg0, 'fk', 10001, cap => $c), qr/over the default cap of the registrar account fk \(\$100\.00 in any 7 days\)/, '$100.01 is not';
+    is Hearth::Domains::Policy::cap_words($c), '$100.00 in any 7 days (the default cap)', 'in words';
+    $c = $cap->($cfgnone, 'pb');
+    ok !$c->{off}, 'the default registrar, the older guard set nowhere: the default cap'; is $c->{max_cents}, 10000; is $c->{days}, 7; is $c->{from}, 'default';
     $c = $cap->($cfg0, 'pb');
     ok $c->{off}, 'the default registrar, the older guard 0: off'; ok $c->{is_default};
     like Hearth::Domains::Policy::cap_refusal($dbh, $cfg0, 'pb', 973, candidates => ['pb']), qr/^buying is switched off: features\.domains\.buy\.max_usd is 0/, 'the words the older guard had';
@@ -145,14 +151,14 @@ my $P = 'Hearth::Domains::Policy';
     Hearth::Domains::Policy::set_cap($dbh, $cfg20, 'fk', max_usd => '5.5');
     is $cap->($cfg0, 'fk')->{max_cents}, 550, 'a registrar not the default may have one too'; ok !$cap->($cfg0, 'fk')->{off};
     Hearth::Domains::Policy::set_cap($dbh, $cfg20, 'fk', max_usd => 'default', days => 'default');
-    ok $cap->($cfg0, 'fk')->{off}, 'default: off again';
+    is $cap->($cfg0, 'fk')->{max_cents}, 10000, 'default: the default cap again'; ok !$cap->($cfg0, 'fk')->{off};
     like exception(sub { Hearth::Domains::Policy::set_cap($dbh, $cfg20, 'fk', max_usd => 'lots') }), qr/the cap is dollars, 0 to 100000/;
     like exception(sub { Hearth::Domains::Policy::set_cap($dbh, $cfg20, 'fk', days => 0) }), qr/days is a whole number, 1 to 3650/;
     like exception(sub { Hearth::Domains::Policy::set_cap($dbh, $cfg20, 'fk') }), qr/nothing to set/;
     my $v = Hearth::Domains::Policy::cap_view($dbh, $cfg20, 'pb', candidates => ['pb']);
     is $v->{max_usd}, '0.00'; ok $v->{unlimited}; ok $v->{on}; is $v->{left_usd}, undef, 'no limit: nothing "left"'; is $v->{spent_usd}, '19.00', 'spent in its window (7 days, kept)';
     $v = Hearth::Domains::Policy::cap_view($dbh, $cfg0, 'fk', candidates => ['pb']);
-    ok !$v->{on}; is $v->{max_usd}, '0.01'; is $v->{left_usd}, '0.00', 'fk spent 9.00 of 0.01: nothing left';
+    ok $v->{on}; is $v->{max_usd}, '100.00'; is $v->{days}, 7; is $v->{left_usd}, '91.00', 'fk spent 9.00 of the default 100.00 in 7 days';
 }
 
 done_testing;

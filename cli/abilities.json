@@ -482,6 +482,116 @@
       "who" : "signed-in"
     },
     {
+      "id" : "lock-by-link",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The token from the mail's Lock link.",
+          "in" : "body",
+          "name" : "token",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/lock",
+      "scope" : null,
+      "summary" : "What the Lock button of a security notice mail does: the account the link names is locked at once, no sign-in needed.",
+      "title" : "Lock an account with a notice mail's link",
+      "who" : "anyone"
+    },
+    {
+      "id" : "unlock-send-code",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account's address.",
+          "in" : "body",
+          "name" : "email",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/unlock/code",
+      "scope" : null,
+      "summary" : "A locked account with a confirmed recovery address gets a ten-digit code there, to unlock itself with unlock-with-code.",
+      "title" : "Ask for a code to unlock an account",
+      "who" : "anyone"
+    },
+    {
+      "id" : "unlock-with-code",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account's address.",
+          "in" : "body",
+          "name" : "email",
+          "required" : true
+        },
+        {
+          "about" : "The ten digits from the mail.",
+          "in" : "body",
+          "name" : "code",
+          "required" : true,
+          "type" : "code"
+        }
+      ],
+      "path" : "/api/v1/auth/unlock",
+      "scope" : null,
+      "summary" : "The address and the code unlock-send-code mailed: the account can sign in again.",
+      "title" : "Unlock an account with the mailed code",
+      "who" : "anyone"
+    },
+    {
+      "id" : "unlock-request",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account's address (or token).",
+          "in" : "body",
+          "name" : "email",
+          "required" : false
+        },
+        {
+          "about" : "The token of the lock mail's request link (or email).",
+          "in" : "body",
+          "name" : "token",
+          "required" : false
+        },
+        {
+          "about" : "A few words for the administrators.",
+          "in" : "body",
+          "name" : "note",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/auth/unlock/request",
+      "scope" : null,
+      "summary" : "A locked account asks to be let back in: by its address, or by the token of the link in its lock mail.",
+      "title" : "Ask the administrators to unlock an account",
+      "who" : "anyone"
+    },
+    {
+      "id" : "lock-account",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The word LOCK, so that nobody locks an account by accident.",
+          "in" : "body",
+          "name" : "confirm",
+          "required" : true
+        },
+        {
+          "about" : "A few words (the mail and the administrators see them).",
+          "in" : "body",
+          "name" : "why",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/account/lock",
+      "scope" : "write",
+      "summary" : "Lock your own account now: everything signed in goes, nothing can sign in or send until it is unlocked; mail still arrives.",
+      "title" : "Lock my account",
+      "who" : "signed-in"
+    },
+    {
       "id" : "account",
       "method" : "GET",
       "params" : [],
@@ -6326,6 +6436,92 @@
       "scope" : "admin",
       "summary" : "Change one or more of the sign-in security settings, or put one back to its default; needs a fresh second-factor code.",
       "title" : "Set the sign-in security settings",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-lock-account",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "A few words (the mail says them).",
+          "in" : "body",
+          "name" : "why",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/lock",
+      "scope" : "admin",
+      "summary" : "Lock an account: everything signed in goes, nothing signs in or is sent until it is unlocked; mail still arrives. Not a suspension.",
+      "title" : "Lock an account",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-unlock-account",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/unlock",
+      "scope" : "admin",
+      "summary" : "Unlock a locked account (another administrator's too): it can sign in again, and is told by mail.",
+      "title" : "Unlock an account",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-unlock-requests",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "open (the default) or all.",
+          "in" : "query",
+          "name" : "state",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/unlock-requests",
+      "scope" : "admin",
+      "summary" : "The requests of locked accounts to be let back in: the open ones, or all.",
+      "title" : "List the unlock requests",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-unlock-request-answer",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The request's id from admin-unlock-requests.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "approve or deny.",
+          "in" : "body",
+          "name" : "answer",
+          "required" : true
+        },
+        {
+          "about" : "A few words, kept with the request.",
+          "in" : "body",
+          "name" : "note",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/unlock-requests/{id}",
+      "scope" : "admin",
+      "summary" : "Approve (the account is unlocked) or turn down (it stays locked) a request; the account is told by mail either way.",
+      "title" : "Answer an unlock request",
       "who" : "admin"
     },
     {

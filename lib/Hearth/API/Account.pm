@@ -408,4 +408,17 @@ sub my_domains ($c) {
 # handlers live in Hearth::API::AccountDomains and are installed here under the ids' names when this module loads
 require Hearth::API::AccountDomains; Hearth::API::AccountDomains->install;
 
+# POST /account/lock (lock-account): the account locks itself (Hearth::Identity::Lock); this token goes with the rest
+sub lock_account ($c) {
+    my $me = $c->api_current;
+    my $b = body($c) // return;
+    return $c->api_error(400, 'confirm must be the word LOCK') unless uc(ref $b->{confirm} ? '' : $b->{confirm} // '') eq 'LOCK';
+    require Hearth::Identity::Lock;
+    my $why = ref $b->{why} ? undef : $b->{why};
+    my $r = eval { Hearth::Identity::Lock::lock($c->app->identity, $me->{account_id}, how => 'api', client => $c->tx->remote_address, why => $why, via => 'api') }
+        or return $c->api_error(500, 'the account could not be locked: ' . Hearth::Util::errmsg($@));
+    return $c->render(json => { locked => jbool(1), email => $me->{email}, revoked => { map { $_ => ($r->{revoked}{$_} // 0) + 0 } qw(sessions tokens apps browsers) },
+                                said => "$me->{email} is locked: nothing can sign in to it and nothing is sent from it; mail still arrives." });
+}
+
 1;
