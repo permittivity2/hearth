@@ -1,3 +1,28 @@
+hearthd (0.134.0) unstable; urgency=medium
+
+  * registrars (admin abilities, `hearth-cli admin domains registrars`,
+    `hearth domains registrars`): the registrar modules and accounts, one
+    account's settings and what its driver can do, set up and verify an
+    account (the key sealed on its way to the node that holds it), the
+    default registrar, a spend cap per registrar (money per N days, default
+    0.01 per day = off, 0 = unlimited; the old buying ceiling is now the
+    default registrar's cap), and who may ask the realm to register through
+    it (allow / deny lists; deny wins, administrators always may). Changing
+    caps and lists needs a fresh authenticator code. schema identity/027.
+  * leasing: the realm is always the registrant; an account leases a
+    domain's mail for a term (1 year, up to 10), can renew, give a lease to
+    another account (an offer, 14 days), ask the holder for one (a request),
+    search the pool by a safe regex, and end a lease; administrators give
+    unassigned domains and revoke. Expiry follows a grace period, then the
+    domain returns to the pool. Off until an administrator sets the pool
+    (`admin domains account-settings`). API and hearth-cli only, no web page
+    yet. schema identity/028; glossary: registrant, lease.
+  * review fixes: limits on new requests and offers per account per day and
+    a cooldown after a withdrawal; sealed keys dropped from finished
+    requests; one answer for an unknown or inactive account; handing a
+    lease away is refused to connected apps; registrar login names checked.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 30 Dec 2026 11:22:31 -0600
 hearthd (0.133.0) unstable; urgency=medium
 
   * a forgot-password reset also revokes personal tokens, connected apps
