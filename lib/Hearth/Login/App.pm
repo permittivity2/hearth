@@ -2452,7 +2452,7 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .result{white-space:pre-wrap;font-size:var(--app-xs);color:var(--text-secondary);max-width:32rem;overflow-wrap:anywhere}
 .table small.sub{display:block;color:var(--text-muted);font-size:var(--app-xs)}
 /* the admin page's Domains: the filters in a grid that folds to one column on a phone, the sortable headers as links, the pager */
-.filters{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:var(--space-2) var(--space-3);align-items:end;margin-bottom:var(--space-3)}.filters .form-row{margin:0}
+.filters{display:grid;grid-template-columns:repeat(auto-fill,minmax(9.5rem,1fr));gap:var(--space-2) var(--space-3);align-items:end;margin:var(--space-6) 0 var(--space-3)}.filters .form-row{margin:0}
 .filters .form-label{font-size:var(--app-xs)}.filters .filters__q{grid-column:1/-1}.filters .form-select,.filters .form-input{width:100%}.filters__actions{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center}
 .table th.sortable a.sort-link{color:inherit;text-decoration:none}.table th.sortable a.sort-link:hover{text-decoration:underline}
 .pager{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);margin:var(--space-3) 0}.pager__range{color:var(--text-secondary);margin-right:var(--space-2)}.pager .is-disabled{opacity:.45;pointer-events:none}
