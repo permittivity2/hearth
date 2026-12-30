@@ -458,8 +458,8 @@ An administrator locked out of their app (the phone is gone, the codes with it) 
 `second_factor.reset`, the person mailed), and they enrol again on the account page; `sudo hearth account 2fa status
 <email>` says what is enrolled, how many codes are left and the last step-ups. The admin page's account page shows the
 same line under *Who*. IMAP, SMTP, CalDAV, CardDAV and WebDAV clients send a password and nothing else, so no factor
-can reach them: an account with a second factor gives those programs **app passwords** instead, and its main password
-stops working there after a grace ("App passwords" below). The QR is drawn by `libimager-qrcode-perl`, which the
+can reach them: an account may give those programs **app passwords** instead and have its main password refused there
+-- its owner's choice, or the realm's for every account with a factor ("App passwords" below; off by default). The QR is drawn by `libimager-qrcode-perl`, which the
 login feature installs; the arithmetic and the sealing are `libcryptx-perl`'s, a dependency of hearthd already.
 
 ### The code by mail, the sign-in's second step, the approve link, trusted browsers
@@ -783,7 +783,8 @@ such program (`Hearth::Identity::AppPasswords`, identity 031):
 **The rule on the main password.** `identity.app_password_state(account)` -- one SQL function, read by Dovecot's passdb
 and the login alike -- says whether the main password still opens those services:
 
-- **off**: it does, beside any app passwords. Every account without a second factor, by default.
+- **off**: it does, beside any app passwords. **Every account, by default** (identity 032), a second factor or not:
+  nothing is refused and no grace notice is mailed until the owner opts in or the realm sets a requirement.
 - **grace**: it does, until `main_password_until`; each use mails a notice, at most one a day (kind
   `app_password_needed`: "The main password was used by a mail, calendar or file program ... make an app password for
   each such program ... your main password stops working there on <date>"), and the account page shows a banner.
@@ -794,12 +795,16 @@ and the login alike -- says whether the main password still opens those services
   and a journal line `sign-in refused for <address> from <client> (<service>): the account requires app passwords here`.
   The main password is not even looked at, and the attempt counts as a failure for the throttle ("Brute force").
 
-When is it required? The realm's settings (Sign-in security, below): `app_passwords_enforce` = `second_factor` (the
-default: **every account with a confirmed second factor**, and so every administrator), `all` or `off`; and
-`app_passwords_grace_days` (14; 0 = none), the grace from the day the requirement started -- for the accounts that had
-a factor when 031 was applied, that day; for a factor enrolled later, its first use. Nobody is cut off without notice.
-An account may also **require them of itself** (the account page, `app-passwords-require`, `hearth-cli app-passwords
-require true`): that holds at once, no grace; withdrawing it does not lift the realm's rule. Root:
+When is it required? **Per account, by its owner**: the account page's "Refuse my main password there",
+`app-passwords-require`, `hearth-cli app-passwords require true` -- that holds at once, no grace (make the app passwords
+first). **For the realm, if an administrator wants it** (Sign-in security, below): `app_passwords_enforce` = `off` (the
+default: nobody but the accounts that opted in), `second_factor` (every account with a confirmed second factor) or `all`;
+and `app_passwords_grace_days` (14; 0 = none). A realm's requirement gives each account its grace from the moment the
+setting was written, or from the moment the account's factor was confirmed if that is later -- never earlier: a start
+recorded before (identity 031 back-filled one for every account with a factor on the day it was applied, under the
+default it had then; 032 cleared those and the rule ignores any left) cannot cut anyone off, and nobody loses the main
+password without the grace's notices first. Writing the setting again (even to the same value) restarts the graces.
+Withdrawing an owner's choice does not lift the realm's rule. Root:
 `sudo hearth account app-passwords <email> require on|off`.
 
 **Which doors.** Dovecot's passdb (IMAP and SMTP submission, which authenticates through Dovecot): an app-password passdb
@@ -884,8 +889,8 @@ the config file (`Hearth::Identity::Security`):
 | `min_length` | 10 | the shortest password a person or an administrator may choose (8..128) |
 | `notice_window_hours` | 6 | the security notices: further events within this many hours of a notice mail fold into one follow-up ("Security notices"; 1..48) |
 | `notice_new_place` | on | a notice for a sign-in from a new place |
-| `app_passwords_enforce` | second_factor | whose MAIN password mail, calendar, contacts and files programs refuse, so only app passwords work there: `second_factor` (every account with a factor), `all`, `off` ("App passwords") |
-| `app_passwords_grace_days` | 14 | how long the main password still works there after the requirement starts, each use mailing a notice (0..90; 0 = none) |
+| `app_passwords_enforce` | off | whose MAIN password mail, calendar, contacts and files programs refuse, so only app passwords work there: `off` (nobody but the accounts that opt in), `second_factor` (every account with a factor), `all` ("App passwords") |
+| `app_passwords_grace_days` | 14 | how long the main password still works there after the realm's requirement starts for an account (from the setting's change or the account's factor, whichever is later), each use mailing a notice (0..90; 0 = none) |
 | `session_ids_hashed` | -- | read-only here: `sudo hearth account sessions hash` turns it on ("Sessions") |
 
 Three ways to change them, each audited `settings.changed` { name, from, to } on the account that did it:

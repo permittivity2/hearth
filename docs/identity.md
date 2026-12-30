@@ -170,8 +170,13 @@ owner's `opted_in` and `required_since`, when the requirement started: the grace
 `identity.app_password_state(account)` (the rule: off, grace or on), `identity.main_password_allowed(account)`,
 `identity.app_password_main_used(login, service, client)` (the grace's notice, one a day) and
 `identity.app_password_lookup(login, first four, service, client)` (Dovecot's app-password passdb) -- the mail role may
-run the last three and reads no table of app passwords. The migration starts the grace for every account that has a
-confirmed second factor on the day it is applied.
+run the last three and reads no table of app passwords. The migration started the grace for every account that had a
+confirmed second factor on the day it was applied (the default was second_factor then).
+
+`032_app_passwords_default_off.sql`: nothing is required by default -- `app_password_state()` replaced so an unset or
+unparsable `app_passwords_enforce` is `off`, and a realm's requirement never starts an account's grace before the setting
+was written (`identity.settings.updated_at`) nor before its factor was confirmed; 031's back-filled starts are cleared
+(unless the realm already set a requirement). An owner's opt-in holds at once, as before.
 
 ## The audit log
 Every sign-in, failure, throttle, password change, role change, alias change and status change is a row in

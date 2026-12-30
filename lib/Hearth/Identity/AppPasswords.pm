@@ -14,8 +14,8 @@ use Hearth::Identity::Devices ();
 # the account page, the admin page, the API's sign-in, OAuth or any ability: those read identity.credentials alone.
 #
 # The account's MAIN password on those services follows the rule of identity 031's app_password_state(): refused once the
-# account requires app passwords (the owner opted in, or the realm's app_passwords_enforce: second_factor -- the default,
-# every account with a factor --, all, off) and the grace (app_passwords_grace_days, 14) is over; during the grace it still
+# account requires app passwords (the owner opted in, or the realm's app_passwords_enforce: off -- the default since
+# identity 032: nobody but those who opt in --, second_factor -- every account with a factor --, all) and the grace (app_passwords_grace_days, 14) is over; during the grace it still
 # works and each use queues a security notice (app_password_needed, one a day).
 #
 # Functions, each taking the identity store (Hearth::Identity::Store) or a DBI handle:

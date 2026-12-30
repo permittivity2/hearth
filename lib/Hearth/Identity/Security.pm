@@ -20,10 +20,10 @@ package Hearth::Identity::Security;
 #   notice_window_hours 6    the security notices (Hearth::Security::Notice): after the first notice mail, further events
 #                            within this many hours fold into one follow-up mail sent when it ends (1..48)
 #   notice_new_place   on    a notice for a sign-in from a new place (a network and a browser not seen in 30 days)
-#   app_passwords_enforce   second_factor   whose MAIN password IMAP, SMTP submission, CalDAV/CardDAV and WebDAV refuse, so
-#                            that only app passwords work there (Hearth::Identity::AppPasswords; identity 031): second_factor
-#                            = every account with a second factor, all = every account, off = none (an account may still
-#                            opt in itself)
+#   app_passwords_enforce   off   whose MAIN password IMAP, SMTP submission, CalDAV/CardDAV and WebDAV refuse, so that only
+#                            app passwords work there (Hearth::Identity::AppPasswords; identity 031/032): off = no account
+#                            but those that opt in themselves (the default since identity 032), second_factor = every
+#                            account with a second factor, all = every account
 #   app_passwords_grace_days 14  the days the main password still works there after the requirement starts (0..90; 0 = none):
 #                            each use mails a notice, at most one a day
 #
@@ -50,7 +50,7 @@ use constant FIELDS => [
     { key => 'notice_window_hours',    name => 'security_notice_window_hours', kind => 'int', default => 6, min => 1, max => 48 },
     { key => 'notice_new_place',       name => 'security_notice_new_place', kind => 'bool', default => 1 },
     # app passwords (identity 031): the same names identity.app_password_state() reads
-    { key => 'app_passwords_enforce',    name => 'app_passwords_enforce',    kind => 'enum', default => 'second_factor', values => [qw(second_factor all off)] },
+    { key => 'app_passwords_enforce',    name => 'app_passwords_enforce',    kind => 'enum', default => 'off', values => [qw(second_factor all off)] },
     { key => 'app_passwords_grace_days', name => 'app_passwords_grace_days', kind => 'int',  default => 14, min => 0, max => 90 },
 ];
 my %BY_KEY = map { $_->{key} => $_ } @{ +FIELDS };

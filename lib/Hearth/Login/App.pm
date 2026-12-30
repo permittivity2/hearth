@@ -4269,10 +4269,10 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <p class="text-muted">The mails an account gets when its password, recovery address, second factor, apps or tokens change, with a Lock link in each. The first goes at once; what follows within the window comes in one follow-up mail when it ends; at most four a day.</p>
   <%= $num->('notice_window_hours', 'The window, hours') %><%= $onoff->('notice_new_place', 'A notice for a sign-in from a new place') %>
 <h3>App passwords</h3>
-<p class="text-muted">Mail programs (IMAP, sending), calendar and contact apps and file managers (WebDAV) sign in with a password alone: no second factor reaches them. Where app passwords are required, those programs take only app passwords -- made on the account page, one per program, revocable on their own -- and the account's main password stops working there after the days of grace below; each use in the grace mails a notice (one a day). An account may also require them of itself.</p>
+<p class="text-muted">Mail programs (IMAP, sending), calendar and contact apps and file managers (WebDAV) sign in with a password alone: no second factor reaches them. Where app passwords are required, those programs take only app passwords -- made on the account page, one per program, revocable on their own -- and the account's main password stops working there after the days of grace below; each use in the grace mails a notice (one a day). By default the realm requires them of nobody; each account may require them of itself. A grace starts for each account when this is set (or when its factor is confirmed, if later).</p>
   <div class="form-row"><label class="form-label" for="sec-app_passwords_enforce">Required of<small><%= $src->('app_passwords_enforce') %></small></label>
   <select class="form-input" id="sec-app_passwords_enforce" name="app_passwords_enforce" style="max-width:24rem">
-%   for my $o ([ second_factor => 'every account with a second factor' ], [ all => 'every account' ], [ off => 'no account (each may choose)' ]) {
+%   for my $o ([ off => 'no account (each may choose; the default)' ], [ second_factor => 'every account with a second factor' ], [ all => 'every account' ]) {
     <option value="<%= $o->[0] %>"<%= ($sec->{app_passwords_enforce} // '') eq $o->[0] ? ' selected' : '' %>><%= $o->[1] %></option>
 %   }
   </select></div>

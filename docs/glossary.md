@@ -69,8 +69,9 @@ account with the admin role; admin actions need a second factor.
 ## app password
 A password Hearth makes for one mail program, calendar or contacts app or file manager (IMAP, SMTP submission, CalDAV,
 CardDAV, WebDAV), shown once, revocable on its own, good only for the services it was made for and never for a sign-in,
-the account page or the API. An account with a second factor gives those programs app passwords: its **main password**
-(the account password) stops working there after a grace (docs/login.md "App passwords").
+the account page or the API. An account may require them: its **main password** (the account password) is then refused
+by those programs -- at once when its owner chose it, after a grace when the realm requires it (off by default;
+docs/login.md "App passwords").
 
 ## lock
 What an account (or its owner, from a security notice mail, in one click) does when someone else may be in: a **locked**

@@ -24,8 +24,8 @@ Username:       your email address
 Password:       an app password (calendar or contacts), or your account password where none is required
 ```
 
-An account with a second factor gives each calendar or contacts app an **app password** (the account page, *App
-passwords*; `docs/login.md` "App passwords"): the account password stops working here after a grace. nginx tells the
+Each calendar or contacts app may get an **app password** of its own (the account page, *App passwords*; `docs/login.md`
+"App passwords"); where the owner or the realm requires them (off by default) the account password stops working here. nginx tells the
 login this is the calendar door (`X-Hearth-Service: calendar`), so an app password of scope calendar or contacts opens
 it -- one server serves both.
 

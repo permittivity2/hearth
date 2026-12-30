@@ -4,7 +4,7 @@
 account's files as a **WebDAV share at `https://webdav.<base_domain>/`**: what Windows Explorer, macOS
 Finder, GNOME Files, KDE Dolphin and the file managers on Android and iOS mount, with the account's address
 and **an app password, the account password or a personal API token** as the password (an account with a
-second factor: an app password, `docs/login.md` "App passwords" -- its main password stops working here after a grace). It is Hearth's own daemon
+requirement: an app password, `docs/login.md` "App passwords" -- off by default; the owner's choice or the realm's). It is Hearth's own daemon
 (`hearth-webdav.service`, a small Mojolicious application, user `hearth-drive`, `127.0.0.1:8088`) over the
 drive's row model: the names and the tree are the rows in the realm's database, the bytes are blobs under
 `<root>/<account id>/` (`docs/drive.md`, "The layout on disk"). Nothing of it is nginx's `dav` module any
@@ -28,7 +28,7 @@ trash for, like the page's).
 
 The address is `https://webdav.<base_domain>/`, the user name the account's address, the password an **app password**
 of scope files (the account page, *App passwords*: one for each device, shown once, revocable on its own, never a
-sign-in; required of an account with a second factor once the grace is over), the account password where no app
+sign-in; required where the owner or the realm chose it), the account password where no app
 passwords are required, or a personal API token (the account page, *Tokens*: a token of its own for each device means the
 device never holds the password, can be revoked on its own, and a `read` token mounts **read-only** -- writes
 answer `403 this token may only read`).

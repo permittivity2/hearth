@@ -35,6 +35,34 @@ my $state = sub ($id) { return Hearth::Identity::AppPasswords::policy($store, $i
 my $setting = sub ($name, $v) { defined $v ? $dbh->do('INSERT INTO identity.settings (name, value) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value', undef, $name, $v)
                                            : $dbh->do('DELETE FROM identity.settings WHERE name = ?', undef, $name) };
 
+# ---- 031's back-fill, then 032: a realm upgraded from 0.135 with accounts that have a factor is cut off from nothing ------
+{
+    require Hearth::DB::Schema;
+    $dbh->do('CREATE DATABASE upgrade_path');
+    (my $dsn = $pg->{dsn}) =~ s/dbname=postgres/dbname=upgrade_path/;
+    my $h = DBI->connect($dsn, 'postgres', '', { RaiseError => 1, PrintError => 0, AutoCommit => 1 }); $h->do('SET client_min_messages TO warning');
+    my $src = "$FindBin::Bin/../schema";
+    my $only = sub ($max) { my $d = tempdir(CLEANUP => 1); mkdir "$d/identity"; symlink "$src/identity/$_", "$d/identity/$_" for grep { /^(\d{3})_/ && $1 <= $max } do { opendir my $dh, "$src/identity"; readdir $dh }; $d };
+    my $s30 = Hearth::DB::Schema->new(dbh => $h, dir => $only->(30)); $s30->ensure; $s30->apply('identity');
+    my $hs = Hearth::Identity::Store->new(dbh => $h);
+    my $old = $hs->create(email => 'admin@example.com', display_name => 'Admin', secret_hash => Hearth::Identity::Password::hash($pw), roles => ['user', 'admin']);
+    $h->do("INSERT INTO identity.second_factors (account_id, kind, secret, confirmed_at) VALUES (?, 'totp', 'x', now() - interval '100 days')", undef, $old);
+    Hearth::DB::Schema->new(dbh => $h, dir => $only->(31))->apply('identity');
+    my ($back) = $h->selectrow_array('SELECT required_since IS NOT NULL FROM identity.app_password_policy WHERE account_id = ?', undef, $old);
+    ok $back, '031 back-filled a start for the account with a factor';
+    $h->do("UPDATE identity.app_password_policy SET required_since = now() - interval '30 days'");      # as if 031 ran a month ago
+    my @done = Hearth::DB::Schema->new(dbh => $h, dir => $src)->apply('identity');
+    is join(',', map { $_->{version} } @done), '32', 'then 032';
+    my ($cleared) = $h->selectrow_array('SELECT required_since IS NULL FROM identity.app_password_policy WHERE account_id = ?', undef, $old);
+    ok $cleared, '032 clears the back-filled start';
+    is $h->selectrow_hashref('SELECT state FROM identity.app_password_state(?)', undef, $old)->{state}, 'off', 'the default: off, the main password works';
+    $h->do("UPDATE identity.app_password_policy SET required_since = now() - interval '30 days'");      # a stale start, whatever left it
+    $h->do("INSERT INTO identity.settings (name, value) VALUES ('app_passwords_enforce', 'second_factor')");
+    my $st = $h->selectrow_hashref('SELECT state, since FROM identity.app_password_state(?)', undef, $old);
+    is $st->{state}, 'grace', 'the realm turns it on a month later: a grace, not a cut-off';
+    $h->disconnect;
+}
+
 # ---- the shape --------------------------------------------------------------------------------------------------------------
 {
     ok Hearth::Identity::AppPasswords::ready($store), 'identity 031 is there';
@@ -58,20 +86,42 @@ my $setting = sub ($name, $v) { defined $v ? $dbh->do('INSERT INTO identity.sett
 }
 
 # ---- the rule on the main password --------------------------------------------------------------------------------------
+# (identity 032: off by default -- nobody's main password is refused unless the owner opted in or the realm set a requirement;
+# a realm's requirement starts its grace no earlier than the setting was written, nor than the account's factor was confirmed)
+my $ago = sub ($id, $days) {      # the requirement (and what it may not start before) $days days old, as if set that long ago
+    $dbh->do("UPDATE identity.app_password_policy SET required_since = now() - make_interval(days => ?) WHERE account_id = ?", undef, $days, $id);
+    $dbh->do("UPDATE identity.settings SET updated_at = now() - make_interval(days => ?) WHERE name = 'app_passwords_enforce'", undef, $days + 1);
+    $dbh->do("UPDATE identity.second_factors SET confirmed_at = now() - make_interval(days => ?) WHERE account_id = ?", undef, $days + 1, $id);
+};
 {
     is $state->($ann)->{state}, 'off', 'no factor: off';
     $factor->($ann);
+    is $state->($ann)->{state}, 'off', 'a factor, the realm\'s default: still off -- the main password keeps working';
+    ok !$n->('SELECT count(*) FROM identity.app_password_policy WHERE account_id = ? AND required_since IS NOT NULL', $ann), 'and no clock is started';
+    my $v = Hearth::Identity::Security::current($store, {});
+    is $v->{app_passwords_enforce}, 'off', 'the setting: off by default'; is $v->{app_passwords_grace_days}, 14;
+    $setting->('app_passwords_enforce', 'nonsense');
+    is $state->($ann)->{state}, 'off', 'a value that does not parse: off';
+    $setting->('app_passwords_enforce', 'second_factor');
     my $s = $state->($ann);
-    is $s->{state}, 'grace', 'a factor: the grace'; is $s->{why}, 'second_factor'; ok $s->{required};
+    is $s->{state}, 'grace', 'the realm asks it of accounts with a factor: the grace'; is $s->{why}, 'second_factor'; ok $s->{required};
     is $n->("SELECT (until - since) = interval '14 days' FROM identity.app_password_state(?)", $ann), 1, '14 days by default';
-    my $since = $n->('SELECT required_since FROM identity.app_password_policy WHERE account_id = ?', $ann);
-    is $n->('SELECT required_since FROM identity.app_password_policy WHERE account_id = ?', $ann), $since, 'the clock starts once';
+    is $n->("SELECT abs(extract(epoch FROM since - now())) < 60 FROM identity.app_password_state(?)", $ann), 1, 'counted from now';
+    # a start recorded long before the setting (031's back-fill, or one left from an earlier time the setting was on) is
+    # overtaken by the setting's own moment: nobody is cut off by a flip
+    $dbh->do("UPDATE identity.app_password_policy SET required_since = now() - interval '40 days' WHERE account_id = ?", undef, $ann);
+    is $state->($ann)->{state}, 'grace', 'a stale start does not cut off: the grace runs from the setting';
+    is $n->("SELECT abs(extract(epoch FROM since - now())) < 60 FROM identity.app_password_state(?)", $ann), 1, 'since = the setting\'s moment';
+    $ago->($ann, 15);
+    is $state->($ann)->{state}, 'on', '15 days after the setting and the start: on';
+    $dbh->do("UPDATE identity.second_factors SET confirmed_at = now() WHERE account_id = ?", undef, $ann);
+    is $state->($ann)->{state}, 'grace', 'a factor confirmed today: its own grace from today';
     $setting->('app_passwords_grace_days', '0');
     is $state->($ann)->{state}, 'on', 'grace days 0: on at once';
     $setting->('app_passwords_grace_days', '5');
     is $n->("SELECT (until - since) = interval '5 days' FROM identity.app_password_state(?)", $ann), 1, 'the realm\'s days';
     $setting->('app_passwords_grace_days', 'nonsense');
-    is $n->("SELECT (until - since) = interval '14 days' FROM identity.app_password_state(?)", $ann), 1, 'a value that does not parse: the default';
+    is $n->("SELECT (until - since) = interval '14 days' FROM identity.app_password_state(?)", $ann), 1, 'days that do not parse: 14';
     $setting->('app_passwords_grace_days', undef);
     $setting->('app_passwords_enforce', 'off');
     is $state->($ann)->{state}, 'off', 'enforce off: off';
@@ -80,25 +130,28 @@ my $setting = sub ($name, $v) { defined $v ? $dbh->do('INSERT INTO identity.sett
     is $state->($bob)->{state}, 'grace', 'enforce all: an account without a factor too'; is $state->($bob)->{why}, 'realm';
     $setting->('app_passwords_enforce', 'off');
     Hearth::Identity::AppPasswords::set_opt_in($store, $bob, 1, via => 'test');
-    is $state->($bob)->{state}, 'on', 'the owner\'s own choice: on at once, no grace'; is $state->($bob)->{why}, 'opted_in';
+    is $state->($bob)->{state}, 'on', 'the owner\'s own choice: on at once, no grace, whatever the realm says'; is $state->($bob)->{why}, 'opted_in';
     is $n->("SELECT count(*) FROM identity.audit WHERE account_id = ? AND event = 'app_password.policy'", $bob), 1, 'audited';
     Hearth::Identity::AppPasswords::set_opt_in($store, $bob, 0);
     is $state->($bob)->{state}, 'off', 'withdrawn';
     $setting->('app_passwords_enforce', undef);
-    is $state->($ann)->{state}, 'grace', 'the default again: a new grace for the account with a factor';
-    is $state->($bob)->{state}, 'off', 'and none for the one without';
+    is $state->($ann)->{state}, 'off', 'the default again: off for the account with a factor';
+    # off: the grace's notice stays silent
+    ok !Hearth::Identity::AppPasswords::main_used($store, 'ann@example.com', 'mail', '192.0.2.1'), 'off: no notice for a use of the main password';
+    is $n->("SELECT count(*) FROM identity.security_events WHERE account_id = ? AND kind = 'app_password_needed'", $ann), 0, 'none queued';
     # the realm's settings know both names
-    my $v = Hearth::Identity::Security::current($store, {});
-    is $v->{app_passwords_enforce}, 'second_factor', 'the setting: second_factor by default'; is $v->{app_passwords_grace_days}, 14;
     is Hearth::Identity::Security::parse('app_passwords_enforce', 'ALL'), 'all', 'an enum'; eval { Hearth::Identity::Security::parse('app_passwords_enforce', 'some') }; like $@, qr/one of second_factor, all, off/;
-    my $to = Hearth::Identity::Security::prepare($store, {}, { app_passwords_enforce => 'off', app_passwords_grace_days => 30 });
+    my $to = Hearth::Identity::Security::prepare($store, {}, { app_passwords_enforce => 'second_factor', app_passwords_grace_days => 30 });
     my $after = Hearth::Identity::Security::apply($store, {}, $to, by => { account_id => $root, email => 'root@example.com' }, via => 'test');
-    is $after->{app_passwords_enforce}, 'off'; is $after->{app_passwords_grace_days}, 30;
-    is Hearth::Identity::Security::json($after)->{app_passwords_enforce}, 'off', 'a string in the JSON';
+    is $after->{app_passwords_enforce}, 'second_factor'; is $after->{app_passwords_grace_days}, 30;
+    is Hearth::Identity::Security::json($after)->{app_passwords_enforce}, 'second_factor', 'a string in the JSON';
     is $n->("SELECT count(*) FROM identity.audit WHERE event = 'settings.changed' AND details->>'name' = 'app_passwords_enforce'"), 1, 'audited';
-    is $state->($ann)->{state}, 'off', 'the function reads the same setting';
+    is $state->($ann)->{state}, 'grace', 'the function reads the same setting';
+    like join("\n", Hearth::Identity::Security::lines(Hearth::Identity::Security::current($store, {}))), qr/app passwords required .* every account with a second factor; the main password still works there for 30 days/, 'in words';
     Hearth::Identity::Security::apply($store, {}, { app_passwords_enforce => undef, app_passwords_grace_days => undef }, by => { account_id => $root, email => 'root@example.com' });
-    like join("\n", Hearth::Identity::Security::lines(Hearth::Identity::Security::current($store, {}))), qr/app passwords required .* every account with a second factor; the main password still works there for 14 days/, 'in words';
+    like join("\n", Hearth::Identity::Security::lines(Hearth::Identity::Security::current($store, {}))), qr/app passwords required .* no account but those that opt in \(the default\)/, 'the default in words';
+    # from here on the realm asks it of every account with a factor (what the rest of this file proves)
+    $setting->('app_passwords_enforce', 'second_factor');
 }
 
 # ---- create, check, rename, revoke ----------------------------------------------------------------------------------------
@@ -192,10 +245,10 @@ my ($annpw, $annrow);
     ok !eval { $m->selectrow_array('SELECT count(*) FROM identity.app_passwords') }, 'the mail role reads no table of them';
     # the main password: allowed while off or in the grace, not once on
     ok $m->selectrow_array('SELECT identity.main_password_allowed(?)', undef, $ann), 'in the grace: allowed';
-    $dbh->do("UPDATE identity.app_password_policy SET required_since = now() - interval '15 days' WHERE account_id = ?", undef, $ann);
+    $ago->($ann, 15);
     ok !$m->selectrow_array('SELECT identity.main_password_allowed(?)', undef, $ann), 'after the grace: refused';
     ok $m->selectrow_array('SELECT identity.main_password_allowed(?)', undef, $bob), 'an account without the requirement: allowed';
-    $dbh->do("UPDATE identity.app_password_policy SET required_since = now() - interval '2 days' WHERE account_id = ?", undef, $ann);
+    $ago->($ann, 2);
     ok $m->selectrow_array('SELECT identity.app_password_main_used(?, ?, ?)', undef, 'ann@example.com', 'mail', '198.51.100.7'), 'a use in the grace: a notice';
     ok !$m->selectrow_array('SELECT identity.app_password_main_used(?, ?, ?)', undef, 'ann@example.com', 'mail', '198.51.100.7'), 'again the same day: none';
     ok !$m->selectrow_array('SELECT identity.app_password_main_used(?, ?, ?)', undef, 'bob@example.com', 'mail', ''), 'no requirement: none';
@@ -230,7 +283,7 @@ my $basic = sub ($user, $secret, $svc = undef, $ip = '203.0.113.9') {
     $L->get_ok('/auth' => $basic->('ann@example.com', $pw, 'files', '203.0.113.10'))->status_is(200);
     is $n->("SELECT count(*) FROM identity.security_events WHERE account_id = ? AND kind = 'app_password_needed'", $ann), 1, 'still one: a notice a day';
     # the grace over: the main password is refused on the service doors, with words, counted as a failure
-    $dbh->do("UPDATE identity.app_password_policy SET required_since = now() - interval '15 days' WHERE account_id = ?", undef, $ann);
+    $ago->($ann, 15);
     my $failed = $n->("SELECT count(*) FROM identity.audit WHERE event = 'login.failed'");
     $L->get_ok('/auth' => $basic->('ann@example.com', $pw, 'calendar', '203.0.113.11'))->status_is(401, 'after the grace: the main password refused at calendar.<bd>')
       ->json_like('/error' => qr/requires an app password here: the main password does not work/)->header_like('WWW-Authenticate' => qr/^Basic/);
@@ -246,7 +299,7 @@ my $basic = sub ($user, $secret, $svc = undef, $ip = '203.0.113.9') {
     # throttled like any failure: ten from one client
     for (1 .. 10) { $L->get_ok('/auth' => $basic->('bob@example.com', "wrong guess $_ xyz", 'files', '203.0.113.50')) }
     $L->get_ok('/auth' => $basic->('bob@example.com', $pw, 'files', '203.0.113.50'))->status_is(429, 'the client\'s tenth failure: throttled at the files door too');
-    $dbh->do("UPDATE identity.app_password_policy SET required_since = now() - interval '2 days' WHERE account_id = ?", undef, $ann);
+    $ago->($ann, 2);
 }
 
 # ---- the API ------------------------------------------------------------------------------------------------------------------

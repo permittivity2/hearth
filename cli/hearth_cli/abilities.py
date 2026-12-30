@@ -199,7 +199,7 @@ GROUP_HELP = {
     ("admin", "domains", "account-settings"): "the settings of leases for accounts: the pool (none | unassigned), max_leases, max_open_requests, max_new_per_day, offer_days, request_days",
     ("admin", "domains", "lease-settings"): "the lease terms: lease_max_years (10), lease_grace_days (14), lease_reminder_days (30; 0 = none)",
     ("devices",): "the phones, terminals and browsers your account signed in from: ls, show, rename, rm (its sessions and tokens end), register (this profile's own device)",
-    ("app-passwords",): "passwords for mail programs, calendar and contact apps and file managers, one per program: ls (and the rule on your main password there), create <name> [--scopes mail|calendar|contacts|files]...  [--device <uuid>] [--code] (printed once), rename <id> <name>, revoke <id>, require true|false [--code]",
+    ("app-passwords",): "passwords for mail programs, calendar and contact apps and file managers, one per program: ls (and the rule on your main password there), create <name> [--scopes mail|calendar|contacts|files]...  [--device <uuid>] [--code] (printed once), rename <id> <name>, revoke <id>, require true|false [--code] (your own choice, at once; the realm requires them of nobody by default)",
     ("notifications",): "the notifications waiting for a device: check [<device>] [--after <cursor>] [--wait <seconds>], get <uuid>, ack [<device>] <uuid>; this profile's device when none is named",
 }
 

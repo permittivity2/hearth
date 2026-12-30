@@ -6842,7 +6842,7 @@
           "required" : false
         },
         {
-          "about" : "Whose main password mail, calendar and file programs refuse (only app passwords work there): second_factor (every account with a second factor), all, off -- or default.",
+          "about" : "Whose main password mail, calendar and file programs refuse (only app passwords work there): off (the default: nobody but the accounts that opt in), second_factor (every account with a second factor), all -- or default.",
           "in" : "body",
           "name" : "app_passwords_enforce",
           "required" : false
