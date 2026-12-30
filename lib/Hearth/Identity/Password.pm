@@ -29,6 +29,16 @@ sub verify ($pw, $hash) {
     return (defined $h && length $h == length $hash && $h eq $hash) ? 1 : 0;
 }
 
+# verify, spending the same time when there is nothing to check against (an unknown address, a disabled account, an
+# account without a password): the sign-in's answer time must not say whether an account exists (security review
+# 2026-12-30, #10). The hash below is of a random string nobody knows; with no hash the answer is always 0.
+use constant NOBODY => '$6$rounds=100000$3eO1karWTlgCxo15$a0XAQxPe9V774SEww72p6HnvO2E7cnX.qirQmjeASmBuqUrWBmmTeqktiF0qRWtuaXuoxH48/EDl2zyWZYIq30';
+sub check ($pw, $hash) {
+    return verify($pw, $hash) if defined $hash && length $hash;
+    verify((defined $pw && length $pw) ? $pw : 'x', NOBODY);
+    return 0;
+}
+
 # a stored hash another system made, as `hearth account import` takes it: the kinds crypt(3) or
 # Crypt::Argon2 can check (and Dovecot, with the scheme prefix the mail feature adds for argon2)
 sub kind_of ($hash) {

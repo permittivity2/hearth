@@ -256,6 +256,7 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   must never change a password, mint a token that outlives its consent or move the recovery address (the sign-out
   ability is among them: the person disconnects the app, or the app revokes its token at the login). A write
   through an app's token is audited with `app: <its name>` beside `via: api`, so Activity says which app did it.
+  The same holds on the login site: its account page and admin page refuse an app's token outright (403).
 - **Connected apps.** `GET /auth/apps` (`list-apps`): what the account allowed -- `client_id`, `name`,
   `client_uri`, `scope`, `granted_at`, `last_used_at` (moved when a token of the app opens a door, once a minute),
   `tokens` (live ones); `DELETE /auth/apps/{client_id}` (`revoke-app`): the consent and every token and code of

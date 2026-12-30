@@ -17,7 +17,7 @@ GET  /auth             for nginx's auth_request on a site with `auth: basic` (do
                        bearer (a session id or an API token), or HTTP Basic (email + password, what a phone's calendar client sends);
                        200 with X-Hearth-* and X-Remote-User, else 401 with WWW-Authenticate. The sign-in
                        throttle applies; a checked password is remembered 10 minutes (the account's status
-                       is read every time); a check is audited as `login.basic`, a wrong password as `login.failed`
+                       and its stored hash are read every time: a password changed anywhere ends it at once); a check is audited as `login.basic`, a wrong password as `login.failed`
 GET|POST /logout       ends the session
 GET  /healthz          {"ok":true,"hearthd":"0.6.0","db":"ok"}
 ```
@@ -325,7 +325,10 @@ reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps
   the realm through nginx's `auth_request` (`Hearth::Identity::Store::api_token_resolve` takes kind `app` from
   any registered client; `GET /auth/introspect` says `"kind": "app"`) -- within its scope, and never the
   account's own doors: every `/auth/` ability but `introspect`, and the recovery address, answer 403 to an
-  app's token. Never the administrator's abilities: those run on the one-hour admin token alone, which no app
+  app's token. On this site too: the account page (`/account`, `account.<bd>`) and the admin page answer an
+  app's token `403 {"error": "an app's token may not use the account page or the admin page: ..."}` (the security
+  review of 2026-12-30: a write token of an app could post to them, set its own recovery address and reset the password).
+  Never the administrator's abilities: those run on the one-hour admin token alone, which no app
   can get. The consent's `last_used_at` moves when a token of the app opens a door (once a minute).
 - **Connected apps.** The account page lists what the account allowed -- the app's name, what it may do, since
   when, when last used, how many live tokens, its id -- with a **Disconnect** button (`POST
@@ -614,7 +617,10 @@ sudo hearth login app remove <client_id>    the app goes with every consent and 
 Ten failed sign-ins in 15 minutes for an address, or from one client address, and the login service
 refuses further attempts for that address or client with `429 Too Many Requests` (`Retry-After: 900`),
 right password or not, until the failures age out. Every refusal is an `identity.audit` event
-(`login.throttled`). `features.login.max_failures` sets the number. The count comes from the audit log,
+(`login.throttled`). `features.login.max_failures` sets the number. One exception, so that nobody can lock an
+account out by guessing at it from elsewhere: a browser the account's owner trusted for 30 days (the second
+factor's "Trust this browser") is let past the count for that address while its own client's failures are under
+the limit -- the password, and then the per-client count, still apply. The count comes from the audit log,
 so it holds across restarts and nodes sharing a database.
 Each failure and each refusal is also one line in the daemon's journal, at warn level -- `sign-in failed for
 <address> from <client>`, `sign-in throttled for <address> from <client>` when this client's own failures reached the limit, else

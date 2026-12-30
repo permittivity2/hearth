@@ -608,7 +608,9 @@ sub api_login ($self, $email, $password, %o) {
 sub check_credentials ($self, $email, $password) {
     require Hearth::Identity::Password;
     my $a = (defined $email && $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/) ? $self->find($email) : undef;
-    return undef unless $a && $a->{status} eq 'active' && Hearth::Identity::Password::verify($password, $self->password_hash($a->{account_id}));
+    # an unknown address or an inactive account costs the same check as a wrong password (security review 2026-12-30, #10)
+    unless ($a && $a->{status} eq 'active') { Hearth::Identity::Password::check($password, undef); return undef }
+    return undef unless Hearth::Identity::Password::check($password, $self->password_hash($a->{account_id}));
     return $a;
 }
 # the session and the first pair for an account whose password (and second factor, when it has one) checked: what

@@ -487,6 +487,10 @@ use constant LIMITED_JSON   => 'this sign-in may only set up a second factor';
 # a banned account (docs/invites.md): signed in, it sees one page -- /standing, why and a box to write to the administrators
 use constant BANNED_JSON    => 'this account is banned';
 sub banned ($s) { return ($s && ($s->{standing} // '') eq 'banned') ? 1 : 0 }
+# an app's token (OAuth 2.1, kind app): good at the realm's sites through /auth, never at the account's own doors on this site --
+# the account page and the admin page are the person's (as the API's not_for_apps says for the auth group)
+use constant APP_TOKEN_REFUSED => 'an app\'s token may not use the account page or the admin page: they are the person\'s, in a browser or with hearth-cli';
+sub app_token ($s) { return ($s && $s->{api_token} && ($s->{kind} // '') eq 'app') ? 1 : 0 }
 
 sub healthz ($c) {
     my $db = eval { $c->app->store->count_sessions; 'ok' } // 'error';
@@ -507,6 +511,8 @@ sub signed_in ($c) {
     my $s = $c->current;
     if ($s) {
         if (banned($s)) { $c->redirect_to('/standing'); return undef }
+        # else an app could set its own recovery address and reset the password (security review 2026-12-30, #1)
+        if (app_token($s)) { $c->render(json => { error => APP_TOKEN_REFUSED }, status => 403); return undef }
         return 1 unless Hearth::App::token_may_only_read($c, $s);
         $c->render(json => { error => Hearth::App::READ_ONLY_TOKEN }, status => 403);
         return undef;
@@ -974,6 +980,17 @@ sub trusted_browser_of ($c, $id) {
     my $store = $c->app->store;
     return $store->can('trusted_browser') ? scalar eval { $store->trusted_browser($raw, $id) } : undef;
 }
+# the address-wide sign-in throttle is anyone's to trip (ten wrong guesses from anywhere): a browser the account's owner
+# trusted (its cookie bound to that account) is let through it while this client's own failures are under the limit -- the
+# password and the per-client count still apply (security review 2026-12-30, #6)
+sub trusted_past_throttle ($c, $email, $client) {
+    return 0 unless $c->cookie(BROWSER_COOKIE);
+    my $store = $c->app->store;
+    return 0 if (eval { $store->recent_failures_from($client, 15) } // $c->app->max_failures) >= $c->app->max_failures;
+    my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
+    return 0 unless $a && ($a->{status} // '') eq 'active';
+    return $c->trusted_browser_of($a->{account_id}) ? 1 : 0;
+}
 # "Trust this browser for 30 days": a token of its own in a cookie, bound to the account
 sub trust_this_browser ($c, $a) {
     my $raw = eval { $c->app->store->trust_browser($a->{account_id}, client => $c->tx->remote_address, user_agent => scalar $c->req->headers->user_agent, via => 'page') } or return 0;
@@ -1401,6 +1418,9 @@ sub admin_only ($c) {
     my $s = $c->current;
     if (!$s) { $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string)); return undef }
     if (banned($s)) { $c->redirect_to('/standing'); return undef }
+    # an app's token never, a read token never for a POST (with admin_second_factor off nothing else would stop either)
+    if (app_token($s)) { $c->render(json => { error => APP_TOKEN_REFUSED }, status => 403); return undef }
+    if (Hearth::App::token_may_only_read($c, $s)) { $c->render(json => { error => Hearth::App::READ_ONLY_TOKEN }, status => 403); return undef }
     unless (is_admin($s)) { $c->render(text => "The admin page is for accounts with the admin role.\n", status => 403); return undef }
     if ($s->{enrol_only}) { $c->flash(notice => LIMITED_NOTICE); $c->redirect_to('/account#security'); return undef }
     return 1 unless $c->app->admin_second_factor;
@@ -2121,10 +2141,16 @@ sub forgot ($c) {
         my $link = $c->link_base . "/reset/$raw";
         # to the recovery address when one is set (identity 010): the mailbox here is what the person may be locked out of
         my $to = (defined $a->{recovery_email} && length $a->{recovery_email}) ? $a->{recovery_email} : $a->{email};
-        eval { $c->app->mailer->send(to => $to, $c->reset_mail($a, $link, lc $to ne lc $a->{email})); 1 } or do {
-            my $e = $@; $c->app->log->error("reset mail to $a->{email} failed: $e");
-            eval { $store->mail_failed($a->{account_id}, 'reset', $e) };
-        };
+        my %mail = $c->reset_mail($a, $link, lc $to ne lc $a->{email});
+        my ($app, $id, $who) = ($c->app, $a->{account_id}, $a->{email});
+        # the mail goes once the answer is out: the time the page takes must not say whether the address has an account
+        # (security review 2026-12-30, #10)
+        $c->tx->once(finish => sub (@) {
+            eval { $app->mailer->send(to => $to, %mail); 1 } or do {
+                my $e = $@; $app->log->error("reset mail to $who failed: $e");
+                eval { $store->mail_failed($id, 'reset', $e) };
+            };
+        });
     }
     $c->stash(notice => "If $email has an account here, a message with a link is on its way. The link works for " . $c->app->reset_hours . ' hours.', error => undef, email => '');
     return $c->render('forgot');
@@ -2165,7 +2191,7 @@ sub login ($c) {
     # too many failures lately, for this address or from this client: refuse before even checking
     my $client = $c->tx->remote_address;
     my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
-    if ($fails >= $c->app->max_failures) {
+    if ($fails >= $c->app->max_failures && !$c->trusted_past_throttle($email, $client)) {
         eval { $store->login_throttled($email, $client) };
         # one journal line per refusal, for the badips feature's rules (docs/badips.md): "throttled" only when this client's own
         # failures reached the limit -- an account under attack from elsewhere must not get its owner's address banned
@@ -2175,7 +2201,8 @@ sub login ($c) {
         return $c->render('form', status => 429);
     }
     my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
-    my $ok = $a && $a->{status} eq 'active' && Hearth::Identity::Password::verify($pw, $store->password_hash($a->{account_id}));
+    # an unknown address or an inactive account costs the same password check as a wrong password (security review 2026-12-30, #10)
+    my $ok = ($a && $a->{status} eq 'active') ? Hearth::Identity::Password::check($pw, $store->password_hash($a->{account_id})) : Hearth::Identity::Password::check($pw, undef);
     if (!$ok) {
         $store->login_failed($email, $c->tx->remote_address);
         $c->app->log->warn('sign-in failed for ' . Hearth::Util::one_line($email) . " from $client");
@@ -2369,12 +2396,15 @@ sub basic_session ($c, $email, $pw) {
         return undef;
     }
     my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
-    return $c->_basic_fail($email, $client) unless $a && $a->{status} eq 'active';
+    unless ($a && $a->{status} eq 'active') { Hearth::Identity::Password::check($pw, undef); return $c->_basic_fail($email, $client) }   # the same time as a wrong password
+    # a good check is remembered ten minutes -- keyed by the stored hash too, so a password changed anywhere (a reset, the
+    # account page, the admin, another node) ends it at the next request (security review 2026-12-30, #2)
+    my $hash = $store->password_hash($a->{account_id});
     my $cache = $c->app->{basic_cache} //= {};
-    my $key = Mojo::Util::sha1_sum(lc($a->{email}) . "\0" . $pw);
+    my $key = Mojo::Util::sha1_sum(lc($a->{email}) . "\0" . $pw . "\0" . ($hash // ''));
     my $now = time;
     my $ok = ($cache->{$key} && $cache->{$key}{until} > $now && $cache->{$key}{account_id} == $a->{account_id}) ? 1
-           : Hearth::Identity::Password::verify($pw, $store->password_hash($a->{account_id}));
+           : Hearth::Identity::Password::check($pw, $hash);
     return $c->_basic_fail($email, $client) unless $ok;
     unless ($cache->{$key} && $cache->{$key}{until} > $now) {
         delete @$cache{ grep { $cache->{$_}{until} <= $now } keys %$cache } if keys %$cache > 500;
@@ -2401,13 +2431,17 @@ sub _cookie_opts ($c) {
     return \%o;
 }
 
-# Only go where we are told if it stays home: a relative path, or a URL under base_domain.
+# Only go where we are told if it stays home: a relative path, or a URL under base_domain. The authority of a URL is
+# everything between // and the first / ? or # -- the browser's reading: `https://evil.test?.<bd>` goes to evil.test -- and
+# it must be a plain host[:port], no user info, no escapes; a backslash, a space or a control character anywhere is
+# refused (a browser reads `/\evil.test` as `//evil.test`). Security review 2026-12-30, #4.
 sub _safe_next ($c, $next) {
     return '/' unless defined $next && length $next;
+    return '/' if $next =~ /[\\\x00-\x20\x7f]/;
     return $next if $next =~ m{^/(?!/)};
-    if ($next =~ m{^https?://([^/]+)}) {
-        my $h = lc $1;
-        $h =~ s/:\d+$//;
+    if (my ($auth) = $next =~ m{^https?://([^/?#]*)}i) {
+        my ($h) = $auth =~ /^([A-Za-z0-9.-]+)(?::\d{1,5})?$/ or return '/';
+        $h = lc $h;
         my $bd = $c->app->base_domain;
         return $next if $h eq $bd || $h =~ /\.\Q$bd\E$/;
     }
