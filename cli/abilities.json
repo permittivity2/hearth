@@ -570,6 +570,372 @@
       "who" : "signed-in"
     },
     {
+      "id" : "domains-mine",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/domains",
+      "scope" : "read",
+      "summary" : "Your own domain (<local>.<base_domain>, always first, never removable) and every domain of the realm you hold: how you came by it, its state, an offer of it you made.",
+      "title" : "List the domains I hold",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-search",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The pattern, any case: `^shop`, `mask(er|ed)\\.org$`, `[0-9]{3}`.",
+          "in" : "query",
+          "name" : "q",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/domains/search",
+      "scope" : "read",
+      "summary" : "The realm's pool of domains with no owner (when the realm leases them) and your own, whose names match a short regex.",
+      "title" : "Search the domains I could take",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-offers",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "1: the ended ones too (the last 500).",
+          "in" : "query",
+          "name" : "all",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/domains/offers",
+      "scope" : "read",
+      "summary" : "The domains offered to you (incoming) and the ones you offered (outgoing); open ones unless all=1.",
+      "title" : "List the offers to and from me",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-requests",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "1: the ended ones too (the last 500).",
+          "in" : "query",
+          "name" : "all",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/domains/requests",
+      "scope" : "read",
+      "summary" : "Your requests for domains (outgoing) and the requests for domains you hold (incoming); open ones unless all=1.",
+      "title" : "List the requests to and from me",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-check",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "A domain, or a name to try under tlds.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        },
+        {
+          "about" : "The endings to try the name under (a list, or words with spaces or commas).",
+          "in" : "body",
+          "name" : "tlds",
+          "required" : false
+        },
+        {
+          "about" : "The registrar account to ask; left out: the node's first that registers by API.",
+          "in" : "body",
+          "name" : "registrar",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/domains/check",
+      "scope" : "write",
+      "summary" : "Whether a registrar has a name free to register, and at what price -- for an account allowed to buy domains. A read at the registrar, never an order.",
+      "title" : "Ask a registrar whether names are free",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-check-status",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The id domains-check answered.",
+          "in" : "path",
+          "name" : "request_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/domains/check/{request_id}",
+      "scope" : "read",
+      "summary" : "What the registrar said of the names a domains-check of yours asked about: free or not, premium, the price.",
+      "title" : "Read the registrar's answer",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-status",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}",
+      "scope" : "read",
+      "summary" : "One domain: yours (with everything domains-mine says of it), free to lease, someone else's (whose is not said), or offered to you.",
+      "title" : "Show a domain as I may see it",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-lease",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}/lease",
+      "scope" : "write",
+      "summary" : "Take a domain of the realm's pool: it becomes yours at once, and mail to any address at it comes to you. Free for now.",
+      "title" : "Lease a domain from the pool",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-remove",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "The domain's name, typed again.",
+          "in" : "body",
+          "name" : "confirm",
+          "required" : true
+        },
+        {
+          "about" : "With a second factor enrolled: the app's six digits or a mailed code's ten.",
+          "in" : "body",
+          "name" : "code",
+          "required" : false
+        },
+        {
+          "about" : "A recovery code instead.",
+          "in" : "body",
+          "name" : "recovery_code",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}",
+      "scope" : "write",
+      "summary" : "End your hold on a domain: it goes back to the realm with no owner, and mail to addresses at it is refused from now on.",
+      "title" : "Let a domain go",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-give",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "The address of the account to offer it to.",
+          "in" : "body",
+          "name" : "to",
+          "required" : true
+        },
+        {
+          "about" : "A line for them (500 characters at most).",
+          "in" : "body",
+          "name" : "note",
+          "required" : false
+        },
+        {
+          "about" : "With a second factor enrolled: the app's six digits or a mailed code's ten.",
+          "in" : "body",
+          "name" : "code",
+          "required" : false
+        },
+        {
+          "about" : "A recovery code instead.",
+          "in" : "body",
+          "name" : "recovery_code",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}/offer",
+      "scope" : "write",
+      "summary" : "Offer a domain you hold to another account of the realm. It stays yours until they accept; the offer runs 14 days.",
+      "title" : "Offer a domain to another account",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-offer-withdraw",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}/offer",
+      "scope" : "write",
+      "summary" : "Withdraw your open offer of a domain: it stays yours, and the other account is told.",
+      "title" : "Withdraw an offer I made",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-offer-accept",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}/offer/accept",
+      "scope" : "write",
+      "summary" : "Take a domain offered to you: it becomes yours at once, and mail to any address at it comes to you.",
+      "title" : "Accept a domain offered to me",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-offer-decline",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}/offer/decline",
+      "scope" : "write",
+      "summary" : "Turn down an offer: the domain stays with the giver, who is told.",
+      "title" : "Decline a domain offered to me",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-request",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "A line for the owner (500 characters at most).",
+          "in" : "body",
+          "name" : "message",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}/request",
+      "scope" : "write",
+      "summary" : "Ask the owner of a domain for it -- or the realm's administrators when it has none. Runs 14 days; at most 5 open at a time.",
+      "title" : "Ask for a domain",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-request-withdraw",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}/request",
+      "scope" : "write",
+      "summary" : "Withdraw your open request for a domain.",
+      "title" : "Withdraw my request for a domain",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-request-approve",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "The address of the account that asked (needed when several ask).",
+          "in" : "body",
+          "name" : "account",
+          "required" : false
+        },
+        {
+          "about" : "With a second factor enrolled: the app's six digits or a mailed code's ten.",
+          "in" : "body",
+          "name" : "code",
+          "required" : false
+        },
+        {
+          "about" : "A recovery code instead.",
+          "in" : "body",
+          "name" : "recovery_code",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}/request/approve",
+      "scope" : "write",
+      "summary" : "Approve a request for a domain you hold: it moves to the account that asked at once (asking was its consent), and both of you are mailed.",
+      "title" : "Give a domain to the account that asked",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "domains-request-decline",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "The address of the account that asked (needed when several ask).",
+          "in" : "body",
+          "name" : "account",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/domains/{domain}/request/decline",
+      "scope" : "write",
+      "summary" : "Turn down a request for a domain you hold: it stays yours, and the asker is told.",
+      "title" : "Decline a request for a domain",
+      "who" : "signed-in"
+    },
+    {
       "id" : "my-addresses",
       "method" : "GET",
       "params" : [],
@@ -5350,6 +5716,184 @@
       "scope" : "admin",
       "summary" : "Change the ceiling of one domain purchase (dollars; 0 turns buying off) and the orders allowed in any 24 hours, or put either back to the config file's.",
       "title" : "Set the domain purchase guard",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-domain-offers",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "One state: open, accepted, declined, withdrawn, expired, void.",
+          "in" : "query",
+          "name" : "state",
+          "required" : false
+        },
+        {
+          "about" : "One domain's offers.",
+          "in" : "query",
+          "name" : "domain",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/domain-offers",
+      "scope" : "admin",
+      "summary" : "Every offer of a domain between accounts, and the realm's own offers of domains with no owner, newest first (the last 1000).",
+      "title" : "List every domain offer",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-domain-requests",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "One state: open, approved, declined, withdrawn, expired, void.",
+          "in" : "query",
+          "name" : "state",
+          "required" : false
+        },
+        {
+          "about" : "One domain's requests.",
+          "in" : "query",
+          "name" : "domain",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/domain-requests",
+      "scope" : "admin",
+      "summary" : "Every request of an account for a domain, newest first (the last 1000): the ones to owners and the ones to the administrators.",
+      "title" : "List every domain request",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-domain-give",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "The address of the account.",
+          "in" : "body",
+          "name" : "to",
+          "required" : true
+        },
+        {
+          "about" : "A line for them (500 characters at most).",
+          "in" : "body",
+          "name" : "note",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/managed-domains/{domain}/offer",
+      "scope" : "admin",
+      "summary" : "Offer a domain of the realm that has no owner to an account: it becomes theirs when they accept (domains-offer-accept). 14 days.",
+      "title" : "Offer a domain with no owner to an account",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-domain-revoke",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "The domain's name, typed again.",
+          "in" : "body",
+          "name" : "confirm",
+          "required" : true
+        },
+        {
+          "about" : "A line for the account (500 characters at most).",
+          "in" : "body",
+          "name" : "reason",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/managed-domains/{domain}/revoke",
+      "scope" : "admin",
+      "summary" : "Take a domain from the account that holds it: it has no owner from now on (mail to it refused), the account is told. For a domain with no owner: withdraw the realm's open offer of it.",
+      "title" : "Take a domain back from its account",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-domain-request-answer",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The request's id (admin-domain-requests).",
+          "in" : "path",
+          "name" : "request_id",
+          "required" : true
+        },
+        {
+          "about" : "approve or decline.",
+          "in" : "body",
+          "name" : "answer",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/domain-requests/{request_id}",
+      "scope" : "admin",
+      "summary" : "Approve (the domain becomes the asker's at once) or decline a request for a domain that has no owner.",
+      "title" : "Answer a request for a domain with no owner",
+      "who" : "admin"
+    },
+    {
+      "id" : "domains-account-settings",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/settings/domains-account",
+      "scope" : "admin",
+      "summary" : "Whether the realm leases its domains with no owner to accounts (`pool`), how many an account may hold, and how long offers and requests run.",
+      "title" : "Show the settings of domains for accounts",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-domains-account-settings",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "none or unassigned (or default).",
+          "in" : "body",
+          "name" : "pool",
+          "required" : false
+        },
+        {
+          "about" : "Domains an account may hold (or default).",
+          "in" : "body",
+          "name" : "max_leases",
+          "required" : false
+        },
+        {
+          "about" : "Open requests an account may have (or default).",
+          "in" : "body",
+          "name" : "max_open_requests",
+          "required" : false
+        },
+        {
+          "about" : "How long an offer runs (or default).",
+          "in" : "body",
+          "name" : "offer_days",
+          "required" : false
+        },
+        {
+          "about" : "How long a request runs (or default).",
+          "in" : "body",
+          "name" : "request_days",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/settings/domains-account",
+      "scope" : "admin",
+      "summary" : "Change any of pool, max_leases, max_open_requests, offer_days, request_days -- or put one back to its default.",
+      "title" : "Set the settings of domains for accounts",
       "who" : "admin"
     },
     {

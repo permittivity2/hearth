@@ -405,6 +405,74 @@ registrar's last word (expired, on hold): a registrar takes no change to such a 
 parking nameservers already. The node that makes the write refuses it on the same grounds, and the removal goes on
 without it.
 
+## Domains of your own
+
+What an ordinary account does with the realm's domains, through the API and hearth-cli (a page comes later); the
+administrator's side is under `hearth-cli admin domains`. Schema identity 028; the code is `Hearth::Domains::Account`.
+
+```sh
+hearth-cli domains list                              # your own <local>.<base_domain> first (never removable), then the domains you hold
+hearth-cli domains status example.org                # yours / free to lease / someone else's (whose is not said) / offered to you
+hearth-cli domains search '^shop'                    # the realm's pool and your own, by a short regex
+hearth-cli domains lease example.org                 # a pool domain becomes yours at once (free for now)
+hearth-cli domains remove example.org --confirm example.org     # back to the realm with no owner: mail to it refused
+hearth-cli domains give example.org ann@example.com [--note ...]   # an offer: it stays yours until ann accepts (14 days)
+hearth-cli domains offers [--all]                    # incoming and outgoing
+hearth-cli domains offer accept|decline example.org  # the one offered it
+hearth-cli domains offer withdraw example.org        # the one who offered it
+hearth-cli domains request ask example.org [--message ...]      # to its owner, or to the administrators when it has none
+hearth-cli domains requests [--all]
+hearth-cli domains request approve|decline example.org [bob@example.com]   # the owner; approve moves it at once
+hearth-cli domains request withdraw example.org      # the asker
+hearth-cli domains check example org net             # accounts allowed to buy: is example.org / .net free at a registrar?
+hearth-cli domains check-status <request_id>
+```
+
+**One move, the same as Assigning.** Whatever moves a domain -- a lease, an accepted offer, an approved request, a
+removal, the administrator's revoke -- goes through the one assign (above): the owner and the catch-all move together,
+`domain.assigned` is audited beside the step's own event (`domain.leased`, `domain.offer-accepted`,
+`domain.request-approved`, `domain.released`, `domain.revoked`), and both sides are mailed. The previous holder's own alias
+rows at the domain (an alias, a blocked address) go with it: they were its addresses, not the new owner's. An account whose
+own address is at the domain blocks the move (409: an administrator moves that account first). DKIM, the zone and the
+certificate stay as they are. Each move runs in one transaction that locks the domain's row first, so two accepts, two
+leases or an accept racing a withdrawal cannot both win: the second is refused in words.
+
+**Your own domain** (`<local>.<base_domain>`, every address at it is yours) is always listed first and can never be
+removed, given or requested.
+
+**The pool.** A domain with no owner may be leased by any account in good standing only when the realm says so: the
+setting `pool` is `none` by default (nothing is leased; a request for a domain with no owner goes to the administrators)
+or `unassigned` (every domain with no owner that is not being removed). Leases are free and have no end for now
+(`domain_leases.expires_at` is there for billing later). An account holds at most `max_leases` domains (3).
+
+**Offers** stay with the giver until accepted; one open offer per domain; they run `offer_days` (14) and are then
+expired (read lazily: no timer). An offer whose domain changed hands meanwhile is void when it is accepted. An
+administrator offers a domain with no owner (`admin domains give`); the account accepts it the same way.
+
+**Requests** go to the owner (whose address the asker never sees) or, for a domain with no owner, to every
+administrator; at most `max_open_requests` (5) open at a time, each runs `request_days` (14). Approving moves the domain to
+the asker at once (asking was its consent). An administrator answers a request for a domain with no owner
+(`admin domains answer-request <id> approve|decline`); a request for an owned domain is its owner's to answer.
+
+**The search** takes a small, safe part of a regex: at most 64 characters; letters, digits, `-`; `\.` `\-` `\d`; `.`;
+classes `[a-z0-9.-]` (with `^` and ranges); groups `( | )` with no quantifier after them; `^ $`; at most four quantifiers
+`? * + {n} {n,} {n,m}` (m up to 63) after a character or a class. No backreferences, no `(?...)`, no lazy or possessive
+forms. Perl cannot interrupt one regex match with a signal, so the bound is the grammar (nothing exponential can be written)
+plus a half-second clock checked between names.
+
+**A second factor.** An account with one enrolled sends `code` (or `recovery_code`) with remove, give and request
+approve, as with changing its recovery address.
+
+**Buying for an account** is not built: `domains check` (for accounts `Hearth::Domains::Policy::may_purchase` allows -- the
+administrators until the registrar settings say more) only asks the registrar through the node that holds its account
+(the fleet request `domains.available`); a lease of a name the realm does not hold answers 409 saying so.
+
+**The administrator** (`hearth-cli admin domains ...`): `offers [--state] [--domain]`, `requests`, `give <domain> <account>`
+(a domain with no owner), `revoke <domain> --confirm <domain> [--reason]` (takes a domain from its account; for one with no
+owner, withdraws the realm's open offer), `answer-request <id> approve|decline`, `account-settings show|set` (`--pool
+none|unassigned`, `--max-leases`, `--max-open-requests`, `--offer-days`, `--request-days`, each `default` to clear;
+identity.settings `domains.<name>` over `features.domains.accounts.<name>` over the defaults).
+
 ## The fleet requests and who writes
 
 - `domains.check { domain }`: Check now's registrar half (any node with the domains feature).
@@ -412,6 +480,8 @@ without it.
   carried out by the holder with the registrar account behind every guard of "Buying a domain" (a dry run without confirm,
   cost and quote -- its last line names the quote; a real order only within 15 minutes of the ask, and only with a quote:
   one asked by an older page or API node is refused, ask again).
+- `domains.available { names, registrar?, asked_by }`: the account ability domains-check -- the registrar's availability
+  answer for at most 10 names, one line each; a read, never an order (holder with the registrar account).
 - `domains.set-glue { domain, to }`: the registrar write, served only where a registrar account is configured
   (`features.registrar.providers`) -- and, in a pool with a vip, only by the holder (both kinds are). The same write is tried every minute by that node (`follow_domains`) and every 5
   minutes by the checker, one node at a time (the advisory lock `hearth.domains.write`), so a request that comes before the

@@ -151,6 +151,8 @@ jobs:
           hearth-cli admin domains ls --format csv | head -1 | grep "^domain,owner,registrar,state,state_since,expires,days_left,glue_8.8.8.8,glue_1.1.1.1," >/dev/null     # the CSV (to stdout)
           hearth-cli -j admin domains ls --q nothing-like-this --limit 5 | grep '"total": 0' >/dev/null     # the search and paging
           hearth-cli -j account domains | grep '"items"' >/dev/null       # an account's own domains (my-domains)
+          hearth-cli -j domains list | grep '"own_domain"' >/dev/null     # domains of your own (identity 028): the own <local>.<bd> first
+          hearth-cli -j admin domains account-settings show | grep '"pool": "none"' >/dev/null      # the pool is off by default
           hearth-cli -j admin domains add other.example --registrar none --dry-run | grep '"steps"' >/dev/null      # domain-add's plan (identity 022): nothing written
           hearth-cli logout >/dev/null
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: http://login.example.com" --data "email=fromadmin@example.com&name=From+Admin&password=admin-made-pass-1" http://127.0.0.1/admin/accounts | grep 302 >/dev/null

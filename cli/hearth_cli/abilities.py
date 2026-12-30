@@ -129,6 +129,16 @@ NAMES = {
     "list-domains": ("admin", "domains", "mail"), "show-domain": ("admin", "domain"),
     "domains-list": ("admin", "domains", "ls"), "domain-status": ("admin", "domains", "status"), "my-domains": ("account", "domains"),
     "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"), "domain-restore": ("admin", "domains", "restore"), "domains-buy": ("admin", "domains", "buy"), "domains-buy-status": ("admin", "domains", "buy-status"),
+    # domains of your own (docs/domains.md "Domains of your own"): lease, remove, give (an offer), offers, requests; the administrator's side
+    "domains-mine": ("domains", "list"), "domains-search": ("domains", "search"), "domains-offers": ("domains", "offers"), "domains-requests": ("domains", "requests"),
+    "domains-check": ("domains", "check"), "domains-check-status": ("domains", "check-status"), "domains-status": ("domains", "status"), "domains-lease": ("domains", "lease"),
+    "domains-remove": ("domains", "remove"), "domains-give": ("domains", "give"),
+    "domains-offer-withdraw": ("domains", "offer", "withdraw"), "domains-offer-accept": ("domains", "offer", "accept"), "domains-offer-decline": ("domains", "offer", "decline"),
+    "domains-request": ("domains", "request", "ask"), "domains-request-withdraw": ("domains", "request", "withdraw"),
+    "domains-request-approve": ("domains", "request", "approve"), "domains-request-decline": ("domains", "request", "decline"),
+    "admin-domain-offers": ("admin", "domains", "offers"), "admin-domain-requests": ("admin", "domains", "requests"), "admin-domain-give": ("admin", "domains", "give"),
+    "admin-domain-revoke": ("admin", "domains", "revoke"), "admin-domain-request-answer": ("admin", "domains", "answer-request"),
+    "domains-account-settings": ("admin", "domains", "account-settings", "show"), "set-domains-account-settings": ("admin", "domains", "account-settings", "set"),
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     "billing": ("billing", "show"), "invoices": ("billing", "invoices"), "billing-checkout": ("billing", "buy"), "billing-customers": ("admin", "billing", "customers"),
 }
@@ -160,7 +170,11 @@ GROUP_HELP = {
     ("admin", "requests"): "the requests the admin page's buttons make: list, add, cancel",
     ("billing",): "your plan: show it (subscriptions, what they give, the prices), invoices, buy (prints a link to Stripe's page, where you confirm; nothing is charged here)",
     ("admin", "billing"): "billing: the realm's Stripe customers",
-    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar, the id), status <domain> [--fresh], add, assign, set-glue and remove (--confirm <domain> --id <uuid>; remove is a tombstone, config domains too), restore; buy (a dry run gives a quote; buy-status shows it; the order sends --confirm, --cost and --quote-id), buy-settings (a change asks for a fresh code); mail (the mail domains' counts and DKIM keys)",
+    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar, the id), status <domain> [--fresh], add, assign, set-glue and remove (--confirm <domain> --id <uuid>; remove is a tombstone, config domains too), restore; buy (a dry run gives a quote; buy-status shows it; the order sends --confirm, --cost and --quote-id), buy-settings (a change asks for a fresh code); mail (the mail domains' counts and DKIM keys); the accounts' side: offers, requests, give (a domain with no owner), revoke, answer-request, account-settings (the pool, the limits)",
+    ("domains",): "domains of your own: list (your own <local>.<base domain> first), status, search <regex> (the realm's pool and yours), lease, remove, give <domain> <account> (an offer), offers, offer accept|decline|withdraw, requests, request ask|approve|decline|withdraw; check <name> [tlds] for accounts allowed to buy",
+    ("domains", "offer"): "an offer of a domain: accept or decline one made to you, withdraw one you made",
+    ("domains", "request"): "a request for a domain: ask for one, withdraw yours, approve or decline one for a domain you hold",
+    ("admin", "domains", "account-settings"): "the settings of domains for accounts: the pool (none | unassigned), max_leases, max_open_requests, offer_days, request_days",
 }
 
 # How a few commands take their arguments, where the record's rule (a required body field is a positional, the
@@ -191,12 +205,17 @@ ARGUMENTS = {
     # END pim-contacts-identities
     # a change to a domain that cannot be taken back is confirmed with its name AND its id: --confirm <domain> --id <uuid>
     "domain-set-glue": [("to", "1")], "domain-remove": [],
+    # domains of your own: the name to give to, the pattern, the name to check and its endings, the asker (when several ask)
+    "domains-search": [("q", "1")], "domains-check": [("name", "1"), ("tlds", "*")], "domains-give": [("to", "1")], "domains-remove": [],
+    "domains-request-approve": [("account", "?")], "domains-request-decline": [("account", "?")],
+    "admin-domain-give": [("to", "1")], "admin-domain-revoke": [], "admin-domain-request-answer": [("answer", "1")],
 }
 # fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
 LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "ids"), ("drive-zip", "ids"), ("drive-copy", "paths"), ("drive-copy", "ids"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc"),
                ("mail-draft-save", "to"), ("mail-draft-save", "cc"), ("mail-draft-save", "bcc"),
                ("contacts-create", "emails"), ("contacts-create", "tels"), ("contacts-create", "urls"), ("contacts-create", "labels"),
-               ("contacts-update", "emails"), ("contacts-update", "tels"), ("contacts-update", "urls"), ("contacts-update", "labels"), ("contacts-label", "labels")}
+               ("contacts-update", "emails"), ("contacts-update", "tels"), ("contacts-update", "urls"), ("contacts-update", "labels"), ("contacts-label", "labels"),
+               ("domains-check", "tlds")}
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
 TEXT_FIELDS = ("text", "body", "content")
 # abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
@@ -208,7 +227,8 @@ MULTIPART = {"drive-upload", "calendar-import", "contacts-set-photo"}
 FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default"), ("set-second-factor-lifetime", "default"),
          ("set-send-limit-settings", "default"), ("set-send-limit", "default"), ("set-send-limit", "unlimited"),
          ("search", "ai"), ("domain-status", "fresh"), ("domain-add", "dry_run"), ("domain-remove", "force"), ("domain-remove", "restore_registrar_dns"), ("contacts-empty-trash", "confirm"), ("contacts-destroy", "confirm"), ("mail-identity-create", "default"), ("mail-identity-update", "default"),
-         ("mail-list", "unseen"), ("billing-checkout", "monthly"), ("change-password", "revoke_all")}
+         ("mail-list", "unseen"), ("billing-checkout", "monthly"), ("change-password", "revoke_all"),
+         ("domains-offers", "all"), ("domains-requests", "all")}
 # options of hearth-cli's own on a command, no field of the record's: (name, help) for a switch, (name, help, metavar) for one that
 # takes a value; `--wait` polls calendar-import-status until done, `--resume <upload_id>` goes on with an upload in parts that stopped
 EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],
@@ -238,6 +258,10 @@ TABLE_COLUMNS = {
     # ---- end contacts-merge ----
     "list-domains": ("domain", "accounts", "aliases", "blocked", "dkim_selector", "mail_host", "dmarc_policy"),
     "domains-list": ("domain", "owner", "registrar", "badge", "state", "level", "headline", "uuid"), "my-domains": ("domain", "state", "level", "headline"),
+    "domains-mine": ("domain", "kind", "state", "level", "headline"), "domains-search": ("domain", "available", "yours"),
+    "domains-offers": ("offer_id", "domain", "from", "to", "state", "expires_at", "direction"), "domains-requests": ("request_id", "domain", "from", "to", "state", "expires_at", "direction"),
+    "admin-domain-offers": ("offer_id", "domain", "from", "to", "state", "expires_at"), "admin-domain-requests": ("request_id", "domain", "from", "to", "state", "expires_at"),
+    "domains-check-status": ("name", "available", "premium", "price", "error"),
     "list-apps": ("client_id", "name", "scope", "granted_at", "last_used_at", "tokens"),
     "invoices": ("number", "status", "total", "currency", "period_start", "period_end", "paid"),
     "billing-customers": ("account", "stripe_customer_id", "created_at", "live_subscriptions", "invoices", "paid_cents"),

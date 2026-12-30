@@ -845,4 +845,8 @@ sub admin_activity ($c) {
 # ---- billing (docs/billing.md): the realm's Stripe customers ---------------------------------------------------------------
 sub billing_customers ($c) { require Hearth::API::Billing; return Hearth::API::Billing::customers($c) }
 
+# the domains of an account's own and the administrator's offers/requests (docs/domains.md "Domains of your own"): their
+# handlers live in Hearth::API::AccountDomains and are installed here under the ids' names when this module loads
+require Hearth::API::AccountDomains; Hearth::API::AccountDomains->install;
+
 1;

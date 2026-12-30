@@ -404,4 +404,8 @@ sub my_domains ($c) {
     return $c->render(json => { items => \@items, total => scalar @items });
 }
 
+# the domains of an account's own and the administrator's offers/requests (docs/domains.md "Domains of your own"): their
+# handlers live in Hearth::API::AccountDomains and are installed here under the ids' names when this module loads
+require Hearth::API::AccountDomains; Hearth::API::AccountDomains->install;
+
 1;

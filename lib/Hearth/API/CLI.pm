@@ -103,6 +103,16 @@ my %NAMES = (
     'list-domains' => [qw(admin domains mail)], 'show-domain' => [qw(admin domain)],
     'domains-list' => [qw(admin domains ls)], 'domain-status' => [qw(admin domains status)], 'my-domains' => [qw(account domains)],
     'domain-add' => [qw(admin domains add)], 'domain-assign' => [qw(admin domains assign)], 'domain-set-glue' => [qw(admin domains set-glue)], 'domain-remove' => [qw(admin domains remove)], 'domain-restore' => [qw(admin domains restore)], 'domains-buy' => [qw(admin domains buy)], 'domains-buy-status' => [qw(admin domains buy-status)],
+    # domains of your own (docs/domains.md "Domains of your own"): lease, remove, give (an offer), offers, requests; the administrator's side
+    'domains-mine' => [qw(domains list)], 'domains-search' => [qw(domains search)], 'domains-offers' => [qw(domains offers)], 'domains-requests' => [qw(domains requests)],
+    'domains-check' => [qw(domains check)], 'domains-check-status' => [qw(domains check-status)], 'domains-status' => [qw(domains status)], 'domains-lease' => [qw(domains lease)],
+    'domains-remove' => [qw(domains remove)], 'domains-give' => [qw(domains give)],
+    'domains-offer-withdraw' => [qw(domains offer withdraw)], 'domains-offer-accept' => [qw(domains offer accept)], 'domains-offer-decline' => [qw(domains offer decline)],
+    'domains-request' => [qw(domains request ask)], 'domains-request-withdraw' => [qw(domains request withdraw)],
+    'domains-request-approve' => [qw(domains request approve)], 'domains-request-decline' => [qw(domains request decline)],
+    'admin-domain-offers' => [qw(admin domains offers)], 'admin-domain-requests' => [qw(admin domains requests)], 'admin-domain-give' => [qw(admin domains give)],
+    'admin-domain-revoke' => [qw(admin domains revoke)], 'admin-domain-request-answer' => [qw(admin domains answer-request)],
+    'domains-account-settings' => [qw(admin domains account-settings show)], 'set-domains-account-settings' => [qw(admin domains account-settings set)],
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     'billing' => [qw(billing show)], 'invoices' => [qw(billing invoices)], 'billing-checkout' => [qw(billing buy)], 'billing-customers' => [qw(admin billing customers)],
 );
@@ -130,11 +140,16 @@ my %ARGUMENTS = (
     # END pim-contacts-identities
     # a change to a domain that cannot be taken back is confirmed with its name AND its id: --confirm <domain> --id <uuid>
     'domain-set-glue' => [ [ to => '1' ] ], 'domain-remove' => [],
+    # domains of your own: the name to give to, the pattern, the name to check and its endings, the asker (when several ask)
+    'domains-search' => [ [ q => '1' ] ], 'domains-check' => [ [ name => '1' ], [ tlds => '*' ] ], 'domains-give' => [ [ to => '1' ] ], 'domains-remove' => [],
+    'domains-request-approve' => [ [ account => '?' ] ], 'domains-request-decline' => [ [ account => '?' ] ],
+    'admin-domain-give' => [ [ to => '1' ] ], 'admin-domain-revoke' => [], 'admin-domain-request-answer' => [ [ answer => '1' ] ],
 );
 my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive-move ids', 'drive-zip ids', 'drive-copy paths', 'drive-copy ids', 'mail-send to', 'mail-send cc', 'mail-send bcc',
     'mail-draft-save to', 'mail-draft-save cc', 'mail-draft-save bcc',
     'contacts-create emails', 'contacts-create tels', 'contacts-create urls', 'contacts-create labels',
-    'contacts-update emails', 'contacts-update tels', 'contacts-update urls', 'contacts-update labels', 'contacts-label labels');
+    'contacts-update emails', 'contacts-update tels', 'contacts-update urls', 'contacts-update labels', 'contacts-label labels',
+    'domains-check tlds');
 my %TEXT_FIELDS = map { $_ => 1 } qw(text body content);
 my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment mail-raw mail-part notes-export contacts-vcard contacts-photo);
 my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-photo);
@@ -143,7 +158,8 @@ my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-pho
 my %FLAGS = map { $_ => 1 } ('calendar-import replace', 'set-invite-allowance default', 'set-second-factor-lifetime default',
     'set-send-limit-settings default', 'set-send-limit default', 'set-send-limit unlimited',
     'search ai', 'domain-status fresh', 'domain-add dry_run', 'domain-remove force', 'domain-remove restore_registrar_dns', 'contacts-empty-trash confirm', 'contacts-destroy confirm', 'mail-identity-create default', 'mail-identity-update default',
-    'mail-list unseen', 'billing-checkout monthly', 'change-password revoke_all');
+    'mail-list unseen', 'billing-checkout monthly', 'change-password revoke_all',
+    'domains-offers all', 'domains-requests all');
 # EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
 my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],
              'drive-upload' => [ [ chunked => 'send every file in parts of part_size (drive-upload-start, -part, -finish); a file over 60 MB goes that way by itself' ],

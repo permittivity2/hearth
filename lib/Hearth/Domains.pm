@@ -494,6 +494,7 @@ sub import_domains ($self, %o) {
 
 sub admin_requests ($self) {
     return ('domains.buy' => { summary => 'buy a domain (the admin ability domains-buy): a dry run unless confirm and cost are given -- on the domains vip holder that holds the registrar account, behind every guard of hearth domains buy', code => 'request_buy', serves => 'holds_registrar' },
+            'domains.available' => { summary => 'whether a registrar has names free to register, and at what price (the account ability domains-check): a read at the registrar account, never an order -- on a node that holds the registrar account', code => 'request_available', serves => 'holds_registrar' },
             'domains.check' => { summary => 'check one domain now: its glue at the public resolvers and its standing at the registrar (where the account is configured on the node)', code => 'request_check' },
             'domains.set-glue' => { summary => 'the registrar write a domain waits for: its nameservers to the realm (setCustom, once the realm answers for it) or back to the registrar (setDefault) -- on a node that holds the registrar account', code => 'request_set_glue', serves => 'holds_registrar' });
 }
@@ -540,6 +541,35 @@ sub request_buy ($self, $args = {}) {
     }
     my $r = Hearth::Domains::Buy::buy($x, $d, confirm => $args->{confirm}, cost => $args->{cost}, quote => $args->{quote}, years => $args->{years} // 1);
     return ($r->{said});
+}
+# the account ability domains-check, carried out here: the registrar's availability answer for at most AVAILABLE_MAX names,
+# one line each -- "<name>: available, $9.73" / "<name>: available, PREMIUM $120.00" / "<name>: not available" /
+# "<name>: could not be asked: <words>" (Hearth::API::AccountDomains::check_lines reads them back). A read, never an order.
+use constant AVAILABLE_MAX => 10;
+sub request_available ($self, $args = {}) {
+    my @names = grep { defined && !ref && valid_domain(lc $_) && /\./ } @{ ref $args->{names} eq 'ARRAY' ? $args->{names} : [] };
+    die "domains.available: which names?\n" unless @names;
+    die 'domains.available: at most ' . AVAILABLE_MAX . " names at a time\n" if @names > AVAILABLE_MAX;
+    my @mine = $self->provider_names;
+    my $name = $args->{registrar};
+    if (!defined $name || !length $name) {
+        my @buy = grep { $self->provider_can_buy($_) } @mine;
+        $name = @buy ? $buy[0] : @mine ? $mine[0] : undef;
+    }
+    die "domains.available: no registrar account is configured on this node\n" unless defined $name;
+    my $p = $self->provider($name) or die "domains.available: the registrar account $name is not configured on this node\n";
+    my @a = eval { $p->check_available(map { lc } @names) };
+    if (my $e = $@) { return map { lc($_) . ': could not be asked: ' . errmsg($e) } @names }
+    my %by = map { (lc($_->{domain} // '') => $_) } grep { ref $_ eq 'HASH' } @a;
+    my @lines = ("registrar: $name");
+    for my $n (map { lc } @names) {
+        my $x = $by{$n};
+        if (!$x) { push @lines, "$n: could not be asked: the registrar did not answer for it"; next }
+        if (defined $x->{error} && length $x->{error}) { push @lines, "$n: could not be asked: $x->{error}"; next }
+        my $price = defined $x->{price_cents} ? sprintf('$%d.%02d', int($x->{price_cents} / 100), $x->{price_cents} % 100) : defined $x->{price} && $x->{price} =~ /^\d+(?:\.\d+)?$/ ? sprintf('$%.2f', $x->{price}) : undef;
+        push @lines, $x->{available} ? "$n: available" . ($x->{premium} ? ', PREMIUM' : '') . (defined $price ? ", $price" : '') : "$n: not available";
+    }
+    return @lines;
 }
 # whether a registrar account here registers domains by its API (Porkbun, the fake; Namecheap has no buy)
 sub provider_can_buy ($self, $name) {
