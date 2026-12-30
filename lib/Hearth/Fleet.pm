@@ -1148,6 +1148,15 @@ sub requests_run ($self) {
         push @minute, @j;
         $self->journal("minute: $_") for @j;
     }
+    # ...and a feature's own housekeeping once a minute, the second hook (identity: the expired notifications, docs/notifications.md): lines for the journal
+    for my $e (@mods) {
+        my ($name, $mod) = @$e;
+        next unless $mod->can('minutely');
+        my @l = eval { $mod->minutely };
+        my @j = $@ ? ("$name: its minute's housekeeping failed: " . errmsg($@)) : map { "$name: $_" } @l;
+        push @minute, @j;
+        $self->journal(@j);
+    }
     my $expired = $rq->expire(minutes => EXPIRE_MINUTES);
     my ($served, $left) = $self->request_kinds;
     my @done;

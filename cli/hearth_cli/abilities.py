@@ -152,6 +152,11 @@ NAMES = {
     "domains-lease-settings": ("admin", "domains", "lease-settings", "show"), "set-domains-lease-settings": ("admin", "domains", "lease-settings", "set"),
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     "billing": ("billing", "show"), "invoices": ("billing", "invoices"), "billing-checkout": ("billing", "buy"), "billing-customers": ("admin", "billing", "customers"),
+    # devices and notifications (docs/notifications.md): `devices register`, `notifications check` and `notifications ack` are
+    # built-ins (they send this profile's own device by themselves; check holds the call open with --wait)
+    "devices": ("devices", "ls"), "device": ("devices", "show"), "device-rename": ("devices", "rename"), "device-remove": ("devices", "rm"), "device-register": None,
+    "notifications-check": None, "notification-get": ("notifications", "get"), "notification-ack": None,
+    "admin-devices": ("admin", "accounts", "devices"), "admin-notifications-send": ("admin", "accounts", "notify"),
 }
 
 # abilities whose paths start with these are built-ins of their own (2fa ..., the admin step-up): not generated
@@ -189,6 +194,8 @@ GROUP_HELP = {
     ("domains", "request"): "a request for a lease: ask for one, withdraw yours, approve or decline one for a lease you hold",
     ("admin", "domains", "account-settings"): "the settings of leases for accounts: the pool (none | unassigned), max_leases, max_open_requests, max_new_per_day, offer_days, request_days",
     ("admin", "domains", "lease-settings"): "the lease terms: lease_max_years (10), lease_grace_days (14), lease_reminder_days (30; 0 = none)",
+    ("devices",): "the phones, terminals and browsers your account signed in from: ls, show, rename, rm (its sessions and tokens end), register (this profile's own device)",
+    ("notifications",): "the notifications waiting for a device: check [<device>] [--after <cursor>] [--wait <seconds>], get <uuid>, ack [<device>] <uuid>; this profile's device when none is named",
 }
 
 # How a few commands take their arguments, where the record's rule (a required body field is a positional, the
@@ -282,6 +289,7 @@ TABLE_COLUMNS = {
     "invoices": ("number", "status", "total", "currency", "period_start", "period_end", "paid"),
     "billing-customers": ("account", "stripe_customer_id", "created_at", "live_subscriptions", "invoices", "paid_cents"),
     "oauth-clients": ("client_id", "name", "accounts", "tokens", "registered_by", "created_at", "last_used_at"),
+    "devices": ("uuid", "kind", "name", "last_seen_at", "last_seen_addr", "current"), "admin-devices": ("uuid", "kind", "name", "last_seen_at", "last_seen_addr", "revoked_at"),
 }
 
 METHOD_WORD = {"GET": "show", "POST": "add", "PUT": "set", "PATCH": "set", "DELETE": "remove"}

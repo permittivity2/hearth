@@ -317,7 +317,21 @@ sub token ($c, $client) {
         return json_error($c, 400, 'invalid_grant', 'the code belongs to another client') unless $code->{client_id} eq $client->{client_id};
         return json_error($c, 400, 'invalid_grant', 'redirect_uri is not the one the code was made for') unless normalize_redirect_uri($c->param('redirect_uri') // '') eq $code->{redirect_uri};
         return json_error($c, 400, 'invalid_grant', 'code_verifier does not match the code_challenge (PKCE S256)') unless verifier_ok($c->param('code_verifier'), $code->{code_challenge});
-        my $t = eval { $store->issue_app_tokens(account_id => $code->{account_id}, client_id => $client->{client_id}, scope => $code->{scope} // DEFAULT_SCOPE, access_seconds => $set->{access_seconds}, refresh_days => $set->{refresh_days}) };
+        # the device the app runs on (identity 029; docs/notifications.md "Devices"), when it names one: device_uuid, device_name,
+        # device_kind beside the code -- the tokens belong to it from now on (and their refreshes); a bad one is refused before
+        # anything is minted, a device that cannot be made (the account has too many) is left out
+        my $device_id;
+        if (defined(my $du = $c->param('device_uuid'))) {
+            require Hearth::Identity::Devices;
+            my $p = eval { Hearth::Identity::Devices::parse({ uuid => $du, name => scalar $c->param('device_name'), kind => scalar $c->param('device_kind') }) }
+                or return json_error($c, 400, 'invalid_request', Hearth::Util::errmsg($@) =~ s/^device\./device_/r);
+            if (Hearth::Identity::Devices::ready($store)) {
+                my $d = eval { Hearth::Identity::Devices::register($store, $code->{account_id}, %$p, addr => $c->tx->remote_address, via => 'oauth') };
+                $app->log->warn('oauth: the device was not registered: ' . Hearth::Util::errmsg($@)) unless $d;
+                $device_id = $d->{device_id} if $d;
+            }
+        }
+        my $t = eval { $store->issue_app_tokens(account_id => $code->{account_id}, client_id => $client->{client_id}, scope => $code->{scope} // DEFAULT_SCOPE, access_seconds => $set->{access_seconds}, refresh_days => $set->{refresh_days}, device_id => $device_id) };
         unless ($t) { $app->log->error('oauth: tokens could not be minted: ' . Hearth::Util::errmsg($@)); return json_error($c, 500, 'server_error', 'the tokens could not be minted') }
         $app->log->info("oauth: tokens for $client->{name} ($client->{client_id}), account $code->{account_id}, scope $t->{scope}");
         return token_answer($c, $t);

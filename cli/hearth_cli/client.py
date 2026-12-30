@@ -330,6 +330,7 @@ class Session:
         self.sleep = sleep
         self.offers_step_up = offers_step_up
         self.tokens = store.load_tokens(name) if name else None
+        self.device = None
 
     # ---- the sign-in and its tokens
     def _keep_pair(self, body, email):
@@ -344,11 +345,14 @@ class Session:
             store.save_browser(self.name, body["browser_token"], body.get("browser_expires_at"))
         return body
 
-    def sign_in(self, email, password, browser=None):
-        """The password as HTTP Basic; the trusted-device token, when this box holds one, in the body. Raises
-        NeedsSecondFactor when the account has a factor and the device is not trusted: finish_sign_in then."""
+    def sign_in(self, email, password, browser=None, device=None):
+        """The password as HTTP Basic; the trusted-device token, when this box holds one, and this profile's device
+        ({uuid, name, kind}: the session belongs to it) in the body. Raises NeedsSecondFactor when the account has a factor
+        and the device is not trusted: finish_sign_in then (with the same device)."""
+        self.device = device
+        extra = {k: v for k, v in (("browser", browser), ("device", device)) if v}
         try:
-            _, body, _ = self.client.request("POST", "/api/v1/auth/login", basic=(email, password), json={"browser": browser} if browser else None)
+            _, body, _ = self.client.request("POST", "/api/v1/auth/login", basic=(email, password), json=extra or None)
         except ApiError as e:
             if e.status == 403 and e.body.get("how") == "/auth/login/second-factor" and e.body.get("attempt"):
                 raise NeedsSecondFactor(e.body) from None
@@ -367,6 +371,8 @@ class Session:
             body["code" if re.fullmatch(r"\d{6,10}", code) else "recovery_code"] = code
         if trust:
             body["trust"] = True
+        if getattr(self, "device", None) and not send:
+            body["device"] = self.device
         status, ans, _ = self.client.request("POST", "/api/v1/auth/login/second-factor", json=body)
         if status == 202:
             return ans if send else None

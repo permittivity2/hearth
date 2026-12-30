@@ -190,6 +190,9 @@ class FakeApi:
         self.merged = []
         self.not_dups = []
         self.imports = []     # the calendar imports: rows as the server answers them, with _email for whose they are
+        # devices and notifications (docs/notifications.md): uuid -> {email, name, kind, revoked}; the notifications per device uuid
+        self.devices = {}
+        self.notes_for = collections.defaultdict(list)
         self.mail = {4123: {"uid": 4123, "date": "2026-12-24T09:12:00Z", "from": "Ann Other <other@example.com>", "to": ["ann@example.com"], "subject": "The plan",
                             "flags": ["\\Seen"], "size": 48213, "has_attachments": True, "text": "Here is the plan.\n\nSee the attachment.\n",
                             "attachments": [{"n": 1, "name": "plan.pdf", "size": 44100, "content_type": "application/pdf", "data": b"%PDF-1.4 fake\r\n\x00\x01 plan"}]},
@@ -353,6 +356,11 @@ class Handler(BaseHTTPRequestHandler):
             if g and g.get("over"):
                 return self.answer(403, {"error": "set up a second factor first", "how": "https://account.example.com/#security", "grace_ended_at": g["ends_at"]})
             ans = api.pair(email)
+            dev = body.get("device")
+            if isinstance(dev, dict) and dev.get("uuid"):
+                d = api.devices.setdefault(dev["uuid"], {"email": email, "name": dev.get("name") or "a terminal", "kind": dev.get("kind") or "other", "revoked": None})
+                api.tokens[ans["token"]]["device"] = dev["uuid"]
+                ans["device"] = {"uuid": dev["uuid"], "name": d["name"], "kind": d["kind"], "current": True}
             if g:
                 ans["second_factor"] = {"required": True, "enrolled": [], "grace_ends_at": g["ends_at"], "days_left": g.get("days_left")}
             return self.answer(200, ans)
@@ -411,6 +419,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer(403, {"error": "needs an admin token"})
             if "admin" not in acct["roles"]:
                 return self.answer(403, {"error": "needs the admin role"})
+        if path == "/api/v1/devices" or path.startswith("/api/v1/devices/") or path.startswith("/api/v1/notifications"):
+            return self.devices(method, path, query, body, email, me)
         if method == "POST" and path == "/api/v1/auth/logout":
             del api.tokens[tok]
             return self.answer(200, {"ok": True})
@@ -531,6 +541,55 @@ class Handler(BaseHTTPRequestHandler):
         return self.answer(404, {"error": "no such ability"})
 
     # BEGIN pim-contacts-identities: the AI approvals as the server answers them (docs/ai.md "Your AI approvals")
+    def devices(self, method, path, query, body, email, me):
+        """The devices and the notifications, as the server answers them (Hearth::API::Devices), in memory."""
+        api = self.api
+        def row(u):
+            d = api.devices[u]
+            return {"uuid": u, "name": d["name"], "kind": d["kind"], "created_at": "2026-12-30T10:00:00Z", "last_seen_at": "2026-12-30T11:00:00Z",
+                    "last_seen_addr": "192.0.2.10", "revoked_at": d["revoked"], "push": False, "current": me.get("device") == u}
+        mine = [u for u, d in api.devices.items() if d["email"] == email]
+        if method == "GET" and path == "/api/v1/devices":
+            items = [row(u) for u in mine if not api.devices[u]["revoked"]]
+            return self.answer(200, {"items": items, "total": len(items)})
+        if method == "POST" and path == "/api/v1/devices":
+            u = body.get("uuid")
+            new = u not in api.devices
+            api.devices.setdefault(u, {"email": email, "name": body.get("name") or "a terminal", "kind": body.get("kind") or "other", "revoked": None})
+            me["device"] = u
+            return self.answer(201 if new else 200, {**row(u), "linked": True, "new": new})
+        m = re.fullmatch(r"/api/v1/devices/([0-9a-f-]+)", path)
+        if m:
+            u = m.group(1)
+            if u not in mine:
+                return self.answer(404, {"error": "no such device of yours"})
+            if method == "PATCH":
+                api.devices[u]["name"] = body.get("name")
+            if method == "DELETE":
+                api.devices[u]["revoked"] = "2026-12-30T12:00:00Z"
+                return self.answer(200, {**row(u), "revoked": {"sessions": 1, "tokens": 0}})
+            return self.answer(200, row(u))
+        dev = query.get("device") or body.get("device") or me.get("device")
+        if not dev:
+            return self.answer(400, {"error": "which device: send device=<its uuid>, or call with a token tied to a device"})
+        if dev not in mine:
+            return self.answer(404, {"error": "no such device of yours"})
+        items = api.notes_for[dev]
+        if method == "GET" and path == "/api/v1/notifications":
+            after = int(query.get("after") or 0)
+            got = [i for i in items if i["seq"] > after]
+            return self.answer(200, {"items": got, "cursor": str(got[-1]["seq"] if got else after), "more": False})
+        m = re.fullmatch(r"/api/v1/notifications/([0-9a-f-]+)(/ack)?", path)
+        if m:
+            hit = [i for i in items if i["uuid"] == m.group(1)]
+            if not hit:
+                return self.answer(404, {"error": "no such notification for this device"})
+            if m.group(2):
+                hit[0]["acked_at"] = hit[0]["acked_at"] or "2026-12-30T11:01:00Z"
+                return self.answer(200, {"uuid": hit[0]["uuid"], "acked_at": hit[0]["acked_at"], "ok": True})
+            return self.answer(200, hit[0])
+        return self.answer(404, {"error": "no such ability"})
+
     def ai_consents(self, method, path, body, email):
         api = self.api
         uses = ["search", "calendar", "calendar-auto", "contacts"]

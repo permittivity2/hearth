@@ -80,6 +80,14 @@ sub verbs ($self) {
         { name => 'reinstate', args => '<email> --reason <words>', summary => 'good standing again; every point its limit or ban took from the tree above is given back', code => 'cmd_reinstate', root => 1 },
         { name => 'credit', args => 'run [--day <YYYY-MM-DD>]', summary => 'the daily job (hearth-identity-standing.timer): good days, expired invites, the score\'s limits, the reviews -- once a day across the realm, whichever node runs it first', code => 'cmd_credit', root => 1 },
         { name => 'credit', args => 'rules [<name> <value>]', summary => 'the score\'s constants (identity.scs_rules), or set one: the score is replayed from the log with the new value', code => 'cmd_credit', root => 1 },
+        # BEGIN devices and notifications (identity 029; docs/notifications.md)
+        { name => 'devices', args => '<email> [--all]', summary => 'the devices the account signed in from (apps, terminals, browsers): name, kind, uuid, last seen and from where; --all the removed ones too', code => 'cmd_devices', root => 1, read => 1 },
+        { name => 'devices', args => 'rm <email> <uuid>', summary => 'remove one of the account\'s devices: its sessions end and its tokens stop working at once; audited', code => 'cmd_devices', root => 1 },
+        { name => 'notifications', args => 'ls [<email>] [--device <uuid>] [--last <count>]', summary => 'the newest notifications (every account\'s, or one\'s): kind, device, seq, the summary, delivered and acknowledged', code => 'cmd_notifications', root => 1, read => 1 },
+        { name => 'notifications', args => 'kinds', summary => 'the kinds of notification the realm knows and the payload fields each takes', code => 'cmd_notifications', root => 1, read => 1 },
+        { name => 'notifications', args => 'send <email> --kind <kind> [--payload <json>] [--device <uuid>]', summary => 'a notification to every live device of the account (or one): the kind\'s fields only, 4 KB of JSON at most; audited', code => 'cmd_notifications', root => 1 },
+        { name => 'notifications', args => 'purge', summary => 'delete the expired notifications and the devices removed 90 days ago (hearth fleet requests run does it every minute)', code => 'cmd_notifications', root => 1 },
+        # END devices and notifications
     );
 }
 
@@ -863,6 +871,104 @@ sub cmd_check_schema ($self, @args) {
     $self->say('ok: every table with an account_id cascades (or SET NULLs) from identity.accounts');
     return 0;
 }
+
+# ---- devices and notifications (identity 029; docs/notifications.md) ------------------------------------------------------
+# BEGIN devices and notifications
+
+sub _devices_ready ($self) {
+    require Hearth::Identity::Devices;
+    die "identity: the devices are not in the database yet (identity 029): sudo hearth apply on an identity node\n" unless Hearth::Identity::Devices::ready($self->store);
+    return 1;
+}
+sub _short ($t) { return defined $t ? ($t =~ s/\.\d+//r =~ s/[+-]\d\d(:\d\d)?$//r) : '-' }
+
+sub cmd_devices ($self, @args) {
+    my $o = $self->getopts(\@args, 'all');
+    my $rm = @args && $args[0] eq 'rm' ? shift @args : undef;
+    my $email = shift @args;
+    die "usage: hearth account devices <email> [--all] | rm <email> <uuid>\n" unless defined $email && (($rm && @args == 1) || (!$rm && !@args));
+    $self->_devices_ready;
+    my $a = $self->_find($email);
+    if ($rm) {
+        my $uuid = shift @args;
+        if ($self->dry_run) { $self->say("identity: would remove the device $uuid of $a->{email} and revoke its sessions and tokens"); return 0 }
+        my $r = Hearth::Identity::Devices::remove($self->store, $a->{account_id}, $uuid, via => 'cli', by => 'root') or die "identity: $a->{email} has no device $uuid\n";
+        if ($self->opt('json')) { $self->json({ device => Hearth::Identity::Devices::row_out($r->{device}), sessions => $r->{sessions} + 0, tokens => $r->{tokens} + 0 }); return 0 }
+        $self->say("identity: the device $r->{device}{name} ($uuid) of $a->{email} is removed; $r->{sessions} session" . ($r->{sessions} == 1 ? '' : 's') . " ended, $r->{tokens} token" . ($r->{tokens} == 1 ? '' : 's') . ' revoked');
+        return 0;
+    }
+    my @rows = Hearth::Identity::Devices::list($self->store, $a->{account_id}, all => $o->{all});
+    if ($self->opt('json')) { $self->json({ email => $a->{email}, devices => [ map { Hearth::Identity::Devices::row_out($_) } @rows ] }); return 0 }
+    $self->say("$a->{email}: " . (@rows ? scalar(@rows) . ' device' . (@rows == 1 ? '' : 's') : 'no devices'));
+    $self->say(map { sprintf('  %s  %-8s %s · made %s, last seen %s%s%s', $_->{uuid}, $_->{kind}, $_->{name}, _short($_->{created_at}), _short($_->{last_seen_at}),
+                             defined $_->{last_seen_addr} ? " from $_->{last_seen_addr}" : '', defined $_->{revoked_at} ? ' · REMOVED ' . _short($_->{revoked_at}) : '') } @rows);
+    return 0;
+}
+
+sub cmd_notifications ($self, @args) {
+    my $o = $self->getopts(\@args, 'kind=s', 'payload=s', 'device=s', 'last=i');
+    my $what = shift @args // 'ls';
+    require Hearth::Notifications;
+    if ($what eq 'kinds') {
+        die "usage: hearth account notifications kinds\n" if @args;
+        my $k = Hearth::Notifications::Kinds::describe();
+        if ($self->opt('json')) { $self->json({ kinds => $k, max_payload => Hearth::Notifications::Kinds::MAX_PAYLOAD(), expire_days => Hearth::Notifications::EXPIRE_DAYS() }); return 0 }
+        for my $r (@$k) {
+            $self->say(sprintf('%-15s %s%s', $r->{name}, $r->{about}, $r->{ack} ? ' (the device acknowledges it)' : ''));
+            $self->say('                fields: ' . join(', ', map { "$_ ($r->{fields}{$_})" } sort keys %{ $r->{fields} }) . (@{ $r->{required} } ? '; required: ' . join(', ', @{ $r->{required} }) : ''));
+        }
+        return 0;
+    }
+    $self->_devices_ready;
+    if ($what eq 'purge') {
+        die "usage: hearth account notifications purge\n" if @args;
+        if ($self->dry_run) { $self->say('identity: would delete the expired notifications and the devices removed ' . Hearth::Identity::Devices::REMOVED_DAYS() . ' days ago'); return 0 }
+        my $n = Hearth::Notifications::purge($self->store);
+        $self->say("identity: $n->{notifications} expired notification" . ($n->{notifications} == 1 ? '' : 's') . " and $n->{devices} removed device" . ($n->{devices} == 1 ? '' : 's') . ' deleted');
+        return 0;
+    }
+    if ($what eq 'send') {
+        my $email = shift @args;
+        die "usage: hearth account notifications send <email> --kind <kind> [--payload <json>] [--device <uuid>]\n" unless defined $email && !@args && defined $o->{kind};
+        my $a = $self->_find($email);
+        my $payload = {};
+        if (defined $o->{payload} && length $o->{payload}) {
+            $payload = eval { JSON::PP->new->decode($o->{payload}) };
+            die "identity: --payload is not JSON: " . Hearth::Util::errmsg($@) . "\n" unless defined $payload;
+        }
+        # the payload is checked before a dry run says anything
+        Hearth::Notifications::Kinds::check($o->{kind}, $payload);
+        if ($self->dry_run) { $self->say("identity: would send a $o->{kind} notification to " . ($o->{device} ? "the device $o->{device} of " : 'every device of ') . $a->{email}); return 0 }
+        my $r = Hearth::Notifications::notify($self->store, $a->{account_id}, kind => $o->{kind}, payload => $payload, device => $o->{device});
+        $self->store->audit($a->{account_id}, 'notification.sent', { kind => $o->{kind}, uuid => $r->{uuid}, devices => $r->{devices}, via => 'cli', by => 'root' });
+        if ($self->opt('json')) { $self->json({ %$r, email => $a->{email} }); return 0 }
+        $self->say("identity: $o->{kind} notification $r->{uuid} for $a->{email}: " . ($r->{devices} ? "$r->{devices} device" . ($r->{devices} == 1 ? '' : 's') : 'no device (the account has none: nothing stored)'));
+        return 0;
+    }
+    die "usage: hearth account notifications ls [<email>] [--device <uuid>] [--last <count>] | kinds | send <email> --kind <kind> [--payload <json>] [--device <uuid>] | purge\n" unless $what eq 'ls' && @args <= 1;
+    my $a = @args ? $self->_find($args[0]) : undef;
+    my $dev;
+    if (defined $o->{device}) {
+        die "identity: --device needs the account: hearth account notifications ls <email> --device <uuid>\n" unless $a;
+        $dev = Hearth::Identity::Devices::get($self->store, $a->{account_id}, $o->{device}) or die "identity: $a->{email} has no device $o->{device}\n";
+    }
+    my @rows = Hearth::Notifications::list($self->store, ($a ? (account_id => $a->{account_id}) : ()), ($dev ? (device_id => $dev->{device_id}) : ()), limit => $o->{last} // 50);
+    if ($self->opt('json')) { $self->json({ notifications => [ map { { %{ Hearth::Notifications::item_out($_, payload => 1) }, email => $_->{email}, device => $_->{device}, device_name => $_->{device_name} } } @rows ] }); return 0 }
+    $self->say(@rows ? () : 'no notifications' . ($a ? " for $a->{email}" : ''));
+    $self->say(map { sprintf('%s  %-14s %s #%d %s · %s · %s%s', _short($_->{created_at}), $_->{kind}, $_->{device_name}, $_->{seq}, $_->{email}, Hearth::Notifications::Kinds::summary($_->{kind}, $_->{payload}),
+                             defined $_->{acked_at} ? 'acked ' . _short($_->{acked_at}) : defined $_->{delivered_at} ? 'delivered ' . _short($_->{delivered_at}) : 'waiting', '') } @rows);
+    return 0;
+}
+
+# what hearth fleet requests run does every minute on a node with this feature (Hearth::Fleet::requests_run): the expired
+# notifications and the long-removed devices go. Lines for the journal; nothing when there was nothing to do.
+sub minutely ($self) {
+    require Hearth::Notifications;
+    my $n = Hearth::Notifications::purge($self->store);
+    return () unless $n->{notifications} || $n->{devices};
+    return ("deleted $n->{notifications} expired notification" . ($n->{notifications} == 1 ? '' : 's') . " and $n->{devices} removed device" . ($n->{devices} == 1 ? '' : 's'));
+}
+# END devices and notifications
 
 sub _find ($self, $email) {
     die "identity: '$email' is not an email address\n" unless _email_ok($email);
