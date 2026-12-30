@@ -471,7 +471,7 @@ SKIP: {
     # password, or a link
     $S->create_session(session_id => 'b' x 48, account_id => 2, client => 'x');
     $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => { password => 'short' })->status_is(400)->json_like('/error' => qr/at least 10 characters/);
-    $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => { password => 'a long enough password' })->status_is(200)->json_is('/password_set' => Mojo::JSON->true)->json_like('/said' => qr/^Password set for bob\@example\.com; their sessions were signed out\.$/);
+    $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => { password => 'a long enough password' })->status_is(200)->json_is('/password_set' => Mojo::JSON->true)->json_like('/said' => qr/^Password set for bob\@example\.com: (?:\d+ sessions? signed out|nothing else was signed in)\.$/)->json_has('/revoked/sessions')->json_has('/revoked/apps');
     ok !$S->{sessions}{'b' x 48}, 'his session ended'; ok Hearth::Identity::Password::verify('a long enough password', $S->{hashes}{2}), 'the hash is the new password';
     $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => { reset_link => Mojo::JSON->true })->status_is(200)->json_is('/kind' => 'reset')->json_is('/expires_in' => '2 hours')->json_like('/link' => qr{^https://login\.example\.com/reset/tokreset})->json_is('/mailed' => Mojo::JSON->false);
     $t->post_ok("/api/v1/admin/accounts/$new->{account_id}/password" => $A => json => { reset_link => 1, mail => 1 })->status_is(200)->json_is('/kind' => 'invite', 'no password yet: an invitation')->json_is('/expires_in' => '7 days')->json_is('/mailed' => Mojo::JSON->true);

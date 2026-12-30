@@ -124,6 +124,7 @@ NAMES = {
     "admin-activity": ("admin", "activity"),
     "second-factor-lifetime": ("admin", "2fa-lifetime", "show"), "set-second-factor-lifetime": ("admin", "2fa-lifetime", "set"),
     "domains-buy-settings": ("admin", "domains", "buy-settings", "show"), "set-domains-buy-settings": ("admin", "domains", "buy-settings", "set"),
+    "security-settings": ("admin", "security", "show"), "set-security-settings": ("admin", "security", "set"),
     # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     "list-domains": ("admin", "domains", "mail"), "show-domain": ("admin", "domain"),
     "domains-list": ("admin", "domains", "ls"), "domain-status": ("admin", "domains", "status"), "my-domains": ("account", "domains"),
@@ -207,7 +208,7 @@ MULTIPART = {"drive-upload", "calendar-import", "contacts-set-photo"}
 FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default"), ("set-second-factor-lifetime", "default"),
          ("set-send-limit-settings", "default"), ("set-send-limit", "default"), ("set-send-limit", "unlimited"),
          ("search", "ai"), ("domain-status", "fresh"), ("domain-add", "dry_run"), ("domain-remove", "force"), ("domain-remove", "restore_registrar_dns"), ("contacts-empty-trash", "confirm"), ("contacts-destroy", "confirm"), ("mail-identity-create", "default"), ("mail-identity-update", "default"),
-         ("mail-list", "unseen"), ("billing-checkout", "monthly")}
+         ("mail-list", "unseen"), ("billing-checkout", "monthly"), ("change-password", "revoke_all")}
 # options of hearth-cli's own on a command, no field of the record's: (name, help) for a switch, (name, help, metavar) for one that
 # takes a value; `--wait` polls calendar-import-status until done, `--resume <upload_id>` goes on with an upload in parts that stopped
 EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],

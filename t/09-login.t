@@ -816,7 +816,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     is scalar @mails, 1, 'and sends nothing';
     # the reset page
     my ($raw) = $link =~ m{/reset/(\S+)$};
-    $tf->get_ok("/reset/$raw")->status_is(200)->text_like('h1' => qr/Set a new password/)->text_like('p' => qr/For ann\@home\.test\. Every signed-in session ends/)->element_exists('input[name=password]')->element_exists('input[name=password2]');
+    $tf->get_ok("/reset/$raw")->status_is(200)->text_like('h1' => qr/Set a new password/)->text_like('p' => qr/For ann\@home\.test\. When it is set, everything signed in to the account is signed out: every session, every personal API token, every connected app \(the phone apps too/)->element_exists('input[name=password]')->element_exists('input[name=password2]');
     $tf->get_ok('/reset/nonsense')->status_is(404)->text_like('h1' => qr/This link has expired/, 'a bad token: expired page');
     $tf->get_ok('/reset/' . ('a' x 40))->status_is(404, 'an unknown token: expired page');
     $tf->post_ok("/reset/$raw" => form => { password => 'short', password2 => 'short' })->status_is(400)->text_like('.error' => qr/at least 10 characters/);
@@ -826,7 +826,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $tf->post_ok("/reset/$raw" => form => { password => 'brand new one', password2 => 'brand new one' })->status_is(302)->header_is(Location => '/login');
     ok Hearth::Identity::Password::verify('brand new one', $store->{accounts}{1}{hash}), 'password set'; ok $store->{tokens}{$raw}{used}, 'token spent';
     ok !exists $store->{sessions}{keepme}, 'every session of the account ended';
-    $tf->get_ok('/login')->status_is(200)->text_like('.notice' => qr/Password changed; every session was signed out\. Sign in with the new one\./, 'the sign-in form says so');
+    $tf->get_ok('/login')->status_is(200)->text_like('.notice' => qr/Password changed\. \d+ sessions? signed out\. Sign in with the new password\./, 'the sign-in form says what went');
     $tf->get_ok("/reset/$raw")->status_is(404, 'a spent link is gone');
     $tf->post_ok("/reset/$raw" => form => { password => 'brand new one', password2 => 'brand new one' })->status_is(404, 'and cannot be spent twice');
     $store->{accounts}{1}{hash} = Hearth::Identity::Password::hash('open sesame');
@@ -1227,9 +1227,14 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     my %origin = (Origin => 'https://login.home.test', Host => 'login.home.test', 'X-Forwarded-Proto' => 'https');
     $tk->get_ok('/account')->status_is(200)->element_exists('section#recovery form[action="/account/recovery"] input[name=recovery_email][value=""]', 'the recovery box, empty')
       ->content_like(qr/Tokens <small>\(0\)/, 'no tokens')->content_like(qr/None\. A token is made through the API itself/)->element_exists('nav a[href="#tokens"]')->element_exists('nav a[href="#recovery"]');
-    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => 'nonsense' })->status_is(400)->text_like('.error' => qr/A recovery address looks like name\@domain\./);
-    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => 'Ann@home.test' })->status_is(400)->text_like('.error' => qr/must be another address than the account's own\./);
-    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => ' Ann.Backup@elsewhere.test ' })->status_is(302)->header_is(Location => '/account#recovery');
+    # a new address needs the current password when the account has no second factor (security review 2026-12-30, #1)
+    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => 'ann.backup@elsewhere.test' })->status_is(400)->text_like('.error' => qr/^Changing the recovery address needs your current password\./, 'no password: refused');
+    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => 'ann.backup@elsewhere.test', current => 'not it at all' })->status_is(400)->text_like('.error' => qr/needs your current password/, 'a wrong one: refused');
+    ok !defined $store->{accounts}{1}{recovery_email}, 'and nothing was saved';
+    $tk->get_ok('/account')->element_exists('section#recovery input[name=current][type=password]', 'the box asks for it');
+    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => 'nonsense', current => 'open sesame' })->status_is(400)->text_like('.error' => qr/A recovery address looks like name\@domain\./);
+    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => 'Ann@home.test', current => 'open sesame' })->status_is(400)->text_like('.error' => qr/must be another address than the account's own\./);
+    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => ' Ann.Backup@elsewhere.test ', current => 'open sesame' })->status_is(302)->header_is(Location => '/account#recovery');
     is $store->{accounts}{1}{recovery_email}, 'ann.backup@elsewhere.test', 'saved, lowercased and trimmed';
     $tk->get_ok('/account')->content_like(qr/Recovery address saved/)->element_exists('input[name=recovery_email][value="ann.backup@elsewhere.test"]', 'shown in the box');
     # the forgot flow mails the recovery address now, and says why
@@ -1422,7 +1427,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $t3->get_ok('/account')->status_is(200)->content_like(qr/Code by mail<\/h3>\s*<p>Off\. Set a recovery address below and confirm it/)->content_like(qr/Trusted browsers <small>\(0\)/);
     $t3->post_ok('/account/second-factor/mail/on' => \%o)->status_is(400)->text_like('.error' => qr/^Set a recovery address first/);
     # a recovery address saved: the mailbox here hears of it, the new address gets its confirmation link; one inside the realm cannot be the factor
-    $t3->post_ok('/account/recovery' => \%o => form => { recovery_email => 'eve.backup@home.test' })->status_is(302)->header_is(Location => '/account#recovery');
+    $t3->post_ok('/account/recovery' => \%o => form => { recovery_email => 'eve.backup@home.test', current => 'open sesame' })->status_is(302)->header_is(Location => '/account#recovery');
     is $mails[-1]{to}, 'eve.backup@home.test', 'the confirmation mail went to the new address'; like $mails[-1]{msg}, qr/^Subject: Confirm your recovery address for home\.test\r$/m;
     is $mails[-2]{to}, 'eve@home.test', 'and the mailbox here heard of the change'; like $mails[-2]{msg}, qr/The recovery address of eve\@home\.test at home\.test is now eve\.backup\@home\.test/;
     $t3->get_ok('/account')->content_like(qr/eve\.backup\@home\.test: not confirmed yet/)->element_exists('#recovery form[action="/account/recovery/confirm"] button', 'send the confirmation again')
@@ -1436,7 +1441,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $t3->post_ok("/confirm/$ctok" => \%o)->status_is(410, 'the link works once');
     $t3->post_ok('/account/second-factor/mail/on' => \%o)->status_is(400)->text_like('.error' => qr/is inside this realm's own domains: a mailbox the password opens cannot be the second factor/);
     # an address elsewhere: another address is unconfirmed until its own link; then the factor goes on
-    $t3->post_ok('/account/recovery' => \%o => form => { recovery_email => 'eve.backup@elsewhere.test' })->status_is(302);
+    $t3->post_ok('/account/recovery' => \%o => form => { recovery_email => 'eve.backup@elsewhere.test', current => 'open sesame' })->status_is(302);
     ok !$store->{accounts}{78}{recovery_confirmed_at}, 'another address: not confirmed';
     ($ctok) = $mails[-1]{msg} =~ m{/confirm/(\S+)}; $t3->post_ok("/confirm/$ctok" => \%o)->status_is(200);
     $t3->get_ok('/account')->content_like(qr/eve\.backup\@elsewhere\.test: confirmed 2026-12-25 10:00/)->element_exists('#security form[action="/account/second-factor/mail/on"] button', 'the Turn on button');

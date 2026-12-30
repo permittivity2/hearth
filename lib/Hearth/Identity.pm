@@ -40,6 +40,9 @@ sub verbs ($self) {
         { name => 'roles', summary => 'the roles that exist', code => 'cmd_roles', root => 1, read => 1 },
         { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
         { name => 'sessions', args => 'purge|hash', summary => 'purge: delete expired sessions and spent or expired one-time links; hash: store session ids as hashes from now on and rewrite the plain ones (once every node runs this version)', code => 'cmd_sessions', root => 1 },
+        # the realm's sign-in security (identity.settings; Hearth::Identity::Security, docs/login.md "Sign-in security settings")
+        { name => 'security', summary => 'the realm\'s sign-in security: failed sign-ins per client address and per account and their windows, what a forgot-password reset revokes, the password change\'s default, the password rules, whether session ids are stored hashed', code => 'cmd_security', root => 1, read => 1 },
+        { name => 'security', args => '[--set <name>=<value>]... [--default <name>]...', mcp_words => 'set', summary => 'set them (client_failures, client_minutes, account_failures, account_minutes, reset_revokes_tokens|apps|browsers, revoke_all_default, weak_check, min_length); --default puts one back to the config file\'s or the default; audited; no code asked of root', code => 'cmd_security', root => 1 },
         { name => 'audit', args => '[<email>] [--last <count>] [--since <when>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes; --since 24h, 7d, a date or a stamp', code => 'cmd_audit', root => 1, read => 1 },
         { name => '2fa', args => 'status <email>', summary => 'the account\'s second factor: the authenticator app and the code by mail (since when, last used), recovery codes left, the recovery address and its confirmation, trusted browsers, the last step-ups', code => 'cmd_2fa', root => 1, read => 1 },
         { name => '2fa', args => 'reset <email>', summary => 'remove the account\'s factors, recovery codes and trusted browsers (a person locked out of theirs): audited, the person told by mail; they enrol again on the account page', code => 'cmd_2fa', root => 1 },
@@ -245,8 +248,13 @@ sub cmd_passwd ($self, @args) {
     my $a = $self->_find($email);
     die "identity: $email is deprovisioned\n" if $a->{status} eq 'deleted';
     if ($self->dry_run) { $self->say("identity: would set a new password for $email"); return 0 }
-    $self->store->set_password($a->{account_id}, Hearth::Identity::Password::hash($self->read_secret_stdin("new password for $email")));
-    $self->say("identity: password set for $email");
+    my $store = $self->store;
+    $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($self->read_secret_stdin("new password for $email")));
+    # an operator sets a password when something went wrong: everything the account had signed in goes with the old one --
+    # every session, personal API token, connected app and trusted browser (docs/login.md "What a new password ends")
+    my $n = $store->can('revoke_access') ? $store->revoke_access($a->{account_id}, keep => '', reason => 'cli', via => 'cli')
+          : { sessions => ($store->can('delete_other_sessions') ? $store->delete_other_sessions($a->{account_id}, '') + 0 : 0) };
+    $self->say("identity: password set for $email; " . Hearth::Identity::Store::revoked_words($n, all => 1));
     return 0;
 }
 
@@ -532,6 +540,34 @@ sub cmd_2fa_lifetime ($self, @args) {
     if ($self->dry_run) { $self->say('identity: would set the second factor\'s lifetime to ' . ($v // "the default ($st->{default})") . ' minutes'); return 0 }
     my $r = $store->set_step_up_minutes($v, by => { email => 'an operator (' . ($ENV{SUDO_USER} // 'root') . ')' }, via => 'cli');
     $self->say('identity: a step-up holds for ' . $words->($r) . ' from now on (the admin page and the API\'s admin token); step-ups made before keep their expiry');
+    return 0;
+}
+
+# hearth account security [--set name=value]... [--default name]... [--json]: the realm's sign-in security settings, shown or
+# set (Hearth::Identity::Security); root needs no second factor for it, the page and the API do
+sub cmd_security ($self, @args) {
+    require Hearth::Identity::Security;
+    my $o = $self->getopts(\@args, 'set=s@', 'default=s@');
+    die "usage: hearth account security [--set <name>=<value>]... [--default <name>]...   (names: " . join(', ', Hearth::Identity::Security::keys_all()) . ")\n" if @args;
+    my $store = $self->store;
+    my $cfg = eval { $self->config->load } // {};
+    my %given;
+    for my $kv (@{ $o->{set} // [] }) {
+        my ($k, $v) = $kv =~ /^\s*([a-z_]+)\s*=\s*(.*?)\s*$/ or die "identity: --set takes <name>=<value>, e.g. --set account_failures=100\n";
+        $given{$k} = $v;
+    }
+    $given{$_} = undef for @{ $o->{default} // [] };
+    die "identity: session_ids_hashed is turned on by `sudo hearth account sessions hash`, not here\n" if exists $given{session_ids_hashed};
+    if (%given) {
+        my $to = eval { Hearth::Identity::Security::prepare($store, $cfg, \%given) } or die 'identity: ' . Hearth::Util::errmsg($@) . "\n";
+        if ($self->dry_run) { $self->say('identity: would set ' . join(', ', map { "$_ to " . ($to->{$_} // 'the default') } sort keys %$to)); return 0 }
+        my $who = $ENV{SUDO_USER} // getpwuid($<) // 'root';
+        eval { Hearth::Identity::Security::apply($store, $cfg, $to, by => { email => "$who (hearth account)" }, via => 'cli'); 1 } or die 'identity: ' . Hearth::Util::errmsg($@) . "\n";
+    }
+    my $v = Hearth::Identity::Security::current($store, $cfg);
+    if ($self->opt('json')) { $self->json(Hearth::Identity::Security::json($v)); return 0 }
+    $self->say("identity: $_") for Hearth::Identity::Security::lines($v);
+    $self->say('  to change them the database needs identity 019: sudo hearth apply on an identity node') unless $v->{stored};
     return 0;
 }
 

@@ -370,8 +370,8 @@ sub invite_accept ($c) {
     my $st = standing_store($c) or return no_invites($c);
     my $b = body($c) // return;
     my %f = map { $_ => (ref $b->{$_} ? '' : $b->{$_} // '') } qw(token name password display_name);
-    return $c->api_error(400, 'the password must be at least 10 characters') if length $f{password} < 10;
-    if (defined(my $why = Hearth::Identity::Password::weak($f{password}, email => lc($f{name}) . '@' . $c->app->base_domain, name => $f{display_name}, realm => $c->app->base_domain))) { return $c->api_error(400, "the password is too easy to guess: $why") }
+    require Hearth::API::Auth;
+    if (defined(my $why = Hearth::API::Auth::password_refusal($c, $f{password}, 'the password', email => lc($f{name}) . '@' . $c->app->base_domain, name => $f{display_name}))) { return $c->api_error(400, $why) }
     return $c->api_error(400, 'the display name is up to 100 characters') if length $f{display_name} > 100;
     my $id = eval { $st->accept_invite($f{token}, name => $f{name}, display_name => $f{display_name}, password_hash => Hearth::Identity::Password::hash($f{password}), client => $c->tx->remote_address) }
         or return refused($c, $@);
