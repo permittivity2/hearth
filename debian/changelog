@@ -1,3 +1,35 @@
+hearthd (0.135.0) unstable; urgency=medium
+
+  * security notices: a mail to the account and its confirmed backup
+    address for a password reset or change, a recovery or backup address
+    change (the old address too), second factor changes, a connected app, a
+    personal token, a sign-in from a new place, a new device, a lock or
+    unlock. The first event of a kind goes at once, later ones fold into one
+    follow-up mail per window (default 6 hours, at most 4 mails a day); each
+    mail has a one-click Lock link. Realm settings `notice_window_hours`,
+    `notice_new_place`. schema identity/030.
+  * lock: an account can be locked from the mail link, the account page, the
+    API (`lock-account`, `hearth-cli lock`), an administrator or
+    `hearth account lock|unlock`. A locked account cannot sign in anywhere
+    or send; mail to it still arrives. Unlock by a code mailed to the
+    confirmed recovery address, or by an administrator who reviews the
+    request (API, admin page, hearth-cli); a locked administrator is told
+    to ssh to the controller (`features.login.controller`) and run
+    `sudo hearth account unlock <email>`. Suspend stays the harsh
+    administrator action.
+  * devices and notifications: a device is a uuid and a name per realm
+    (`hearth-cli devices ls|rename|rm|register`); notifications by device
+    with `check` (a cursor, optional long poll), `get` and `ack`, kept 28
+    days, from a registry of kinds (security, mail, chat, device-control,
+    system); `hearth notifications` for the operator. schema identity/029.
+  * fix: the reset page and the accept-invitation call took any one-time
+    token kind; they now take only reset and invite tokens.
+  * domains: the per-registrar buying cap defaults to 100 USD in 7 days (a
+    runaway catch; allow and deny lists stay the gate); an older ceiling
+    that is set keeps its meaning.
+  * SECURITY.md: where to report vulnerabilities.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 30 Dec 2026 15:10:16 -0600
 hearthd (0.134.0) unstable; urgency=medium
 
   * registrars (admin abilities, `hearth-cli admin domains registrars`,
