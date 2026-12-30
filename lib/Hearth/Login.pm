@@ -99,6 +99,18 @@ sub verbs ($self) {
 sub dbh ($self) { require Hearth::DB::Client; return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
 sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
 
+# Once a minute (`hearth fleet requests run`, Hearth::Fleet::requests_run's every_minute): the security notices waiting are
+# mailed (Hearth::Security::Notice::run; docs/login.md "Security notices") -- every login node asks, an advisory lock lets one
+# send. Nothing before identity 030. Answers lines for the journal.
+sub every_minute ($self) {
+    require Hearth::Security::Notice;
+    my $dbh = eval { $self->dbh } or return ();
+    return () unless Hearth::Security::Notice::ready($dbh);
+    require Hearth::Mailer;
+    my $cfg = $self->config->load;
+    return Hearth::Security::Notice::run(dbh => $dbh, cfg => $cfg, mailer => $self->{mailer} // Hearth::Mailer->for_suite($cfg));
+}
+
 # hearth login apps [--json]: the registered apps (kind app), newest first -- never the realm's own clients
 sub cmd_apps ($self, @args) {
     die "usage: hearth login apps [--json]\n" if @args;

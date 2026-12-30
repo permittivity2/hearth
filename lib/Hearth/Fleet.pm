@@ -1138,6 +1138,16 @@ sub requests_run ($self) {
         push @followed, $@ ? "$name: could not follow the domains table: " . errmsg($@) : map { "$name: $_" } @l;
     }
     $self->journal("follow: $_") for @followed;
+    # the features' own minute jobs (the login's security notices: Hearth::Login::every_minute) -- no timer of their own
+    my @minute;
+    for my $e (@mods) {
+        my ($name, $mod) = @$e;
+        next unless $mod->can('every_minute');
+        my @l = eval { $mod->every_minute };
+        my @j = $@ ? ("$name: " . errmsg($@)) : map { "$name: $_" } @l;
+        push @minute, @j;
+        $self->journal("minute: $_") for @j;
+    }
     my $expired = $rq->expire(minutes => EXPIRE_MINUTES);
     my ($served, $left) = $self->request_kinds;
     my @done;
@@ -1161,7 +1171,7 @@ sub requests_run ($self) {
         $self->journal("requests: #$row->{request_id} $row->{kind} (asked by $row->{asked_by}) " . ($err ? 'FAILED' : 'done') . ': ' . ((split /\n/, $result)[0] // ''));
     }
     my $purged = $rq->purge(days => PURGE_DAYS);
-    return { node => $host, facts => [ 'node', @facts ], served => [ sort keys %$served ], left => $left, expired => $expired, purged => $purged, requests => \@done, followed => \@followed };
+    return { node => $host, facts => [ 'node', @facts ], served => [ sort keys %$served ], left => $left, expired => $expired, purged => $purged, requests => \@done, followed => \@followed, minute => \@minute };
 }
 # one line per request into the journal (ident hearth, like the roll-out's lines: journalctl -t hearth), as root
 sub journal ($self, @l) {

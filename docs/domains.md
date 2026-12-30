@@ -353,7 +353,7 @@ hearth-cli admin domains registrars add pb --type porkbun --wait    # registrar-
 hearth-cli admin domains registrars add nc --type namecheap --user you --client-ip 203.0.113.5    # user/username: letters, digits, . _ @ + - (1-128)
 hearth-cli admin domains registrars verify pb                 # registrar-verify: one cheap read at the registrar; status <request_id> shows it
 hearth-cli admin domains registrars default pb                # set-registrar-default (a fresh code is asked for)
-hearth-cli admin domains registrars cap pb --max-usd 25 --days 7    # set-registrar-cap (0 = no limit; default = $0.01 a day, off)
+hearth-cli admin domains registrars cap pb --max-usd 25 --days 7    # set-registrar-cap (0 = no limit; default = $100 in any 7 days)
 hearth-cli admin domains registrars allow pb ann@example.com 12     # set-registrar-allow: all | none | default | addresses and ids
 hearth-cli admin domains registrars deny pb none                    # set-registrar-deny: all (the default) | none | default | a list
 sudo hearth domains registrars ls|types|show|add|verify|default|cap|allow|deny ...   # the same as root on a domains node, no code
@@ -381,9 +381,11 @@ sudo hearth domains registrars ls|types|show|add|verify|default|cap|allow|deny .
   buying at it never turns off by surprise.
 - **The cap** of an account: what may be spent there in any `days` days (`max_usd`, 0 = no limit). A purchase is refused
   when its price and the window's orders at the account (sent or ordered) would pass it. Not set, an account has the
-  DEFAULT cap, **$0.01 a day: buying there is off**. The default registrar's cap not set is the realm's older guard --
-  `domains-buy-settings`' max_usd (the realm's setting, else features.domains.buy.max_usd) a day, 0 = off -- so a realm
-  that set one before goes on as it was. `domains-buy-settings` answers the default registrar's cap (with every field it
+  DEFAULT cap, **$100 in any 7 days** (since 0.135; before, $0.01 a day: off) -- a catch for a runaway, not the gate: who
+  may buy (below: nobody but the administrators by default) and the purchase's own steps are the gate. The default
+  registrar's cap not set is the realm's older guard where that is SET -- `domains-buy-settings`' max_usd (the realm's
+  setting, else features.domains.buy.max_usd in the config file) a day, 0 = off -- so a realm that set one goes on as it
+  was; set nowhere, the default cap holds there too. `domains-buy-settings` answers the default registrar's cap (with every field it
   had, and `registrar`, `days`, `unlimited`, `cap_from` beside them); `set-domains-buy-settings` sets it (an own cap the
   default registrar had gives way). `per_day` stays the realm's count of orders in any 24 hours, whatever the account.
 - **Who may buy** at an account (for the accounts' own purchases; `Hearth::Domains::Policy::may_purchase($store,

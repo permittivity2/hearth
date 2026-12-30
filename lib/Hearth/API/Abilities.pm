@@ -297,9 +297,55 @@ my @AUTH = (
         response => '{"enrolled": false}',
         notes => [ 'No app enrolled answers 404; a wrong code 401; the throttle of the step-up applies.' ],
     },
+    # the lock (docs/login.md "Locking an account"; Hearth::Identity::Lock): the link of a notice mail, and the ways back
+    {
+        id => 'lock-by-link', title => 'Lock an account with a notice mail\'s link', method => 'POST', path => '/auth/lock', who => 'anyone',
+        summary => 'What the Lock button of a security notice mail does: the account the link names is locked at once, no sign-in needed.',
+        description => 'A security notice mail (docs/login.md "Security notices") carries login.<base_domain>/lock/<token>; its token is what goes here. The account is LOCKED: every session, personal API token, connected app and trusted browser goes now, '
+                     . 'nothing can sign in to it (the page, the API, mail programs, calendar sync) and nothing is sent from it, while mail TO it still arrives. The link is spent. The account is told by mail how to unlock it.',
+        params => [ { name => 'token', in => 'body', required => 1, about => 'The token from the mail\'s Lock link.', example => '...' } ],
+        response => '{"locked": true, "email": "you@example.com", "said": "you@example.com is locked: nothing can sign in to it and nothing is sent from it; mail still arrives."}',
+        notes => [ 'A token that was spent, has expired or is unknown answers 410. Too many tries from one client address (10 in 15 minutes, every public lock and unlock ability together): 429.' ],
+    },
+    {
+        id => 'unlock-send-code', title => 'Ask for a code to unlock an account', method => 'POST', path => '/auth/unlock/code', who => 'anyone',
+        summary => 'A locked account with a confirmed recovery address gets a ten-digit code there, to unlock itself with unlock-with-code.',
+        description => 'The answer is the same whatever the address is -- an account or not, locked or not, with a recovery address or not: nothing says which. A code goes only to a locked ordinary account\'s CONFIRMED recovery address (an administrator\'s account is unlocked by another administrator or on an operator node), three an hour, 30 seconds apart; it works ten minutes, five tries.',
+        params => [ { name => 'email', in => 'body', required => 1, about => 'The account\'s address.', example => 'you@example.com' } ],
+        response => '{"ok": true, "said": "If you@example.com is a locked account with a confirmed recovery address, a code is on its way there."}', status => 202,
+        notes => [ 'Too many tries from one client address: 429.' ],
+    },
+    {
+        id => 'unlock-with-code', title => 'Unlock an account with the mailed code', method => 'POST', path => '/auth/unlock', who => 'anyone',
+        summary => 'The address and the code unlock-send-code mailed: the account can sign in again.',
+        params => [ { name => 'email', in => 'body', required => 1, about => 'The account\'s address.', example => 'you@example.com' },
+                    { name => 'code', in => 'body', required => 1, type => 'code', about => 'The ten digits from the mail.', example => '1234567890' } ],
+        response => '{"unlocked": true, "email": "you@example.com"}',
+        notes => [ 'A wrong, spent or expired code -- or an address that is no locked account -- answers 403 with the same words. Too many tries from one client address: 429.' ],
+    },
+    {
+        id => 'unlock-request', title => 'Ask the administrators to unlock an account', method => 'POST', path => '/auth/unlock/request', who => 'anyone',
+        summary => 'A locked account asks to be let back in: by its address, or by the token of the link in its lock mail.',
+        description => 'The administrators see the request (admin-unlock-requests, the admin page\'s Accounts) and approve or turn it down; the account is told by mail either way. The answer is the same whatever the address is; a second request while one is open adds nothing.',
+        params => [ { name => 'email', in => 'body', required => 0, about => 'The account\'s address (or token).', example => 'you@example.com' },
+                    { name => 'token', in => 'body', required => 0, about => 'The token of the lock mail\'s request link (or email).', example => '...' },
+                    { name => 'note', in => 'body', required => 0, about => 'A few words for the administrators.', example => 'I locked it by mistake.' } ],
+        response => '{"ok": true, "said": "If you@example.com is a locked account, the administrators have your request now."}', status => 202,
+        notes => [ 'Neither email nor token: 400. Too many tries from one client address: 429.' ],
+    },
 );
 
 my @ACCOUNT = (
+    {
+        id => 'lock-account', title => 'Lock my account', method => 'POST', path => '/account/lock', who => 'signed-in', scope => 'write',
+        summary => 'Lock your own account now: everything signed in goes, nothing can sign in or send until it is unlocked; mail still arrives.',
+        description => 'For the day someone else may be in. Every session (the calling one too), personal API token, connected app and trusted browser goes at once; this token stops working with the rest -- a call that still sends it hears that the account is locked and how to unlock it. '
+                     . 'The way back: unlock-send-code then unlock-with-code (a code to your confirmed recovery address), or unlock-request (the administrators); an administrator\'s own account is unlocked by another administrator or with sudo hearth account unlock on an operator node. Audited, and told by mail.',
+        params => [ { name => 'confirm', in => 'body', required => 1, about => 'The word LOCK, so that nobody locks an account by accident.', example => 'LOCK' },
+                    { name => 'why', in => 'body', required => 0, about => 'A few words (the mail and the administrators see them).', example => 'my laptop was stolen' } ],
+        response => '{"locked": true, "email": "you@example.com", "revoked": {"sessions": 2, "tokens": 1, "apps": 1, "browsers": 0}, "said": "you@example.com is locked."}',
+        notes => [ 'confirm other than LOCK: 400. An app\'s token may not lock the account (403): the person does that.' ],
+    },
     {
         id => 'account', title => 'Show my account', method => 'GET', path => '/account', who => 'signed-in', scope => 'read',
         summary => 'Who the token is: the account, its roles, limits and use.',
@@ -2514,6 +2560,37 @@ my @ADMIN = (
         notes => [ 'No field, an unknown field, a value out of bounds, or an account limit below the client limit: 400 with the sentence, before any code is looked at. Before identity 019 is in the database: 503.',
                    'No code: 400. No second factor enrolled, a wrong code, a code used already, an expired mailed code: 403 with the reason in words; too many wrong codes in ten minutes: 429. `sudo hearth account security --set ...` on an identity node stays root\'s, with no code.' ],
     },
+# ---- the lock (docs/login.md "Locking an account") --------------------------------------------------------------
+    {
+        id => 'admin-lock-account', title => 'Lock an account', method => 'POST', path => '/admin/accounts/#id/lock', who => 'admin',
+        summary => 'Lock an account: everything signed in goes, nothing signs in or is sent until it is unlocked; mail still arrives. Not a suspension.',
+        description => 'Unlike set-status suspended (no sign-in and no mail in or out), a lock keeps the mailbox taking mail. The person is told by mail, with how to ask to be unlocked. You cannot lock your own account here (lock-account does).',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' },
+                    { name => 'why', in => 'body', required => 0, about => 'A few words (the mail says them).', example => 'a phone of theirs was stolen' } ],
+        response => '{"account_id": 12, "email": "ann@example.com", "locked": true, "already": false, "revoked": {"sessions": 2, "tokens": 0, "apps": 1, "browsers": 1}, "said": "ann@example.com is locked."}',
+    },
+    {
+        id => 'admin-unlock-account', title => 'Unlock an account', method => 'POST', path => '/admin/accounts/#id/unlock', who => 'admin',
+        summary => 'Unlock a locked account (another administrator\'s too): it can sign in again, and is told by mail.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' } ],
+        response => '{"account_id": 12, "email": "ann@example.com", "unlocked": true, "already": false, "said": "ann@example.com is unlocked."}',
+        notes => [ 'An account that is not locked answers 200 with `already` true.' ],
+    },
+    {
+        id => 'admin-unlock-requests', title => 'List the unlock requests', method => 'GET', path => '/admin/unlock-requests', who => 'admin',
+        summary => 'The requests of locked accounts to be let back in: the open ones, or all.',
+        params => [ { name => 'state', in => 'query', about => 'open (the default) or all.', example => 'open' } ],
+        response => '{"items": [{"id": 3, "account_id": 12, "email": "ann@example.com", "locked": true, "locked_at": "2026-12-30T10:00:00Z", "locked_why": null, "at": "2026-12-30T10:05:00Z", "via": "link", "client": "192.0.2.7", "note": "it was me", "state": "open", "answered_at": null, "answered_by": null, "answer_note": null, "admin": false}], "total": 1}',
+    },
+    {
+        id => 'admin-unlock-request-answer', title => 'Answer an unlock request', method => 'POST', path => '/admin/unlock-requests/:id', who => 'admin',
+        summary => 'Approve (the account is unlocked) or turn down (it stays locked) a request; the account is told by mail either way.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The request\'s id from admin-unlock-requests.', example => '3' },
+                    { name => 'answer', in => 'body', required => 1, about => 'approve or deny.', example => 'approve' },
+                    { name => 'note', in => 'body', required => 0, about => 'A few words, kept with the request.', example => 'checked by phone' } ],
+        response => '{"id": 3, "account_id": 12, "email": "ann@example.com", "state": "approved", "said": "ann@example.com is unlocked."}',
+        notes => [ 'No such request: 404. A request answered already: 409.' ],
+    },
 # ---- the activity ------------------------------------------------------------------------------------------------
     {
         id => 'admin-activity', title => 'Show the activity', method => 'GET', path => '/admin/activity', who => 'admin',
@@ -2557,7 +2634,7 @@ sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), c
 
 # what an app's token (OAuth, kind app) may never do: the auth group but check-token, the recovery address (set-account), and
 # what hands a leased domain away (remove, give, approve a request) -- Hearth::API::App refuses them, the reference says so
-use constant NOT_FOR_APPS_IDS => qw(set-account domains-remove domains-give domains-request-approve);
+use constant NOT_FOR_APPS_IDS => qw(set-account lock-account domains-remove domains-give domains-request-approve);
 sub not_for_apps ($a) { return (($a->{path} // '') =~ m{^/auth(?:/|$)} && ($a->{id} // '') ne 'check-token') || (grep { $_ eq ($a->{id} // '') } NOT_FOR_APPS_IDS) ? 1 : 0 }
 sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
 sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }

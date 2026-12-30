@@ -137,6 +137,8 @@ sub event_words ($event, $d) {
         'domain.glue-refused' => 'registrar write refused', 'domain.removing' => 'domain removal started', 'domain.removed' => 'domain removed (its zone dropped; restorable for a while)',
         'domain.restored' => 'domain restored (its removal undone)', 'domain.purged' => 'removed domain purged (its time to be restored over)',
         'access.revoked' => 'a new password signed everything else out',
+        'account.locked' => 'locked', 'account.unlocked' => 'unlocked', 'unlock.requested' => 'asked the administrators to be unlocked', 'unlock.answered' => 'an unlock request was answered',
+        'unlock.code_sent' => 'an unlock code was mailed to the recovery address', 'unlock.asked' => 'the unlock or lock page was used',
         'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
     );
     my $w = $w{$event} // $event;
@@ -153,10 +155,18 @@ sub event_words ($event, $d) {
     $w .= " -- $d->{reason}" if $event eq 'token.revoked' && defined $d->{reason};
     if ($event eq 'access.revoked') {
         require Hearth::Identity::Store;
-        my %why = (reset => 'a forgot-password reset', change => 'a password change', admin => 'an administrator set the password', cli => 'an operator set the password (hearth account passwd)', invite => 'an invitation was accepted');
+        my %why = (reset => 'a forgot-password reset', change => 'a password change', admin => 'an administrator set the password', cli => 'an operator set the password (hearth account passwd)', invite => 'an invitation was accepted', lock => 'the account was locked');
         $w = (defined $d->{reason} && $why{ $d->{reason} } ? $why{ $d->{reason} } : 'a new password') . ': ' . Hearth::Identity::Store::revoked_words($d, all => (($d->{reason} // '') ne 'change')) . (defined $d->{by} ? " (by $d->{by})" : '');
     }
     $w .= ' with a recovery code' if $event eq 'admin.step_up' && ($d->{method} // '') eq 'recovery';
+    if ($event =~ /^account\.(?:locked|unlocked)$/) {
+        my %how = (link => 'from the link in a notice mail', page => 'from the account page', api => 'over the API', admin => 'by an administrator', cli => 'by an operator (hearth account)', code => 'with a code mailed to the recovery address', request => 'by an administrator, at the account\'s request');
+        $w .= ' ' . $how{ $d->{how} } if defined $d->{how} && $how{ $d->{how} };
+        $w .= " ($d->{by})" if defined $d->{by} && ($d->{how} // '') =~ /^(?:admin|request|api)$/;
+        $w .= " -- $d->{why}" if defined $d->{why} && length $d->{why};
+    }
+    $w .= ($d->{answer} eq 'approve' ? ': approved' : ': turned down') . (defined $d->{by} ? " by $d->{by}" : '') if $event eq 'unlock.answered' && defined $d->{answer};
+    $w = 'sign-in refused: the account is locked' if $event eq 'login.refused' && ($d->{reason} // '') eq 'locked';
     if ($event =~ /^domain\./ && defined $d->{domain}) {
         $w .= ": $d->{domain}";
         $w .= ' to ' . ($d->{to} // 'no user') if $event eq 'domain.assigned';

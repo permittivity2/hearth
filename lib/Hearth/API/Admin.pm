@@ -641,7 +641,7 @@ sub set_password ($c) {
     }
     my $pw = ref $b->{password} ? '' : $b->{password} // '';
     if (defined(my $why = Hearth::API::Auth::password_refusal($c, $pw, 'the new password', email => $a->{email}, name => $a->{display_name}))) { return $c->api_error(400, "$why (or ask for a reset_link)") }
-    $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($pw));
+    $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($pw), ($store->can('lock_cols') ? (via => 'api') : ()));
     # an administrator sets a password when something went wrong: every session, personal token, connected app and trusted
     # browser of the account goes with the old one (docs/login.md "What a new password ends")
     my $n = Hearth::API::Auth::revoke_access($store, $a->{account_id}, keep => '', reason => 'admin', via => 'api', by => $me->{email});
@@ -1049,5 +1049,43 @@ sub billing_customers ($c) { require Hearth::API::Billing; return Hearth::API::B
 # the domains of an account's own and the administrator's offers/requests (docs/domains.md "Domains of your own"): their
 # handlers live in Hearth::API::AccountDomains and are installed here under the ids' names when this module loads
 require Hearth::API::AccountDomains; Hearth::API::AccountDomains->install;
+
+# ---- the lock (Hearth::Identity::Lock; docs/login.md "Locking an account") ------------------------------------------------
+sub admin_lock_account ($c) {
+    my $me = $c->api_current; my $a = target($c) or return;
+    my $b = body($c) // return;
+    return $c->api_error(400, 'you cannot lock your own account here: lock-account does') if $a->{account_id} == $me->{account_id};
+    require Hearth::Identity::Lock;
+    my $r = eval { Hearth::Identity::Lock::lock($c->app->identity, $a->{account_id}, how => 'admin', by => $me->{email}, why => (ref $b->{why} ? undef : $b->{why}), client => $c->tx->remote_address, via => 'api') }
+        or return $c->api_error(500, 'the account could not be locked: ' . Hearth::Util::errmsg($@));
+    return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, locked => jbool(1), already => jbool($r->{already}),
+                                revoked => { map { $_ => ($r->{revoked}{$_} // 0) + 0 } qw(sessions tokens apps browsers) }, said => "$a->{email} " . ($r->{already} ? 'was locked already.' : 'is locked.') });
+}
+sub admin_unlock_account ($c) {
+    my $me = $c->api_current; my $a = target($c) or return;
+    require Hearth::Identity::Lock;
+    my $r = eval { Hearth::Identity::Lock::unlock($c->app->identity, $a->{account_id}, how => 'admin', by => $me->{email}) }
+        or return $c->api_error(500, 'the account could not be unlocked: ' . Hearth::Util::errmsg($@));
+    return $c->render(json => { account_id => $a->{account_id} + 0, email => $a->{email}, unlocked => jbool(1), already => jbool($r->{already}), said => "$a->{email} " . ($r->{already} ? 'was not locked.' : 'is unlocked.') });
+}
+sub unlock_request_item ($r) {
+    return { (map { $_ => $r->{$_} } qw(email locked_at locked_why at via client note state answered_at answered_by answer_note)), id => $r->{id} + 0, account_id => $r->{account_id} + 0, locked => jbool($r->{locked}), admin => jbool($r->{admin}) };
+}
+sub admin_unlock_requests ($c) {
+    require Hearth::Identity::Lock;
+    my $state = ($c->param('state') // 'open') eq 'all' ? 'all' : 'open';
+    my $rows = eval { Hearth::Identity::Lock::requests($c->app->identity, state => $state, limit => 500) } // [];
+    return $c->render(json => { items => [ map { unlock_request_item($_) } @$rows ], total => scalar @$rows });
+}
+sub admin_unlock_request_answer ($c) {
+    my $me = $c->api_current;
+    my $b = body($c) // return;
+    require Hearth::Identity::Lock;
+    my $answer = lc(ref $b->{answer} ? '' : $b->{answer} // '');
+    return $c->api_error(400, 'answer is approve or deny') unless $answer =~ /^(?:approve|deny)$/;
+    my $r = eval { Hearth::Identity::Lock::answer($c->app->identity, $c->param('id'), $answer, by => $me->{email}, note => (ref $b->{note} ? undef : $b->{note}), via => 'api') };
+    unless ($r) { my $e = Hearth::Util::errmsg($@); return $c->api_error($e =~ /no such/ ? 404 : $e =~ /already/ ? 409 : 400, $e) }
+    return $c->render(json => { %{ unlock_request_item($r) }, said => "$r->{email} " . ($r->{state} eq 'approved' ? 'is unlocked.' : 'stays locked: the request is turned down.') });
+}
 
 1;

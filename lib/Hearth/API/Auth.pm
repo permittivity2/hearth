@@ -12,6 +12,8 @@ use Hearth::Identity::Security ();
 use Hearth::Identity::Admin ();
 use Hearth::Identity::TOTP ();
 use Hearth::Identity::FactorMail ();
+use Hearth::Identity::Lock ();
+use Hearth::Security::Notice ();
 use Hearth::Util ();
 use Hearth::App::Metrics ();
 
@@ -177,7 +179,13 @@ sub sign_in ($c) {
         return $c->api_error(429, "too many failed sign-ins for this address or from here; wait $t->{minutes} minutes");
     }
     my %session = (ip => $client, ua => user_agent($c), token_seconds => token_seconds($c), session_days => int(feature($c, 'login', 'session_days', 30)) || 30);
-    my $a = $store->can('check_credentials') ? $store->check_credentials($email, $pw) : undef;
+    my $a = $store->can('check_credentials') ? $store->check_credentials($email, $pw, ($store->can('lock_cols') ? (locked => 1) : ())) : undef;
+    # a locked account (identity 030) whose password was right: why, and how back -- an administrator's, one line and nothing else
+    if ($a && defined $a->{locked_at}) {
+        eval { $store->audit($a->{account_id}, 'login.refused', { client => $client, via => 'api', reason => 'locked' }) };
+        $c->res->headers->cache_control('no-store');
+        return $c->render(json => Hearth::Identity::Lock::api_answer($store, $c->app->hearth, $a, base => login_base($c)), status => 403);
+    }
     unless ($a) {
         # a store from before identity 013 (a fake in a test) signs in the old way
         my $in = $store->can('check_credentials') ? undef : $store->api_login($email, $pw, %session);
@@ -231,6 +239,7 @@ sub sign_in_second_factor ($c) {
     return $c->api_error(410, 'this sign-in attempt is over: sign in again') unless $ch && $ch->{kind} eq 'login' && $ch->{status} =~ /^(?:open|sent|approved)$/;
     my $a = eval { $store->find_by_id($ch->{account_id}) };
     return $c->api_error(410, 'this sign-in attempt is over: sign in again') unless $a && ($a->{status} // '') eq 'active';
+    return $c->render(json => Hearth::Identity::Lock::api_answer($store, $c->app->hearth, $a, base => login_base($c)), status => 403) if defined $a->{locked_at};
     my $me = { account_id => $a->{account_id}, email => $a->{email}, kind => 'attempt' };     # for the throttle and the audit rows
     my ($code, $rc, $send) = (str($b, 'code'), str($b, 'recovery_code'), str($b, 'send'));
     if (length $send) {
@@ -266,8 +275,13 @@ sub refresh_token ($c) {
     my $b = body($c) or return;
     my $raw = str($b, 'refresh_token');
     return $c->api_error(400, 'refresh_token is required') unless length $raw;
-    my $r = $c->app->identity->api_refresh($raw, token_seconds => token_seconds($c));
-    unless ($r) { $c->res->headers->www_authenticate('Bearer'); return $c->api_error(401, 'that refresh token is not valid any more: sign in again') }
+    my $store = $c->app->identity;
+    my $r = $store->api_refresh($raw, token_seconds => token_seconds($c));
+    unless ($r) {
+        # a refresh token the account's lock revoked (identity 030): why, and how back
+        if ($store->can('lock_tombstone') && (my $la = eval { $store->lock_tombstone($raw) })) { return $c->render(json => Hearth::Identity::Lock::api_answer($store, $c->app->hearth, $la, base => login_base($c)), status => 403) }
+        $c->res->headers->www_authenticate('Bearer'); return $c->api_error(401, 'that refresh token is not valid any more: sign in again');
+    }
     return $c->render(json => { token => $r->{token}, refresh_token => $r->{refresh_token}, expires_in => $r->{expires_in} + 0, token_type => 'Bearer', recovered => bool($r->{recovered}) });
 }
 
@@ -444,6 +458,7 @@ sub send_confirmation ($c, $me) {
 }
 # the account's own mailbox hears that its recovery address changed (someone with the password alone could have done it)
 sub notice_recovery_changed ($c, $me, $address) {
+    return 1 if Hearth::Security::Notice::ready($c->app->identity);     # identity 030: the store queued a security notice (the old address hears it too)
     eval { $c->app->mailer->send(to => $me->{email}, Hearth::Identity::FactorMail::recovery_changed(bd => $c->app->base_domain, email => $me->{email}, address => $address)); 1 }
         or $c->app->log->warn("the recovery-address notice to $me->{email} could not be sent: " . Hearth::Util::errmsg($@));
     return 1;
@@ -512,8 +527,10 @@ sub enable_mail_factor ($c) {
     my $store = $c->app->identity;
     my $r = eval { $store->enrol_mail_factor($me->{account_id}, domains => Hearth::API::Account::mail_domains($c->app), via_of($me)) } or return $c->api_error(400, Hearth::Util::errmsg($@));
     my $f = eval { $store->second_factor_of($me->{account_id}) };
-    eval { $c->app->mailer->send(to => $me->{email}, Hearth::Identity::FactorMail::mail_factor_on(bd => $c->app->base_domain, email => $me->{email}, address => $r->{address}, also_totp => ($f && $f->{confirmed}) ? 1 : 0)); 1 }
-        or $c->app->log->warn("the mail-factor notice to $me->{email} could not be sent: " . Hearth::Util::errmsg($@));
+    unless (Hearth::Security::Notice::ready($store)) {     # identity 030: the store queued a security notice
+        eval { $c->app->mailer->send(to => $me->{email}, Hearth::Identity::FactorMail::mail_factor_on(bd => $c->app->base_domain, email => $me->{email}, address => $r->{address}, also_totp => ($f && $f->{confirmed}) ? 1 : 0)); 1 }
+            or $c->app->log->warn("the mail-factor notice to $me->{email} could not be sent: " . Hearth::Util::errmsg($@));
+    }
     return $c->render(json => { enrolled => \1, to => Hearth::Identity::Store::mask_address($r->{address}) });
 }
 sub remove_mail_factor ($c) {
@@ -628,7 +645,8 @@ sub accept_invitation ($c) {
     return $c->api_error(400, 'token and password are required') unless length $raw && length $pw;
     my $store = $c->app->identity;
     my $t = $raw =~ /^[A-Za-z0-9]{32,128}$/ ? eval { $store->token($raw) } : undef;
-    return $c->api_error(410, 'this link is not valid any more') unless $t && ($t->{status} // '') eq 'active';
+    # a reset link or an invitation only: another kind of one-time link (a confirmation, a notice's lock link) sets no password
+    return $c->api_error(410, 'this link is not valid any more') unless $t && ($t->{status} // '') eq 'active' && ($t->{kind} // '') =~ /^(?:reset|invite)$/;
     if (defined(my $why = password_refusal($c, $pw, 'the password', email => $t->{email}, name => $t->{display_name}))) { return $c->api_error(400, $why) }
     $store->set_password($t->{account_id}, Hearth::Identity::Password::hash($pw), via => 'api', link => $t->{kind});
     $store->spend_token($raw);
@@ -638,6 +656,55 @@ sub accept_invitation ($c) {
     my $n = revoke_access($store, $t->{account_id}, keep => '', reason => (($t->{kind} // '') eq 'invite' ? 'invite' : 'reset'), via => 'api',
                           map { $_ => ($sec->{"reset_revokes_$_"} // 1) } qw(tokens apps browsers));
     return $c->render(json => { ok => \1, email => $t->{email}, revoked => $n });
+}
+
+# ---- the lock: a notice mail's link, and the ways back (Hearth::Identity::Lock; docs/login.md "Locking an account") -------------
+
+# the public doors' throttle: 429 (rendered) when this client asked too often
+sub lock_throttled ($c) {
+    return 0 unless Hearth::Identity::Lock::throttled($c->app->identity, client($c));
+    $c->res->headers->header('Retry-After' => Hearth::Identity::Lock::CLIENT_MINUTES * 60);
+    $c->api_error(429, 'too many tries from here; wait ' . Hearth::Identity::Lock::CLIENT_MINUTES . ' minutes');
+    return 1;
+}
+sub lock_by_link ($c) {
+    my $b = body($c) or return;
+    my $raw = str($b, 'token');
+    return $c->api_error(400, 'token is required') unless length $raw;
+    return if lock_throttled($c);
+    my $r = eval { Hearth::Identity::Lock::lock_by_link($c->app->identity, $raw, client => client($c)) };
+    $c->app->log->error('the lock link could not lock: ' . Hearth::Util::errmsg($@)) if $@;
+    return $c->api_error(410, 'this link is not valid any more') unless $r;
+    $c->app->log->warn('account ' . Hearth::Util::one_line($r->{email}) . ' locked from a notice mail\'s link by ' . client($c));
+    return $c->render(json => { locked => \1, email => $r->{email}, said => "$r->{email} is locked: nothing can sign in to it and nothing is sent from it; mail still arrives." });
+}
+sub unlock_send_code ($c) {
+    my $b = body($c) or return;
+    my $email = lc str($b, 'email'); $email =~ s/^\s+|\s+$//g;
+    return $c->api_error(400, 'email is required') unless length $email;
+    return if lock_throttled($c);
+    eval { Hearth::Identity::Lock::send_code($c->app->identity, $c->app->hearth, $email, client => client($c), mailer => $c->app->mailer, base => login_base($c)) };
+    $c->app->log->warn('an unlock code could not be sent: ' . Hearth::Util::errmsg($@)) if $@;
+    return $c->render(json => { ok => \1, said => "If $email is a locked account with a confirmed recovery address, a code is on its way there." }, status => 202);
+}
+sub unlock_with_code ($c) {
+    my $b = body($c) or return;
+    my $email = lc str($b, 'email'); $email =~ s/^\s+|\s+$//g;
+    my $code = str($b, 'code');
+    return $c->api_error(400, 'email and code are required') unless length $email && length $code;
+    return if lock_throttled($c);
+    my $a = eval { Hearth::Identity::Lock::unlock_with_code($c->app->identity, $email, $code, client => client($c)) };
+    return $c->api_error(403, 'that code is not right, or it ran out: ask for a new one (unlock-send-code), or ask the administrators (unlock-request)') unless $a;
+    return $c->render(json => { unlocked => \1, email => $a->{email} });
+}
+sub unlock_request ($c) {
+    my $b = body($c) or return;
+    my ($email, $token) = (lc str($b, 'email'), str($b, 'token')); $email =~ s/^\s+|\s+$//g;
+    return $c->api_error(400, 'email or token is required') unless length $email || length $token;
+    return if lock_throttled($c);
+    eval { Hearth::Identity::Lock::request($c->app->identity, (length $token ? (token => $token) : (email => $email)), note => str($b, 'note'), client => client($c), via => 'api') };
+    $c->app->log->warn('an unlock request could not be recorded: ' . Hearth::Util::errmsg($@)) if $@;
+    return $c->render(json => { ok => \1, said => (length $email ? "If $email is a locked account, the administrators have your request now." : 'If that link belongs to a locked account, the administrators have its request now.') }, status => 202);
 }
 
 1;

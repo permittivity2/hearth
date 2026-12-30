@@ -32,8 +32,13 @@ sub verbs ($self) {
         { name => 'passwd', args => '<email>', summary => 'set a new password (read from stdin)', code => 'cmd_passwd', root => 1 },
         { name => 'invite', args => '<email> [--name <display name>] [--role <role>]... [--mail]', summary => 'an account without a password, and a one-time link (7 days) for them to set one: printed, or mailed to them with --mail', code => 'cmd_invite', root => 1 },
         { name => 'reset-link', args => '<email> [--mail]', summary => 'a one-time link (2 hours) to set a new password: printed, or mailed to the account with --mail', code => 'cmd_reset_link', root => 1 },
-        { name => 'disable', args => '<email>', summary => 'lock the account and end its sessions', code => 'cmd_disable', root => 1 },
-        { name => 'enable', args => '<email>', summary => 'unlock it', code => 'cmd_enable', root => 1 },
+        { name => 'disable', args => '<email>', summary => 'suspend the account: no sign-in and no mail in or out, its sessions ended (the admin page\'s Suspend)', code => 'cmd_disable', root => 1 },
+        { name => 'enable', args => '<email>', summary => 'unsuspend it', code => 'cmd_enable', root => 1 },
+        # the lock (identity 030; Hearth::Identity::Lock, docs/login.md "Locking an account"): not a suspension -- mail still arrives
+        { name => 'lock', args => '<email> [--why <words>]', summary => 'lock the account: everything signed in goes (sessions, tokens, apps, trusted browsers), nothing signs in or is sent until it is unlocked, mail to it still arrives; the person is told by mail', code => 'cmd_lock', root => 1 },
+        { name => 'unlock', args => '<email>', summary => 'unlock it (the one way back for a locked administrator\'s account besides another administrator); the person is told by mail', code => 'cmd_unlock', root => 1 },
+        { name => 'unlock-requests', args => '[--all]', summary => 'the requests of locked accounts to be unlocked: the open ones, --all every one', code => 'cmd_unlock_requests', root => 1, read => 1 },
+        { name => 'unlock-requests', args => 'approve|deny <id> [--note <words>]', mcp_words => 'answer', summary => 'answer one: approve unlocks the account, deny leaves it locked; the account is told by mail either way', code => 'cmd_unlock_requests', root => 1 },
         { name => 'archive', args => '<email>', summary => 'set the account aside: locked out and its sessions ended like disable, everything it owns kept, out of the lists until restore (or deprovision)', code => 'cmd_archive', root => 1 },
         { name => 'restore', args => '<email>', summary => 'an archived (or disabled) account is active again', code => 'cmd_restore', root => 1 },
         { name => 'role', args => '<email> grant|revoke <role>', summary => 'change roles', code => 'cmd_role', root => 1 },
@@ -249,7 +254,7 @@ sub cmd_passwd ($self, @args) {
     die "identity: $email is deprovisioned\n" if $a->{status} eq 'deleted';
     if ($self->dry_run) { $self->say("identity: would set a new password for $email"); return 0 }
     my $store = $self->store;
-    $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($self->read_secret_stdin("new password for $email")));
+    $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($self->read_secret_stdin("new password for $email")), ($store->can('lock_cols') ? (via => 'cli') : ()));
     # an operator sets a password when something went wrong: everything the account had signed in goes with the old one --
     # every session, personal API token, connected app and trusted browser (docs/login.md "What a new password ends")
     my $n = $store->can('revoke_access') ? $store->revoke_access($a->{account_id}, keep => '', reason => 'cli', via => 'cli')
@@ -264,6 +269,53 @@ sub cmd_enable  ($self, @args) { $self->_status_verb('enable',  'active',   @arg
 # the account owns kept, until it is restored or deprovisioned (docs/identity.md "Suspending and archiving")
 sub cmd_archive ($self, @args) { $self->_status_verb('archive', 'archived', @args) }
 sub cmd_restore ($self, @args) { $self->_status_verb('restore', 'active',   @args) }
+
+# ---- the lock ----------------------------------------------------------------------------------------------------
+sub cmd_lock ($self, @args) {
+    my $o = $self->getopts(\@args, 'why=s');
+    my $email = shift @args;
+    die "usage: hearth account lock <email> [--why <words>]\n" if !defined $email || @args;
+    require Hearth::Identity::Lock;
+    my $a = $self->_find($email);
+    die "identity: $email is deprovisioned\n" if $a->{status} eq 'deleted';
+    die "identity: the lock is not in the database yet (identity 030): sudo hearth apply on an identity node\n" unless Hearth::Identity::Lock::ready($self->store);
+    if (defined $a->{locked_at}) { $self->say("identity: $email is locked already (since $a->{locked_at})"); return 0 }
+    if ($self->dry_run) { $self->say("identity: would lock $email"); return 0 }
+    my $r = Hearth::Identity::Lock::lock($self->store, $a->{account_id}, how => 'cli', why => $o->{why}, via => 'cli');
+    $self->say("identity: $email is locked: " . Hearth::Identity::Store::revoked_words($r->{revoked}, all => 1) . '; nothing signs in or is sent until it is unlocked (hearth account unlock); mail still arrives');
+    return 0;
+}
+sub cmd_unlock ($self, @args) {
+    $self->getopts(\@args);
+    my $email = shift @args;
+    die "usage: hearth account unlock <email>\n" if !defined $email || @args;
+    require Hearth::Identity::Lock;
+    my $a = $self->_find($email);
+    die "identity: the lock is not in the database yet (identity 030): sudo hearth apply on an identity node\n" unless Hearth::Identity::Lock::ready($self->store);
+    unless (defined $a->{locked_at}) { $self->say("identity: $email is not locked"); return 0 }
+    if ($self->dry_run) { $self->say("identity: would unlock $email"); return 0 }
+    Hearth::Identity::Lock::unlock($self->store, $a->{account_id}, how => 'cli');
+    $self->say("identity: $email is unlocked: it can sign in again (its sessions and tokens stay gone); it is told by mail");
+    return 0;
+}
+sub cmd_unlock_requests ($self, @args) {
+    my $o = $self->getopts(\@args, 'all', 'note=s');
+    require Hearth::Identity::Lock;
+    my $store = $self->store;
+    die "identity: the lock is not in the database yet (identity 030): sudo hearth apply on an identity node\n" unless Hearth::Identity::Lock::ready($store);
+    if (@args) {
+        my ($answer, $id) = @args;
+        die "usage: hearth account unlock-requests approve|deny <id> [--note <words>]\n" unless @args == 2 && $answer =~ /^(?:approve|deny)$/ && $id =~ /^\d+$/;
+        my $r = eval { Hearth::Identity::Lock::answer($store, $id, $answer, by => 'root', note => $o->{note}, via => 'cli') } or die 'identity: ' . errmsg($@) . "\n";
+        $self->say("identity: the request #$id of $r->{email} is $r->{state}" . ($r->{state} eq 'approved' ? ': the account is unlocked' : ': the account stays locked') . '; it is told by mail');
+        return 0;
+    }
+    my $rows = Hearth::Identity::Lock::requests($store, state => ($o->{all} ? 'all' : 'open'), limit => 500);
+    if ($self->opt('json')) { $self->json($rows); return 0 }
+    $self->say(@$rows ? table([ 'ID', 'ACCOUNT', 'ASKED', 'VIA', 'STATE', 'NOTE' ], map { [ $_->{id}, $_->{email} . ($_->{admin} ? ' (admin)' : ''), $_->{at}, $_->{via}, $_->{state}, $_->{note} // '' ] } @$rows)
+                      : ($o->{all} ? 'no unlock requests' : 'no open unlock requests'));
+    return 0;
+}
 
 sub _status_verb ($self, $verb, $status, @args) {
     $self->getopts(\@args);

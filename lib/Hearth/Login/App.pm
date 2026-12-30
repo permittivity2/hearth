@@ -19,6 +19,8 @@ use Hearth::Identity::Admin ();
 use Hearth::Identity::Invites ();
 use Hearth::Identity::TOTP ();
 use Hearth::Identity::FactorMail ();
+use Hearth::Identity::Lock ();
+use Hearth::Security::Notice ();
 use Hearth::API::Abilities ();
 use Hearth::API::Reference ();
 use Hearth::Markdown ();
@@ -294,6 +296,12 @@ sub startup ($self) {
     $self->mode('production') unless $ENV{MOJO_MODE};
     push @{ $self->renderer->classes }, __PACKAGE__;
     $self->hook(before_server_start => sub ($server, $app) { require Hearth::Util; Hearth::Util::close_listeners_on_exec($server) });   # the listening sockets close on exec
+    # the security notices say from where and by whom (Hearth::Security::Notice::$CONTEXT): this request's, around each action
+    $self->hook(around_action => sub ($next, $c, $action, $last) {
+        local $Hearth::Security::Notice::CONTEXT = { client => $c->tx->remote_address, ua => scalar $c->req->headers->user_agent, via => 'page',
+                                                     actor => sub { my $s = $c->stash->{current}; ref $s eq 'HASH' ? $s->{email} : undef } };
+        return $next->();
+    });
     # who this is: the cookie, or a bearer -- a session id first, else an API token (Hearth::App::current_from_token: the same
     # hash a session gives, plus api_token, kind and scope), so nginx's auth_request passes a token to every site of the realm
     $self->helper(current => sub ($c) {
@@ -333,6 +341,17 @@ sub startup ($self) {
     $r->post('/forgot')->to('main#forgot');
     $r->get('/reset/:token')->to('main#reset_form');
     $r->post('/reset/:token')->to('main#reset');
+    # the lock (docs/login.md "Locking an account"): a notice mail's Lock link (GET shows, POST from the page locks), and the way
+    # back -- a code to the recovery address, or a request to the administrators (by the address, or by the lock mail's link)
+    $r->get('/lock/:token')->to('main#lock_form');
+    $r->under('/lock/:token')->to('main#same_origin')->post('/')->to('main#lock_link');
+    $r->get('/unlock')->to('main#unlock_form');
+    $r->get('/unlock/request/:token')->to('main#unlock_request_form');
+    $r->under('/unlock/request/:token')->to('main#same_origin')->post('/')->to('main#unlock_request_token');
+    my $ul = $r->under('/unlock')->to('main#same_origin');
+    $ul->post('/')->to('main#unlock_with_code');
+    $ul->post('/code')->to('main#unlock_send_code');
+    $ul->post('/request')->to('main#unlock_request');
     # invites (docs/invites.md): the box in every page's header posts here (it checks the origin itself: CORS for the realm's
     # sites), the invite's page makes the account; a limited or banned account's page, and its words to the administrators
     $r->post('/invites/send')->to('invites#send_invite');
@@ -363,6 +382,7 @@ sub startup ($self) {
     $act->post('/second-factor/recovery-codes')->to('main#recovery_codes_new');
     $act->post('/recovery/confirm')->to('main#recovery_confirm_mail');
     $act->post('/browsers/forget')->to('main#browser_forget');
+    $act->post('/lock')->to('main#account_lock');
     $me->get('/suggest')->to('main#account_suggest');      # the account's own addresses for the Block/Unblock box
     # BEGIN pim-contacts-identities: Your identities (the webmail's From lines) and AI approvals, each a page of its own
     $me->get('/identities')->to('main#account_identities');
@@ -446,6 +466,9 @@ sub startup ($self) {
     $aact->post('/limits/sends')->to('invites#admin_send_settings');
     $aact->post('/accounts/send-limit')->to('invites#admin_send_limit');
     $aact->post('/accounts/delete')->to('main#admin_delete');
+    $aact->post('/accounts/lock')->to('main#admin_lock');
+    $aact->post('/accounts/unlock')->to('main#admin_unlock');
+    $aact->post('/unlock-requests')->to('main#admin_unlock_answer');
     $aact->post('/settings/second-factor')->to('main#admin_settings_second_factor');
     $aact->post('/domains/check')->to('domains#admin_domain_check');
     $aact->post('/domains/add')->to('domains#admin_domain_add');
@@ -769,9 +792,12 @@ sub recovery_set ($c) {
     my $set = $email =~ /\S/ ? 1 : 0;
     my $notice = $set ? 'Recovery address saved: a forgot-password link goes there from now on. Confirm it to make it a second factor.' : 'Recovery address cleared: a forgot-password link goes to your mailbox here.';
     $notice .= ' The mail factor is off: it was bound to the old address.' if $cur && $c->mail_factor_was($s);
-    # the mailbox here hears of it, in case someone else did this with the password
-    eval { $c->app->mailer->send(to => $s->{email}, Hearth::Identity::FactorMail::recovery_changed(bd => $c->app->base_domain, email => $s->{email}, address => ($set ? lc($email =~ s/^\s+|\s+$//gr) : undef))); 1 }
-        or $c->app->log->warn("the recovery-address notice to $s->{email} could not be sent: " . Hearth::Util::errmsg($@));
+    # the mailbox here hears of it, in case someone else did this with the password: the security notice (identity 030, queued by
+    # the store, mailed to the old address too), else -- a database before 030 -- a mail at once
+    unless (Hearth::Security::Notice::ready($store)) {
+        eval { $c->app->mailer->send(to => $s->{email}, Hearth::Identity::FactorMail::recovery_changed(bd => $c->app->base_domain, email => $s->{email}, address => ($set ? lc($email =~ s/^\s+|\s+$//gr) : undef))); 1 }
+            or $c->app->log->warn("the recovery-address notice to $s->{email} could not be sent: " . Hearth::Util::errmsg($@));
+    }
     # the confirmation mail goes out at once when an address was set
     if ($set) {
         my $sent = eval { $c->send_confirmation($s) };
@@ -981,6 +1007,8 @@ sub login_factor_status ($c) {
 # until a factor is confirmed on it
 sub start_session ($c, $a, $next, %o) {
     my $store = $c->app->store;
+    # locked meanwhile (between the password and the second factor): nothing opens
+    if ($store->can('lock_cols') && eval { Hearth::Identity::Lock::is_locked($store, $a->{account_id}) }) { return $c->locked_answer(scalar(eval { $store->find_by_id($a->{account_id}) }) // $a, $next) }
     $next = '/standing' if banned($a);     # a banned account (docs/invites.md) signs in to the page that says why, nothing else
     my $id = Hearth::Login::App::_random(48);
     my $grace = $c->any_factor($a->{account_id}) ? undef : Hearth::Identity::Store::second_factor_grace($a, $c->app->second_factor_grace_days);
@@ -1174,8 +1202,11 @@ sub mail_factor_on ($c) {
     my $store = $c->app->store;
     my $r = eval { $store->enrol_mail_factor($s->{account_id}, domains => $c->app->mail_domains, via => 'page') } or return $c->account(error => ucfirst(Hearth::Util::errmsg($@)) . '.');
     my $f = $c->factor_of($s->{account_id});
-    eval { $c->app->mailer->send(to => $s->{email}, Hearth::Identity::FactorMail::mail_factor_on(bd => $c->app->base_domain, email => $s->{email}, address => $r->{address}, also_totp => ($f && $f->{confirmed}) ? 1 : 0)); 1 }
-        or $c->app->log->warn("the mail-factor notice to $s->{email} could not be sent: " . Hearth::Util::errmsg($@));
+    # the security notice says it (identity 030); before it, a mail at once
+    unless (Hearth::Security::Notice::ready($store)) {
+        eval { $c->app->mailer->send(to => $s->{email}, Hearth::Identity::FactorMail::mail_factor_on(bd => $c->app->base_domain, email => $s->{email}, address => $r->{address}, also_totp => ($f && $f->{confirmed}) ? 1 : 0)); 1 }
+            or $c->app->log->warn("the mail-factor notice to $s->{email} could not be sent: " . Hearth::Util::errmsg($@));
+    }
     my $through = $c->session_through($s);
     $c->flash(notice => "A code mailed to $r->{address} is your second factor from now on" . (($f && $f->{confirmed}) ? ', beside the authenticator app' : '') . '. A browser you have not trusted asks for it at sign-in.' . ($through ? ' Your sign-in is no longer limited: everything is open to you again.' : ''));
     return $c->redirect_to('/account#security');
@@ -1811,7 +1842,8 @@ sub admin_accounts ($c, %o) {
         $rows = [ map { $by{$_} } sort keys %by ]; $listing = 'over a limit';
     }
     my %over_who = map { $_->{email} => 1 } @$over;
-    $c->admin_render('admin_accounts', active => 'accounts', q => $q, filter => $status, rows => $rows, listing => $listing,
+    my $unlock = eval { Hearth::Identity::Lock::ready($store) ? Hearth::Identity::Lock::requests($store, state => 'open', limit => 50) : [] } // [];
+    $c->admin_render('admin_accounts', active => 'accounts', q => $q, filter => $status, rows => $rows, listing => $listing, unlock_requests => $unlock,
                      counts => (eval { $store->counts } // { active => 0, disabled => 0, archived => 0, deleted => 0 }), over_count => scalar(keys %over_who), %o);
 }
 # the small mark a list row gets when the account must have a second factor and has none enrolled (identity 014: the list rows
@@ -1897,7 +1929,7 @@ sub admin_password ($c) {
     my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my $pw = $c->param('password') // '';
     if (defined(my $why = $c->password_refusal($pw, email => $a->{email}, name => $a->{display_name}))) { return $c->admin_account_page($a, error => $why =~ s/^The password/The new password/r) }
-    $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($pw));
+    $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($pw), ($store->can('lock_cols') ? (via => 'admin') : ()));
     # an administrator sets a password when something went wrong: everything the account had signed in goes with the old one
     my $n = $c->revoke_access($a->{account_id}, keep => '', reason => 'admin', via => 'page', by => $c->current->{email});
     $c->flash(notice => "Password set for $a->{email}: " . Hearth::Identity::Store::revoked_words($n, all => 1) . '.');
@@ -2175,6 +2207,131 @@ sub block_unblock ($c) {
 # ---- forgotten passwords and invitations ----------------------------------------------------------
 
 # where our links start: the address this request came to (nginx hands the scheme over)
+# ---- the lock (docs/login.md "Locking an account"; Hearth::Identity::Lock) -------------------------------------------------
+
+# the sign-in page's answer to a locked account whose password was right: the words (an administrator's account: the one line
+# that says where to unlock it, nothing else), 403, no session
+sub locked_answer ($c, $a, $next) {
+    my $store = $c->app->store;
+    eval { $store->audit($a->{account_id}, 'login.refused', { client => $c->tx->remote_address, reason => 'locked' }) } if $store->can('audit');
+    my %w = Hearth::Identity::Lock::words($store, $c->app->hearth, $a, base => $c->link_base);
+    $c->stash(error => $w{error}, email => $a->{email}, next => $next);
+    return $c->render('form', status => 403);
+}
+# the public doors' throttle: 429 with the page, or 0 when the client may go on
+sub lock_throttled ($c, $template, %stash) {
+    return 0 unless Hearth::Identity::Lock::throttled($c->app->store, $c->tx->remote_address);
+    $c->res->headers->header('Retry-After' => Hearth::Identity::Lock::CLIENT_MINUTES * 60);
+    $c->stash(error => 'Too many tries from here. Wait ' . Hearth::Identity::Lock::CLIENT_MINUTES . ' minutes and try again.', notice => undef, %stash);
+    $c->render($template, status => 429);
+    return 1;
+}
+# GET /lock/<token>: what the button does, for whom; changes nothing (link scanners fetch every URL in a message)
+sub lock_form ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $t = eval { Hearth::Identity::Lock::token($c->app->store, $c->param('token'), 'lock') };
+    $c->stash(t => $t, done => undef, error => undef);
+    return $c->render('lock', status => ($t ? 200 : 404));
+}
+# POST /lock/<token>: locked, the link spent
+sub lock_link ($c) {
+    $c->res->headers->cache_control('no-store');
+    return if $c->lock_throttled('lock', t => undef, done => undef);
+    my $r = eval { Hearth::Identity::Lock::lock_by_link($c->app->store, $c->param('token'), client => $c->tx->remote_address) };
+    $c->app->log->error('the lock link could not lock: ' . Hearth::Util::errmsg($@)) if $@;
+    unless ($r) { $c->stash(t => undef, done => undef, error => undef); return $c->render('lock', status => 404) }
+    $c->app->log->warn('account ' . Hearth::Util::one_line($r->{email}) . ' locked from a notice mail\'s link by ' . $c->tx->remote_address);
+    my $a = eval { $c->app->store->find_by_id($r->{account_id}) } // { account_id => $r->{account_id}, email => $r->{email} };
+    $c->stash(t => { email => $r->{email} }, done => 1, error => undef, how => Hearth::Identity::Lock::unlock_how($c->app->store, $c->app->hearth, $a, base => $c->link_base));
+    return $c->render('lock');
+}
+# GET /unlock: the ways back -- a code to the recovery address, or a request to the administrators
+sub unlock_form ($c, %o) {
+    $c->res->headers->cache_control('no-store');
+    $c->stash(error => $o{error}, notice => $o{notice}, email => $o{email} // ($c->param('email') // ''), step => $o{step} // '');
+    return $c->render('unlock', status => $o{status} // 200);
+}
+sub _unlock_email ($c) { my $e = lc($c->param('email') // ''); $e =~ s/^\s+|\s+$//g; return $e }
+# POST /unlock/code: the same words whatever the address is
+sub unlock_send_code ($c) {
+    my $email = $c->_unlock_email;
+    return if $c->lock_throttled('unlock', email => $email, step => '');
+    my $sent = eval { Hearth::Identity::Lock::send_code($c->app->store, $c->app->hearth, $email, client => $c->tx->remote_address, mailer => $c->app->mailer, base => $c->link_base) };
+    $c->app->log->warn('an unlock code could not be sent: ' . Hearth::Util::errmsg($@)) if $@;
+    return $c->unlock_form(email => $email, step => 'code', notice => "If $email is a locked account with a confirmed recovery address, a code is on its way there: type it below. It works for " . Hearth::Identity::Lock::CODE_MINUTES . ' minutes.');
+}
+# POST /unlock: the address and the code
+sub unlock_with_code ($c) {
+    my $email = $c->_unlock_email;
+    return if $c->lock_throttled('unlock', email => $email, step => 'code');
+    my $a = eval { Hearth::Identity::Lock::unlock_with_code($c->app->store, $email, $c->param('code'), client => $c->tx->remote_address) };
+    return $c->unlock_form(email => $email, step => 'code', error => 'That code is not right, or it ran out. Ask for a new one, or ask the administrators below.', status => 403) unless $a;
+    $c->app->log->info('account ' . Hearth::Util::one_line($a->{email}) . ' unlocked with a mailed code from ' . $c->tx->remote_address);
+    $c->flash(notice => "$a->{email} is unlocked. Sign in -- and if you did not lock it yourself, change your password now.");
+    return $c->redirect_to('/login');
+}
+# POST /unlock/request: by the address; the same words whatever it is
+sub unlock_request ($c) {
+    my $email = $c->_unlock_email;
+    return if $c->lock_throttled('unlock', email => $email, step => '');
+    eval { Hearth::Identity::Lock::request($c->app->store, email => $email, note => scalar $c->param('note'), client => $c->tx->remote_address, via => 'page') };
+    $c->app->log->warn('an unlock request could not be recorded: ' . Hearth::Util::errmsg($@)) if $@;
+    return $c->unlock_form(email => '', notice => "If $email is a locked account, the administrators have your request now. You hear from them by mail; nothing else to do here.");
+}
+# GET /unlock/request/<token> (the lock mail's link): a box for a few words; POST files the request
+sub unlock_request_form ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $t = eval { Hearth::Identity::Lock::token($c->app->store, $c->param('token'), 'unlockreq') };
+    $c->stash(t => $t, done => undef, error => undef);
+    return $c->render('unlock_request', status => ($t ? 200 : 404));
+}
+sub unlock_request_token ($c) {
+    $c->res->headers->cache_control('no-store');
+    return if $c->lock_throttled('unlock_request', t => undef, done => undef);
+    my $t = eval { Hearth::Identity::Lock::token($c->app->store, $c->param('token'), 'unlockreq') };
+    my $rid = $t ? eval { Hearth::Identity::Lock::request($c->app->store, token => scalar $c->param('token'), note => scalar $c->param('note'), client => $c->tx->remote_address) } : undef;
+    $c->stash(t => $t, done => ($rid ? 1 : undef), error => ($t && !$rid ? 'The request could not be filed: the account is not locked any more.' : undef));
+    return $c->render('unlock_request', status => ($t ? 200 : 404));
+}
+# POST /account/lock: the signed-in person locks their own account (the session and everything else goes with it)
+sub account_lock ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    return $c->account(error => 'Type LOCK to confirm.') unless uc($c->param('confirm') // '') eq 'LOCK';
+    my $r = eval { Hearth::Identity::Lock::lock($store, $s->{account_id}, how => 'page', client => $c->tx->remote_address, why => scalar $c->param('why')) }
+        or return $c->account(error => 'The account could not be locked: ' . Hearth::Util::errmsg($@));
+    $c->cookie($c->app->cookie_name => '', { %{ $c->_cookie_opts }, expires => 1 });
+    my $a = eval { $store->find_by_id($s->{account_id}) } // $s;
+    $c->stash(t => { email => $s->{email} }, done => 1, error => undef, how => Hearth::Identity::Lock::unlock_how($store, $c->app->hearth, $a, base => $c->link_base));
+    return $c->render('lock');
+}
+# POST /admin/accounts/lock and /admin/accounts/unlock: email (why for a lock)
+sub admin_lock ($c) {
+    my $s = $c->current;
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
+    return $c->admin_account_page($a, error => 'Lock your own account from your account page (Security), not from here.') if $a->{account_id} == $s->{account_id};
+    my $r = eval { Hearth::Identity::Lock::lock($c->app->store, $a->{account_id}, how => 'admin', by => $s->{email}, why => scalar $c->param('why'), client => $c->tx->remote_address) }
+        or return $c->admin_account_page($a, error => 'Could not lock it: ' . Hearth::Util::errmsg($@));
+    $c->flash(notice => $r->{already} ? "$a->{email} was locked already." : "$a->{email} is locked: signed out everywhere, " . Hearth::Identity::Store::revoked_words($r->{revoked}, all => 1) . '; nothing signs in or is sent until it is unlocked; mail still arrives.');
+    return $c->redirect_to(account_url($a));
+}
+sub admin_unlock ($c) {
+    my $s = $c->current;
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
+    my $r = eval { Hearth::Identity::Lock::unlock($c->app->store, $a->{account_id}, how => 'admin', by => $s->{email}) }
+        or return $c->admin_account_page($a, error => 'Could not unlock it: ' . Hearth::Util::errmsg($@));
+    $c->flash(notice => $r->{already} ? "$a->{email} was not locked." : "$a->{email} is unlocked: it can sign in again; it was told by mail.");
+    return $c->redirect_to(account_url($a));
+}
+# POST /admin/unlock-requests: id, answer=approve|deny, note
+sub admin_unlock_answer ($c) {
+    my $s = $c->current;
+    my $r = eval { Hearth::Identity::Lock::answer($c->app->store, scalar $c->param('id'), scalar $c->param('answer'), by => $s->{email}, note => scalar $c->param('note'), via => 'page') }
+        or return $c->admin_accounts(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?\s*$//r) . '.');
+    $c->flash(notice => "The request of $r->{email} is " . ($r->{state} eq 'approved' ? 'approved: the account is unlocked and was told by mail.' : 'turned down: the account stays locked and was told by mail.'));
+    return $c->redirect_to('/admin/accounts#unlock-requests');
+}
+
 sub link_base ($c) {
     my $u = $c->req->url->to_abs;
     my $scheme = $c->req->headers->header('X-Forwarded-Proto') // $u->scheme // 'http';
@@ -2246,21 +2403,24 @@ sub _token ($c) {
     return eval { $c->app->store->token($raw) };
 }
 
+# a link that sets a password: a reset or an invitation -- never another kind of one-time link (a recovery address's
+# confirmation, a notice's lock link: identity 030), whose holder must not get a password out of it
+sub _password_token ($c) { my $t = $c->_token; return ($t && ($t->{kind} // '') =~ /^(?:reset|invite)$/) ? $t : undef }
 sub reset_form ($c) {
-    my $t = $c->_token or return $c->render('expired', status => 404);
+    my $t = $c->_password_token or return $c->render('expired', status => 404);
     $c->stash(t => $t, error => undef);
     return $c->render('reset');
 }
 
 sub reset ($c) {
-    my $t = $c->_token or return $c->render('expired', status => 404);
+    my $t = $c->_password_token or return $c->render('expired', status => 404);
     my $store = $c->app->store;
     my ($new, $again) = map { $c->param($_) // '' } qw(password password2);
     $c->stash(t => $t);
     if (defined(my $why = $c->password_refusal($new, email => $t->{email}, name => $t->{display_name}))) { return $c->render('reset', error => $why, status => 400) }
     return $c->render('reset', error => 'The two copies differ.', status => 400) if $new ne $again;
     return $c->render('expired', status => 410) unless $t->{status} eq 'active';
-    $store->set_password($t->{account_id}, Hearth::Identity::Password::hash($new));
+    $store->set_password($t->{account_id}, Hearth::Identity::Password::hash($new), ($store->can('lock_cols') ? (link => $t->{kind}) : ()));
     $store->spend_token($c->param('token'));
     # a reset is for someone who may have lost control of the account: every session, personal API token, connected app
     # (the phone apps included: they sign in again) and trusted browser goes with the old password (security review
@@ -2299,6 +2459,8 @@ sub login ($c) {
         $c->stash(error => 'That email and password do not match an active account.', email => $email, next => $next);
         return $c->render('form', status => 401);
     }
+    # a locked account (identity 030): the right password hears that it is locked and how to unlock it, and nothing opens
+    return $c->locked_answer($a, $next) if defined $a->{locked_at};
     # the second factor (identity 011/013): an account with a confirmed factor is asked for it before any session exists --
     # unless this browser was trusted for 30 days (the cookie's token, bound to the account)
     if ($c->any_factor($a->{account_id})) {
@@ -2487,6 +2649,8 @@ sub basic_session ($c, $email, $pw) {
     }
     my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
     unless ($a && $a->{status} eq 'active') { Hearth::Identity::Password::check($pw, undef); return $c->_basic_fail($email, $client) }   # the same time as a wrong password
+    # a locked account opens nothing (identity 030); not a failure of the password, so not counted
+    if (defined $a->{locked_at}) { Hearth::Identity::Password::check($pw, undef); return undef }
     # a good check is remembered ten minutes -- keyed by the stored hash too, so a password changed anywhere (a reset, the
     # account page, the admin, another node) ends it at the next request (security review 2026-12-30, #2)
     my $hash = $store->password_hash($a->{account_id});
@@ -2743,6 +2907,93 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 /* ---- end app connect ---- */
 </script>
 </body></html>
+
+@@ lock.html.ep
+%# A notice mail's Lock link (Hearth::Identity::Lock): GET shows what the button does, POST locks; done => the account is locked
+%# (from the link, or from the account page's own button). Stash: t (the token's row, or { email }), done, how (unlock words), error.
+% layout 'hearth', title => ($done ? 'Locked' : 'Lock your account?'), app_name => 'Sign in';
+<div class="narrow">
+% if (!$t) {
+<h1>This link has expired</h1>
+<p class="lead">It was used already, is older than seven days, or never existed. Nothing was locked. If someone else may be in your account, sign in and lock it from Security on your account page, or ask an administrator.</p>
+<p><a class="btn btn-ghost" href="/login">Sign in</a></p>
+% } elsif ($done) {
+<h1>Locked</h1>
+<p class="lead"><%= $t->{email} %> is locked: everything that was signed in is signed out, nothing can sign in to it, and nothing is sent from it. Mail to it still arrives.</p>
+<p><%= stash('how') %></p>
+<p>Once it is unlocked, change the password at once.</p>
+% } else {
+<h1>Lock <%= $t->{email} %>?</h1>
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+<p class="lead">Locking signs out everything at once -- every browser, every app, every token -- and nothing can sign in or send mail from the account until it is unlocked. Mail to it still arrives. Do it when you did not do what the notice said.</p>
+<form method="post" action="/lock/<%= param('token') %>" class="panel"><div class="panel__body">
+  <p>Nothing happens until you press the button. The link works once.</p>
+  <div class="form-actions"><button type="submit" class="btn btn-danger">Lock my account</button></div>
+</div></form>
+% }
+</div>
+
+@@ unlock.html.ep
+%# The way back for a locked account: a code mailed to its confirmed recovery address (step code: the code box), or a request to
+%# the administrators. Every answer is the same whatever the address is. Stash: email, step, notice, error.
+% layout 'hearth', title => 'Unlock your account', app_name => 'Sign in';
+<div class="narrow">
+<h1>Unlock your account</h1>
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+<p class="lead">A locked account signs nothing in and sends nothing until it is unlocked. With a confirmed recovery address you unlock it yourself with a code mailed there; otherwise ask the administrators. An administrator's own account is unlocked on an operator node (<code>sudo hearth account unlock</code>) or by another administrator.</p>
+<form method="post" action="/unlock/code" class="panel"><div class="panel__body">
+  <h2 class="panel__title">A code to your recovery address</h2>
+  <div class="form-row"><label class="form-label" for="email">Your account's address</label>
+  <input class="form-input" id="email" name="email" type="email" autocomplete="username" required value="<%= $email %>"<%= $step eq 'code' ? '' : ' autofocus' %>></div>
+  <div class="form-actions"><button type="submit" class="btn<%= $step eq 'code' ? '' : ' btn-primary' %>"><%= $step eq 'code' ? 'Send another code' : 'Send me a code' %></button></div>
+</div></form>
+% if ($step eq 'code') {
+<form method="post" action="/unlock" class="panel"><div class="panel__body">
+  <input type="hidden" name="email" value="<%= $email %>">
+  <div class="form-row"><label class="form-label" for="code">The code from the mail</label>
+  <input class="form-input" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required autofocus></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Unlock</button></div>
+</div></form>
+% }
+<form method="post" action="/unlock/request" class="panel"><div class="panel__body">
+  <h2 class="panel__title">Ask the administrators</h2>
+  <div class="form-row"><label class="form-label" for="req-email">Your account's address</label>
+  <input class="form-input" id="req-email" name="email" type="email" autocomplete="username" required></div>
+  <div class="form-row"><label class="form-label" for="note">A few words for them <small>(optional)</small></label>
+  <input class="form-input" id="note" name="note" type="text" maxlength="500"></div>
+  <div class="form-actions"><button type="submit" class="btn">Send the request</button><a class="btn btn-ghost" href="/login">Back to sign in</a></div>
+</div></form>
+</div>
+
+@@ unlock_request.html.ep
+%# The lock mail's request link: a box for a few words, then the request is with the administrators. Stash: t, done, error.
+% layout 'hearth', title => 'Ask to be unlocked', app_name => 'Sign in';
+<div class="narrow">
+% if (!$t) {
+<h1>This link has expired</h1>
+<p class="lead">It was used already, is older than seven days, or never existed. <a href="/unlock">Ask from here instead</a>.</p>
+% } elsif ($done) {
+<h1>Asked</h1>
+<p class="lead">The administrators have your request to unlock <%= $t->{email} %>. You hear from them by mail.</p>
+% } else {
+<h1>Ask to unlock <%= $t->{email} %></h1>
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+<form method="post" action="/unlock/request/<%= param('token') %>" class="panel"><div class="panel__body">
+  <div class="form-row"><label class="form-label" for="note">A few words for the administrators <small>(optional)</small></label>
+  <input class="form-input" id="note" name="note" type="text" maxlength="500"></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Send the request</button></div>
+</div></form>
+% }
+</div>
 
 @@ form.html.ep
 % layout 'hearth', title => 'Sign in';
@@ -3264,6 +3515,13 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 %   }
 </ul>
 % }
+<h3 id="lock">Lock your account</h3>
+<p>If someone else may be in: locking signs everything out at once -- every session, this one too, every token, every app, every trusted browser -- and nothing can sign in or send mail until it is unlocked; mail to you still arrives. Security notices mailed to you carry the same button. To unlock it afterwards: <a href="/unlock">/unlock</a> (a code to your confirmed recovery address, or a request to the administrators)<%= Hearth::Login::App::Controller::Main::is_admin($s) ? '; as an administrator: sudo hearth account unlock on an operator node, or another administrator' : '' %>.</p>
+<form method="post" action="/account/lock">
+  <div class="form-row"><label class="form-label" for="lock-why">Why <small>(optional, a few words)</small></label><input class="form-input" id="lock-why" name="why" type="text" maxlength="200"></div>
+  <div class="form-row"><label class="form-label" for="lock-confirm">Type LOCK to confirm</label><input class="form-input" id="lock-confirm" name="confirm" type="text" autocomplete="off" spellcheck="false" required style="max-width:9rem"></div>
+  <div class="form-actions"><button type="submit" class="btn btn-danger">Lock my account</button></div>
+</form>
 </div></section>
 
 <section class="panel" id="recovery"><div class="panel__head"><h2 class="panel__title">Recovery address</h2></div><div class="panel__body">
@@ -3615,6 +3873,19 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <span class="text-muted"><%= $counts->{active} %> active account<%= $counts->{active} == 1 ? '' : 's' %> in all</span>
 </div>
 </div></section>
+% my $ur = stash('unlock_requests') // [];
+% if (@$ur) {
+<section class="panel" id="unlock-requests"><div class="panel__head"><h2 class="panel__title">Unlock requests <small>(<%= scalar @$ur %>)</small></h2></div><div class="panel__body">
+<p class="text-muted">Locked accounts asking to be let back in. Approve unlocks the account (it can sign in again and is told by mail); Turn down leaves it locked and tells it so. A locked administrator's account is unlocked on an operator node: <code>sudo hearth account unlock &lt;address&gt;</code>, or here by another administrator.</p>
+<div class="rows">
+%   for my $r (@$ur) {
+  <div class="item"><div class="who"><a class="addr" href="<%= Hearth::Login::App::Controller::Main::account_url($r) %>"><%= $r->{email} %></a><small><%= join(' · ', grep { defined && length } ('asked ' . when_text($r->{at}), ($r->{via} eq 'link' ? 'from the lock mail\'s link' : 'by the address'), (length($r->{client} // '') ? "from $r->{client}" : undef), ($r->{locked_at} ? 'locked ' . when_text($r->{locked_at}) : 'not locked any more'), ($r->{admin} ? 'an administrator' : undef), (length($r->{locked_why} // '') ? "why: $r->{locked_why}" : undef))) %></small><% if (length($r->{note} // '')) { %><small>"<%= $r->{note} %>"</small><% } %></div>
+  <div class="acts"><form method="post" action="/admin/unlock-requests"><input type="hidden" name="id" value="<%= $r->{id} %>"><input type="hidden" name="answer" value="approve"><button type="submit" class="btn btn-sm btn-primary">Approve</button></form>
+  <form method="post" action="/admin/unlock-requests"><input type="hidden" name="id" value="<%= $r->{id} %>"><input type="hidden" name="answer" value="deny"><button type="submit" class="btn btn-sm" onclick="return confirm('Turn down the request of <%= $r->{email} %>? The account stays locked.')">Turn down</button></form></div></div>
+%   }
+</div>
+</div></section>
+% }
 % if ($rows) {
 <section class="panel" id="results"><div class="panel__head"><h2 class="panel__title">Accounts <%= $listing %> <small>(<%= scalar @$rows %>)</small></h2></div><div class="panel__body">
 %   if (@$rows) {
@@ -3650,6 +3921,9 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <dl class="kv">
   <dt>Address</dt><dd><%= $a->{email} %></dd>
   <dt>Name</dt><dd><%= defined $a->{display_name} && length $a->{display_name} ? $a->{display_name} : '–' %></dd>
+% if ($a->{locked_at}) {
+  <dt>Locked</dt><dd id="locked">since <%= when_text($a->{locked_at}) %><%= length($a->{locked_why} // '') ? " ($a->{locked_why})" : '' %> -- nothing signs in, nothing is sent; mail still arrives</dd>
+% }
   <dt>Status</dt><dd><span class="status status--<%= $st %>" id="status"><%= ucfirst status_word($st) %></span><%= $stamp ? ' since ' . when_text($stamp) : '' %><%= $st eq 'disabled' ? ' -- signed out everywhere; sign-in and mail refused' : $st eq 'archived' ? ' -- locked out like a suspended account, everything kept, out of the lists' : '' %></dd>
   <dt>Roles</dt><dd><%= @$roles ? join(', ', @$roles) : 'none' %></dd>
   <dt>Since</dt><dd><%= when_text($a->{created_at}) || '?' %></dd>
@@ -3688,6 +3962,19 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 %   } else {
 <p>Signs them out everywhere; sign-in and mail to the account and its addresses are refused until unsuspended. Everything is kept.</p>
 <form method="post" action="/admin/accounts/status"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="status" value="disabled"><button type="submit" class="btn btn-danger" onclick="return confirm('Suspend <%= $a->{email} %>?')">Suspend</button></form>
+%   }
+</div></section>
+% }
+% if (!$me && $st eq 'active' && exists $a->{locked_at}) {
+<section class="panel" id="lock"><div class="panel__head"><h2 class="panel__title"><%= $a->{locked_at} ? 'Unlock' : 'Lock' %></h2></div><div class="panel__body">
+%   if ($a->{locked_at}) {
+<p>Locked<%= ' since ' . when_text($a->{locked_at}) %>. Unlocking lets it sign in again and tells it by mail; its sessions and tokens stay gone.</p>
+<form method="post" action="/admin/accounts/unlock"><input type="hidden" name="email" value="<%= $a->{email} %>"><button type="submit" class="btn btn-primary">Unlock</button></form>
+%   } else {
+<p>Not a suspension: everything signed in goes at once and nothing signs in or is sent until it is unlocked, but mail to it still arrives. The person is told by mail (and can ask to be unlocked).</p>
+<form method="post" action="/admin/accounts/lock"><input type="hidden" name="email" value="<%= $a->{email} %>">
+  <div class="form-row"><label class="sr-only" for="lock-why">Why</label><input class="form-input" id="lock-why" name="why" type="text" maxlength="200" placeholder="why (optional; the mail says it)"></div>
+  <div class="form-actions"><button type="submit" class="btn btn-danger" onclick="return confirm('Lock <%= $a->{email} %>?')">Lock</button></div></form>
 %   }
 </div></section>
 % }
@@ -3799,6 +4086,9 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 <h3>Passwords</h3>
   <%= $onoff->('revoke_all_default', 'The account page\'s "Also disconnect apps, revoke tokens, forget browsers" ticked by default') %>
   <%= $onoff->('weak_check', 'Refuse easy passwords (common words, the address, keyboard runs)') %><%= $num->('min_length', 'The shortest password') %>
+<h3>Security notices</h3>
+<p class="text-muted">The mails an account gets when its password, recovery address, second factor, apps or tokens change, with a Lock link in each. The first goes at once; what follows within the window comes in one follow-up mail when it ends; at most four a day.</p>
+  <%= $num->('notice_window_hours', 'The window, hours') %><%= $onoff->('notice_new_place', 'A notice for a sign-in from a new place') %>
 <p>Session ids stored hashed: <strong><%= $sec->{session_ids_hashed} ? 'yes' : 'no' %></strong><%= $sec->{session_ids_hashed} ? '' : ' -- turned on once by sudo hearth account sessions hash on an identity node, after every node runs 0.132 or later' %>.</p>
   <div class="form-row"><label class="form-label" for="sec-code">Code <small>(authenticator app, or a recovery code)</small></label>
   <input class="form-input" id="sec-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required style="max-width:9rem"></div>

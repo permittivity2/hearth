@@ -70,7 +70,7 @@ use Hearth::Identity::Password;
                      email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $self->_roles($t->{account_id}) };
         }
         # the refresh row, locked: alive, its session alive, its account active; says whether it is within the grace window
-        if ($sql =~ /WHERE t\.token_hash = \? AND t\.client_id = \? AND t\.kind = 'refresh' AND t\.expires_at > now\(\) AND s\.expires_at > now\(\) AND a\.status = 'active'\s+FOR UPDATE OF t/) {
+        if ($sql =~ /WHERE t\.token_hash = \? AND t\.client_id = \? AND t\.kind = 'refresh' AND t\.expires_at > now\(\) AND s\.expires_at > now\(\) AND a\.status = 'active'(?: AND a\.locked_at IS NULL)?\s+FOR UPDATE OF t/) {
             die "FOR UPDATE outside a transaction\n" unless $self->{in_tx};
             my $t = $self->_live_token($b[0]) or return undef;
             return undef unless $t->{client_id} eq $b[1] && $t->{kind} eq 'refresh';
@@ -180,7 +180,7 @@ is $st->find('ann@example.com')->{recovery_email}, undef, 'none set yet';
 my @sessions = $st->sessions_of(1); is $sessions[0]{via}, 'api', 'sessions_of says which are the API\'s'; is $sessions[0]{user_agent}, 'curl/8.5.0';
 # a page sign-in still writes the old column set (nothing is read ahead of a migration)
 $st->create_session(session_id => 'p' x 48, account_id => 1, days => 30, client => '198.51.100.1');
-like $dbh->{sql}[-2], qr/^INSERT INTO identity\.sessions \(session_id, account_id, expires_at, client\) VALUES \(\?, \?, now\(\) \+ make_interval\(days => \?\), \?\)$/, 'the page\'s INSERT names no API column';
+like +(grep { /^INSERT INTO identity\.sessions/ } @{ $dbh->{sql} })[-1], qr/^INSERT INTO identity\.sessions \(session_id, account_id, expires_at, client\) VALUES \(\?, \?, now\(\) \+ make_interval\(days => \?\), \?\)$/, 'the page\'s INSERT names no API column';
 is_deeply last_event(), { account_id => 1, event => 'login.ok', details => { client => '198.51.100.1' } }, 'and its audit says no via';
 delete $dbh->{sessions}{'p' x 48};
 

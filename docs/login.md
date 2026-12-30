@@ -642,6 +642,87 @@ ask the person to sign in again -- that is the point. HTTP Basic's ten-minute me
 the stored hash, so it ends at the next request; the WebDAV daemon's own 60-second memory of an answer may let a
 revoked personal token through for up to a minute.
 
+## Security notices
+Since 0.135 (identity 030; `Hearth::Security::Notice`) an account is told by mail when something happens to it that its
+owner should know of -- so that someone who got in with a stolen password or a session is noticed, and stopped with one
+click. The events:
+
+| What | When |
+|---|---|
+| a password reset asked for / completed | a reset link made (the forgot page, an administrator's reset link) / a password set with one |
+| the password changed | the account page, the API, an administrator (page or API), root's `hearth account passwd`, Roundcube's Settings > Password (the database function queues it itself) |
+| the recovery address set, changed or cleared | -- the OLD address hears of a change too, when it was confirmed |
+| a second factor turned on or off, new recovery codes | the authenticator app, the code by mail, an operator's reset |
+| an app allowed in, a personal API token made | OAuth consent; create-token / the account page |
+| a sign-in from a new place | a client network (an IPv4 /24, an IPv6 /64) and browser family not seen in 30 days -- only once the account has a history (its first sign-in after the upgrade only starts one); the realm's `notice_new_place` switches it off |
+| the account locked or unlocked, an unlock request turned down | "Locking an account" below |
+| suspended / active again | an administrator |
+| a new device | the devices' module calls `Hearth::Security::Notice::new_device` (registered; no caller yet) |
+
+Every door is covered because the notices hang off the identity store's own audit rows (`Store::_audit` ->
+`from_audit`): whatever page, ability or verb made the change, the event is queued in `identity.security_events` with
+where it came from (the client address and the browser, from the request the daemon is serving) and who did it when that
+was not the account itself.
+
+**Where they go.** The account's own address (while its mailbox takes mail: a suspended or archived one's does not; a
+locked one's does), and its recovery address once that is **confirmed** -- never an unconfirmed one, so pointing the
+recovery address elsewhere does not hide the mail. A sign-in from a new place goes to the account's own address alone.
+One mail per address per event, never two.
+
+**How often** (people tire of mail fast). `hearth fleet requests run` sends them once a minute on every login node (no
+timer of its own; an advisory lock lets one node of the pool send):
+
+- the first event goes at once (within the minute);
+- what happens after it within the window (`notice_window_hours`, 6) folds into ONE follow-up mail, "N more things
+  happened", sent when the window ends; the same event again and again (reset links asked for) is one line with a count;
+- at most four notice mails per account in any 24 hours; the rest wait for the next day's digest;
+- a lock and an unlock go at once whatever the window and the count say.
+
+**What a mail says.** What happened, when (UTC), from where (the address and the browser) and by whom, then -- when it
+was not the person -- a **Lock my account** link: `login.<base_domain>/lock/<token>`, a one-time token of its own in every
+mail (identity.tokens kind `lock`, 7 days, bound to no session; a later mail never voids an earlier one's), which opens a
+page with one button: no sign-in needed. And how to unlock afterwards. A send that fails everywhere is tried again the next
+minute (for a day; then dropped and audited `mail.failed`). A lock link never sets a password (`/reset/` and
+accept-invitation take a reset or an invitation link only).
+
+## Locking an account
+A **lock** is not a suspension (docs/glossary.md "lock"). Locked (`identity.accounts.locked_at`), an account:
+
+- cannot sign in on any door: the sign-in page, the API's sign-in, HTTP Basic (calendar and contacts sync, WebDAV),
+  IMAP and SMTP submission (Dovecot's passdb asks `locked_at` once the mail role may read it -- `hearth apply` on the
+  mail nodes grants it), XOAUTH2, OAuth;
+- has every session, personal API token, connected app and trusted browser revoked at lock time, and each credential
+  remembered (`identity.lock_tombstones`), so a client that still sends one is answered 403 with why, not a bare 401;
+- sends nothing (Postfix's submission check `identity.send_check` answers REJECT);
+- still RECEIVES mail: delivery does not ask the lock. (A suspension refuses mail too.)
+
+The right password at a door hears that the account is locked and how to unlock it -- an **administrator's** account
+hears exactly one line and nothing else: `Your account is locked. ssh to <controller> and run: sudo hearth account
+unlock <email>` (`features.login.controller`, else "an operator node of this realm"). Over the API: 403 with `locked: true`
+(and `how`, the unlock page, for an ordinary account); hearth-cli prints the line.
+
+Who locks: the person from a notice mail's link (`/lock/<token>`, the API's `lock-by-link`) or from the account page
+(Security -> Lock your account, type LOCK; the API's `lock-account`, `hearth-cli lock LOCK`); an administrator (the
+admin page's account page, `admin-lock-account`, `hearth-cli admin accounts lock`); root (`sudo hearth account lock
+<email> [--why <words>]`). Each is audited `account.locked` with how, and mailed.
+
+The ways back, all at `login.<base_domain>/unlock` (and the API: `unlock-send-code`, `unlock-with-code`,
+`unlock-request`; `hearth-cli unlock code|with-code|request`), which answer the same words whatever the address is and
+allow ten asks per client address in 15 minutes:
+
+- **a code to the confirmed recovery address** (an ordinary account): ten digits, ten minutes, five tries, three mails an
+  hour; the address and the code unlock it;
+- **a request to the administrators**: by the address, or by the link in the lock's own mail (no typing); they see it on
+  the admin page's Accounts (Unlock requests: Approve / Turn down), `admin-unlock-requests` /
+  `admin-unlock-request-answer`, `hearth-cli admin accounts unlock-requests|unlock-request`, `sudo hearth account
+  unlock-requests [--all] | approve|deny <id>`; the account is told by mail either way;
+- **an administrator** unlocks any account, another administrator's too (the admin page, `admin-unlock-account`,
+  `hearth-cli admin accounts unlock`); root: `sudo hearth account unlock <email>` -- the only way for a locked
+  administrator on their own.
+
+Unlocking clears the lock, the tombstones and a pending code; the sessions and tokens stay gone. Audited
+`account.unlocked` and mailed.
+
 ## Passwords
 A new password is 10 characters or more (the realm's `min_length`, Sign-in security settings below: 8 to 128), and
 -- while the realm's `weak_check` is on, the default -- not one that is too easy to guess
@@ -703,6 +784,8 @@ the config file (`Hearth::Identity::Security`):
 | `revoke_all_default` | off | the account page's "Also disconnect apps ..." box ticked by default (and change-password's `revoke_all` when left out) |
 | `weak_check` | on | refuse easy passwords ("Passwords") |
 | `min_length` | 10 | the shortest password a person or an administrator may choose (8..128) |
+| `notice_window_hours` | 6 | the security notices: further events within this many hours of a notice mail fold into one follow-up ("Security notices"; 1..48) |
+| `notice_new_place` | on | a notice for a sign-in from a new place |
 | `session_ids_hashed` | -- | read-only here: `sudo hearth account sessions hash` turns it on ("Sessions") |
 
 Three ways to change them, each audited `settings.changed` { name, from, to } on the account that did it:

@@ -101,7 +101,7 @@ my $x = { store => $st, identity => $ids, requests => undef, cfg => { base_domai
     like "@{ $q->{words} }", qr/To buy it: sudo hearth domains buy cheap\.example --registrar t --confirm cheap\.example --cost 9\.73 --quote \Q$q->{quote_id}\E/, 'the line that buys it names it';
     my $row = Hearth::Domains::Buy::quote_row($dbh, $q->{quote_id});
     is $row->{cost_cents}, 973, 'the price'; is $row->{registrar}, 't'; is $row->{domain}, 'cheap.example';
-    my $off = Hearth::Domains::Buy::quote({ %$bx, cfg => { features => {} } }, 'cheap.example');
+    my $off = Hearth::Domains::Buy::quote({ %$bx, cfg => { features => { domains => { buy => { max_usd => 0 } } } } }, 'cheap.example');
     is $off->{quote_id}, undef, 'buying off: no quote';
     like exception(sub { Hearth::Domains::Buy::buy($bx, 'cheap.example', confirm => 'cheap.example', cost => '9.73') }), qr/--quote is the quote id the dry run gave/, 'no quote: refused';
     like exception(sub { Hearth::Domains::Buy::buy($bx, 'cheap.example', confirm => 'cheap.example', cost => '9.73', quote => '00000000-0000-4000-8000-000000000000') }), qr/no such quote \(00000000-0000-4000-8000-000000000000\): run the dry run again for one/, 'an unknown quote';
