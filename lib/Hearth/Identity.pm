@@ -39,7 +39,7 @@ sub verbs ($self) {
         { name => 'role', args => '<email> grant|revoke <role>', summary => 'change roles', code => 'cmd_role', root => 1 },
         { name => 'roles', summary => 'the roles that exist', code => 'cmd_roles', root => 1, read => 1 },
         { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
-        { name => 'sessions', args => 'purge', summary => 'delete expired sessions and spent or expired one-time links', code => 'cmd_sessions', root => 1 },
+        { name => 'sessions', args => 'purge|hash', summary => 'purge: delete expired sessions and spent or expired one-time links; hash: store session ids as hashes from now on and rewrite the plain ones (once every node runs this version)', code => 'cmd_sessions', root => 1 },
         { name => 'audit', args => '[<email>] [--last <count>] [--since <when>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes; --since 24h, 7d, a date or a stamp', code => 'cmd_audit', root => 1, read => 1 },
         { name => '2fa', args => 'status <email>', summary => 'the account\'s second factor: the authenticator app and the code by mail (since when, last used), recovery codes left, the recovery address and its confirmation, trusted browsers, the last step-ups', code => 'cmd_2fa', root => 1, read => 1 },
         { name => '2fa', args => 'reset <email>', summary => 'remove the account\'s factors, recovery codes and trusted browsers (a person locked out of theirs): audited, the person told by mail; they enrol again on the account page', code => 'cmd_2fa', root => 1 },
@@ -537,7 +537,16 @@ sub cmd_2fa_lifetime ($self, @args) {
 
 sub cmd_sessions ($self, $action = '', @args) {
     $self->getopts(\@args);
-    die "usage: hearth account sessions purge\n" unless $action eq 'purge' && !@args;
+    die "usage: hearth account sessions purge|hash\n" unless ($action eq 'purge' || $action eq 'hash') && !@args;
+    if ($action eq 'hash') {
+        # docs/login.md "Sessions": run once every node of the realm reads hashed ids (this version); a node still on an
+        # older one would not find a session made or rewritten after this
+        if ($self->dry_run) { $self->say('identity: would store new session ids as hashes and rewrite the live plain ones (nobody is signed out)'); return 0 }
+        my $r = $self->store->hash_sessions;
+        $self->say("identity: session ids are stored as hashes from now on; $r->{hashed} live session" . ($r->{hashed} == 1 ? '' : 's') . ' rewritten'
+            . ($r->{expired} ? ", $r->{expired} expired deleted" : '') . ($r->{left} ? "; $r->{left} could not be rewritten (run it again)" : ''));
+        return $r->{left} ? 1 : 0;
+    }
     if ($self->dry_run) { $self->say('identity: would delete expired sessions and spent or expired one-time links'); return 0 }
     my $n = $self->store->purge_sessions;
     my $t = $self->store->can('purge_tokens') ? $self->store->purge_tokens : 0;

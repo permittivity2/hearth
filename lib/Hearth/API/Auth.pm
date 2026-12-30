@@ -263,6 +263,7 @@ sub change_password ($c) {
     my $store = $c->app->identity;
     return $c->api_error(403, 'the current password is not right') unless Hearth::Identity::Password::verify($cur, $store->password_hash($me->{account_id}));
     return $c->api_error(400, 'the new password must be at least 10 characters') if length($new) < 10;
+    if (defined(my $why = Hearth::Identity::Password::weak($new, email => $me->{email}, name => $me->{display_name}, realm => $c->app->base_domain))) { return $c->api_error(400, "the new password is too easy to guess: $why") }
     $store->set_password($me->{account_id}, Hearth::Identity::Password::hash($new), via_of($me));
     my $n = $store->delete_other_sessions($me->{account_id}, $me->{session_id} // '', via_of($me));
     return $c->render(json => { ok => \1, other_sessions_ended => $n + 0 });
@@ -592,6 +593,7 @@ sub accept_invitation ($c) {
     my $t = $raw =~ /^[A-Za-z0-9]{32,128}$/ ? eval { $store->token($raw) } : undef;
     return $c->api_error(410, 'this link is not valid any more') unless $t && ($t->{status} // '') eq 'active';
     return $c->api_error(400, 'the password must be at least 10 characters') if length($pw) < 10;
+    if (defined(my $why = Hearth::Identity::Password::weak($pw, email => $t->{email}, name => $t->{display_name}, realm => $c->app->base_domain))) { return $c->api_error(400, "the password is too easy to guess: $why") }
     $store->set_password($t->{account_id}, Hearth::Identity::Password::hash($pw), via => 'api', link => $t->{kind});
     $store->spend_token($raw);
     $store->delete_other_sessions($t->{account_id}, '', via => 'api');

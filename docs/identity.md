@@ -19,6 +19,7 @@ sudo hearth account role <email> grant|revoke <role>
 sudo hearth account roles
 sudo hearth account deprovision <email> [--purge] [--dry-run]
 sudo hearth account sessions purge                       delete expired sessions and spent or expired one-time links
+sudo hearth account sessions hash                        store session ids as hashes from now on and rewrite the plain ones (docs/login.md "Sessions")
 sudo hearth account alias add <address> <email> [--forward-to <outside>]   an extra address for an account
 sudo hearth account alias remove <address> | list [<email>]
 sudo hearth account alias disable|enable <address>          pause an alias (mail to it is refused) or resume it

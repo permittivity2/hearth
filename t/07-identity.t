@@ -84,6 +84,7 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
     sub grant ($self, $id, $r, %o) { push @{ $self->{accounts}{$id}{roles} }, $r; $self->_rec('grant', $id, $r, { %o }); 1 }
     sub revoke ($self, $id, $r, %o) { $self->{accounts}{$id}{roles} = [ grep { $_ ne $r } @{ $self->{accounts}{$id}{roles} } ]; $self->_rec('revoke', $id, $r); 1 }
     sub purge_sessions ($self) { $self->_rec('purge_sessions'); return $self->{sessions_purged} }
+    sub hash_sessions ($self) { $self->_rec('hash_sessions'); return { hashed => 2, left => 0, expired => 1 } }
     sub purge_tokens ($self) { $self->_rec('purge_tokens'); return 2 }
     sub password_hash ($self, $id) { return $self->{accounts}{$id}{hash} }
     sub create_token ($self, $id, $kind, $hours) { my $raw = "tok$kind" . ++$self->{ntok} . ('x' x 30); $self->{tokens}{$raw} = { account_id => $id, kind => $kind, hours => $hours }; $self->_rec('create_token', $id, $kind, $hours); return $raw }
@@ -281,6 +282,11 @@ is Hearth::Identity::since_epoch('2026-12-25'), 1798156800, 'a date is midnight 
 ($rc, $out, $err) = run('--json', 'account', 'audit', '--last', '2'); like $out, qr/"event" : "login\.failed"/, 'json';
 ($rc, $out, $err) = run('account', 'sessions', 'purge');
 like $out, qr/3 expired sessions and 2 spent or expired links deleted/, 'sessions purge: sessions and one-time links';
+($rc, $out, $err) = run('account', 'sessions', 'hash');
+is $rc, 0, 'sessions hash ok' or diag $err;
+like $out, qr/^identity: session ids are stored as hashes from now on; 2 live sessions rewritten, 1 expired deleted$/m, 'sessions hash: what it did' or diag $out;
+($rc, $out, $err) = run('account', 'sessions', 'nonsense');
+like $err, qr{usage: hearth account sessions purge\|hash}, 'sessions: purge or hash';
 ($rc, $out, $err) = run('account', 'roles');
 like $out, qr/^admin\s+may administer/m, 'roles listed';
 

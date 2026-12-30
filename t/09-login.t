@@ -445,6 +445,8 @@ $t->get_ok('/account')->content_like(qr/Signed out of \d+ other sessions?/)->con
 $t->post_ok('/account/password' => \%origin => form => { current => 'wrong', password => 'new sesame pw!', password2 => 'new sesame pw!' })->status_is(400)->text_like('.error' => qr/current password is not right/);
 $t->post_ok('/account/password' => \%origin => form => { current => 'open sesame', password => 'new sesame pw!', password2 => 'other' })->status_is(400)->text_like('.error' => qr/two copies/);
 $t->post_ok('/account/password' => \%origin => form => { current => 'open sesame', password => 'short', password2 => 'short' })->status_is(400)->text_like('.error' => qr/at least 10 characters/);
+$t->post_ok('/account/password' => \%origin => form => { current => 'open sesame', password => 'Password123!', password2 => 'Password123!' })->status_is(400)->text_like('.error' => qr/too easy to guess: it is a common word/, 'a common word with digits around it is refused');
+ok Hearth::Identity::Password::verify('open sesame', $store->password_hash(1)), '... and the password is unchanged';
 $store->create_session(session_id => 'y' x 48, account_id => 1, days => 7, client => 'elsewhere');
 $t->post_ok('/account/password' => \%origin => form => { current => 'open sesame', password => 'new sesame pw!', password2 => 'new sesame pw!' })->status_is(302)->header_is(Location => '/account');
 ok Hearth::Identity::Password::verify('new sesame pw!', $store->password_hash(1)), 'password changed'; ok !$store->{sessions}{'y' x 48}, 'other sessions signed out'; ok $store->{sessions}{$sid}, 'this one kept';

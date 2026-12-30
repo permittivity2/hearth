@@ -554,7 +554,11 @@ hearthd version and the one apt would install -- replaced every minute.
   `backup.run` (target = the node) and `<feature>.purge-account { email, account_id }` for mail, drive, calendar and
   webmail (the last: the account's Roundcube user and, by cascade, its identities, preferences and caches, on any webmail
   node) -- queued by the admin page's Delete, the API's delete-account and `hearth account deprovision --purge` for the
-  features not on the node it runs on (`docs/backup.md`, `docs/mail.md`, `docs/identity.md`).
+  features not on the node it runs on (`docs/backup.md`, `docs/mail.md`, `docs/identity.md`). The worker carries out a
+  purge-account only for an address that is **no live account** at the moment it runs (no row, or its status deleted):
+  a row naming a live account -- one made again under the same address since the delete, or a row nobody should have
+  queued -- fails with *refused: <address> is still an account (status ...): nothing removed*, and so does one when
+  the accounts table cannot be read.
   The calendar feature adds **`calendar.import { import_id, account_id }`** -- not a button of the admin page but a person's own
   import of a calendar file too big for its request (`docs/calendar.md`, "Importing a calendar"): the calendar page or the API
   queues the row with the file's bytes in `calendar.imports`, and any calendar node's worker writes the events over CalDAV as
