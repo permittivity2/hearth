@@ -193,7 +193,7 @@ sub cli_words ($self, $a) {
 sub mcp_tool ($a) {
     return (undef, 'an ability for anyone (no token) is not a tool') if $a->{who} eq 'anyone';
     return (undef, 'the account\'s own doors (sessions, the password, personal tokens, the second factor, the connected apps) are never tools: the person does these on the account page or with hearth-cli') if $a->{path} =~ m{^/auth(?:/|$)};
-    return (undef, 'it carries bytes in or out, which a tool cannot: the API itself does this') if exists $a->{mcp} && !$a->{mcp};
+    return (undef, $a->{mcp_why} // 'it carries bytes in or out, which a tool cannot: the API itself does this') if exists $a->{mcp} && !$a->{mcp};
     return ($a->{id}, undef);
 }
 # the arguments of a tools/call, from the examples: every parameter by name (a path one, a query one, a body one alike); a

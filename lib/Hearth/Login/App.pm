@@ -1666,7 +1666,7 @@ sub domains_buy_view ($c) {
     my @facts = $c->facts('domains');
     return undef unless $dst || @facts;
     my $dbh = $dst ? $dst->dbh : ($c->app->store->can('dbh') ? $c->app->store->dbh : undef);
-    return Hearth::Domains::Buy::settings_view($dbh, $c->app->hearth, config => Hearth::Domains::Buy::config_from_facts(\@facts, $c->app->hearth));
+    return Hearth::Domains::Buy::settings_view($dbh, $c->app->hearth, config => Hearth::Domains::Buy::config_from_facts(\@facts, $c->app->hearth), candidates => [ Hearth::Domains::Buy::buy_registrars(\@facts) ]);
 }
 # POST /admin/settings/domains-buy: max_usd, per_day (a number, or default=max_usd|per_day|both for the config's); audited
 sub admin_settings_domains_buy ($c) {
@@ -1702,7 +1702,7 @@ sub admin_settings_domains_buy ($c) {
         $c->res->headers->header('Retry-After' => 600) if $reason eq 'too_many';
         return $c->admin_settings(error => 'Changing the purchase guard needs a fresh code: ' . ucfirst($why) . '.', status => ($reason eq 'too_many' ? 429 : $reason eq 'missing' ? 400 : 403));
     }
-    my $v = eval { Hearth::Domains::Buy::set_realm($dbh, $c->app->hearth, %set, by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page', audit => sub ($id, $event, $d) { $store->audit($id, $event, $d) }) }
+    my $v = eval { Hearth::Domains::Buy::set_realm($dbh, $c->app->hearth, %set, by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page', audit => sub ($id, $event, $d) { $store->audit($id, $event, $d) }, candidates => [ Hearth::Domains::Buy::buy_registrars([ $c->facts('domains') ]) ]) }
         or return $c->admin_settings(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?$//r) . '.', status => 400);
     $c->app->log->info('domain purchase guard set by ' . Hearth::Util::one_line($s->{email}) . ": max_usd $v->{max_usd}, per_day $v->{per_day}");
     $c->flash(notice => ($v->{on} ? "Buying domains is on: at most \$$v->{max_usd} an order" : 'Buying domains is off (the ceiling is 0)') . ", $v->{per_day} order" . ($v->{per_day} == 1 ? '' : 's') . ' in any 24 hours.');

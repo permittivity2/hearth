@@ -291,6 +291,9 @@ hearth-cli admin domains buy-status newname.example <request_id>           # dom
 hearth-cli admin domains buy newname.example --confirm newname.example --cost 9.73 --quote-id <quote_id>
 ```
 
+- **The registrar account's cap** (identity 027, "Registrar accounts: caps and who may buy" below) is the ceiling since
+  0.134.0: what may be spent at the account in any window of days; the numbers below are the DEFAULT registrar's cap
+  where it has none of its own, and an account that is not the default buys nothing until it has a cap.
 - **Off by default.** `features.domains.buy.max_usd` (0) is the ceiling of one order in dollars on the domains nodes;
   0 means buying is off. `per_day` (1) orders in any 24 hours at most. **The realm's settings come first**: an
   administrator sets either number for the whole realm on the admin page (Settings -> Buying domains), over the API
@@ -333,6 +336,62 @@ hearth-cli admin domains buy newname.example --confirm newname.example --cost 9.
 
 A bought domain is not served yet: `hearth domains add <domain> --registrar <account>` brings it into the realm (its
 zone, mail, certificate, then its nameservers at the registrar). Renewals, transfers and top-ups are not wired.
+
+## Registrar accounts: caps and who may buy
+
+The registrar accounts (features.registrar.providers and a root-only key file each, on the domains nodes; docs/registrar.md)
+are administered from the API, hearth-cli and the terminal; the rules an administrator sets live in the realm's database
+(identity 027, `identity.registrar_policies`; `Hearth::Domains::Policy`). The API knows the accounts from the domains
+nodes' facts (every minute: name, type, the settings that are no secret, whether the key file is there, the config's
+problems, the capabilities) -- never a key, never a key file's path.
+
+```sh
+hearth-cli admin domains registrars ls                        # registrars: every account, its nodes, cap and spend, allow/deny, the default, the last check
+hearth-cli admin domains registrars types                     # registrar-types: what adding each type takes, what each can do
+hearth-cli admin domains registrars show pb                   # registrar: one account and its recent purchases
+hearth-cli admin domains registrars add pb --type porkbun --wait    # registrar-add: the key asked for at the prompt (two lines for porkbun)
+hearth-cli admin domains registrars add nc --type namecheap --user you --client-ip 203.0.113.5
+hearth-cli admin domains registrars verify pb                 # registrar-verify: one cheap read at the registrar; status <request_id> shows it
+hearth-cli admin domains registrars default pb                # set-registrar-default (a fresh code is asked for)
+hearth-cli admin domains registrars cap pb --max-usd 25 --days 7    # set-registrar-cap (0 = no limit; default = $0.01 a day, off)
+hearth-cli admin domains registrars allow pb ann@example.com 12     # set-registrar-allow: all | none | default | addresses and ids
+hearth-cli admin domains registrars deny pb none                    # set-registrar-deny: all (the default) | none | default | a list
+sudo hearth domains registrars ls|types|show|add|verify|default|cap|allow|deny ...   # the same as root on a domains node, no code
+```
+
+- **Capabilities** are read from the driver, never guessed: a capability is true when the type's class has the calls
+  behind it (`Hearth::Registrar::Provider->capabilities`): verify, list, info, nameservers, set_nameservers, glue,
+  set_glue, contacts, set_contacts, search, purchase, tld_rules, auto_renew, renew, transfer. Porkbun: everything but
+  auto_renew, renew and transfer; Namecheap: no purchase and no TLD rules either; the fake: verify, list, info,
+  nameservers, set_nameservers, search, purchase.
+- **Setting one up from the API.** `registrar-add` checks the type and its fields and (porkbun) that the key is a
+  pk1_/sk1_ pair, then queues the fleet request `domains.registrar-add` for the domains vip holder with the key **sealed**
+  (`Hearth::Registrar::Seal`: AES-256-GCM under a key derived from the realm's login secret, bound to the account's name
+  and the request): the holder opens it, writes `/etc/hearth/secrets/registrar-<name>.key` (root, 0600) and the config
+  drop-in (what `hearth registrar provider add` does), checks the account once and records the check. The sealed copy is
+  removed from the queue the minute the request has run, failed or expired; list-requests never answers it; the key is
+  never answered, logged or audited. The holder needs the registrar feature enabled; the other members of a pool take the
+  account with `sudo hearth export | sudo hearth import` (the request's words say so).
+- **The default registrar for buying** is the realm's choice (`identity.settings` `domains_default_registrar`), else the
+  only account that registers by API. A purchase that names no account uses it (where the node holds it). When a second
+  account that buys is added from the API, the default there was (the only one) is made the realm's choice first, so
+  buying at it never turns off by surprise.
+- **The cap** of an account: what may be spent there in any `days` days (`max_usd`, 0 = no limit). A purchase is refused
+  when its price and the window's orders at the account (sent or ordered) would pass it. Not set, an account has the
+  DEFAULT cap, **$0.01 a day: buying there is off**. The default registrar's cap not set is the realm's older guard --
+  `domains-buy-settings`' max_usd (the realm's setting, else features.domains.buy.max_usd) a day, 0 = off -- so a realm
+  that set one before goes on as it was. `domains-buy-settings` answers the default registrar's cap (with every field it
+  had, and `registrar`, `days`, `unlimited`, `cap_from` beside them); `set-domains-buy-settings` sets it (an own cap the
+  default registrar had gives way). `per_day` stays the realm's count of orders in any 24 hours, whatever the account.
+- **Who may buy** at an account (for the accounts' own purchases; `Hearth::Domains::Policy::may_purchase($store,
+  $account, $registrar_account)` answers (1) or (0, the reason)): administrators always; anyone else is refused when
+  `deny` names them and allowed when `allow` does. Each rule is "all", "none" or a list of addresses and account ids; the
+  defaults are allow "none", deny "all" -- **deny wins**, so nobody but the administrators buys until an administrator
+  sets deny to none or a list, and allows the account.
+- **Changing a cap, a rule or the default asks for a fresh second-factor code** on top of the admin token
+  (`Hearth::Identity::StepUp`, purpose `registrars.settings`); a bad value is refused before the code is looked at. Every
+  change is audited `settings.changed` (name registrar_cap, registrar_allow, registrar_deny or domains_default_registrar,
+  from and to in words). `sudo hearth domains registrars ...` stays root's, with no code.
 
 ## Assigning
 

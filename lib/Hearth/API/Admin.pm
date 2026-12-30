@@ -61,6 +61,17 @@ use Hearth::Domains::Store ();
 #   POST   /api/v1/admin/managed-domains/<d>/buy      domains-buy: {registrar?, years?, confirm?, cost?, quote_id?}: the fleet request domains.buy for the
 #                                                     vip holder (a dry run unless confirm + cost + quote_id; Hearth::Domains::Buy guards the money)
 #   GET    /api/v1/admin/managed-domains/<d>/buy/<n>  domains-buy-status: that request's state, its words, and the dry run's quote
+#   GET    /api/v1/admin/registrars/types             registrar-types: the drivers, what adding one takes, what each can do
+#   GET    /api/v1/admin/registrars                   registrars: every account (the domains nodes' facts) with its cap, rules, check
+#   POST   /api/v1/admin/registrars                   registrar-add: {name, type, <its fields>, key[, secret]} -> 202: the fleet request
+#                                                     domains.registrar-add for the vip holder, the key SEALED (Hearth::Registrar::Seal)
+#   PUT    /api/v1/admin/registrars/default           set-registrar-default: {name|none, code}
+#   GET    /api/v1/admin/registrars/requests/<n>      registrar-request: a registrar-add or -verify request's state and words
+#   GET    /api/v1/admin/registrars/<name>            registrar: one account, its recent purchases
+#   POST   /api/v1/admin/registrars/<name>/verify     registrar-verify -> 202: the fleet request domains.registrar-verify
+#   PUT    /api/v1/admin/registrars/<name>/cap        set-registrar-cap: {max_usd?, days?, code}
+#   PUT    /api/v1/admin/registrars/<name>/allow      set-registrar-allow: {who, code}
+#   PUT    /api/v1/admin/registrars/<name>/deny       set-registrar-deny: {who, code}
 #   GET    /api/v1/admin/billing/customers         billing-customers: the realm's Stripe customers (Hearth::API::Billing)
 #   GET    /api/v1/admin/oauth-clients                oauth-clients: the apps registered with the login service (OAuth 2.1), each with how
 #                                                     many accounts allowed it (docs/api.md "Apps and AI clients")
@@ -138,6 +149,8 @@ sub account_view ($c, $a) {
 # a request row for the list: the page's words, the times as ISO 8601
 sub request_item ($r) {
     my $row = Hearth::Identity::Admin::request_row($r);
+    # a sealed registrar key (domains.registrar-add) is never answered, sealed or not
+    $row->{args} = { map { ($_ => $row->{args}{$_}) } grep { !/^(?:sealed_key|key_ref)$/ } keys %{ $row->{args} } } if ref $row->{args} eq 'HASH' && ($row->{kind} // '') eq 'domains.registrar-add';
     return { map { $_ => ($_ =~ /_at$/ ? iso($row->{$_}) : $row->{$_}) } grep { $_ ne 'args_text' } keys %$row };
 }
 sub no_overview ($c) { return $c->api_error(404, 'no fleet overview yet: no master of this realm has refreshed it (on a master -- sudo hearth fleet key, fleet.nodes in the config -- hearth-fleet-refresh.timer keeps it every minute in the realm\'s database, where every login node reads it)') }
@@ -172,7 +185,8 @@ sub set_second_factor_lifetime ($c) {
 # the domain purchase guard (Hearth::Domains::Buy): the realm's settings over the domains nodes' config file (their facts)
 sub buy_config_of ($app) { require Hearth::Domains::Buy; return Hearth::Domains::Buy::config_from_facts(facts($app), $app->hearth) }
 sub domains_buy_settings_json ($app, $dbh) {
-    my $v = Hearth::Domains::Buy::settings_view($dbh, $app->hearth, config => buy_config_of($app));
+    my $f = facts($app);
+    my $v = Hearth::Domains::Buy::settings_view($dbh, $app->hearth, config => Hearth::Domains::Buy::config_from_facts($f, $app->hearth), candidates => [ Hearth::Domains::Buy::buy_registrars($f) ]);
     $v->{updated_by} = undef if defined $v->{updated_by} && !length $v->{updated_by};
     return $v;
 }
@@ -212,11 +226,196 @@ sub set_domains_buy_settings ($c) {
         $c->res->headers->header('Retry-After' => 600) if $reason eq 'too_many';
         return $c->api_error($reason eq 'missing' ? 400 : $reason eq 'too_many' ? 429 : 403, "changing the purchase guard needs a fresh second-factor code: $why", reason => $reason);
     }
-    eval { Hearth::Domains::Buy::set_realm($dbh, $app->hearth, %set, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api', audit => sub ($id, $event, $d) { $store->audit($id, $event, $d) }); 1 }
+    eval { Hearth::Domains::Buy::set_realm($dbh, $app->hearth, %set, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api', audit => sub ($id, $event, $d) { $store->audit($id, $event, $d) }, candidates => [ Hearth::Domains::Buy::buy_registrars(facts($app)) ]); 1 }
         or return $c->api_error(400, Hearth::Util::errmsg($@));
     my $v = domains_buy_settings_json($app, $dbh);
     return $c->render(json => { %$v, said => ($v->{on} ? "Buying is on: at most \$$v->{max_usd} an order" : 'Buying is off (the ceiling is 0)') . ", $v->{per_day} order" . ($v->{per_day} == 1 ? '' : 's') . ' in any 24 hours.' });
 }
+
+# ---- the registrar accounts (docs/domains.md "Registrar accounts"; Hearth::Domains::Registrars, ::Policy) ---------------
+use constant NO_RULES => 'the registrar rules are not in the realm\'s database yet (identity 027): hearth apply on an identity node after the upgrade';
+use constant RESERVED_NAMES => qw(types default requests);
+sub reg_dbh ($app) { my $s = $app->identity; return $s->can('dbh') ? $s->dbh : undef }
+sub reg_context ($app) {
+    require Hearth::Domains::Registrars; require Hearth::Domains::Policy; require Hearth::Domains::Buy;
+    my $f = facts($app);
+    my $acc = Hearth::Domains::Registrars::accounts($f);
+    return { facts => $f, accounts => $acc, candidates => Hearth::Domains::Registrars::candidates($acc), config => Hearth::Domains::Buy::config_from_facts($f, $app->hearth) };
+}
+# a fresh code for the registrar rules (Hearth::Identity::StepUp, purpose registrars.settings): 1, or undef with the refusal rendered
+sub fresh_code ($c, $b, $purpose = 'registrars.settings') {
+    my $me = $c->api_current;
+    for my $k (qw(code recovery_code)) { if (ref $b->{$k}) { $c->api_error(400, "$k is a single value"); return undef } }
+    require Hearth::Identity::StepUp;
+    my %code = defined $b->{recovery_code} && !(defined $b->{code} && length $b->{code}) ? (recovery_code => $b->{recovery_code}) : Hearth::Identity::StepUp::typed($b->{code});
+    my ($ok, $why, $reason) = Hearth::Identity::StepUp::confirm($c->app->identity, $me->{account_id}, %code, purpose => $purpose, session_id => $me->{session_id}, client => $c->tx->remote_address, via => 'api');
+    return 1 if $ok;
+    $c->app->log->warn('registrar rules: the step-up for ' . Hearth::Util::one_line($me->{email}) . " was refused: $reason");
+    $c->res->headers->header('Retry-After' => 600) if $reason eq 'too_many';
+    $c->api_error($reason eq 'missing' ? 400 : $reason eq 'too_many' ? 429 : 403, "changing the registrar rules needs a fresh second-factor code: $why", reason => $reason);
+    return undef;
+}
+sub reg_by ($c) { my $me = $c->api_current; my $store = $c->app->identity; return (by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api', audit => sub ($id, $event, $d) { $store->audit($id, $event, $d) }) }
+sub reg_name_ok ($c, $n) { return 1 if Hearth::Domains::Policy::valid_name($n) && !grep { $_ eq $n } RESERVED_NAMES; $c->api_error(400, "'" . ($n // '') . "' is not a registrar account's name: lower-case letters, digits and dashes (not types, default or requests)"); return undef }
+
+sub registrar_types ($c) { require Hearth::Domains::Registrars; return $c->render(json => { items => Hearth::Domains::Registrars::types() }) }
+sub registrars ($c) {
+    my $app = $c->app; my $x = reg_context($app);
+    my $dbh = reg_dbh($app);
+    if ($dbh) { eval { $dbh->do(q{UPDATE fleet.requests SET args = args - 'sealed_key' WHERE kind = 'domains.registrar-add' AND (args -> 'sealed_key') IS NOT NULL AND state <> 'queued'}) } }
+    return $c->render(json => Hearth::Domains::Registrars::view($dbh, $app->hearth, facts => $x->{facts}, config => $x->{config}));
+}
+sub registrar ($c) {
+    my $app = $c->app; my $x = reg_context($app);
+    my $n = $c->param('name') // '';
+    reg_name_ok($c, $n) or return;
+    my $dbh = reg_dbh($app);
+    my $v = Hearth::Domains::Registrars::view($dbh, $app->hearth, facts => $x->{facts}, config => $x->{config});
+    my ($i) = grep { $_->{name} eq $n } @{ $v->{items} };
+    return $c->api_error(404, "no registrar account named $n: no domains node holds it and the realm has no rule for it") unless $i;
+    my @rows = Hearth::Domains::Buy::table_ok($dbh) ? @{ $dbh->selectall_arrayref(q{SELECT domain, cost_cents, state, order_id, sent_at::text AS sent_at FROM identity.domain_purchases WHERE registrar = ? ORDER BY sent_at DESC LIMIT 20}, { Slice => {} }, $n) } : ();
+    return $c->render(json => { %$i, purchases => [ map { { domain => $_->{domain}, price => Hearth::Domains::Buy::usd($_->{cost_cents}), state => $_->{state}, order_id => $_->{order_id}, sent_at => $_->{sent_at} } } @rows ] });
+}
+sub registrar_add ($c) {
+    my $app = $c->app; my $me = $c->api_current;
+    my $b = body($c) // return;
+    for my $k (qw(name type user client_ip sandbox username state_file key secret)) { return $c->api_error(400, "$k is a single value") if ref $b->{$k} && !JSON::PP::is_bool($b->{$k}) }
+    my %known = map { $_ => 1 } qw(name type user client_ip sandbox username state_file key secret);
+    my @extra = grep { !$known{$_} } sort keys %$b;
+    return $c->api_error(400, 'not a field of registrar-add: ' . join(', ', @extra)) if @extra;
+    my $n = $b->{name} // '';
+    reg_name_ok($c, $n) or return;
+    my $x = reg_context($app);
+    return $c->api_error(400, "a registrar account named $n exists already (on " . (join(', ', @{ $x->{accounts}{$n}{nodes} }) || 'a domains node') . ')') if $x->{accounts}{$n};
+    require Hearth::Registrar::Provider;
+    my $type = $b->{type} // '';
+    my $spec = Hearth::Registrar::Provider->add_fields($type) or return $c->api_error(400, "unknown type '$type' (one of: " . join(', ', Hearth::Registrar::Provider->types) . ')');
+    my %takes = map { $_->{name} => $_ } @{ $spec->{fields} };
+    my @no = grep { defined $b->{$_} && !$takes{$_} } qw(user client_ip sandbox username state_file);
+    return $c->api_error(400, "type $type takes no " . join(', ', @no) . ' (registrar-types says what each type takes)') if @no;
+    my %args = (name => $n, type => $type, asked_by => $me->{email});
+    for my $f (values %takes) {
+        my $v = $b->{ $f->{name} };
+        next unless defined $v;
+        if ($f->{name} eq 'sandbox') { $args{sandbox} = (JSON::PP::is_bool($v) ? ($v ? 1 : 0) : (lc("$v") =~ /^(?:1|true|yes|on)$/ ? 1 : 0)); delete $args{sandbox} unless $args{sandbox}; next }
+        $args{ $f->{option} } = "$v";
+    }
+    # what plan_account would refuse on the node, refused here first (nothing queued for a typo)
+    return $c->api_error(400, 'user (the login at the registrar) is required for type namecheap') if $type eq 'namecheap' && !length($args{user} // '');
+    return $c->api_error(400, 'client_ip must be the IPv4 address the registrar has whitelisted') if $type eq 'namecheap' && !Hearth::Util::valid_ipv4($args{'client-ip'} // '');
+    if ($type eq 'fake') {
+        my $sf = $args{'state-file'} // '';
+        return $c->api_error(400, 'state_file is required for type fake: a JSON file under /var/lib/hearth/') unless $sf =~ m{^/var/lib/hearth/[A-Za-z0-9._-]+\.json$};
+    }
+    my $key;
+    if ($spec->{secret_lines}) {
+        my @l = grep { length } map { s/^\s+|\s+$//gr } split /\r?\n/, join("\n", grep { defined } $b->{key}, $b->{secret});
+        return $c->api_error(400, "the key is missing: type $type needs $spec->{secret_what} (key" . ($spec->{secret_lines} == 2 ? ', with the second line in key or in secret' : '') . ')') unless @l;
+        return $c->api_error(400, "type $type needs a key of $spec->{secret_lines} line" . ($spec->{secret_lines} == 1 ? '' : 's') . " ($spec->{secret_what}), not " . scalar(@l)) unless @l == $spec->{secret_lines};
+        $key = join "\n", @l;
+        my $impl = Hearth::Registrar::Provider->class_of($type);
+        if ($impl->can('key_problems')) { my @p = $impl->can('key_problems')->($key); return $c->api_error(400, "that is not a $type key: " . join('; ', @p)) if @p }
+    }
+    elsif (defined $b->{key} || defined $b->{secret}) { return $c->api_error(400, "type $type takes no key") }
+    my $rq = requests($app) or return $c->api_error(503, NO_QUEUE);
+    if (defined $key) {
+        require Hearth::Registrar::Seal;
+        my $kek = eval { Hearth::Registrar::Seal::login_secret() };
+        return $c->api_error(503, 'no login secret on this API node to seal the key with (/etc/hearth/secrets/login.secret: hearth export | import carries it)') unless defined $kek;
+        $args{key_ref} = Hearth::Registrar::Seal::new_ref();
+        $args{sealed_key} = Hearth::Registrar::Seal::seal($key, $kek, $n, $args{key_ref});
+        undef $key; undef $kek;
+    }
+    # a second account that buys by API would leave the default registrar undecided: the one there was becomes the realm's choice
+    my $dbh = reg_dbh($app);
+    my ($def, $from) = Hearth::Domains::Policy::default_registrar($dbh, candidates => $x->{candidates});
+    my $pinned;
+    if (defined $def && ($from // '') eq 'only' && Hearth::Registrar::Provider->capabilities($type)->{purchase}) {
+        eval { Hearth::Domains::Policy::set_default($dbh, $def, candidates => $x->{candidates}, reg_by($c)); $pinned = $def };
+    }
+    my $rid = eval { $rq->add(kind => 'domains.registrar-add', args => \%args, target => undef, asked_by => $me->{email}) };
+    return $c->api_error(503, 'the request could not be queued: ' . Hearth::Util::errmsg($@)) unless defined $rid;
+    $c->audit('registrar.add-asked', registrar => $n, type => $type, request_id => $rid + 0);
+    return $c->render(status => 202, json => { name => $n, type => $type, request_id => $rid + 0, default_pinned => $pinned,
+        said => "The registrar account $n ($type) is queued for the node that holds the domains vip (request $rid): registrar-request shows what it said within a minute, registrars lists the account. Its rules are the defaults: the cap \$0.01 a day (off), nobody but the administrators may buy there."
+              . (defined $pinned ? " $pinned, the only account that bought by API until now, is now the realm's choice of default registrar." : '') });
+}
+sub registrar_request ($c) {
+    my $rq = requests($c->app) or return $c->api_error(503, NO_QUEUE);
+    my $id = $c->param('request_id') // '';
+    my $r = $id =~ /^\d{1,12}$/ ? eval { $rq->get($id) } : undef;
+    return $c->api_error(404, 'no such registrar request') unless $r && $r->{kind} =~ /^domains\.registrar-(?:add|verify)$/;
+    my @lines = grep { length } split /\n/, $r->{result} // '';
+    my $said = $r->{state} =~ /^(?:queued|running)$/ ? "The node has not answered yet ($r->{state}): ask again in a minute." : $r->{state} eq 'done' ? 'Done.' : "The request is $r->{state}: the words say why.";
+    return $c->render(json => { request_id => $r->{request_id} + 0, kind => $r->{kind}, name => (ref $r->{args} eq 'HASH' ? $r->{args}{name} : undef), state => $r->{state},
+                                ok => jbool($r->{state} eq 'done'), result => \@lines, said => $said });
+}
+sub registrar_verify ($c) {
+    my $app = $c->app; my $me = $c->api_current;
+    my $n = $c->param('name') // '';
+    reg_name_ok($c, $n) or return;
+    my $x = reg_context($app);
+    my $a = $x->{accounts}{$n} or return $c->api_error(404, "no domains node holds a registrar account named $n");
+    my $rq = requests($app) or return $c->api_error(503, NO_QUEUE);
+    my $rid = eval { $rq->add(kind => 'domains.registrar-verify', args => { name => $n, asked_by => $me->{email} }, target => undef, asked_by => $me->{email}) };
+    return $c->api_error(503, 'the request could not be queued: ' . Hearth::Util::errmsg($@)) unless defined $rid;
+    $c->audit('registrar.verify-asked', registrar => $n, request_id => $rid + 0);
+    my $caps = Hearth::Registrar::Provider->capabilities($a->{type} // '');
+    return $c->render(status => 202, json => { name => $n, request_id => $rid + 0, capabilities => ($caps ? { map { ($_ => jbool($caps->{$_})) } keys %$caps } : undef),
+        said => "A check of $n is queued for the node that holds it (request $rid): registrar-request shows its words within a minute." });
+}
+sub set_registrar_default ($c) {
+    my $app = $c->app;
+    my $b = body($c) // return;
+    return $c->api_error(400, 'name is the account, or none') unless defined $b->{name} && !ref $b->{name} && length $b->{name};
+    my $n = lc $b->{name};
+    my $x = reg_context($app);
+    my $dbh = reg_dbh($app);
+    return $c->api_error(503, 'the realm\'s settings are not in the database yet (identity 019): sudo hearth apply on an identity node') unless $dbh && Hearth::Domains::Policy::settings_ok($dbh);
+    unless ($n eq 'none') {
+        reg_name_ok($c, $n) or return;
+        return $c->api_error(400, "no domains node holds a registrar account named $n (registrars)") unless $x->{accounts}{$n};
+    }
+    fresh_code($c, $b) or return;
+    my ($d, $from) = eval { Hearth::Domains::Policy::set_default($dbh, $n, candidates => $x->{candidates}, reg_by($c)) };
+    return $c->api_error(400, Hearth::Util::errmsg($@)) if $@;
+    return $c->render(json => { default => $d, default_from => $from, said => defined $d ? "The default registrar for buying is $d." . (($from // '') eq 'only' ? ' (the only account that buys by API)' : '') : 'There is no default registrar for buying: name one, or keep a single account that buys by API.' });
+}
+sub reg_rule_target ($c) {
+    my $n = $c->param('name') // '';
+    reg_name_ok($c, $n) or return undef;
+    my $dbh = reg_dbh($c->app);
+    return $c->api_error(503, NO_RULES) unless $dbh && Hearth::Domains::Policy::table_ok($dbh);
+    return ($n, $dbh);
+}
+sub set_registrar_cap ($c) {
+    my $app = $c->app;
+    my ($n, $dbh) = reg_rule_target($c) or return;
+    return unless defined $dbh;
+    my $b = body($c) // return;
+    my %set = map { exists $b->{$_} ? ($_ => $b->{$_}) : () } qw(max_usd days);
+    eval { Hearth::Domains::Policy::parse_cap(%set); 1 } or return $c->api_error(400, Hearth::Util::errmsg($@));
+    fresh_code($c, $b) or return;
+    my $x = reg_context($app);
+    eval { Hearth::Domains::Policy::set_cap($dbh, $app->hearth, $n, %set, candidates => $x->{candidates}, config => $x->{config}, reg_by($c)); 1 } or return $c->api_error(400, Hearth::Util::errmsg($@));
+    my $v = Hearth::Domains::Policy::cap_view($dbh, $app->hearth, $n, candidates => $x->{candidates}, config => $x->{config});
+    return $c->render(json => { name => $n, cap => $v, said => "The cap of $n: $v->{words}." });
+}
+sub _set_rule ($c, $which) {
+    my ($n, $dbh) = reg_rule_target($c) or return;
+    return unless defined $dbh;
+    my $b = body($c) // return;
+    return $c->api_error(400, 'who is all, none, default, or one or more addresses and account ids') unless exists $b->{who};
+    eval { Hearth::Domains::Policy::parse_who($b->{who}); 1 } or return $c->api_error(400, Hearth::Util::errmsg($@));
+    fresh_code($c, $b) or return;
+    my $r = eval { Hearth::Domains::Policy::set_rule($dbh, $n, $which, $b->{who}, reg_by($c)) } or return $c->api_error(400, Hearth::Util::errmsg($@));
+    my $w = \&Hearth::Domains::Policy::who_words;
+    my $note = (!ref $r->{deny} && $r->{deny} eq 'all') ? ' -- deny wins: nobody but the administrators buys there yet.' : '.';
+    return $c->render(json => { name => $n, allow => $r->{allow}, deny => $r->{deny}, rules_from => $r->{from},
+                                said => "$n: allow " . $w->($r->{allow}) . ($r->{from}{allow} eq 'default' ? ' (the default)' : '') . '; deny ' . $w->($r->{deny}) . ($r->{from}{deny} eq 'default' ? ' (the default)' : '') . $note });
+}
+sub set_registrar_allow ($c) { return _set_rule($c, 'allow') }
+sub set_registrar_deny ($c) { return _set_rule($c, 'deny') }
 
 # the realm's sign-in security settings (Hearth::Identity::Security; docs/login.md "Sign-in security settings")
 sub security_settings ($c) {

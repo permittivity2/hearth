@@ -285,6 +285,22 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   `settings.changed` and `step_up.confirmed`. The node that buys reads these before its config file.
   `hearth-cli admin domains buy-settings show|set` (set asks for the code at the prompt, after its own step-up); on a
   node `sudo hearth domains buy-settings [--max-usd] [--per-day]` (root's, no code).
+- **The registrar accounts** (docs/domains.md "Registrar accounts: caps and who may buy"; identity 027).
+  `GET /admin/registrars/types` (`registrar-types`: what adding each driver takes, `secret_lines`, and its
+  `capabilities`, read from the driver), `GET /admin/registrars` (`registrars`: every account from the domains nodes'
+  facts -- type, nodes, the vip holder, the settings that are no secret, whether the key file is there, capabilities --
+  with its `cap` (max_usd, days, unlimited, on, from, spent_usd, left_usd), `allow`, `deny`, `default`, `verified`; never
+  a key), `GET /admin/registrars/{name}` (`registrar`, with its recent purchases). `POST /admin/registrars`
+  (`registrar-add`: `{name, type, <the type's fields>, key[, secret]}` -> 202; queued as `domains.registrar-add` for the
+  domains vip holder with the key SEALED under the realm's login secret; not an MCP tool: a registrar key never goes
+  through an AI client), `POST /admin/registrars/{name}/verify` (`registrar-verify` -> 202) and
+  `GET /admin/registrars/requests/{request_id}` (`registrar-request`: the node's words). With a fresh `code`
+  (`Hearth::Identity::StepUp`, purpose `registrars.settings`): `PUT /admin/registrars/default` (`set-registrar-default`
+  `{name|none}`), `PUT /admin/registrars/{name}/cap` (`set-registrar-cap` `{max_usd, days}`; 0 = no limit, default =
+  $0.01 a day, off), `PUT /admin/registrars/{name}/allow` and `/deny` (`set-registrar-allow|deny` `{who}`: all, none,
+  default, or addresses and ids; deny wins). `hearth-cli admin domains registrars ls|types|show|add|verify|status|default|
+  cap|allow|deny` (`add` asks for the key at the prompt, never an argument). The domain purchase guard above now answers
+  and sets the DEFAULT registrar's cap, its fields as they were.
 - **Sign-in security.** `GET /admin/settings/security` (`security-settings`) answers the realm's sign-in security
   settings flat -- `client_failures`/`client_minutes` (10/15), `account_failures`/`account_minutes` (50/15),
   `reset_revokes_tokens|apps|browsers` (true), `revoke_all_default` (false), `weak_check` (true), `min_length` (10),

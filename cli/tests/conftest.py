@@ -469,6 +469,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, {"nodes": [{"name": "node-a", "ok": True}], "generated_at": "2026-12-24T10:00:00Z", "by": email})
         if method == "POST" and path == "/api/v1/admin/requests":
             return self.answer(201, {"request_id": 8, "kind": body.get("kind"), "args": {k: v for k, v in body.items() if k != "kind"}, "state": "queued"})
+        # the registrar accounts: the types as the server answers them; an add is queued and done at the second status call
+        if method == "GET" and path == "/api/v1/admin/registrars/types":
+            return self.answer(200, {"items": [{"type": "fake", "secret_lines": 0, "secret_what": "", "fields": [{"option": "state-file", "name": "state_file", "setting": "state_file", "about": "x"}], "capabilities": {"purchase": True}},
+                                               {"type": "namecheap", "secret_lines": 1, "secret_what": "API key", "fields": [{"option": "user", "name": "user", "setting": "api_user", "about": "x"}, {"option": "client-ip", "name": "client_ip", "setting": "client_ip", "about": "x"}, {"option": "sandbox", "name": "sandbox", "setting": "sandbox", "about": "x"}], "capabilities": {"purchase": False}},
+                                               {"type": "porkbun", "secret_lines": 2, "secret_what": "API key and secret API key (two lines)", "fields": [], "capabilities": {"purchase": True}}]})
+        if method == "POST" and path == "/api/v1/admin/registrars":
+            api.registrar_status = 0
+            return self.answer(202, {"name": body.get("name"), "type": body.get("type"), "request_id": 71, "default_pinned": None, "said": "queued (request 71)"})
+        if method == "GET" and path == "/api/v1/admin/registrars/requests/71":
+            api.registrar_status = getattr(api, "registrar_status", 0) + 1
+            done = api.registrar_status >= 2
+            return self.answer(200, {"request_id": 71, "kind": "domains.registrar-add", "name": "pb", "state": "done" if done else "queued", "ok": done,
+                                     "result": ["pb: registrar account added on dom1 (porkbun)", "pb: ok (3 domains)"] if done else [], "said": "Done." if done else "not yet"})
+        if path.startswith("/api/v1/admin/registrars"):
+            return self.answer(200, {"ok": True, "method": method, "path": path, "body": body})
         # BEGIN calendar import: a zip is queued (202) and moves on with every status call, an .ics is done at once
         if method == "POST" and path == "/api/v1/calendar/imports":
             if not isinstance(body, dict) or not body.get("files"):

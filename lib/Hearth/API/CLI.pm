@@ -103,6 +103,11 @@ my %NAMES = (
     'list-domains' => [qw(admin domains mail)], 'show-domain' => [qw(admin domain)],
     'domains-list' => [qw(admin domains ls)], 'domain-status' => [qw(admin domains status)], 'my-domains' => [qw(account domains)],
     'domain-add' => [qw(admin domains add)], 'domain-assign' => [qw(admin domains assign)], 'domain-set-glue' => [qw(admin domains set-glue)], 'domain-remove' => [qw(admin domains remove)], 'domain-restore' => [qw(admin domains restore)], 'domains-buy' => [qw(admin domains buy)], 'domains-buy-status' => [qw(admin domains buy-status)],
+    # the registrar accounts (docs/domains.md "Registrar accounts"): `registrars add` is a built-in (the key at the prompt)
+    'registrar-types' => [qw(admin domains registrars types)], 'registrars' => [qw(admin domains registrars ls)], 'registrar' => [qw(admin domains registrars show)],
+    'registrar-add' => undef, 'registrar-verify' => [qw(admin domains registrars verify)], 'registrar-request' => [qw(admin domains registrars status)],
+    'set-registrar-default' => [qw(admin domains registrars default)], 'set-registrar-cap' => [qw(admin domains registrars cap)],
+    'set-registrar-allow' => [qw(admin domains registrars allow)], 'set-registrar-deny' => [qw(admin domains registrars deny)],
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     'billing' => [qw(billing show)], 'invoices' => [qw(billing invoices)], 'billing-checkout' => [qw(billing buy)], 'billing-customers' => [qw(admin billing customers)],
 );
@@ -130,11 +135,13 @@ my %ARGUMENTS = (
     # END pim-contacts-identities
     # a change to a domain that cannot be taken back is confirmed with its name AND its id: --confirm <domain> --id <uuid>
     'domain-set-glue' => [ [ to => '1' ] ], 'domain-remove' => [],
+    'set-registrar-default' => [ [ name => '1' ] ], 'set-registrar-allow' => [ [ who => '+' ] ], 'set-registrar-deny' => [ [ who => '+' ] ],
 );
 my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive-move ids', 'drive-zip ids', 'drive-copy paths', 'drive-copy ids', 'mail-send to', 'mail-send cc', 'mail-send bcc',
     'mail-draft-save to', 'mail-draft-save cc', 'mail-draft-save bcc',
     'contacts-create emails', 'contacts-create tels', 'contacts-create urls', 'contacts-create labels',
-    'contacts-update emails', 'contacts-update tels', 'contacts-update urls', 'contacts-update labels', 'contacts-label labels');
+    'contacts-update emails', 'contacts-update tels', 'contacts-update urls', 'contacts-update labels', 'contacts-label labels',
+    'set-registrar-allow who', 'set-registrar-deny who');
 my %TEXT_FIELDS = map { $_ => 1 } qw(text body content);
 my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment mail-raw mail-part notes-export contacts-vcard contacts-photo);
 my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-photo);
@@ -191,6 +198,7 @@ my %BUILTIN = (
     'sign-in-second-factor' => '(no command: hearth-cli login asks for the code, or mails one with --mail, by itself; --trust keeps this device trusted for 30 days)',
     'enable-mail-factor' => 'hearth-cli 2fa mail on', 'remove-mail-factor' => 'hearth-cli 2fa mail off', 'send-mail-code' => 'hearth-cli 2fa send',
     'new-recovery-codes' => 'hearth-cli 2fa recovery-codes', 'confirm-recovery-address' => 'hearth-cli 2fa confirm-address',
+    'registrar-add' => 'hearth-cli admin domains registrars add pb --type porkbun   # the key is asked for at the prompt (porkbun: the API key, then the secret API key), never an argument',
     'list-browsers' => 'hearth-cli 2fa browsers', 'forget-browser' => 'hearth-cli 2fa forget <id>', 'forget-browsers' => 'hearth-cli 2fa forget --all',
 );
 # a hand-written example where the generated one would mislead (the upload's positionals are local files, not form parts)
@@ -203,7 +211,7 @@ my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg'
                'add-request' => 'hearth-cli admin requests add backup.run --node node-a');
 
 sub placeholders ($a) { return $a->{path} =~ /[:#*]([A-Za-z_]\w*)/g }
-sub is_secret ($p) { return 1 if ($p->{type} // '') eq 'code'; return lc("$p->{name} " . ($p->{about} // '')) =~ /password/ ? 1 : 0 }     # a password, or a fresh second-factor code (type code)
+sub is_secret ($p) { return 1 if ($p->{type} // '') =~ /^(?:code|secret)$/; return lc("$p->{name} " . ($p->{about} // '')) =~ /password/ ? 1 : 0 }     # a password, or a fresh second-factor code (type code)
 sub is_list ($id, $p) { return 1 if $LIST_FIELDS{"$id $p->{name}"}; return lc($p->{about} // '') =~ /\b(?:a list of|one or more|repeatable)\b/ ? 1 : 0 }
 sub is_text ($p) { return ($p->{in} // '') eq 'body' && $TEXT_FIELDS{ $p->{name} } ? 1 : 0 }
 sub is_flag ($id, $p) { return $FLAGS{"$id $p->{name}"} ? 1 : 0 }

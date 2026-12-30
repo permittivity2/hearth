@@ -65,6 +65,11 @@ features:
       example.org: main
 ```
 
+From the API and hearth-cli, an administrator sets an account up without a shell on the domains nodes
+(`hearth-cli admin domains registrars add <name> --type <type>`: the key asked for at the prompt, sealed in the fleet
+request, written by the domains vip holder) and decides its spend cap, who may buy there and the default for buying:
+docs/domains.md "Registrar accounts: caps and who may buy". `sudo hearth domains registrars ...` is the same as root.
+
 ## Verbs
 
 ```

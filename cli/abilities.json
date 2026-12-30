@@ -5253,6 +5253,264 @@
       "who" : "admin"
     },
     {
+      "id" : "registrar-types",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/registrars/types",
+      "scope" : "admin",
+      "summary" : "The registrar drivers this hearthd has (namecheap, porkbun, fake): what adding an account of each takes and what each can do.",
+      "title" : "List the registrar types",
+      "who" : "admin"
+    },
+    {
+      "id" : "registrars",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/registrars",
+      "scope" : "admin",
+      "summary" : "Every registrar account of the realm: its type, the domains nodes that hold it, what it can do, its spend cap and what it spent, who may buy there, whether it is the default for buying, its last check. Never a key.",
+      "title" : "List the registrar accounts",
+      "who" : "admin"
+    },
+    {
+      "id" : "registrar-add",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account's name in the realm: lower-case letters, digits and dashes (not types, default or requests).",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        },
+        {
+          "about" : "The driver: namecheap, porkbun or fake (registrar-types).",
+          "in" : "body",
+          "name" : "type",
+          "required" : true
+        },
+        {
+          "about" : "namecheap: the login at the registrar.",
+          "in" : "body",
+          "name" : "user",
+          "required" : false
+        },
+        {
+          "about" : "namecheap: the IPv4 address the registrar has whitelisted.",
+          "in" : "body",
+          "name" : "client_ip",
+          "required" : false
+        },
+        {
+          "about" : "namecheap: true for the registrar's sandbox API.",
+          "in" : "body",
+          "name" : "sandbox",
+          "required" : false
+        },
+        {
+          "about" : "namecheap: the account's user name where it differs from the login.",
+          "in" : "body",
+          "name" : "username",
+          "required" : false
+        },
+        {
+          "about" : "fake (tests): the JSON file under /var/lib/hearth/ the test driver keeps its domains in.",
+          "in" : "body",
+          "name" : "state_file",
+          "required" : false
+        },
+        {
+          "about" : "The key, its lines joined by a newline (none for fake). Asked for at the prompt by hearth-cli, never an argument.",
+          "in" : "body",
+          "name" : "key",
+          "required" : false,
+          "type" : "secret"
+        },
+        {
+          "about" : "porkbun: the secret API key, when `key` holds the API key alone.",
+          "in" : "body",
+          "name" : "secret",
+          "required" : false,
+          "type" : "secret"
+        }
+      ],
+      "path" : "/api/v1/admin/registrars",
+      "scope" : "admin",
+      "summary" : "Add a registrar account: its type, its settings, its key -- written by the node that holds the domains vip, then checked once.",
+      "title" : "Set up a registrar account",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-registrar-default",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The account, or none.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        },
+        {
+          "about" : "A fresh second-factor code: the authenticator app's six digits (or a recovery code, or a code mailed for this session). Asked for at the prompt by hearth-cli.",
+          "in" : "body",
+          "name" : "code",
+          "required" : true,
+          "type" : "code"
+        }
+      ],
+      "path" : "/api/v1/admin/registrars/default",
+      "scope" : "admin",
+      "summary" : "Which registrar account a purchase uses when none is named, and whose cap the domain purchase guard (domains-buy-settings) shows and sets.",
+      "title" : "Set the default registrar for buying",
+      "who" : "admin"
+    },
+    {
+      "id" : "registrar-request",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The request_id registrar-add or registrar-verify answered.",
+          "in" : "path",
+          "name" : "request_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/registrars/requests/{request_id}",
+      "scope" : "admin",
+      "summary" : "What became of a registrar-add or registrar-verify: its state and the node's words.",
+      "title" : "Show a registrar request",
+      "who" : "admin"
+    },
+    {
+      "id" : "registrar",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The account's name.",
+          "in" : "path",
+          "name" : "name",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/registrars/{name}",
+      "scope" : "admin",
+      "summary" : "One registrar account as registrars lists it, with the recent purchases made there. Never a key.",
+      "title" : "Show a registrar account",
+      "who" : "admin"
+    },
+    {
+      "id" : "registrar-verify",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account's name.",
+          "in" : "path",
+          "name" : "name",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/registrars/{name}/verify",
+      "scope" : "admin",
+      "summary" : "Prove the account's credentials with one cheap call at the registrar and say what it can do -- on the node that holds it.",
+      "title" : "Check a registrar account",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-registrar-cap",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The account's name.",
+          "in" : "path",
+          "name" : "name",
+          "required" : true
+        },
+        {
+          "about" : "Dollars in the window (0 = no limit), or default.",
+          "in" : "body",
+          "name" : "max_usd",
+          "required" : false
+        },
+        {
+          "about" : "The window in days (1 to 3650), or default.",
+          "in" : "body",
+          "name" : "days",
+          "required" : false
+        },
+        {
+          "about" : "A fresh second-factor code: the authenticator app's six digits (or a recovery code, or a code mailed for this session). Asked for at the prompt by hearth-cli.",
+          "in" : "body",
+          "name" : "code",
+          "required" : true,
+          "type" : "code"
+        }
+      ],
+      "path" : "/api/v1/admin/registrars/{name}/cap",
+      "scope" : "admin",
+      "summary" : "What may be spent at the account in any window of days (0 = no limit), or back to the default ($0.01 a day: buying there is off).",
+      "title" : "Set a registrar account's spend cap",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-registrar-allow",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The account's name.",
+          "in" : "path",
+          "name" : "name",
+          "required" : true
+        },
+        {
+          "about" : "all, none, default, or one or more addresses and account ids.",
+          "in" : "body",
+          "name" : "who",
+          "required" : true
+        },
+        {
+          "about" : "A fresh second-factor code: the authenticator app's six digits (or a recovery code, or a code mailed for this session). Asked for at the prompt by hearth-cli.",
+          "in" : "body",
+          "name" : "code",
+          "required" : true,
+          "type" : "code"
+        }
+      ],
+      "path" : "/api/v1/admin/registrars/{name}/allow",
+      "scope" : "admin",
+      "summary" : "Who besides the administrators may buy at the account: all, none, or a list of addresses and account ids (default: none).",
+      "title" : "Set who may buy at a registrar account",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-registrar-deny",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The account's name.",
+          "in" : "path",
+          "name" : "name",
+          "required" : true
+        },
+        {
+          "about" : "all, none, default, or one or more addresses and account ids.",
+          "in" : "body",
+          "name" : "who",
+          "required" : true
+        },
+        {
+          "about" : "A fresh second-factor code: the authenticator app's six digits (or a recovery code, or a code mailed for this session). Asked for at the prompt by hearth-cli.",
+          "in" : "body",
+          "name" : "code",
+          "required" : true,
+          "type" : "code"
+        }
+      ],
+      "path" : "/api/v1/admin/registrars/{name}/deny",
+      "scope" : "admin",
+      "summary" : "Who may not buy at the account whatever the allow rule says: all (the default), none, or a list of addresses and account ids. Administrators always may.",
+      "title" : "Set who may not buy at a registrar account",
+      "who" : "admin"
+    },
+    {
       "id" : "oauth-clients",
       "method" : "GET",
       "params" : [],
