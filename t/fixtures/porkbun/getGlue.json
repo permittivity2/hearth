@@ -1,0 +1,1 @@
+{"status":"SUCCESS","hosts":[["ns1.alpha.example",{"v6":[],"v4":["192.0.2.1"]}],["ns2.alpha.example",{"v6":["2001:db8::2"],"v4":["192.0.2.2"]}]],"requestId":"req-scrubbed-glue"}

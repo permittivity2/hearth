@@ -2,6 +2,7 @@ package Hearth::Registrar::Provider::Fake;
 use v5.36;
 use parent 'Hearth::Registrar::Provider';
 use JSON::PP ();
+use POSIX ();
 use Hearth::Util qw(slurp spew_atomic valid_hostname);
 
 # The test driver: a registrar account whose domains live in a JSON file, so the domains checker, the API and the
@@ -16,12 +17,25 @@ use Hearth::Util qw(slurp spew_atomic valid_hostname);
 #   "writes": [ { "at": <epoch>, "call": "set_nameservers", "domain": "...", "args": [...] } ] }
 # A domain with `fail` makes every call about it die with those words (an API error); a write changes the file and is
 # appended to `writes`, so a test sees exactly what would have been sent to a real registrar.
+#
+# Availability and purchases (hearth domains buy against no registrar at all): "available": { "new.example": { "price":
+# "9.73", "premium": false } } -- a name listed there is available at that price, any other is taken; buy() records the
+# order under "orders" keyed by its Idempotency-Key (the same key again answers the first order, as a registrar replays it)
+# and puts the domain into "domains"; a dry run records nothing.
 
 sub type { 'fake' }
 
 sub validate_cfg ($class, $name, $cfg) {
     return ("provider '$name': state_file is missing (type fake keeps its domains in a JSON file)") unless defined $cfg->{state_file} && length $cfg->{state_file} && !ref $cfg->{state_file};
     return ();
+}
+
+# `hearth registrar provider add <name> --type fake --state-file <path>`: no key at all
+sub add_spec ($class) {
+    return { secret_lines => 0, secret_what => '', refuse => [qw(user client-ip sandbox username key-file)], cfg => sub ($o) {
+        die "usage: hearth registrar provider add: --state-file <path> is required for type fake\n" unless defined $o->{'state-file'} && length $o->{'state-file'};
+        return ({ state_file => $o->{'state-file'} }, "fake, state in $o->{'state-file'}");
+    } };
 }
 
 sub file ($self) { return $self->{cfg}{state_file} }
@@ -31,6 +45,8 @@ sub load ($self) {
     my $s = eval { JSON::PP->new->decode(slurp($f)) } or die "fake registrar ($self->{name}): cannot read $f: " . ($@ =~ s/\s+$//r) . "\n";
     $s->{domains} = {} unless ref $s->{domains} eq 'HASH';
     $s->{writes}  = [] unless ref $s->{writes} eq 'ARRAY';
+    $s->{available} = {} unless ref $s->{available} eq 'HASH';
+    $s->{orders} = {} unless ref $s->{orders} eq 'HASH';
     return $s;
 }
 sub save ($self, $s) { spew_atomic($self->file, JSON::PP->new->canonical->pretty->encode($s), 0640); return 1 }
@@ -87,6 +103,39 @@ sub set_default_nameservers ($self, $domain) {
     my ($s, $d) = $self->_write('set_default_nameservers', $domain);
     $d->{nameservers} = [];
     return $self->save($s);
+}
+
+sub check_available ($self, @names) {
+    die "registrar: '$_' is not a domain name\n" for grep { !valid_hostname($_) } @names;
+    my $s = $self->load;
+    return map { my $n = lc $_; my $a = $s->{available}{$n};
+        my $cents = ref $a eq 'HASH' && defined $a->{price} && $a->{price} =~ /^(\d+)(?:\.(\d\d))?$/ ? $1 * 100 + ($2 // 0) : undef;
+        +{ domain => $n, available => ((ref $a eq 'HASH' && !$s->{domains}{$n}) ? 1 : 0), premium => (ref $a eq 'HASH' && $a->{premium} ? 1 : 0),
+           price => (ref $a eq 'HASH' ? $a->{price} : undef), price_cents => $cents, error => undef } } @names;
+}
+
+sub buy ($self, $domain, %o) {
+    die "registrar: '" . ($domain // '') . "' is not a domain name\n" unless valid_hostname($domain // '');
+    my $d = lc $domain;
+    my $s = $self->load;
+    if (!$o{dry_run} && defined $o{idem_key} && (my $old = $s->{orders}{ $o{idem_key} })) {     # the registrar's replay of a key
+        die "fake registrar ($self->{name}): IDEMPOTENCY_KEY_MISMATCH: the key was used for another order\n" if $old->{domain} ne $d || $old->{cost_cents} != $o{cost_cents};
+        return { %$old, replayed => 1 };
+    }
+    my $a = $s->{available}{$d};
+    die "fake registrar ($self->{name}): $d is not available\n" unless ref $a eq 'HASH' && !$s->{domains}{$d};
+    die "fake registrar ($self->{name}): $d is a premium name\n" if $a->{premium};
+    my ($cents) = ($a->{price} // '') =~ /^(\d+)(?:\.(\d\d))?$/ ? ($1 * 100 + ($2 // 0)) : (undef);
+    die "fake registrar ($self->{name}): COST_MISMATCH: $d costs " . ($a->{price} // '?') . "\n" unless defined $cents && $cents == ($o{cost_cents} // -1);
+    return { domain => $d, dry_run => 1, order_id => undef, cost_cents => $cents, balance => undef, request_id => 'fake-dry' } if $o{dry_run};
+    die "fake registrar ($self->{name}): a real order needs an Idempotency-Key\n" unless defined $o{idem_key} && length $o{idem_key};
+    my $n = 1 + keys %{ $s->{orders} };
+    my $order = { domain => $d, dry_run => 0, order_id => "fake-$n", cost_cents => $cents, balance => undef, request_id => "fake-req-$n", idem_key => $o{idem_key} };
+    $s->{orders}{ $o{idem_key} } = $order;
+    $s->{domains}{$d} = { expires => sprintf('%04d-%s', (gmtime)[5] + 1901, POSIX::strftime('%m-%d', gmtime)), status => 'Ok', locked => JSON::PP::true, auto_renew => JSON::PP::false, nameservers => [] };
+    push @{ $s->{writes} }, { at => time, call => 'buy', domain => $d, args => [ $cents, $o{idem_key} ] };
+    $self->save($s);
+    return { %$order };
 }
 
 1;

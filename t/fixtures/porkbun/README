@@ -1,0 +1,30 @@
+Porkbun API answers for t/91-registrar-porkbun.t (Hearth::Registrar::Provider::Porkbun).
+
+Every requestId and xForwardedFor is scrubbed (placeholder values, documentation addresses); domains are example names.
+
+SEEN LIVE (2026-12-29, read-only calls from the realm's domains node; shapes kept, values scrubbed):
+  ping.json                          /ping
+  checkDomain-available.json         /domain/checkDomain/<d>  (price strings in dollars; limits, ttlRemaining)
+  listAll-empty.json                 /domain/listAll on an account with no domain
+  create-verification-required.json  /domain/create/<d> with cost 443 (integer pennies), agreeToTerms yes, dryRun true:
+                                     400 VERIFICATION_REQUIRED (the account's phone and email unverified)
+  getRegistrationRequirements-us.json  /domain/getRegistrationRequirements/us: apiRegisterable false,
+                                     requiresValidatedAddress true, whoisPrivacySupported false, a fixed 1-year term
+                                     (the term's FIELD NAME is a guess: "term")
+  create-tld-not-api-registerable.json  /domain/create/<d>.us dry run once the account was verified: 400
+                                     TLD_NOT_API_REGISTERABLE, next_action use_website (message wording approximate)
+  create-invalid-cost.json           /domain/create/<d> with cost as a string/float: 400 INVALID_INPUT
+  error-ip-not-allowed.json          the first probe before the key's IP allowlist was set: 403 IP_NOT_ALLOWED
+                                     (the code is as seen; the message wording is not)
+
+DOCUMENTED, NOT YET SEEN LIVE (invented from the field names of the API documentation v3.161; replace each with a real,
+scrubbed answer once the account holds a domain and the first write was made):
+  checkDomain-taken.json, checkDomain-premium.json
+  getRegistrationRequirements-example.json  an API-registerable TLD (shape copied from the .us answer)
+  listAll.json                       (status, createDate, expireDate, securityLock, whoisPrivacy, autoRenew)
+  get.json                           /domain/get/<d>
+  getNs.json                         /domain/getNs/<d>
+  getGlue.json                       /domain/getGlue/<d>  (hosts as [host, {v4, v6}] pairs)
+  getContacts.json                   /domain/getContacts/<d>  (contacts.{registrant,admin,tech,billing}, field names guessed)
+  success.json                       updateNs, createGlue, updateGlue, deleteGlue, updateContacts
+  create.json                        /domain/create/<d> success (orderId, cost in pennies, balance)

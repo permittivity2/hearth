@@ -126,7 +126,7 @@ NAMES = {
     # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     "list-domains": ("admin", "domains", "mail"), "show-domain": ("admin", "domain"),
     "domains-list": ("admin", "domains", "ls"), "domain-status": ("admin", "domains", "status"), "my-domains": ("account", "domains"),
-    "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"), "domain-restore": ("admin", "domains", "restore"),
+    "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"), "domain-restore": ("admin", "domains", "restore"), "domains-buy": ("admin", "domains", "buy"),
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     "billing": ("billing", "show"), "invoices": ("billing", "invoices"), "billing-checkout": ("billing", "buy"), "billing-customers": ("admin", "billing", "customers"),
 }

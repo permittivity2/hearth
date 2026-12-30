@@ -7,7 +7,7 @@ use Hearth::Util qw(table write_secret valid_domain valid_hostname valid_ipv4 bo
 use Hearth::Registrar::Provider;
 
 # Feature module `registrar`: your domains at their registrars, through one
-# provider interface (Namecheap first). Pure CLI, no daemon.
+# provider interface (types: namecheap, porkbun, and fake for tests). Pure CLI, no daemon.
 #
 # Config (features.registrar, in hearth.conf or in the drop-in that
 # `hearth registrar provider add` writes):
@@ -19,23 +19,26 @@ use Hearth::Registrar::Provider;
 #       api_key_file: /etc/hearth/secrets/registrar-main.key   # root, 0600
 #       client_ip: 203.0.113.5           # the IPv4 whitelisted at the registrar
 #       sandbox: false
+#     other:
+#       type: porkbun
+#       api_key_file: /etc/hearth/secrets/registrar-other.key  # root, 0600: two lines (API key, secret API key)
 #   domains:                             # pin a domain to an account; only needed
 #     example.org: main                  # when several accounts are configured
 #
-# Secrets: the API key is in its own root-only file, read when a call is made,
-# never printed and never taken from the command line (`provider add` reads it
-# from stdin).
+# Secrets: the API key (porkbun: the key and the secret, one per line) is in its
+# own root-only file, read when a call is made, never printed and never taken
+# from the command line (`provider add` reads it from stdin).
 
 sub secrets_dir { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 
 sub init ($self, %o) { $self->{http} = $o{http} }    # injectable HTTP for tests
 
-my $ADD = 'add <name> --type namecheap --user <login> --client-ip <ipv4> [--sandbox] [--key-file <path>]';
+my $ADD = 'add <name> --type namecheap|porkbun|fake [--user <login> --client-ip <ipv4> [--sandbox]] [--state-file <path>] [--key-file <path>]';
 
 sub verbs ($self) {
     return (
         { name => 'providers', summary => 'the configured registrar accounts (reads config only)', code => 'cmd_providers', read => 1 },
-        { name => 'provider', args => $ADD, summary => 'add an account; the API key is read from stdin, never from the command line', code => 'cmd_provider', root => 1 },
+        { name => 'provider', args => $ADD, summary => 'add an account; the API key is read from stdin, never from the command line (namecheap: --user and --client-ip, one line; porkbun: neither, two lines -- the API key, then the secret API key)', code => 'cmd_provider', root => 1 },
         { name => 'provider', args => 'remove <name>', summary => 'forget an account and its key file', code => 'cmd_provider', root => 1 },
         { name => 'provider', args => 'check [<name>]', summary => 'prove the credentials with one cheap API call per account', code => 'cmd_provider', root => 1, read => 1 },
         { name => 'domains', args => '[--provider <name>]', summary => 'every domain at every account (live)', code => 'cmd_domains', root => 1, read => 1 },
@@ -46,12 +49,12 @@ sub verbs ($self) {
         { name => 'ns', args => '<domain> set <ns1> <ns2> [<ns3>...]', summary => 'use these nameservers', code => 'cmd_ns', root => 1 },
         { name => 'ns', args => '<domain> default', summary => "back to the registrar's own DNS", code => 'cmd_ns', root => 1 },
         { name => 'glue', args => '<domain> <host>', summary => 'a glue record: a nameserver host under the domain (ns1 = ns1.<domain>) and its IP', code => 'cmd_glue', root => 1, read => 1 },
-        { name => 'glue', args => '<domain> <host> set <ipv4>', summary => 'create or update it (Namecheap takes IPv4 only)', code => 'cmd_glue', root => 1 },
+        { name => 'glue', args => '<domain> <host> set <ipv4>', summary => 'create or update it (Namecheap takes IPv4 only; Porkbun IPv4 or IPv6)', code => 'cmd_glue', root => 1 },
         { name => 'glue', args => '<domain> <host> delete', summary => 'remove it', code => 'cmd_glue', root => 1 },
         { name => 'contacts', args => '<domain> [--yaml]', summary => 'registrant, admin, tech and billing contacts', code => 'cmd_contacts', root => 1, read => 1 },
         { name => 'contacts', args => '<domain> set <file.yml>', summary => 'replace all four from a file (start from `contacts <domain> --yaml`)', code => 'cmd_contacts', root => 1 },
         { name => 'search', args => '<name> [<name>...]', summary => 'availability check', code => 'cmd_search', root => 1, read => 1 },
-        { name => 'buy', args => '<domain>', summary => 'not implemented yet', code => 'cmd_buy', root => 1 },
+        { name => 'buy', args => '<domain>', summary => 'see hearth domains buy (the guarded purchase: dry run first, a ceiling, the price typed again)', code => 'cmd_buy', root => 1 },
     );
 }
 
@@ -124,7 +127,7 @@ sub cmd_providers ($self, @args) {
         my $c = ref $prov{$n} eq 'HASH' ? $prov{$n} : {};
         push @rows, {
             name => $n, type => $c->{type} // '?', user => $c->{api_user} // '-', client_ip => $c->{client_ip} // '-',
-            api => (bool($c->{sandbox}) ? 'sandbox' : 'production'), key_file => $c->{api_key_file} // '-',
+            api => (bool($c->{sandbox}) ? 'sandbox' : 'production'), key_file => $c->{api_key_file} // $c->{state_file} // '-',
             problems => [ Hearth::Registrar::Provider->validate($n, $prov{$n}) ],
             domains => [ sort grep { ($map->{$_} // '') eq $n } keys %$map ],
         };
@@ -155,31 +158,36 @@ sub data ($self) {
 }
 
 sub provider_add ($self, @args) {
-    my $o = $self->getopts(\@args, 'type=s', 'user=s', 'client-ip=s', 'sandbox', 'key-file=s', 'username=s');
+    my $o = $self->getopts(\@args, 'type=s', 'user=s', 'client-ip=s', 'sandbox', 'key-file=s', 'username=s', 'state-file=s');
     my $name = shift @args;
     die "usage: hearth registrar provider $ADD\n" if !defined $name || @args;
     die "usage: hearth registrar provider add: the name '$name' must be lower-case letters, digits and dashes\n" unless $name =~ /^[a-z][a-z0-9-]*$/;
     my $type = $o->{type} // 'namecheap';
-    die "usage: hearth registrar provider add: unknown type '$type' (one of: " . join(', ', Hearth::Registrar::Provider->types) . ")\n"
-        unless grep { $_ eq $type } Hearth::Registrar::Provider->types;
-    die "usage: hearth registrar provider add: --user <login> is required\n" unless defined $o->{user} && length $o->{user};
-    die "usage: hearth registrar provider add: --client-ip must be the IPv4 address the registrar has whitelisted\n" unless valid_ipv4($o->{'client-ip'} // '');
+    my $impl = Hearth::Registrar::Provider->class_of($type)
+        or die "usage: hearth registrar provider add: unknown type '$type' (one of: " . join(', ', Hearth::Registrar::Provider->types) . ")\n";
+    my $spec = $impl->add_spec;
+    my @no = grep { defined $o->{$_} } @{ $spec->{refuse} // [] };
+    die "usage: hearth registrar provider add: type $type takes no " . join(', ', map { "--$_" } @no)
+      . ($type eq 'porkbun' ? ' (the API key and the secret API key come on stdin, two lines; the IP allowlist lives at the registrar)' : '') . "\n" if @no;
+    my ($tcfg, $desc) = $spec->{cfg}->($o);
     die "registrar: an account named '$name' already exists (hearth registrar provider remove $name first)\n" if $self->providers_cfg->{$name};
+    my $lines = $spec->{secret_lines} // 1;
     my $key_file = $o->{'key-file'};
     die "registrar: --key-file $key_file does not exist\n" if defined $key_file && !-f $key_file;
-    $key_file //= secrets_dir() . "/registrar-$name.key";
-    my %cfg = (type => $type, api_user => $o->{user}, api_key_file => $key_file, client_ip => $o->{'client-ip'});
-    $cfg{username} = $o->{username} if defined $o->{username} && length $o->{username};
-    $cfg{sandbox}  = JSON::PP::true if $o->{sandbox};
-    my $desc = "$type, user $o->{user}, client IP $o->{'client-ip'}" . ($o->{sandbox} ? ', sandbox' : '');
-    if ($self->dry_run) { $self->say("registrar: would add account $name ($desc) with its key in $key_file"); return 0 }
-    my $key = defined $o->{'key-file'} ? undef : $self->read_secret_stdin("API key for $name");
+    $key_file //= secrets_dir() . "/registrar-$name.key" if $lines;
+    my %cfg = (type => $type, %$tcfg, (defined $key_file ? (api_key_file => $key_file) : ()));
+    if ($self->dry_run) { $self->say("registrar: would add account $name ($desc)" . (defined $key_file ? " with its key in $key_file" : '')); return 0 }
+    my $key;
+    if ($lines && !defined $o->{'key-file'}) {
+        $key = join "\n", map { $self->read_secret_stdin($lines == 1 ? "API key for $name" : ($_ == 1 ? "API key for $name (line 1 of 2)" : "secret API key for $name (line 2 of 2)")) } 1 .. $lines;
+        if ($impl->can('key_problems')) { my @p = $impl->can('key_problems')->($key); die "registrar: what came on stdin is not a $type key: " . join('; ', @p) . " -- nothing written\n" if @p }
+    }
     write_secret($key_file, $key) if defined $key;
     my $path = $self->config->update_feature('registrar', sub ($f) {
         $f->{providers} = {} unless ref $f->{providers} eq 'HASH';
         $f->{providers}{$name} = \%cfg;
     });
-    $self->say("registrar: account $name added ($desc)", "  key:    $key_file", "  config: $path",
+    $self->say("registrar: account $name added ($desc)", (defined $key_file ? ("  key:    $key_file") : ()), "  config: $path",
                "  next:   sudo hearth registrar provider check $name");
     return 0;
 }
@@ -392,8 +400,8 @@ sub cmd_search ($self, @args) {
 }
 
 sub cmd_buy ($self, @args) {
-    die "registrar: buying domains is not implemented yet -- a purchase stays a manual step at the registrar's site for now;"
-      . " `hearth registrar search` checks availability\n";
+    die "registrar: a purchase is made with `sudo hearth domains buy <domain> --registrar <account>` (a dry run first, then --confirm <domain> --cost <usd>;"
+      . " features.domains.buy.max_usd must allow it; on the domains vip holder); `hearth registrar search` checks availability\n";
 }
 
 sub _yn ($v) { return defined $v ? ($v ? 'yes' : 'no') : '?' }

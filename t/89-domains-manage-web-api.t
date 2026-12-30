@@ -84,6 +84,23 @@ my $probe = sub ($server, $name, $type) { return { rcode => 'NXDOMAIN', answers 
     is Hearth::API::CLI::usage($idx{'domain-assign'}), 'hearth-cli admin domains assign <domain> <owner>', 'admin domains assign';
     is Hearth::API::CLI::usage($idx{'domain-set-glue'}), 'hearth-cli admin domains set-glue <domain> <to> <confirm>', 'admin domains set-glue';
     is Hearth::API::CLI::usage($idx{'domain-remove'}), 'hearth-cli admin domains remove <domain> <confirm> [--force] [--restore-registrar-dns]', 'admin domains remove';
+    like Hearth::API::CLI::usage($idx{'domains-buy'}), qr/^hearth-cli admin domains buy <domain> .*--confirm <value>.*--cost <value>/, 'admin domains buy';
+    # domains-buy (identity 024): queued for the node that holds the registrar account; a dry run unless confirm + cost
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('bob') => json => {})->status_is(403, 'buy: a plain account refused');
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { registrar => 'main' })->status_is(202)
+      ->json_is('/dry_run', Mojo::JSON->true)->json_like('/request_id', qr/^\d+$/)->json_is('/price', undef)->json_is('/order_id', undef)->json_is('/purchases', [])
+      ->json_like('/said', qr/A dry run of buying new2\.example is queued .* Nothing is bought/);
+    my ($bq) = $RQ->list(kind => 'domains.buy');
+    is $bq->{args}{domain}, 'new2.example', 'the request: domains.buy'; ok !exists $bq->{args}{confirm}, 'a dry run carries no confirm'; is $bq->{args}{registrar}, 'main', 'the account';
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example' })->status_is(400)->json_like('/error', qr/confirm and cost go together/);
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'other.example', cost => '4.43' })->status_is(400)->json_like('/error', qr/type the domain's name, new2\.example/);
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => 'lots' })->status_is(400)->json_like('/error', qr/cost is the price in dollars/);
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => '4.43', years => 3 })->status_is(400);
+    $dbh->do(q{INSERT INTO identity.domain_purchases (domain, registrar, cost_cents, idem_key, state, order_id) VALUES ('new2.example', 'main', 443, 'k-1', 'ordered', '123456')});
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => '4.43' })->status_is(202)
+      ->json_is('/dry_run', Mojo::JSON->false)->json_is('/price', '4.43')->json_is('/order_id', '123456')->json_is('/purchases/0/state', 'ordered')->json_like('/said', qr/was bought already \(order 123456\)/);
+    ($bq) = $RQ->list(kind => 'domains.buy');
+    is $bq->{args}{cost}, '4.43', 'the real order\'s request carries the typed price'; like $bq->{args}{asked_at}, qr/^\d+$/, 'and when it was asked (the node refuses one older than 15 minutes)';
 }
 
 # ---- the admin page ------------------------------------------------------------------------------------------------------------

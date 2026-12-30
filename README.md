@@ -60,6 +60,7 @@ A feature with commands of its own, the registrar:
 ```sh
 sudo hearth enable registrar
 sudo hearth registrar provider add main --type namecheap --user <login> --client-ip <whitelisted ipv4>
+#   or: sudo hearth registrar provider add pb --type porkbun < two-line-key-file   (API key, then secret API key)
 #   (the API key is typed at a hidden prompt or piped in -- never on the command line)
 sudo hearth registrar provider check main
 sudo hearth registrar domains
@@ -85,8 +86,9 @@ domain name. Every term is in `docs/glossary.md`.
 - **Certify, don't pin:** security updates to the underlying daemons always flow; `hearth status` warns when a
   running version is outside the set we've tested.
 - **Feature modules:** a feature can bring commands of its own (`hearth <feature> <verb>`); the first is the
-  **registrar** -- your domains at Namecheap: list them, set nameservers, create glue records, edit contacts,
-  check availability (`docs/registrar.md`). How to write one: `docs/modules.md`.
+  **registrar** -- your domains at Namecheap or Porkbun: list them, set nameservers, create glue records, edit
+  contacts, check availability; at Porkbun also buy one, behind a guard (`hearth domains buy`: a dry run first, a
+  ceiling, the price typed again, an Idempotency-Key in the database before the order leaves) (`docs/registrar.md`). How to write one: `docs/modules.md`.
 - **Domains:** `hearth enable domains` keeps one table of the realm's domains -- owner, registrar, state -- and checks
   each from the outside every few minutes: the delegation at the public resolvers, the registration at the registrar;
   the admin page's Domains, the API and `hearth domains list|status|check|import` (`docs/domains.md`).

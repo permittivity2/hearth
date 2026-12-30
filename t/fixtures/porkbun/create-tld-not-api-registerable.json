@@ -1,0 +1,1 @@
+{"status":"ERROR","code":"TLD_NOT_API_REGISTERABLE","message":"That TLD can only be registered via our website","next_action":{"type":"use_website","retryable":false},"requestId":"req-scrubbed-tld"}

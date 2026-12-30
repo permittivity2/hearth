@@ -843,7 +843,7 @@ The changes (docs/domains.md "Adding a domain" and after), each on the admin tok
   nameservers to the realm) is the fleet request `domains.set-glue` for the node that holds the registrar account, made
   once the realm's nameservers answer for the zone. `registrar: "none"` makes no registrar call, ever: a test domain,
   shown as TEST (no registrar). A domain goes into a certificate bundle only once it is active. A removed domain may be
-  added again (it comes back new). `dry_run: true` answers the steps (200) and writes nothing. Never a purchase.
+  added again (it comes back new). `dry_run: true` answers the steps (200) and writes nothing. Never a purchase (domains-buy is).
 - `PUT /admin/managed-domains/{domain}/owner` (domain-assign) `{owner: address | id | "none"}` -- the owner and the
   catch-all `@<domain>` in one step; with no user, mail to the domain is refused at RCPT ("Nobody receives mail at
   <domain> here: the domain has no owner in this realm").
@@ -860,10 +860,18 @@ The changes (docs/domains.md "Adding a domain" and after), each on the admin tok
   to hand back). Mailboxes stay.
 - `POST /admin/managed-domains/{domain}/restore` (domain-restore) -- the removal undone within its time
   (features.domains.keep_days, 14): the state it had, the mail, the zone, the DKIM keys, the addresses at it.
+- `POST /admin/managed-domains/{domain}/buy` (domains-buy) `{registrar?, years?, confirm?, cost?}` -- 202: queued as
+  `domains.buy` for the domains vip holder with the registrar account (the API holds no key). A dry run unless `confirm`
+  (the domain) and `cost` (the registrar's price in dollars, as the dry run said it) are both given; the holder makes the
+  order only behind every guard of docs/domains.md "Buying a domain" (a ceiling, `features.domains.buy.max_usd`, 0 = off;
+  the registrar's own price; not premium; the TLD registrable by API; one at a time; the Idempotency-Key in the
+  database first, so asking again never orders twice). The answer: `dry_run`, `request_id`, `price` and `order_id` from
+  the purchases recorded for the domain (null before any), `purchases`; the result in words is in list-requests.
 
 hearth-cli: `admin domains add <domain> [--registrar] [--owner] [--dry-run]`, `admin domains assign <domain> <owner>`,
 `admin domains set-glue <domain> <to> <confirm>`, `admin domains remove <domain> <confirm> [--force]
-[--restore-registrar-dns]`, `admin domains restore <domain>`; the mail domains' counts and DKIM keys are `admin domains
+[--restore-registrar-dns]`, `admin domains restore <domain>`, `admin domains buy <domain> [--registrar] [--confirm
+--cost]` (MCP: the tool `domains-buy`, an admin token); the mail domains' counts and DKIM keys are `admin domains
 mail`. `admin domain <d>` (show-domain) is one domain whatever the realm knows of it: its status from the table
 (`managed`) and, for a mail domain, the counts, DKIM and DNS block; a domain of the table that takes no mail answers
 with `mail_domain` false and the reason, never "no such mail domain".

@@ -3,6 +3,7 @@ use v5.36;
 use parent 'Hearth::Registrar::Provider';
 use HTTP::Tiny;
 use XML::LibXML;
+use JSON::PP ();
 use Hearth;
 use Hearth::Util qw(bool read_secret valid_hostname valid_ipv4);
 
@@ -46,19 +47,22 @@ sub validate_cfg ($class, $name, $cfg) {
     }
     push @p, "provider '$name': client_ip must be the whitelisted IPv4 address (got '$cfg->{client_ip}')"
         if defined $cfg->{client_ip} && !valid_ipv4($cfg->{client_ip});
-    if (defined $cfg->{api_key_file} && !ref $cfg->{api_key_file}) {
-        my $f = $cfg->{api_key_file};
-        my @st = stat $f;
-        if (!@st) {                                   # EACCES = not root, cannot tell: nothing to report
-            if ($!{ENOENT} || $!{ENOTDIR}) { push @p, "provider '$name': api_key_file $f does not exist" }
-            elsif (!$!{EACCES})          { push @p, "provider '$name': api_key_file $f: $!" }
-        }
-        elsif (!-f _)          { push @p, "provider '$name': api_key_file $f is not a regular file" }
-        elsif ($st[2] & 0027) { push @p, "provider '$name': api_key_file $f is readable by others or group-writable (chmod 0600, or 0640 for the hearth group)" }
-    }
+    push @p, Hearth::Registrar::Provider::key_file_problems($name, $cfg->{api_key_file}) if defined $cfg->{api_key_file} && !ref $cfg->{api_key_file};
     push @p, "provider '$name': endpoint must be an https URL"
         if defined $cfg->{endpoint} && $cfg->{endpoint} !~ m{^https?://};
     return @p;
+}
+
+# `hearth registrar provider add <name> --type namecheap --user <login> --client-ip <ipv4> [--sandbox] [--username <u>]`
+sub add_spec ($class) {
+    return { secret_lines => 1, secret_what => 'API key', refuse => [qw(state-file)], cfg => sub ($o) {
+        die "usage: hearth registrar provider add: --user <login> is required for type namecheap\n" unless defined $o->{user} && length $o->{user};
+        die "usage: hearth registrar provider add: --client-ip must be the IPv4 address the registrar has whitelisted\n" unless valid_ipv4($o->{'client-ip'} // '');
+        my %c = (api_user => $o->{user}, client_ip => $o->{'client-ip'});
+        $c{username} = $o->{username} if defined $o->{username} && length $o->{username};
+        $c{sandbox}  = JSON::PP::true if $o->{sandbox};
+        return (\%c, "namecheap, user $o->{user}, client IP $o->{'client-ip'}" . ($o->{sandbox} ? ', sandbox' : ''));
+    } };
 }
 
 sub endpoint ($self) { return $self->{cfg}{endpoint} // (bool($self->{cfg}{sandbox}) ? SANDBOX : PROD) }

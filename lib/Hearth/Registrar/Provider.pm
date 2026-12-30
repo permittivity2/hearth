@@ -17,8 +17,13 @@ use POSIX ();
 #   glue_delete($domain, $host)       -> 1
 #   contacts($domain)                 -> { registrant => {...}, admin => {...}, tech => {...}, billing => {...} }
 #   set_contacts($domain, \%contacts) -> 1
-#   check_available(@names)           -> list of { domain, available, premium, price, error }
+#   check_available(@names)           -> list of { domain, available, premium, price, error }  (+ price_cents where the driver
+#                                        knows the price in cents: the one a purchase may be confirmed at)
 #   verify()                          -> { ok => 1, domains => N }   (a cheap call that proves the credentials)
+#   buy($domain, cost_cents => , years => 1, dry_run => 0|1, idem_key => )
+#                                     -> { domain, dry_run, order_id, cost_cents, balance, request_id }   (optional: only a
+#                                        driver whose registrar registers by API has it -- never called but through the
+#                                        guard of Hearth::Domains::Buy: `hearth domains buy`, the admin ability domains-buy)
 #
 # and, from this base class for every driver (built on info() and the domains() entry when the caller has it):
 #
@@ -27,13 +32,21 @@ use POSIX ();
 #                                          whois_privacy, nameservers => [...], our_dns, can_modify }
 #
 # Adding a registrar (docs/registrar.md "Adding a registrar"): a class Hearth::Registrar::Provider::<Name> with
-# type(), validate_cfg($class, $name, $cfg) and the methods above it can do (the rest die "not supported"), named
-# in %TYPES below. Hearth never buys a domain and never pays for anything through a driver: there is no method for it.
+# type(), validate_cfg($class, $name, $cfg), add_spec($class) (what `hearth registrar provider add --type <type>` takes)
+# and the methods above it can do (the rest die "not supported"), named in %TYPES below. A purchase (buy) is money: only
+# Hearth::Domains::Buy calls it, behind its guard (a ceiling in the config, the registrar's own price, a dry run first,
+# the domain and the price typed again, one at a time on the vip holder, an Idempotency-Key in the database first).
 # `fake` is the test driver (Hearth::Registrar::Provider::Fake: its domains in a JSON file, every write recorded).
 
-my %TYPES = (namecheap => 'Hearth::Registrar::Provider::Namecheap', fake => 'Hearth::Registrar::Provider::Fake');
+my %TYPES = (namecheap => 'Hearth::Registrar::Provider::Namecheap', porkbun => 'Hearth::Registrar::Provider::Porkbun', fake => 'Hearth::Registrar::Provider::Fake');
 
 sub types { return sort keys %TYPES }
+sub class_of ($class, $type) {
+    my $impl = $TYPES{ $type // '' } or return undef;
+    (my $file = "$impl.pm") =~ s{::}{/}g;
+    require $file;
+    return $impl;
+}
 
 sub create ($class, $name, $cfg, %o) {
     die "registrar: provider '$name' must be a mapping\n" unless ref $cfg eq 'HASH';
@@ -62,6 +75,26 @@ sub name ($self) { $self->{name} }
 sub cfg  ($self) { $self->{cfg} }
 sub type ($self) { die ref($self) . " must define type()\n" }
 sub validate_cfg ($class, $name, $cfg) { return () }
+
+# what `hearth registrar provider add <name> --type <type>` takes, per type:
+#   { secret_lines => 0|1|2 (read from stdin, never the command line; 0: no key file), secret_what => 'API key',
+#     refuse => [ options this type does not take ], cfg => sub ($opts) -> (\%settings, $words) (dies with a usage line) }
+# The options every type may be given are Hearth::Registrar's (type, key-file, user, client-ip, sandbox, username,
+# state-file); a type refuses the ones it does not take.
+sub add_spec ($class) { return { secret_lines => 1, secret_what => 'API key', refuse => [], cfg => sub ($o) { return ({}, '') } } }
+
+# the problems of a key file: missing, not a file, readable by others (as root; a non-root caller that cannot look is told nothing)
+sub key_file_problems ($name, $f) {
+    my @p;
+    my @st = stat $f;
+    if (!@st) {                                   # EACCES = not root, cannot tell: nothing to report
+        if ($!{ENOENT} || $!{ENOTDIR}) { push @p, "provider '$name': api_key_file $f does not exist" }
+        elsif (!$!{EACCES})          { push @p, "provider '$name': api_key_file $f: $!" }
+    }
+    elsif (!-f _)          { push @p, "provider '$name': api_key_file $f is not a regular file" }
+    elsif ($st[2] & 0027) { push @p, "provider '$name': api_key_file $f is readable by others or group-writable (chmod 0600, or 0640 for the hearth group)" }
+    return @p;
+}
 
 # A domain's standing at the registrar, in the words the domains checker stores (Hearth::Domains::Check): good when the
 # registration is the account's, not expired and its status is an ordinary one ("Ok", "Active"; a transfer lock --
@@ -95,7 +128,7 @@ sub standing ($self, $domain, %o) {
 }
 
 for my $m (qw(domains info nameservers set_nameservers set_default_nameservers glue glue_set glue_delete
-              contacts set_contacts check_available verify)) {
+              contacts set_contacts check_available verify buy)) {
     no strict 'refs';
     *{$m} = sub ($self, @) { die "registrar: $m is not supported by " . $self->type . " accounts\n" };
 }

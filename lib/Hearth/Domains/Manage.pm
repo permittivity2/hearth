@@ -49,6 +49,19 @@ sub registrar_names ($x) {
     return sort keys %n;
 }
 
+# the type of a registrar account (namecheap, porkbun, fake), from the caller or the domains feature's facts; undef unknown
+sub registrar_type ($x, $name) {
+    return undef unless defined $name && length $name;
+    return $x->{registrar_types}{$name} if ref $x->{registrar_types} eq 'HASH' && defined $x->{registrar_types}{$name};
+    for my $row (grep { ($_->{feature} // '') eq 'domains' } @{ $x->{facts} // [] }) {
+        for my $r (grep { ref $_ eq 'HASH' && ($_->{name} // '') eq $name } @{ ($row->{facts} // {})->{registrars} // [] }) { return $r->{type} if defined $r->{type} && length $r->{type} }
+    }
+    return undef;
+}
+# the registrar's own name for the nameserver write, in words for the plan (nothing for a type it does not know)
+my %NS_CALL = (namecheap => 'Namecheap: domains.dns.setCustom', porkbun => 'Porkbun: domain/updateNs');
+sub ns_call_words ($x, $name) { my $t = registrar_type($x, $name); return defined $t && $NS_CALL{$t} ? " ($NS_CALL{$t})" : '' }
+
 # the realm's nameservers as the delegation should name them (the dns block here, else the dns nodes' facts)
 sub nameservers ($x) { require Hearth::Domains::Check; return @{ Hearth::Domains::Check::expected_for(cfg => $x->{cfg}, facts => $x->{facts})->{nameservers} } }
 
@@ -193,7 +206,7 @@ sub plan_add ($x, %o) {
         "take mail for $d on every mail node within a minute (Postfix's domains), with a DKIM key made once and shared by the mail nodes, its record published in the zone",
         defined $bundle ? "put $d and *.$d in the certificate bundle $bundle once it is active (the public resolvers send it to the realm: only then can Let's Encrypt validate it), at the bundle's next order" : "certificates: no realm bundles in this realm's database (the certificates feature's scope suite covers new domains by itself, once they are active)",
         "wait until the realm's nameservers answer for $d (SOA at each of " . join(', ', @ns) . ')',
-        length($reg // '') ? "then the one registrar write: set the nameservers of $d to " . join(', ', @ns) . " at \"$reg\" (Namecheap: domains.dns.setCustom) -- skipped when they are already those; state glue-pending"
+        length($reg // '') ? "then the one registrar write: set the nameservers of $d to " . join(', ', @ns) . " at \"$reg\"" . ns_call_words($x, $reg) . ' -- skipped when they are already those; state glue-pending'
                            : "then state glue-pending: set the nameservers of $d to " . join(', ', @ns) . ' at the registrar by hand',
         "the checker (every 5 minutes) asks the public resolvers until both name the realm's nameservers: state active, a mail to the administrators",
     );

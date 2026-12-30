@@ -319,6 +319,20 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
     spew_atomic("$a/secrets/registrar-main.key", "nc-key-main-2\n", 0600);
     $bb = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
     is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bb) }) ], [ "replaced $n/secrets/registrar-main.key" ], 'a rotated key: only the key replaced';
+    # a porkbun account: its key file holds TWO lines (the API key, the secret API key) and both travel; a fake account has no key
+    spew_atomic("$a/secrets/registrar-pb.key", "pk1_fake-public\nsk1_fake-secret\n", 0600);
+    spew_atomic("$a/config.d/registrar.yml", "features:\n  registrar:\n    enabled: true\n    providers:\n      pb:\n        type: porkbun\n        api_key_file: $a/secrets/registrar-pb.key\n      fk:\n        type: fake\n        state_file: /tmp/none.json\n");
+    my $pbb = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    my $py = YAML::XS::Load($pbb);
+    is $py->{registrar}{keys}{pb}, "pk1_fake-public\nsk1_fake-secret", 'export: the porkbun key with both of its lines';
+    is_deeply $py->{registrar}{providers}{fk}, { type => 'fake', state_file => '/tmp/none.json' }, 'an account with no key file travels as its settings';
+    ok !exists $py->{registrar}{keys}{fk}, 'and no key';
+    @w = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($pbb) });
+    is slurp("$n/secrets/registrar-pb.key"), "pk1_fake-public\nsk1_fake-secret\n", 'import: both lines in the one root-only file';
+    is sprintf('%o', (stat "$n/secrets/registrar-pb.key")[2] & 07777), '600', 'root-only';
+    require Hearth::Registrar::Provider;
+    is_deeply [ Hearth::Registrar::Provider->validate('pb', with_env($n, sub { Hearth::Config->new(conf_path => "$n/hearth.conf")->load })->{features}{registrar}{providers}{pb}) ], [], 'the imported account is valid where it landed';
+    is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($pbb) }) ], [], 'again: nothing';
     unlink "$a/config.d/registrar.yml";
     ok !exists YAML::XS::Load(with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle }))->{registrar}, 'no account: no registrar in the bundle';
 }

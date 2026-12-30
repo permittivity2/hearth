@@ -1,0 +1,1 @@
+{"status":"ERROR","code":"VERIFICATION_REQUIRED","message":"Your account phone number and email address must be verified","next_action":{"type":"verify_account","retryable":false,"hint":"verify the account","url":"https://example.com/account"},"requestId":"req-scrubbed-verify"}

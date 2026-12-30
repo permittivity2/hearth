@@ -2,9 +2,13 @@
 
 `hearth enable registrar` turns on a pure-CLI feature (no daemon, no packages): list the domains you
 own, read and set their nameservers, create glue records for your own nameservers, read and replace
-WHOIS contacts, check availability. One provider interface; **Namecheap** is the first implementation.
+WHOIS contacts, check availability. One provider interface with two registrars: **Namecheap** and **Porkbun**
+(and `fake`, the test driver). At Porkbun a domain can also be **bought**, behind a guard (`hearth domains buy`,
+docs/domains.md "Buying a domain").
 
 ## Setting up an account
+
+### Namecheap
 
 Enable the API on the Namecheap account (Profile → Tools → API Access), whitelist the public IPv4
 address the calls will come from, then:
@@ -20,6 +24,30 @@ That writes `features.registrar.providers.main` to `/etc/hearth/config.d/registr
 `/etc/hearth/secrets/registrar-main.key` (root, 0600). The key is never on a command line and never
 printed. Add `--sandbox` for Namecheap's sandbox API (api.sandbox.namecheap.com), and `--key-file
 <path>` to point at a key file you already have instead of typing it.
+
+### Porkbun
+
+At porkbun.com/account/api: create an API key with the scopes it needs (`read` and `domains` for the reads and the
+nameserver/glue writes, `purchase` for `hearth domains buy`; or `full`), put the realm's public addresses on the
+key's IP allowlist (the calls leave from the edges' addresses), and set a spend limit you are happy with. For the
+`/dns/*` and renew calls a domain's own "API access" switch must be on too (Hearth uses neither yet). An order also
+needs the account's phone number and email address verified (`VERIFICATION_REQUIRED` otherwise). Then:
+
+```sh
+sudo hearth registrar provider add pb --type porkbun < /path/to/two-line-file    # line 1: pk1_..., line 2: sk1_...
+#   or typed: API key for pb (line 1 of 2) / secret API key for pb (line 2 of 2), neither echoed
+sudo hearth registrar provider check pb            # ping, then the list: "pb: ok (N domains)"
+```
+
+No `--user`, no `--client-ip`, no `--sandbox` (Porkbun has none of them; giving one is a usage error). The two lines
+go into the one key file `/etc/hearth/secrets/registrar-pb.key` (root, 0600); `provider add` refuses lines that are
+not a `pk1_` and an `sk1_` key and writes nothing. The file travels to the other domains nodes with `hearth export |
+hearth import` like any key file (both lines). In config form: `pb: { type: porkbun, api_key_file: ... }`, plus an
+optional `default_nameservers: [...]` (what `ns <domain> default` sets; Porkbun's own four by default).
+
+### The fake driver
+
+`sudo hearth registrar provider add test --type fake --state-file /var/lib/hearth/registrar-fake.json` (no key).
 
 The same in config form:
 
@@ -49,12 +77,12 @@ hearth registrar ns <domain>                      the nameservers the registry h
 hearth registrar ns <domain> set <ns1> <ns2> [..] use these nameservers (at least two)
 hearth registrar ns <domain> default              back to the registrar's own DNS
 hearth registrar glue <domain> <host>             a glue record (nameserver host under the domain; ns1 = ns1.<domain>)
-hearth registrar glue <domain> <host> set <ipv4>  create or update it
+hearth registrar glue <domain> <host> set <ip>    create or update it (Namecheap: IPv4 only)
 hearth registrar glue <domain> <host> delete
 hearth registrar contacts <domain> [--yaml]       registrant, admin, tech and billing contacts
 hearth registrar contacts <domain> set <file.yml> replace all four from a file
 hearth registrar search <name> [<name>...]        availability
-hearth registrar buy <domain>                     not implemented yet (a deliberate manual step)
+hearth registrar buy <domain>                     points at `hearth domains buy` (the guarded purchase)
 ```
 
 `--json` gives machine-readable output everywhere; `--dry-run` shows what a writing verb would do.
@@ -75,15 +103,18 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 ```
 
 Namecheap registers **IPv4 glue only** (its API answers "Parameter IP is TooLong" for an IPv6 address);
-resolvers learn the AAAA from the zone after their first IPv4 contact, so nothing is lost.
+resolvers learn the AAAA from the zone after their first IPv4 contact, so nothing is lost. Porkbun takes IPv4 or
+IPv6 (`domain/createGlue|updateGlue/<domain>/<host>` with a list of addresses; Hearth sets one).
 
 ## Contacts
 
 `hearth registrar contacts example.org --yaml > c.yml`, edit, then `sudo hearth registrar contacts
 example.org set c.yml`. All four roles (registrant, admin, tech, billing) must be present, each with
 first_name, last_name, address1, city, state, postal_code, country, phone (`+1.5555550100` form) and
-email. Known fields: organization, first_name, last_name, job_title, address1, address2, city, state,
-state_choice, postal_code, country, phone, phone_ext, fax, email.
+email. Known fields (Namecheap): organization, first_name, last_name, job_title, address1, address2, city, state,
+state_choice, postal_code, country, phone, phone_ext, fax, email. Porkbun: organization, first_name, last_name,
+address1, address2, city, state, postal_code, country, phone, email (its field names are from the documentation, not
+yet seen live).
 
 ## The standing of a domain
 
@@ -98,15 +129,19 @@ fault), `auto_renew`, `whois_privacy`, the `nameservers` the registrar holds.
 The registrar feature talks to one interface, `Hearth::Registrar::Provider` (its header lists the methods). A new
 registrar is a class `Hearth::Registrar::Provider::<Name>` that
 
-1. says its `type` and checks its config entry in `validate_cfg($class, $name, $cfg)` (a list of problems in words);
+1. says its `type`, checks its config entry in `validate_cfg($class, $name, $cfg)` (a list of problems in words) and
+   says in `add_spec($class)` what `provider add --type <type>` takes: how many secret lines on stdin (0, 1 or 2),
+   the options it refuses, and how the options become its settings;
 2. implements what the registrar's API can do -- `domains`, `info`, `nameservers` for reading (the domains checks need
    these three), `set_nameservers` and `set_default_nameservers` (the domains feature's one write per domain: Add, Set
    glue, Remove with restore_registrar_dns -- docs/domains.md), `glue`, `glue_set`, `glue_delete`, `contacts`,
-   `set_contacts`, `check_available`, `verify`; a method it leaves out dies "not supported by <type> accounts";
+   `set_contacts`, `check_available`, `verify`, and `buy` only where the registrar registers by API; a method it leaves
+   out dies "not supported by <type> accounts";
 3. never takes a secret from the command line (a key file read at call time) and never puts one in an error;
 4. is named in `%TYPES` in `Hearth::Registrar::Provider`.
 
-There is no method for buying, renewing or paying, by design: a purchase stays a step at the registrar's own site.
+Renewing, transferring and topping up have no method, by design. `buy` (Porkbun and the fake driver) is never called
+but through `Hearth::Domains::Buy`'s guard (docs/domains.md "Buying a domain"); Namecheap keeps "not supported".
 
 `type: fake` (`Hearth::Registrar::Provider::Fake`) is the test driver: its domains live in a JSON file
 (`state_file`), every write is recorded in the file's `writes` instead of going anywhere, and a domain with `fail`
@@ -130,3 +165,30 @@ features:
 - `ClientIp` must be the whitelisted address, and the call must actually come from it.
 - SLD/TLD split at the first dot (`example.co.uk` → `example` + `co.uk`).
 - Dates are converted from Namecheap's `MM/DD/YYYY` to ISO.
+
+## Porkbun notes
+
+- Every call is an HTTPS POST of JSON to `https://api.porkbun.com/api/json/v3/<path>` with `apikey` and
+  `secretapikey` in the body (never in a URL, never in a log line); the answer has `status` SUCCESS or ERROR, a stable
+  `code`, a `message` and a `requestId`. Hearth reports an error as `porkbun (<account>): <path>: <a sentence>
+  (request <id>)`: `IP_NOT_ALLOWED` (the address is not on the key's allowlist), `API_ACCESS_DISABLED` (the domain's
+  switch), `INSUFFICIENT_SCOPE` (names the scope), `DOMAIN_NOT_FOUND`, `VERIFICATION_REQUIRED` (verify the account's
+  phone and email at porkbun.com/account), `TLD_NOT_API_REGISTERABLE` (".us can only be registered on the registrar's
+  website"), `INVALID_INPUT`, `COST_MISMATCH`, `INSUFFICIENT_FUNDS`, ...; another code as
+  the registrar wrote it.
+- Calls used: `ping` (verify; `credentialsValid`, `scopes`), `domain/listAll` (1000 a page, `start`),
+  `domain/get/<d>`, `domain/getNs|updateNs/<d>` (a `dryRun` first, then the write), `domain/getGlue|createGlue|
+  updateGlue|deleteGlue`, `domain/getContacts|updateContacts`, `domain/checkDomain/<d>` (at most 10 in any 10 seconds:
+  the driver waits), `domain/getRegistrationRequirements/<tld>` (asked before every order: a TLD with
+  `apiRegisterable: false` -- .us, seen live -- is refused in a sentence before anything else; `requiresValidatedAddress`,
+  `whoisPrivacySupported` and the term are shown in the dry run), `domain/create/<d>` (buy; one year, the term).
+- **Idempotency-Key on every write**: a v4 UUID made once per logical operation and sent again, unchanged, on that
+  operation's retries (no answer, a 5xx, a 429, `IDEMPOTENCY_KEY_IN_USE` -- after `Retry-After`, at most a minute, three
+  tries), never for another request: the registrar replays the first answer to a key for 24 hours.
+  `IDEMPOTENCY_KEY_MISMATCH` (one key, two bodies) is a fault in Hearth and dies at once. Reads and dry runs carry no
+  key. For `buy` the key is written to the database before the order leaves (docs/domains.md "Buying a domain").
+- Prices: `checkDomain` gives dollars as strings (`"4.43"`); they become pennies by integer arithmetic (443), and
+  `create`'s `cost` is sent as that integer (a string or a float is refused: `INVALID_INPUT`).
+- Dates (`2027-01-02 10:11:12`) are kept as ISO dates.
+- The answers' shapes are in `t/fixtures/porkbun/` with a README saying which were seen live and which come from the
+  documentation only (list, get, getNs, glue, contacts, a successful create): the first live domain replaces those.

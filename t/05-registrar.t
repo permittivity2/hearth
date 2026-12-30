@@ -208,6 +208,41 @@ is $rc, 2, 'bad name is a usage error';
 ($rc, $out, $err) = run('registrar', 'provider', 'add', 'two', '--user', 'u', '--client-ip', '1.2.3');
 is $rc, 2, 'bad client ip is a usage error'; like $err, qr/--client-ip must be the IPv4/, 'explains';
 
+# the account type decides what add takes (Hearth::Registrar::Provider add_spec): namecheap needs --user and --client-ip
+($rc, $out, $err) = run('registrar', 'provider', 'add', 'nouser', '--type', 'namecheap', '--client-ip', '203.0.113.5');
+is $rc, 2, 'namecheap without --user: a usage error'; like $err, qr/--user <login> is required for type namecheap/, 'says so';
+($rc, $out, $err) = run('registrar', 'provider', 'add', 'pb', '--type', 'porkbun', '--user', 'u');
+is $rc, 2, 'porkbun takes no --user'; like $err, qr/type porkbun takes no --user .*two lines/, 'says what it takes instead';
+($rc, $out, $err) = run('registrar', 'provider', 'add', 'pb', '--type', 'porkbun', '--client-ip', '203.0.113.5');
+is $rc, 2, 'porkbun takes no --client-ip';
+{
+    open my $in, '<', \"pk1_only-one-line\n"; local *STDIN = $in;
+    ($rc, $out, $err) = run('registrar', 'provider', 'add', 'pb', '--type', 'porkbun');
+}
+is $rc, 1, 'one line where two are needed: refused'; ok !-e "$d/secrets/registrar-pb.key", 'and nothing written';
+{
+    open my $in, '<', \"pk1_fake-public-half\nnot-a-secret-key\n"; local *STDIN = $in;
+    ($rc, $out, $err) = run('registrar', 'provider', 'add', 'pb', '--type', 'porkbun');
+}
+is $rc, 1, 'a second line that is not a secret API key: refused'; like $err, qr/second line is not a secret API key/, 'says which line'; unlike $err, qr/not-a-secret-key|fake-public-half/, 'never the lines themselves';
+{
+    open my $in, '<', \"pk1_fake-public-half\nsk1_fake-secret-half\n"; local *STDIN = $in;
+    ($rc, $out, $err) = run('registrar', 'provider', 'add', 'pb', '--type', 'porkbun');
+}
+is $rc, 0, 'porkbun added from two lines on stdin' or diag $err;
+like $out, qr/account pb added \(porkbun\)/, 'reported';
+is slurp("$d/secrets/registrar-pb.key"), "pk1_fake-public-half\nsk1_fake-secret-half\n", 'both lines in the one key file';
+is((stat "$d/secrets/registrar-pb.key")[2] & 0777, 0600, 'key file 0600');
+unlike $out . $err, qr/sk1_fake|pk1_fake/, 'neither line printed';
+{ require YAML::XS; my $y = YAML::XS::Load(slurp("$d/config.d/registrar.yml")); is_deeply [ sort keys %{ $y->{features}{registrar}{providers}{pb} } ], [qw(api_key_file type)], 'its settings: the type and the key file -- no user, no client IP' }
+is_deeply [ Hearth::Registrar::Provider->validate('pb', { type => 'porkbun', api_key_file => "$d/secrets/registrar-pb.key" }) ], [], 'a valid porkbun account';
+($rc, $out, $err) = run('registrar', 'provider', 'remove', 'pb');
+is $rc, 0, 'removed again'; ok !-e "$d/secrets/registrar-pb.key", 'with its key file';
+# fake: no key at all, a state file
+($rc, $out, $err) = run('registrar', 'provider', 'add', 'fk', '--type', 'fake', '--state-file', "$d/fake.json");
+is $rc, 0, 'fake added with no key' or diag $err; like slurp("$d/config.d/registrar.yml"), qr/state_file: \S+fake\.json/, 'its state file in the config';
+($rc, $out, $err) = run('registrar', 'provider', 'remove', 'fk');
+
 ($rc, $out, $err) = run('registrar', 'providers');
 is $rc, 0, 'providers lists'; like $out, qr/^main\s+namecheap\s+u\s+203\.0\.113\.5\s+production\s+\S+registrar-main\.key\s+0$/m, 'provider row';
 
@@ -254,7 +289,7 @@ is $rc, 0, 'contacts set from the yaml' or diag $err; like $out, qr/contacts upd
 ($rc, $out, $err) = run('registrar', 'search', 'free.test', 'taken.test');
 like $out, qr/^free\.test\s+yes\s+no/m, 'search row'; like $out, qr/^taken\.test\s+no/m, 'taken row';
 ($rc, $out, $err) = run('registrar', 'buy', 'free.test');
-is $rc, 1, 'buy not implemented'; like $err, qr/not implemented yet/, 'says so';
+is $rc, 1, 'registrar buy is not the purchase'; like $err, qr/hearth domains buy <domain> --registrar <account>/, 'it points at the guarded purchase';
 
 # pins and resolution with two accounts
 {

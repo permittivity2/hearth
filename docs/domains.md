@@ -54,7 +54,8 @@ A run looks at what is due:
   every `active` one older than `active_minutes` (60);
 - the registrar of every domain with a registrar account whose last ask is older than `registrar_minutes` (60): one
   list call per account (the lock and auto-renew flags), then one info call per domain -- a realm of 26 domains asks
-  Namecheap 27 times an hour, under its limits (50 a minute, 700 an hour).
+  Namecheap 27 times an hour, under its limits (50 a minute, 700 an hour). At Porkbun an info is two calls
+  (`domain/get` and `domain/getNs`); the driver waits out a 429's `Retry-After`.
 
 **The glue check** asks each public resolver (`resolvers`, default 8.8.8.8 and 1.1.1.1, recursion desired, UDP,
 three seconds a question) for the domain's NS records and the A records of each nameserver it names and of each the
@@ -99,6 +100,9 @@ features:
     nameservers: [ns1, ns2]         # optional: what the delegation should be; default the dns feature's own (its block
     public_ip: [203.0.113.5]        #   on a dns node, else the dns nodes' facts in the realm's database)
     vip: 198.51.100.243             # a pool of domains nodes: only the holder runs the once-per-pool work (below)
+    buy:                            # hearth domains buy ("Buying a domain")
+      max_usd: 0                    #   the ceiling of one order in dollars; 0 (the default): buying is off
+      per_day: 1                    #   at most this many orders in any 24 hours
 ```
 
 ### A pool of domains nodes
@@ -110,7 +114,8 @@ goes. Set `vip:` on every member (`docs/redundancy.md`) and only the node that h
   stops at once: `the domains vip ... is held by another node`). By hand on a member, `--domain` or `--all` still reads
   the glue and the registrar's word, never writes;
 - the registrar writes the minute's `follow_domains` makes, the steps a removal finishes with;
-- the admin page's requests (`domains.check`, `domains.set-glue`): a member leaves them queued for the holder.
+- the admin page's requests (`domains.check`, `domains.set-glue`, `domains.buy`): a member leaves them queued for the holder;
+- a purchase (`hearth domains buy` refuses on a member: run it on the holder).
 
 The database locks stay as a second guard. `sudo hearth domains ...` from a master (the operator's box) runs on the
 holder (`hearth fleet`: a feature's verb runs on the node that holds its vip). `hearth domains` status and the admin
@@ -123,8 +128,9 @@ and the pins (`features.registrar.domains`), `hearth import` writes the key root
 had it on). So: add the account on one member (`sudo hearth registrar provider add ...`), then
 `sudo hearth export` there `| sudo hearth import` on each other member. The doctor on a member names an account
 another member has and it lacks (from the fleet's facts, written every minute): `domains: the registrar account main
-is on dom-b but not here ...`. Namecheap whitelists the address the call comes from: every member's way out (the
-edges' public addresses, for a node behind them) must be whitelisted.
+is on dom-b but not here ...`. Namecheap whitelists the address the call comes from, and so does a Porkbun key with an
+IP allowlist: every member's way out (the edges' public addresses, for a node behind them) must be on it. A Porkbun
+key file's two lines travel together.
 
 ## The table is the source
 
@@ -190,7 +196,8 @@ sudo hearth domains add example.org [--registrar main|none] [--owner ann@example
 hearth-cli admin domains add example.org [--registrar main] [--owner ann@example.com] [--dry-run]     # or the admin page: Domains -> Add a domain
 ```
 
-Only a domain the registrar account already holds: Hearth never buys, renews or pays for anything. Refused: not a domain
+Only a domain the registrar account already holds (to buy one first: "Buying a domain" below; Hearth never renews or
+pays for anything else). Refused: not a domain
 name, the base domain or a name under it, one of the realm's domains already (or under one), a config domain (import it),
 an unknown registrar account or owner. Then:
 
@@ -202,7 +209,8 @@ an unknown registrar account or owner. Then:
 3. The node that holds the registrar account (the request, or its own minute) waits until **the realm's nameservers
    answer for the zone** -- SOA at each nameserver's public address -- so the resolvers are never sent to a lame
    delegation; then a read: the account holds the domain, it has not expired, it may be changed; then **the one write**,
-   the domain's nameservers set to the realm's (Namecheap `domains.dns.setCustom`) -- not at all when the registrar names
+   the domain's nameservers set to the realm's (Namecheap `domains.dns.setCustom`, Porkbun `domain/updateNs` after its
+   own dry run, with an Idempotency-Key) -- not at all when the registrar names
    them already. State `glue-pending`. A refusal (not the account's, expired, the registrar's error) stops the write with
    its reason on the row and in the doctor; set glue again to retry. Waiting for the zone costs no registrar call.
 4. The checker asks 8.8.8.8 and 1.1.1.1 every 5 minutes; when both name the realm's nameservers the state is `active` and
@@ -218,6 +226,46 @@ resolvers send it to the realm's nameservers, so Let's Encrypt can validate it. 
 bundle's whole order, so an added or glue-pending domain (a TEST domain whose glue never points here among them) waits
 outside the bundles; the certificates' own pre-flight sets aside a name whose delegation is not the realm's in any case. `hearth domains add` on the node that holds the account asks
 the registrar at once (refusing before any row is made) and tries the write right away; anywhere else the request does it.
+
+## Buying a domain
+
+At a registrar account that registers by API (Porkbun; the fake driver for tests -- Namecheap has no buy), the realm can
+buy a domain. It is money, so it is guarded at every step (`Hearth::Domains::Buy`):
+
+```sh
+sudo hearth domains buy newname.example --registrar pb                     # a DRY RUN (the default): nothing bought, nothing written
+sudo hearth domains buy newname.example --registrar pb --confirm newname.example --cost 9.73      # the order
+hearth-cli admin domains buy newname.example [--registrar pb] [--confirm newname.example --cost 9.73]   # the API: domains-buy
+```
+
+- **Off by default.** `features.domains.buy.max_usd` (0) is the ceiling of one order in dollars on the domains nodes;
+  0 means buying is off. `per_day` (1) orders in any 24 hours at most.
+- **The TLD first.** The registrar's registration requirements for the TLD are read (Porkbun
+  `getRegistrationRequirements`): a TLD it registers only on its website (`.us`, for one) is refused at once, in a
+  sentence; for the others the dry run says whether the registrant's address must be validated, whether WHOIS privacy
+  is supported, and the term.
+- **The registrar's own price.** Its availability answer decides: available, not premium (premium names are not
+  registered by the API), its price. The dry run then asks the registrar's own dry run of the order (nothing bought: the
+  account's state shows -- an unverified phone and email answer `VERIFICATION_REQUIRED`), and prints it in words with the
+  exact line that buys.
+- **Typed again.** The real order needs `--confirm <domain>` and `--cost <usd>` equal to the registrar's price now (a
+  different price is refused; the registrar refuses a wrong one too: `COST_MISMATCH`), at or under the ceiling, and the
+  registrar's dry run passing.
+- **One place, one at a time.** Only on the domains vip holder with the registrar account (`hearth domains buy` refuses on
+  a member; the API queues the fleet request `domains.buy` for the holder, carried out only within 15 minutes of the
+  ask), one purchase at a time (the advisory lock `hearth.domains.buy`), never by a timer or the checker of its own.
+- **Never twice.** The order's Idempotency-Key (a v4 UUID) is written to `identity.domain_purchases` (identity 024, state
+  `sent`) **before** the order leaves. If the answer is lost (a timeout, a crash, a failover of the vip), running the same
+  command again within 24 hours sends the same key, and the registrar answers the first order instead of making a second;
+  the same price and account are required (another body under the key would be refused). A domain bought already answers
+  its order and sends nothing. A refusal in words (`INSUFFICIENT_FUNDS`, ...) marks the row `failed`: a new attempt gets a
+  new key. An answer lost more than 24 hours ago (the registrar no longer replays the key) is refused until the
+  administrator has looked in the account: `sudo hearth domains buy <domain> --mark-failed`, then buy again.
+- **Audited**: domain.buy-asked (the API), domain.buy-sent, domain.bought, domain.buy-failed, domain.buy-unknown,
+  domain.buy-resent, with the key and the registrar's request id, never a secret.
+
+A bought domain is not served yet: `hearth domains add <domain> --registrar <account>` brings it into the realm (its
+zone, mail, certificate, then its nameservers at the registrar). Renewals, transfers and top-ups are not wired.
 
 ## Assigning
 
@@ -290,13 +338,16 @@ without it.
 ## The fleet requests and who writes
 
 - `domains.check { domain }`: Check now's registrar half (any node with the domains feature).
+- `domains.buy { domain, registrar?, years, confirm?, cost?, asked_at, asked_by }`: the admin ability domains-buy, carried
+  out by the holder with the registrar account behind every guard of "Buying a domain" (a dry run without confirm and
+  cost; a real order only within 15 minutes of the ask).
 - `domains.set-glue { domain, to }`: the registrar write, served only where a registrar account is configured
   (`features.registrar.providers`) -- and, in a pool with a vip, only by the holder (both kinds are). The same write is tried every minute by that node (`follow_domains`) and every 5
   minutes by the checker, one node at a time (the advisory lock `hearth.domains.write`), so a request that comes before the
   zone answers is no loss.
 
 Neither the API nor the admin page ever holds a registrar key, and no registrar write runs anywhere but on that node.
-Hearth never buys or renews a domain and never pays for anything.
+Hearth never renews a domain and never pays for anything but a purchase an administrator asked for (below).
 
 ## Before the first live write
 
@@ -304,6 +355,6 @@ The registrar writes are built and proven against the fake registrar only. Befor
 
 1. Pick the node that holds the registrar account (one is enough), enable `domains` and `registrar` there and add the
    account with its key file (`hearth registrar provider add`, docs/registrar.md).
-2. Whitelist the address the node's calls leave from at the registrar (Namecheap: Profile -> Tools -> API Access), and
-   set `client_ip` to it.
+2. Whitelist the address the node's calls leave from at the registrar (Namecheap: Profile -> Tools -> API Access, and
+   set `client_ip` to it; Porkbun: the key's IP allowlist at porkbun.com/account/api, no setting here).
 3. `sudo hearth domains import` on it (fills `serves`), then `hearth domains add <a spare domain> --dry-run`.
