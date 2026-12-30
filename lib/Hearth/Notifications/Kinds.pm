@@ -50,7 +50,7 @@ my %KINDS = (
     },
     'device-control' => {
         about    => 'a hint to the device itself: lock, sign out, forget the local copy. Only a hint: the server\'s revocation is what holds',
-        fields   => { action => 'string', reason => 'string' },
+        fields   => { action => 'string', reason => 'string', event => 'string' },
         values   => { action => [qw(lock unlock sign-out suspend-device wipe-local)] },
         required => ['action'],
         ack      => 1,

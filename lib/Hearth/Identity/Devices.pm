@@ -93,7 +93,23 @@ SQL
         if !$old || defined $old->{revoked_at};
     $out->{new} = $old ? 0 : 1;
     $out->{returned} = ($old && defined $old->{revoked_at}) ? 1 : 0;
+    # a security notice (identity 030; Hearth::Security::Notice): a device added -- or a removed one back -- on an account that
+    # had a device or signed in before; never for the very first device of a new account. Never fails the registration.
+    if (($out->{new} || $out->{returned}) && _had_history($s, $account_id, $out->{device_id})) {
+        my $name = "$out->{name} ($out->{kind}" . ($out->{returned} ? ', removed before and signed in again' : '') . ')';
+        eval { require Hearth::Security::Notice; Hearth::Security::Notice::new_device($s, $account_id, name => $name, (defined $d{addr} ? (client => $d{addr}) : ()), ($d{via} ? (via => $d{via}) : ())) };
+    }
     return $out;
+}
+# the account had another device (live or removed), or signed in before this sign-in: a login.ok audit row older than
+# HISTORY_MINUTES (the sign-in that brings a device -- the page's, before an app's code exchange -- is minutes old at most)
+use constant HISTORY_MINUTES => 15;
+sub _had_history ($s, $account_id, $device_id) {
+    my $dbh = _dbh($s);
+    my ($other) = eval { $dbh->selectrow_array('SELECT 1 FROM identity.devices WHERE account_id = ? AND device_id <> ? LIMIT 1', undef, $account_id, $device_id) };
+    return 1 if $other;
+    my ($seen) = eval { $dbh->selectrow_array("SELECT 1 FROM identity.audit WHERE account_id = ? AND event = 'login.ok' AND at < now() - make_interval(mins => ?) LIMIT 1", undef, $account_id, HISTORY_MINUTES) };
+    return $seen ? 1 : 0;
 }
 
 sub list ($s, $account_id, %o) {

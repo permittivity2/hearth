@@ -42,6 +42,8 @@ sub run ($class, @argv) {
         'version|V' => sub { $self->cmd_version; exit 0 },
     ) or return $self->usage(2);
     my $cmd = shift @argv // 'status';
+    # `hearth notifications ...` is `hearth account notifications ...` (docs/notifications.md)
+    ($cmd, @argv) = ('account', 'notifications', @argv) if $cmd eq 'notifications';
     my $fn = $COMMANDS{$cmd};
     my $rc = eval {
         if ($fn) {
@@ -699,6 +701,7 @@ usage: hearth <command> [options]
   <feature> <verb>       a feature's own commands, e.g. hearth registrar domains,
                          hearth db status, hearth account list  (hearth <feature> help); where the feature is
                          off and fleet.nodes is set, it runs on a node that has it
+  notifications ...      the same as hearth account notifications ... (ls, kinds, send, purge)
   version | help
 
 options: --force (-f)  enable past the RAM check     --dry-run (-n)  show, change nothing

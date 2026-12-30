@@ -315,7 +315,13 @@ sub recipients ($store, $a, $events) {
 sub _send ($store, $cfg, $a, $events, $kind, %o) {
     my $dbh = $store->dbh;
     my @to = recipients($store, $a, $events);
-    unless (@to) { _mark($dbh, $events, undef); return "notices: $a->{email}: " . scalar(@$events) . ' event(s), no address takes mail now: dropped' }
+    my $bd = $cfg->{base_domain} // 'example.com';
+    my $base = $o{link_base} // "https://login.$bd";
+    unless (@to) {
+        _mark($dbh, $events, undef);
+        my $n = devices($store, $a, $events, $kind, base => $base);
+        return "notices: $a->{email}: " . scalar(@$events) . ' event(s), no address takes mail now: dropped' . ($n ? "; $n device(s) told" : '');
+    }
     # written down first (the events marked in the same transaction), sent after: a crash between the two loses a notice
     # rather than sending one twice; a send that fails everywhere puts the events back for the next minute
     $dbh->begin_work;
@@ -325,8 +331,6 @@ sub _send ($store, $cfg, $a, $events, $kind, %o) {
         $dbh->commit; ($m);
     };
     unless ($mail_id) { my $e = $@; eval { $dbh->rollback }; die $e }
-    my $bd = $cfg->{base_domain} // 'example.com';
-    my $base = $o{link_base} // "https://login.$bd";
     my ($sent, @failed) = (0);
     for my $r (@to) {
         my %m = eval { compose($store, $cfg, $a, $r, $kind, base => $base) };
@@ -344,7 +348,39 @@ sub _send ($store, $cfg, $a, $events, $kind, %o) {
         }
     }
     eval { $store->audit($a->{account_id}, 'mail.failed', { what => 'security notice', error => join('; ', @failed) }) } if @failed;
-    return "notices: $a->{email}: $kind mail with " . scalar(@$events) . ' event(s) to ' . join(', ', map { $_->{to} } @to) . (@failed ? ' (failed: ' . join('; ', @failed) . ')' : '');
+    my $told = devices($store, $a, $events, $kind, base => $base);
+    return "notices: $a->{email}: $kind mail with " . scalar(@$events) . ' event(s) to ' . join(', ', map { $_->{to} } @to) . (@failed ? ' (failed: ' . join('; ', @failed) . ')' : '')
+         . ($told ? "; $told device(s) told" : '');
+}
+
+# The same notice to the account's devices (identity 029; docs/notifications.md): ONE notification of kind security, a copy
+# per live device, once the mail is written down (a mail put back in the queue tells nobody yet). A short title, the event
+# lines, a link to the account page's Lock block (to the unlock page when the account is locked) -- never a one-click lock
+# token: a notification is readable by every device of the account. Answers how many devices got it; never dies.
+use constant DEVICE_BODY_MAX => 1000;
+sub devices ($store, $a, $events, $kind, %o) {
+    my $n = eval {
+        require Hearth::Notifications;
+        return 0 unless Hearth::Notifications::ready($store);
+        my $base = $o{base} // 'https://login.example.com';
+        my @ev = @$events;
+        my $only = @ev == 1 ? $ev[0] : undef;
+        my $locked = Hearth::Identity::Lock::is_locked($store, $a->{account_id});
+        my $title = ($kind eq 'urgent' && grep { $_->{kind} eq 'locked' } @ev) ? 'Your account was locked'
+                  : ($kind eq 'urgent' && grep { $_->{kind} eq 'unlocked' } @ev) ? 'Your account is unlocked'
+                  : $only ? ($KIND{ $only->{kind} } // { words => 'Something happened' })->{words}
+                  : scalar(@ev) . ' things happened on your account';
+        my $body = join "\n", map { s/^\s+-\s+//r } lines(@ev);
+        $body = substr($body, 0, DEVICE_BODY_MAX - 3) . '...' if length $body > DEVICE_BODY_MAX;
+        my $last = $ev[-1];
+        my %p = (event => ($only ? $only->{kind} : 'several'), title => $title, body => $body, at => Hearth::Util::iso_time($last->{at}),
+                 link => ($locked ? "$base/unlock" : "$base/account#lock"));
+        $p{client} = $only->{info}{client} if $only && defined $only->{info}{client} && !ref $only->{info}{client};
+        $p{device} = $only->{info}{name} if $only && $only->{kind} eq 'new_device' && defined $only->{info}{name} && !ref $only->{info}{name};
+        my $r = Hearth::Notifications::notify($store, $a->{account_id}, kind => 'security', payload => \%p);
+        $r->{devices};
+    };
+    return $n // 0;
 }
 
 # the mail for one recipient: (subject => , body => ). A lock link of its own in it (a fresh token), unless the account is

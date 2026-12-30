@@ -39,6 +39,10 @@ push address for later (`push_token`, empty today).
 - **What holds is the server.** A `device-control` notification (`lock`, `sign-out`, `wipe-local`, ...) is only a hint to
   the device's own copy; a lost or stolen phone is dealt with by removing it, which revokes its tokens on the server.
   A removed device cannot even read its queue (its tokens are gone).
+- **Security notices** (docs/login.md "Security notices"): a device added to an account with a history queues the notice
+  `new_device` (mailed); every notice mail is also a `security` notification to each live device; a lock or an unlock
+  a `device-control` hint. A device removed while its account is locked goes like any other; an old token of it still
+  hears the locked words until the unlock (the lock's tombstones), then a plain 401.
 - An app's token (OAuth) may list, name and register devices but not remove one: removing ends sign-ins, the person's
   door (on the account page or with hearth-cli), like ending a session.
 
@@ -84,7 +88,7 @@ expected to acknowledge it (`needs_ack`). `hearth account notifications kinds` p
 | `security` | event, title, body, at, client, device, link | event | yes |
 | `mail` | mailbox, count, uids, from, subject | | no |
 | `chat` | conversation, count | | no |
-| `device-control` | action (lock, unlock, sign-out, suspend-device, wipe-local), reason | action | yes |
+| `device-control` | action (lock, unlock, sign-out, suspend-device, wipe-local), reason, event (what caused it: `locked`, `unlocked`) | action | yes |
 | `system` | title, body, link | | no |
 
 ### What never goes through here

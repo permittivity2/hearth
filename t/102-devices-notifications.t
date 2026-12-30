@@ -281,7 +281,9 @@ ok Hearth::API::Abilities::not_for_apps({ id => 'device-remove', path => '/devic
     my ($rc, $out, $err) = $run->('account', 'devices', 'cat@example.com');
     is $rc, 0, 'devices' or diag $err; like $out, qr/^cat\@example\.com: 1 device$/m; like $out, qr/^  \Q$DEV\E  cli +my laptop · made /m, 'one line a device';
     ($rc, $out, $err) = $run->('account', 'notifications', 'kinds');
-    is $rc, 0, 'kinds'; like $out, qr/^device-control +a hint to the device itself/m; like $out, qr/fields: action \(string\), reason \(string\); required: action/;
+    is $rc, 0, 'kinds'; like $out, qr/^device-control +a hint to the device itself/m; like $out, qr/fields: action \(string\), event \(string\), reason \(string\); required: action/;
+    my ($rc2, $out2) = $run->('notifications', 'kinds');
+    is $rc2, 0, 'hearth notifications ... is hearth account notifications ...'; is $out2, $out, 'the same answer';
     ($rc, $out, $err) = $run->('account', 'notifications', 'send', 'cat@example.com', '--kind', 'device-control', '--payload', '{"action":"lock"}');
     is $rc, 0, 'send' or diag $err; like $out, qr/^identity: device-control notification [0-9a-f-]{36} for cat\@example\.com: 1 device$/m;
     ($rc, $out, $err) = $run->('account', 'notifications', 'send', 'cat@example.com', '--kind', 'device-control', '--payload', '{"action":"boom"}');

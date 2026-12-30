@@ -657,7 +657,7 @@ click. The events:
 | a sign-in from a new place | a client network (an IPv4 /24, an IPv6 /64) and browser family not seen in 30 days -- only once the account has a history (its first sign-in after the upgrade only starts one); the realm's `notice_new_place` switches it off |
 | the account locked or unlocked, an unlock request turned down | "Locking an account" below |
 | suspended / active again | an administrator |
-| a new device | the devices' module calls `Hearth::Security::Notice::new_device` (registered; no caller yet) |
+| a new device | a device registered (docs/notifications.md "Devices"), or a removed one back, on an account that had another device or signed in more than 15 minutes before -- never the very first device of a new account (`Hearth::Identity::Devices::register` calls `Hearth::Security::Notice::new_device`) |
 
 Every door is covered because the notices hang off the identity store's own audit rows (`Store::_audit` ->
 `from_audit`): whatever page, ability or verb made the change, the event is queued in `identity.security_events` with
@@ -677,6 +677,14 @@ timer of its own; an advisory lock lets one node of the pool send):
   happened", sent when the window ends; the same event again and again (reset links asked for) is one line with a count;
 - at most four notice mails per account in any 24 hours; the rest wait for the next day's digest;
 - a lock and an unlock go at once whatever the window and the count say.
+
+**The devices hear it too** (identity 029; docs/notifications.md). Each notice mail, once written down, is one
+notification of kind `security` to every live device of the account: `event` (the notice's kind, or `several`), a short
+`title`, the event lines as `body`, `at`, `client`, `device` (for a new device) and `link` -- the account page's Lock
+block (`https://login.<bd>/account#lock`), or `https://login.<bd>/unlock` while the account is locked. Never a one-click
+lock token: every device of the account can read its notifications. A lock and an unlock also send `device-control`
+(`action` lock|unlock, `event` locked|unlocked) to every live device -- a hint only: the lock has already revoked their
+tokens, so a device reads it after the account is unlocked and it signs in again.
 
 **What a mail says.** What happened, when (UTC), from where (the address and the browser) and by whom, then -- when it
 was not the person -- a **Lock my account** link: `login.<base_domain>/lock/<token>`, a one-time token of its own in every

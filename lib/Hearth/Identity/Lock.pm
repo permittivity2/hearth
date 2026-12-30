@@ -76,6 +76,7 @@ ON CONFLICT (token_hash) DO NOTHING
 SQL
     my $r = $store->revoke_access($id, keep => '', reason => 'lock', (defined $o{via} ? (via => $o{via}) : ()), (defined $o{by} ? (by => $o{by}) : ()));
     $store->audit($id, 'account.locked', { how => $how, (defined $o{by} ? (by => $o{by}) : ()), (defined $o{why} && length $o{why} ? (why => $o{why}) : ()), (defined $o{client} ? (client => $o{client}) : ()) }) unless $already;
+    device_hint($store, $id, 'lock', 'locked') unless $already;
     return { locked => 1, already => $already, revoked => $r };
 }
 
@@ -91,7 +92,19 @@ sub unlock ($store, $id, %o) {
     $dbh->do("UPDATE identity.unlock_requests SET state = ?, answered_at = now(), answered_by = ? WHERE account_id = ? AND state = 'open'",
              undef, ($how eq 'request' || $how eq 'admin' ? 'approved' : 'closed'), $o{by} // $how, $id);
     $store->audit($id, 'account.unlocked', { how => $how, (defined $o{by} ? (by => $o{by}) : ()), (defined $o{client} ? (client => $o{client}) : ()) }) unless $already;
+    device_hint($store, $id, 'unlock', 'unlocked') unless $already;
     return { unlocked => 1, already => $already };
+}
+# the account's devices told (identity 029; docs/notifications.md): a device-control notification to every live device --
+# only a hint, the revocation above is what holds (a locked account's devices have no token left to read it with until it is
+# unlocked and they sign in again). Never fails the lock.
+sub device_hint ($store, $id, $action, $event) {
+    my $r = eval {
+        require Hearth::Notifications;
+        return undef unless Hearth::Notifications::ready($store);
+        Hearth::Notifications::notify($store, $id, kind => 'device-control', payload => { action => $action, event => $event, reason => "the account was $event" });
+    };
+    return $r ? $r->{devices} : 0;
 }
 
 # ---- the words --------------------------------------------------------------------------------------------------------
