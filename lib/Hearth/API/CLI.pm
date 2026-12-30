@@ -101,7 +101,7 @@ my %NAMES = (
     # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     'list-domains' => [qw(admin domains mail)], 'show-domain' => [qw(admin domain)],
     'domains-list' => [qw(admin domains ls)], 'domain-status' => [qw(admin domains status)], 'my-domains' => [qw(account domains)],
-    'domain-add' => [qw(admin domains add)], 'domain-assign' => [qw(admin domains assign)], 'domain-set-glue' => [qw(admin domains set-glue)], 'domain-remove' => [qw(admin domains remove)], 'domain-restore' => [qw(admin domains restore)], 'domains-buy' => [qw(admin domains buy)],
+    'domain-add' => [qw(admin domains add)], 'domain-assign' => [qw(admin domains assign)], 'domain-set-glue' => [qw(admin domains set-glue)], 'domain-remove' => [qw(admin domains remove)], 'domain-restore' => [qw(admin domains restore)], 'domains-buy' => [qw(admin domains buy)], 'domains-buy-status' => [qw(admin domains buy-status)],
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     'billing' => [qw(billing show)], 'invoices' => [qw(billing invoices)], 'billing-checkout' => [qw(billing buy)], 'billing-customers' => [qw(admin billing customers)],
 );
@@ -127,6 +127,8 @@ my %ARGUMENTS = (
     # BEGIN pim-contacts-identities
     'contacts-empty-trash' => [], 'contacts-set-photo' => [ [ file => '1' ] ], 'mail-identity-create' => [ [ email => '1' ] ], 'mail-identity-update' => [],
     # END pim-contacts-identities
+    # a change to a domain that cannot be taken back is confirmed with its name AND its id: --confirm <domain> --id <uuid>
+    'domain-set-glue' => [ [ to => '1' ] ], 'domain-remove' => [],
 );
 my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive-move ids', 'drive-zip ids', 'drive-copy paths', 'drive-copy ids', 'mail-send to', 'mail-send cc', 'mail-send bcc',
     'mail-draft-save to', 'mail-draft-save cc', 'mail-draft-save bcc',
@@ -200,7 +202,7 @@ my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg'
                'add-request' => 'hearth-cli admin requests add backup.run --node node-a');
 
 sub placeholders ($a) { return $a->{path} =~ /[:#*]([A-Za-z_]\w*)/g }
-sub is_secret ($p) { return lc("$p->{name} " . ($p->{about} // '')) =~ /password/ ? 1 : 0 }
+sub is_secret ($p) { return 1 if ($p->{type} // '') eq 'code'; return lc("$p->{name} " . ($p->{about} // '')) =~ /password/ ? 1 : 0 }     # a password, or a fresh second-factor code (type code)
 sub is_list ($id, $p) { return 1 if $LIST_FIELDS{"$id $p->{name}"}; return lc($p->{about} // '') =~ /\b(?:a list of|one or more|repeatable)\b/ ? 1 : 0 }
 sub is_text ($p) { return ($p->{in} // '') eq 'body' && $TEXT_FIELDS{ $p->{name} } ? 1 : 0 }
 sub is_flag ($id, $p) { return $FLAGS{"$id $p->{name}"} ? 1 : 0 }
@@ -347,7 +349,7 @@ sub example ($a, $all = undef) {
     }
     push @parts, '-o', shell_word(bytes_name($a)) if $s->{bytes} && defined bytes_name($a);
     my $line = join ' ', @parts;
-    $line .= '   # the ' . join(' and the ', map { $_->{name} eq 'current' ? 'current password' : $_->{name} eq 'new' ? 'new password' : $_->{name} } @{ $s->{secret_required} }) . ' is asked for at the prompt' if @{ $s->{secret_required} };
+    $line .= '   # the ' . join(' and the ', map { $_->{name} eq 'current' ? 'current password' : $_->{name} eq 'new' ? 'new password' : $_->{name} eq 'code' ? 'authenticator code' : $_->{name} } @{ $s->{secret_required} }) . ' is asked for at the prompt' if @{ $s->{secret_required} };
     return $line;
 }
 # the file a bytes ability saves to in its example: the last word of the path parameter's example (a.jpg), when there is one

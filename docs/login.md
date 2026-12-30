@@ -435,6 +435,17 @@ step-up writes its own expiry (the session's `second_factor_until`, the admin to
 before keep theirs. A sign-in that proved the factor counts as a step-up for the same time; a trusted browser never
 does. Audited `settings.changed` (from, to) on the administrator who changed it.
 
+**A fresh code for one action.** Some actions ask for a code of their own on top of the step-up -- today one: changing
+the domain purchase guard (docs/domains.md "Buying a domain"; Settings -> Buying domains, the API's
+set-domains-buy-settings). `Hearth::Identity::StepUp` is the one module for it, and the one check every typed code goes
+through (the API's `check_code` and the account page's code box call its `check`): `confirm($store, $account_id, code =>,
+recovery_code =>, purpose =>, session_id =>, client =>, via =>)` answers `(1, $method)` or `(0, $words, $reason)`, the
+reasons `no_factor`, `missing`, `wrong`, `reused` (the app's code accepted before, a recovery code spent), `expired` (a
+mailed code past its ten minutes) and `too_many` (the same count as the sign-in's: five wrong codes in ten minutes). A
+code a step-up just used does not count again: the app's next one is needed. Every outcome is audited with the purpose:
+`step_up.confirmed {purpose, method}`, `second_factor.failed {purpose, reason}` (the row the throttle counts),
+`step_up.refused {purpose, reason}`.
+
 An administrator locked out of their app (the phone is gone, the codes with it) asks an operator:
 `sudo hearth account 2fa reset <email>` on the administrator box removes the app and its codes (audited
 `second_factor.reset`, the person mailed), and they enrol again on the account page; `sudo hearth account 2fa status

@@ -39,6 +39,7 @@ mkdir "$d/prom";
 require Pg; no warnings 'once';
 my $pg = Pg::start(modules => [qw(identity fleet mail certificates)]) or do { diag $Pg::why; done_testing; exit };
 my $dbh = $pg->{dbh};
+my $ID = sub ($d) { scalar $dbh->selectrow_array('SELECT uuid::text FROM identity.domains WHERE domain = ?', undef, lc $d) };     # a domain's id (identity 025): a confirming change carries it
 require Hearth::Identity::Store; require Hearth::Domains; require Hearth::Domains::Store; require Hearth::Domains::Manage; require Hearth::Fleet::Requests;
 require Hearth::Mail; require Hearth::DNS; require Hearth::Certificates; require Hearth::Registrar::Provider;
 my $ids = Hearth::Identity::Store->new(dbh => $dbh);
@@ -244,10 +245,10 @@ ok $mm->can('domains_ready'), 'the mail map asks it once the mail role may read 
 is $dbh->selectrow_array("SELECT count(*) FROM identity.audit WHERE event = 'domain.assigned'"), 2, 'audited twice';
 
 # ---- set glue: back to the registrar and to the realm again ----------------------------------------------------------------------
-like((eval { Hearth::Domains::Manage::set_glue($ctx, 'new.example', 'registrar', confirm => 'new.exampl') } // $@), qr/type the domain's name, new\.example, to confirm/, 'the name typed to confirm');
-like((eval { Hearth::Domains::Manage::set_glue($ctx, 'example.com', 'registrar', confirm => 'example.com') } // $@), qr/hearth registrar glue, by hand/, 'the base domain\'s glue is not this');
-like((eval { Hearth::Domains::Manage::set_glue($ctx, 'manual.example', 'suite', confirm => 'manual.example') } // $@), qr/manual\.example was added with no registrar \(TEST\): Hearth makes no registrar call for it/, 'by hand: no call');
-$r = Hearth::Domains::Manage::set_glue($ctx, 'new.example', 'registrar', confirm => 'new.example');
+like((eval { Hearth::Domains::Manage::set_glue($ctx, 'new.example', 'registrar', confirm => 'new.exampl', id => $ID->('new.example')) } // $@), qr/type the domain's name, new\.example, to confirm/, 'the name typed to confirm');
+like((eval { Hearth::Domains::Manage::set_glue($ctx, 'example.com', 'registrar', confirm => 'example.com', id => $ID->('example.com')) } // $@), qr/hearth registrar glue, by hand/, 'the base domain\'s glue is not this');
+like((eval { Hearth::Domains::Manage::set_glue($ctx, 'manual.example', 'suite', confirm => 'manual.example', id => $ID->('manual.example')) } // $@), qr/manual\.example was added with no registrar \(TEST\): Hearth makes no registrar call for it/, 'by hand: no call');
+$r = Hearth::Domains::Manage::set_glue($ctx, 'new.example', 'registrar', confirm => 'new.example', id => $ID->('new.example'));
 like $r->{said}, qr/asked to use its own DNS again \(request \d+\)/, 'queued';
 is $store->get('new.example')->{delegate}, 'registrar', 'delegate registrar';
 $a = $m->advance($store->get('new.example'));
@@ -257,7 +258,7 @@ $world_theirs->('new.example');
 $m->check_glue($store->get('new.example'));
 my $w = Hearth::Domains::Check::words($store->get('new.example'));
 ok !@{ $w->{problems} }, 'its DNS handed back: no problem' or diag explain $w; like "@{ $w->{notes} }", qr/handed back to the registrar/, 'a note';
-Hearth::Domains::Manage::set_glue($ctx, 'new.example', 'suite', confirm => 'new.example');
+Hearth::Domains::Manage::set_glue($ctx, 'new.example', 'suite', confirm => 'new.example', id => $ID->('new.example'));
 $a = $m->advance($store->get('new.example'));
 like $a->{said}, qr/now names ns1\.example\.com, ns2\.example\.com for new\.example/, 'and back to the realm';
 is $store->get('new.example')->{state}, 'glue-pending', 'glue-pending until the resolvers follow';
@@ -276,12 +277,12 @@ is $store->get('new.example')->{state}, 'active', 'active again';
 
 # ---- remove ---------------------------------------------------------------------------------------------------------------------
 my $acc = $ids->create(email => 'carol@new.example', display_name => 'Carol', secret_hash => undef, roles => ['user']);
-like((eval { Hearth::Domains::Manage::remove($ctx, 'new.example', confirm => 'new.example') } // $@), qr/cannot be removed while an account has its own address at it: carol\@new\.example/, 'an account at it blocks the removal, named');
+like((eval { Hearth::Domains::Manage::remove($ctx, 'new.example', confirm => 'new.example', id => $ID->('new.example')) } // $@), qr/cannot be removed while an account has its own address at it: carol\@new\.example/, 'an account at it blocks the removal, named');
 $ids->purge($acc);
-like((eval { Hearth::Domains::Manage::remove($ctx, 'new.example', confirm => 'nope') } // $@), qr/type the domain's name, new\.example, to confirm the removal/, 'the name typed');
+like((eval { Hearth::Domains::Manage::remove($ctx, 'new.example', confirm => 'nope', id => $ID->('new.example')) } // $@), qr/type the domain's name, new\.example, to confirm the removal/, 'the name typed');
 like join(' ', @{ Hearth::Domains::Manage::plan_remove($ctx, 'alpha.example')->{words} }), qr/A config names it \(features\.mail\.domains and features\.dns\.zones on dns-a \(dns\)\): the tombstone overrules the config/, 'a config domain may be removed now (identity 023): the words say the tombstone overrules the config (t/90 removes one)';
-like((eval { Hearth::Domains::Manage::remove($ctx, 'example.com', confirm => 'example.com') } // $@), qr/the realm's own domain: it cannot be removed/, 'the base domain: never');
-$r = Hearth::Domains::Manage::remove($ctx, 'new.example', confirm => 'New.Example');
+like((eval { Hearth::Domains::Manage::remove($ctx, 'example.com', confirm => 'example.com', id => $ID->('example.com')) } // $@), qr/the realm's own domain: it cannot be removed/, 'the base domain: never');
+$r = Hearth::Domains::Manage::remove($ctx, 'new.example', confirm => 'New.Example', id => $ID->('new.example'));
 like $r->{said}, qr/^new\.example is being removed: mail to it is refused from the next minute on \("new\.example was removed from this realm"\) \(1 address at it removed: shop\@new\.example\); mailboxes stay.*The registrar is left alone: it still names the realm's nameservers.*It can be restored until \d{4}-\d\d-\d\d \d\d:\d\d UTC/, 'said, the registrar left alone by default, restorable';
 is $store->get('new.example')->{state}, 'removing', 'removing';
 is_deeply $dbh->selectcol_arrayref(q{SELECT count(*) FROM identity.aliases WHERE address LIKE '%@new.example'}), [0], 'the addresses at it gone';
@@ -336,12 +337,12 @@ is $dbh->selectrow_array("SELECT count(*) FROM identity.audit WHERE event = 'dom
 }
 # remove with restore_registrar_dns, and forced
 $world_ours->('both.example');
-$r = Hearth::Domains::Manage::remove($ctx, 'both.example', confirm => 'both.example', restore_registrar_dns => 1);
+$r = Hearth::Domains::Manage::remove($ctx, 'both.example', confirm => 'both.example', id => $ID->('both.example'), restore_registrar_dns => 1);
 like $r->{said}, qr/The registrar account "t" is asked to use its own DNS again \(request \d+\)/, 'restore_registrar_dns: the write queued';
 $m->run_check;
 ok $store->get('both.example'), 'the row waits for the resolvers';
 is $writes->()->[-1], 'set_default_nameservers both.example', 'setDefault made by the check';
-$r = Hearth::Domains::Manage::remove($ctx, 'manual.example', confirm => 'manual.example', force => 1);
+$r = Hearth::Domains::Manage::remove($ctx, 'manual.example', confirm => 'manual.example', id => $ID->('manual.example'), force => 1);
 $world_ours->('manual.example');
 $r = $m->run_check;
 like "@{ $r->{removed} }", qr/manual\.example: removed \(forced\)/, 'forced: gone at the next check though the world still asks the realm';
@@ -367,7 +368,7 @@ like "@{ $r->{removed} }", qr/manual\.example: removed \(forced\)/, 'forced: gon
     is $v->cmd_assign('verb.example', '--none'), 0, 'hearth domains assign --none'; like $out, qr/belongs to no user now/;
     $out = ''; seek $O, 0, 0;
     like((eval { $v->cmd_remove('verb.example') } // $@), qr/type the domain's name, verb\.example, to confirm the removal/, 'hearth domains remove wants --confirm');
-    is $v->cmd_remove('verb.example', '--confirm', 'verb.example', '--force'), 0, 'hearth domains remove --confirm --force'; like $out, qr/verb\.example is being removed/;
+    is $v->cmd_remove('verb.example', '--confirm', 'verb.example', '--id', $ID->('verb.example'), '--force'), 0, 'hearth domains remove --confirm --force'; like $out, qr/verb\.example is being removed/;
 }
 
 close $O; close $E;

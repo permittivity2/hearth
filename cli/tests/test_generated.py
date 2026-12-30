@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from hearth_cli import store
+from hearth_cli import cli, store
 
 
 def test_blocks_list_is_a_table_with_the_envelope_underneath(signed_in, run):
@@ -192,3 +192,24 @@ def test_a_new_ability_in_the_index_is_a_command_without_a_cli_change(signed_in,
     # the fake does not serve it, which is the server's answer to relay; the command existed and was sent
     assert code == 1 and err.strip() == "hearth-cli: no such ability"
     assert signed_in.log[-1][:2] == ("GET", "/api/v1/things") and signed_in.log[-1][4] == {"q": "x"}
+
+
+def test_a_cache_fetched_by_another_hearth_cli_is_fetched_again(signed_in, run, monkeypatch):
+    """The cached index records the hearth-cli that fetched it: a newly installed hearth-cli (another version) fetches it
+    again at once -- its commands show without waiting a day or `hearth-cli update` -- and records itself."""
+    import json as _json
+    calls = signed_in.index_calls
+    run("whoami")
+    assert signed_in.index_calls == calls, "the same hearth-cli within the day: the cache stands"
+    path = store.cache_dir() / "example.com.json"
+    data = _json.loads(path.read_text())
+    assert data["cli_version"] == cli.__version__
+    data["cli_version"] = "0.0.0-older"
+    path.write_text(_json.dumps(data))
+    run("whoami")
+    assert signed_in.index_calls == calls + 1, "another hearth-cli fetched it: fetched again"
+    assert _json.loads(path.read_text())["cli_version"] == cli.__version__
+    del data["cli_version"]
+    path.write_text(_json.dumps(data))
+    run("whoami")
+    assert signed_in.index_calls == calls + 2, "a cache from before the version was recorded: fetched again"

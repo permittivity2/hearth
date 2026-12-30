@@ -260,6 +260,8 @@ SKIP: {
     my $cfg = { base_domain => 'example.com', features => { domains => { buy => { max_usd => 25 } } } };
     my $x = { dbh => $dbh, provider => $pb, registrar => 'pb', cfg => $cfg, by => 'root on test', node => 'test', audit => sub ($e, %d) { push @audit, { event => $e, %d } } };
     my $creates = sub { grep { $_->{path} =~ m{^domain/create/} && !$_->{body}{dryRun} } @REQ };
+    # a quote as a dry run writes it (identity 025): the order names one
+    my $Q = sub ($dom, $cents = 443, $reg = 'pb') { scalar $dbh->selectrow_array(q{INSERT INTO identity.domain_quotes (domain, registrar, cost_cents) VALUES (?, ?, ?) RETURNING quote_id::text}, undef, $dom, $reg, $cents) };
     %QUEUE = ();
     $DEFAULT{'domain/create/newname.example'} = [ 200, fx('create') ];
     $DEFAULT{'domain/create/other.example'} = [ 200, { %{ fx('create') }, domain => 'other.example', orderId => 777 } ];
@@ -273,15 +275,15 @@ SKIP: {
     like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'other.example', cost => '4.43') }), qr/type the domain's name, newname\.example, to confirm/, 'confirm must be the domain';
     like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => 'cheap') }), qr/--cost is the price in dollars/, 'cost in dollars';
     # the registrar's own word decides
-    like exception(sub { Hearth::Domains::Buy::buy($x, 'taken.example', confirm => 'taken.example', cost => '4.43') }), qr/taken\.example is not available/, 'unavailable: refused';
-    like exception(sub { Hearth::Domains::Buy::buy($x, 'rich.example', confirm => 'rich.example', cost => '20.00') }), qr/rich\.example is a premium name/, 'premium: refused';
+    like exception(sub { Hearth::Domains::Buy::buy($x, 'taken.example', confirm => 'taken.example', cost => '4.43', quote => $Q->('taken.example')) }), qr/taken\.example is not available/, 'unavailable: refused';
+    like exception(sub { Hearth::Domains::Buy::buy($x, 'rich.example', confirm => 'rich.example', cost => '20.00', quote => $Q->('rich.example', 2000)) }), qr/rich\.example is a premium name/, 'premium: refused';
     @REQ = ();
-    like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.40') }), qr/the registrar's price for newname\.example is \$4\.43 now, not \$4\.40: nothing was bought/, 'a typed price that is not the registrar\'s: refused';
+    like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.40', quote => $Q->('newname.example')) }), qr/the registrar's price for newname\.example is \$4\.43 now, not \$4\.40: nothing was bought/, 'a typed price that is not the registrar\'s: refused';
     is scalar($creates->()), 0, 'no order sent';
     is $dbh->selectrow_array('SELECT count(*) FROM identity.domain_purchases'), 0, 'no row written';
     # the registrar's dry run refuses (the account unverified, as seen live): nothing written, nothing ordered
     $QUEUE{'domain/create/newname.example'} = [ [ 400, fx('create-verification-required') ] ];
-    like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.43') }), qr/the registrar's dry run refused the order: .*must be verified/, 'the registrar\'s dry run decides too';
+    like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.43', quote => $Q->('newname.example')) }), qr/the registrar's dry run refused the order: .*must be verified/, 'the registrar\'s dry run decides too';
     is $dbh->selectrow_array('SELECT count(*) FROM identity.domain_purchases'), 0, 'still no row';
     # the quote: words, no row
     my $q = Hearth::Domains::Buy::quote($x, 'newname.example');
@@ -292,7 +294,7 @@ SKIP: {
     is_deeply $q->{requirements}{api_registerable}, 1, 'and in its answer';
     like exception(sub { Hearth::Domains::Buy::quote($x, 'myname.us') }), qr/\.us can only be registered on the registrar's website, not through its API: buy myname\.us there/, 'quote for .us: refused early';
     @REQ = ();
-    like exception(sub { Hearth::Domains::Buy::buy($x, 'myname.us', confirm => 'myname.us', cost => '4.43') }), qr/\.us can only be registered on the registrar's website/, 'buy for .us: refused early';
+    like exception(sub { Hearth::Domains::Buy::buy($x, 'myname.us', confirm => 'myname.us', cost => '4.43', quote => $Q->('myname.us')) }), qr/\.us can only be registered on the registrar's website/, 'buy for .us: refused early';
     ok !(grep { $_->{path} =~ m{^domain/(?:create|checkDomain)/} } @REQ), 'nothing but the requirements asked';
     is $dbh->selectrow_array('SELECT count(*) FROM identity.domain_purchases'), 0, 'no row';
     $q = Hearth::Domains::Buy::quote({ %$x, cfg => { features => {} } }, 'newname.example');
@@ -303,7 +305,8 @@ SKIP: {
     my $seen_row;
     local $ON_REQUEST = sub ($path, $body, $h) { $seen_row = Hearth::Domains::Buy::open_row($dbh, 'newname.example') if $path eq 'domain/create/newname.example' && !$body->{dryRun} };
     $QUEUE{'domain/create/newname.example'} = [ [ 200, { status => 'SUCCESS', requestId => 'dry' } ], [599], [599], [599] ];
-    like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.43') }), qr/no answer to the order of newname\.example .* run the same command again within 24 hours -- it sends the same key/, 'no answer: said, the key kept';
+    my $Q1 = $Q->('newname.example');
+    like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.43', quote => $Q1) }), qr/no answer to the order of newname\.example .* run the same command again within 24 hours -- it sends the same key/, 'no answer: said, the key kept';
     ok $seen_row && $seen_row->{state} eq 'sent', 'the row was in the database, state sent, when the order left';
     my @c = $creates->();
     is scalar @c, 3, 'three tries'; is $c[0]{headers}{'Idempotency-Key'}, $seen_row->{idem_key}, 'with the key written down';
@@ -313,9 +316,10 @@ SKIP: {
     my $K = $seen_row->{idem_key};
     # now the name looks taken (it is ours) -- the re-run does not ask: it sends the same key and gets the first order
     $DEFAULT{'domain/checkDomain/newname.example'} = [ 200, fx('checkDomain-taken') ];
-    like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '5.00') }), qr/unresolved since .*run it again with exactly that account and price \(--cost 4\.43\)/, 'a re-run at another price: refused (another body under the key would be a mismatch)';
+    like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '5.00', quote => $Q1) }), qr/unresolved since .*run it again with exactly that account and price \(--cost 4\.43\)/, 'a re-run at another price: refused (another body under the key would be a mismatch)';
     @REQ = (); @audit = ();
-    my $r = Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.43');
+    like exception(sub { Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.43', quote => $Q->('newname.example')) }), qr/was made with the quote \Q$Q1\E: run it again with --quote/, 'the re-run names the quote the order was made with';
+    my $r = Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.43', quote => $Q1);
     is $r->{order_id}, '123456', 'the re-run: the order'; is $r->{state}, 'ordered', 'ordered';
     @c = $creates->();
     is scalar @c, 1, 'one order sent'; is $c[0]{headers}{'Idempotency-Key'}, $K, 'with the first key';
@@ -324,27 +328,27 @@ SKIP: {
     is $audit[-1]{idempotency_key}, $K, 'the key in the audit row'; ok !(grep { /sk1_|pk1_/ } map { values %$_ } @audit), 'never a secret';
     # and again: the order is never sent a second time
     @REQ = ();
-    $r = Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.43');
+    $r = Hearth::Domains::Buy::buy($x, 'newname.example', confirm => 'newname.example', cost => '4.43', quote => $Q1);
     ok $r->{replayed} && !$r->{sent}, 'bought already: the first order answered'; is $r->{order_id}, '123456', 'the same order';
     like $r->{said}, qr/no second order is sent/, 'said so'; is scalar(@REQ), 0, 'nothing sent at all';
     is $dbh->selectrow_array("SELECT count(*) FROM identity.domain_purchases WHERE domain = 'newname.example'"), 1, 'one row: one purchase';
     # one a day (per_day 1): another domain is refused within 24 hours
-    like exception(sub { Hearth::Domains::Buy::buy($x, 'other.example', confirm => 'other.example', cost => '4.43') }), qr/1 order in the last 24 hours already \(features\.domains\.buy\.per_day is 1\)/, 'per_day';
+    like exception(sub { Hearth::Domains::Buy::buy($x, 'other.example', confirm => 'other.example', cost => '4.43', quote => $Q->('other.example')) }), qr/1 order in the last 24 hours already \(features\.domains\.buy\.per_day is 1\)/, 'per_day';
     # a definitive refusal: failed, and the next attempt gets a fresh key
     my $x2 = { %$x, cfg => { features => { domains => { buy => { max_usd => 25, per_day => 5 } } } } };
     $QUEUE{'domain/create/other.example'} = [ [ 200, { status => 'SUCCESS', requestId => 'dry' } ], [ 402, { status => 'ERROR', code => 'INSUFFICIENT_FUNDS', message => 'no', requestId => 'rf' } ] ];
-    like exception(sub { Hearth::Domains::Buy::buy($x2, 'other.example', confirm => 'other.example', cost => '4.43') }), qr/refused the order of other\.example: .*credit does not cover it -- nothing was bought/, 'refused: in words';
+    like exception(sub { Hearth::Domains::Buy::buy($x2, 'other.example', confirm => 'other.example', cost => '4.43', quote => $Q->('other.example')) }), qr/refused the order of other\.example: .*credit does not cover it -- nothing was bought/, 'refused: in words';
     my ($failed) = Hearth::Domains::Buy::rows($dbh, 'other.example');
     is $failed->{state}, 'failed', 'the row: failed'; is $failed->{request_id}, 'rf', 'with the registrar\'s request id';
     @REQ = ();
-    $r = Hearth::Domains::Buy::buy($x2, 'other.example', confirm => 'other.example', cost => '4.43');
+    $r = Hearth::Domains::Buy::buy($x2, 'other.example', confirm => 'other.example', cost => '4.43', quote => $Q->('other.example'));
     is $r->{order_id}, '777', 'a new attempt: ordered';
     @c = $creates->();
     isnt $c[0]{headers}{'Idempotency-Key'}, $failed->{idem_key}, 'with a fresh key';
     # an unresolved order older than the registrar's 24 hours: refused, until marked failed by hand
     $dbh->do(q{INSERT INTO identity.domain_purchases (domain, registrar, cost_cents, idem_key, state, sent_at) VALUES ('stale.example', 'pb', 443, 'stale-key', 'sent', now() - interval '25 hours')});
     $DEFAULT{'domain/checkDomain/stale.example'} = [ 200, fx('checkDomain-available') ];
-    like exception(sub { Hearth::Domains::Buy::buy($x2, 'stale.example', confirm => 'stale.example', cost => '4.43') }), qr/never got an answer, and the registrar replays a key for 24 hours only: look in the account .*--mark-failed/, 'a stale unresolved order: look first';
+    like exception(sub { Hearth::Domains::Buy::buy($x2, 'stale.example', confirm => 'stale.example', cost => '4.43', quote => $Q->('stale.example')) }), qr/never got an answer, and the registrar replays a key for 24 hours only: look in the account .*--mark-failed/, 'a stale unresolved order: look first';
     like Hearth::Domains::Buy::resolve($x2, 'stale.example')->{said}, qr/marked failed: a new attempt gets a new key/, 'marked failed by hand';
     like exception(sub { Hearth::Domains::Buy::resolve($x2, 'newname.example') }), qr/no unresolved order of newname\.example/, 'nothing to mark';
 
@@ -362,16 +366,17 @@ SKIP: {
     $dm->{provider_names} = ['t'];
     my $rc = $dm->cmd_buy('cheap.example');
     is $rc, 0, 'hearth domains buy: a dry run by default'; like $out, qr/a dry run -- nothing is bought:\n  cheap\.example at the registrar account t: available, \$9\.73/, 'in words';
+    my ($cq) = $out =~ /--quote ([0-9a-f-]{36})/; ok $cq, 'the dry run gives a quote and the line that names it';
     is_deeply JSON::PP->new->decode(slurp("$d/fake.json"))->{orders} // {}, {}, 'no order';
     $out = ''; seek $oh, 0, 0; $err = ''; seek $eh, 0, 0;
     $rc = $dm->cmd_buy('gold.example');
     is $rc, 1, 'premium: exit 1'; like $err, qr/gold\.example is a premium name/, 'says why';
     like exception(sub { $dm->cmd_buy('cheap.example', '--confirm', 'cheap.example') }), qr/--confirm and --cost go together/, 'confirm alone: a usage error';
     $out = ''; seek $oh, 0, 0;
-    $rc = $dm->cmd_buy('cheap.example', '--confirm', 'cheap.example', '--cost', '9.73');
+    $rc = $dm->cmd_buy('cheap.example', '--confirm', 'cheap.example', '--cost', '9.73', '--quote', $cq);
     is $rc, 0, 'the order'; like $out, qr/cheap\.example is bought: order fake-1, \$9\.73 at t/, 'said';
     $out = ''; seek $oh, 0, 0;
-    $dm->cmd_buy('cheap.example', '--confirm', 'cheap.example', '--cost', '9.73');
+    $dm->cmd_buy('cheap.example', '--confirm', 'cheap.example', '--cost', '9.73', '--quote', $cq);
     like $out, qr/was bought already: order fake-1/, 'again: the first order';
     my $st = JSON::PP->new->decode(slurp("$d/fake.json"));
     is scalar(keys %{ $st->{orders} }), 1, 'the fake registrar recorded one order'; is scalar(grep { $_->{call} eq 'buy' } @{ $st->{writes} }), 1, 'one buy written';
@@ -384,7 +389,8 @@ SKIP: {
     my @l = $dm->request_buy({ domain => 'cheap.example', asked_by => 'ann@example.com' });
     like "@l", qr/a dry run -- nothing bought/, 'domains.buy without confirm: a dry run';
     like exception(sub { $dm->request_buy({ domain => 'cheap.example', confirm => 'cheap.example', cost => '9.73', asked_at => time - 3600, asked_by => 'ann@example.com' }) }), qr/asked for 60 minutes ago: a purchase is made only within 15 minutes/, 'a stale request: refused';
-    @l = $dm->request_buy({ domain => 'cheap.example', confirm => 'cheap.example', cost => '9.73', asked_at => time, asked_by => 'ann@example.com' });
+    like exception(sub { $dm->request_buy({ domain => 'cheap.example', confirm => 'cheap.example', cost => '9.73', asked_at => time, asked_by => 'ann@example.com' }) }), qr/the order names no quote/, 'an order without a quote (an older asker): refused';
+    @l = $dm->request_buy({ domain => 'cheap.example', confirm => 'cheap.example', cost => '9.73', quote => $cq, asked_at => time, asked_by => 'ann@example.com' });
     like "@l", qr/bought already/, 'a fresh one: the guard (bought already: no second order)';
     my ($kind) = grep { $_ eq 'domains.buy' } keys %{ { $dm->admin_requests } };
     is $kind, 'domains.buy', 'the request kind is declared';

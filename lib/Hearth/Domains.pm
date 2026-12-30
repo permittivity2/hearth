@@ -64,9 +64,9 @@ sub verbs ($self) {
         { name => 'import', args => '[<domain>...] [--registrar <name>] [--undo-remove]', summary => 'make the rows for the domains the realm serves (base_domain, the mail domains, the dns zones, the mail and dns nodes\' facts, and any named): owner from the catch-all, what the realm does for each, then a first check -- idempotent; a removed domain (its tombstone) is never added again, --undo-remove restores the ones named', code => 'cmd_import', root => 1 },
         { name => 'add', args => '<domain> [--registrar <name>|none] [--owner <email>] [--dry-run]', summary => 'bring a domain the registrar account holds into the realm: the zone, its mail and DKIM key, its certificate, then the one registrar write (the nameservers to the realm) once the realm answers for it; --dry-run shows every step and writes nothing', code => 'cmd_add', root => 1 },
         { name => 'assign', args => '<domain> <email>|--none', summary => 'give the domain to an account (its catch-all goes there) or to nobody (mail to it is refused at RCPT, in a sentence of its own)', code => 'cmd_assign', root => 1 },
-        { name => 'set-glue', args => '<domain> suite|registrar --confirm <domain>', summary => 'point the domain\'s nameservers at the realm (setCustom) or back at the registrar\'s own DNS (setDefault): the write is made by the node that holds the registrar account', code => 'cmd_set_glue', root => 1 },
-        { name => 'remove', args => '<domain> --confirm <domain> [--force] [--restore-registrar-dns]', summary => 'take a domain out of the realm -- a config domain too (a tombstone overrules the config): mail refused at once, DKIM keys archived, out of its certificate bundle at the next renewal, the zone dropped once the registrar no longer sends the world here (--force: now); restorable for keep_days (14); mailboxes stay; no registrar call unless --restore-registrar-dns', code => 'cmd_remove', root => 1 },
-        { name => 'buy', args => '<domain> [--registrar <name>] [--years 1] [--confirm <domain> --cost <usd>] [--mark-failed]', summary => 'buy a domain at a registrar account that registers by API: a dry run unless --confirm and --cost (the registrar\'s own price, typed again) are given; features.domains.buy.max_usd must allow it (0, the default: off); one order at a time on the domains vip holder; its Idempotency-Key is in the database before the order leaves, so a re-run never orders twice; audited', code => 'cmd_buy', root => 1 },
+        { name => 'set-glue', args => '<domain> suite|registrar --confirm <domain> --id <uuid>', summary => 'point the domain\'s nameservers at the realm (setCustom) or back at the registrar\'s own DNS (setDefault): the write is made by the node that holds the registrar account', code => 'cmd_set_glue', root => 1 },
+        { name => 'remove', args => '<domain> --confirm <domain> --id <uuid> [--force] [--restore-registrar-dns]', summary => 'take a domain out of the realm -- a config domain too (a tombstone overrules the config): mail refused at once, DKIM keys archived, out of its certificate bundle at the next renewal, the zone dropped once the registrar no longer sends the world here (--force: now); restorable for keep_days (14); mailboxes stay; no registrar call unless --restore-registrar-dns', code => 'cmd_remove', root => 1 },
+        { name => 'buy', args => '<domain> [--registrar <name>] [--years 1] [--confirm <domain> --cost <usd> --quote <quote_id>] [--mark-failed]', summary => 'buy a domain at a registrar account that registers by API: a dry run (it gives a quote: the price, good for 15 minutes and one order) unless --confirm, --cost (the registrar\'s own price, typed again) and --quote (the dry run\'s) are given; features.domains.buy.max_usd must allow it (0, the default: off); one order at a time on the domains vip holder; its Idempotency-Key is in the database before the order leaves, so a re-run never orders twice; audited', code => 'cmd_buy', root => 1 },
         { name => 'buy-settings', summary => 'the purchase guard\'s two numbers: the ceiling of one order in dollars (0 = buying is off) and orders in any 24 hours -- the realm\'s settings where an administrator set them, else this node\'s features.domains.buy', code => 'cmd_buy_settings', root => 1, read => 1 },
         { name => 'buy-settings', args => '[--max-usd <usd>|default] [--per-day <N>|default]', mcp_words => 'set', summary => 'set the realm\'s purchase guard (identity.settings, read by the node that buys in preference to its config file): --max-usd the ceiling of one order (0 = off), --per-day orders in any 24 hours; default = the config file\'s again; audited', code => 'cmd_buy_settings', root => 1 },
         { name => 'restore', args => '<domain>', summary => 'undo a removal within keep_days: the state it had, its mail, its zone, its DKIM keys and the addresses at it come back', code => 'cmd_restore', root => 1 },
@@ -530,14 +530,15 @@ sub request_buy ($self, $args = {}) {
     my $real = defined $args->{confirm} && defined $args->{cost};
     die "domains.buy: the request was asked for " . int(($self->now - $args->{asked_at}) / 60) . " minutes ago: a purchase is made only within 15 minutes of the ask -- ask again\n"
         if $real && (!defined $args->{asked_at} || $args->{asked_at} !~ /^\d+$/ || $self->now - $args->{asked_at} > BUY_FRESH);
+    die "domains.buy: the order names no quote (it was asked by a page or an API node older than identity 025) -- ask again: a dry run first gives the quote\n" if $real && !defined $args->{quote};
     my $x = $self->buy_ctx($args->{registrar}, by => $args->{asked_by} // 'the admin page');
     if (!$real) {
         my $q = Hearth::Domains::Buy::quote($x, $d, years => $args->{years} // 1);
         # the last line, when nothing stands in the way, is the one the admin page reads for its second step (Buy <d> for $X)
         return ("$d: a dry run -- nothing bought", @{ $q->{words} }, (map { "cannot be bought: $_" } @{ $q->{problems} }),
-                (@{ $q->{problems} } ? () : ("ready to buy: $d for \$$q->{price} at $q->{registrar}")));
+                (@{ $q->{problems} } ? () : ("ready to buy: $d for \$$q->{price} at $q->{registrar}" . (defined $q->{quote_id} ? " (quote $q->{quote_id})" : ''))));
     }
-    my $r = Hearth::Domains::Buy::buy($x, $d, confirm => $args->{confirm}, cost => $args->{cost}, years => $args->{years} // 1);
+    my $r = Hearth::Domains::Buy::buy($x, $d, confirm => $args->{confirm}, cost => $args->{cost}, quote => $args->{quote}, years => $args->{years} // 1);
     return ($r->{said});
 }
 # whether a registrar account here registers domains by its API (Porkbun, the fake; Namecheap has no buy)
@@ -652,12 +653,12 @@ sub cmd_list ($self, @args) {
     if ($self->opt('json')) { $self->json({ items => [ map { $self->item($_) } @rows ], total => scalar @rows }); return 0 }
     unless (@rows) { $self->say('no domains recorded yet: sudo hearth domains import'); return 0 }
     my @res = $self->resolvers;
-    $self->say(table([ 'DOMAIN', 'OWNER', 'REGISTRAR', 'STATE', 'EXPIRES', (map { "GLUE $_" } @res), 'CHECKED', 'SAYS' ],
+    $self->say(table([ 'DOMAIN', 'OWNER', 'REGISTRAR', 'STATE', 'EXPIRES', (map { "GLUE $_" } @res), 'CHECKED', 'ID', 'SAYS' ],
         map { my $r = $_; my $w = Hearth::Domains::Check::words($r, now => $self->now);
               [ $r->{domain}, ($r->{base} ? '(the realm)' : $r->{owner} // 'no user'), ($r->{no_registrar} ? 'TEST (no registrar)' : length $r->{registrar} ? $r->{registrar} : '-'), $r->{state},
                 (defined $r->{reg_expires} ? $r->{reg_expires} . (defined $r->{reg_days_left} ? " ($r->{reg_days_left}d)" : '') : '-'),
                 (map { my $x = ref $r->{glue} eq 'HASH' ? $r->{glue}{resolvers}{$_} : undef; $x ? ($x->{ok} ? 'ok' : 'NO') : '-' } @res),
-                Hearth::Domains::Check::ago($r->{glue_checked_epoch}, $self->now), $w->{headline} ] } @rows));
+                Hearth::Domains::Check::ago($r->{glue_checked_epoch}, $self->now), $r->{uuid} // '-', $w->{headline} ] } @rows));
     return (grep { Hearth::Domains::Check::words($_, now => $self->now)->{level} eq 'problem' } @rows) ? 1 : 0;
 }
 
@@ -678,6 +679,7 @@ sub cmd_status ($self, @args) {
     my $item = $self->item($row);
     if ($self->opt('json')) { $self->json($item); return $item->{level} eq 'problem' ? 1 : 0 }
     $self->say("$d: " . (defined $item->{badge} ? "[$item->{badge}] " : '') . $item->{headline}, map { "  $_" } @{ $item->{words} });
+    $self->say("  id: $item->{uuid} (a change that cannot be taken back -- set-glue, remove -- is confirmed with --confirm $d --id $item->{uuid})") if defined $item->{uuid};
     $self->say("  (the registrar was not asked here: $_->{skipped})") for grep { $_->{skipped} } @reg;
     return $item->{level} eq 'problem' ? 1 : 0;
 }
@@ -759,13 +761,13 @@ sub cmd_assign ($self, @args) {
 }
 
 sub cmd_set_glue ($self, @args) {
-    my $o = $self->getopts(\@args, 'confirm=s');
-    die "usage: hearth domains set-glue <domain> suite|registrar --confirm <domain>\n" unless @args == 2 && $args[1] =~ /^(?:suite|registrar)$/;
+    my $o = $self->getopts(\@args, 'confirm=s', 'id=s');
+    die "usage: hearth domains set-glue <domain> suite|registrar --confirm <domain> --id <uuid>\n" unless @args == 2 && $args[1] =~ /^(?:suite|registrar)$/;
     my $x = $self->manage_ctx;
     if ($self->dry_run) { $self->say("would ask the registrar to " . ($args[1] eq 'suite' ? "name the realm's nameservers (" . join(', ', Hearth::Domains::Manage::nameservers($x)) . ')' : 'use its own DNS') . " for $args[0]"); return 0 }
     my $before = $x->{store}->get(lc $args[0]);
     $x->{no_request} = 1 if $before && length($before->{registrar} // '') && $self->provider($before->{registrar});
-    my $r = Hearth::Domains::Manage::set_glue($x, $args[0], $args[1], confirm => $o->{confirm});
+    my $r = Hearth::Domains::Manage::set_glue($x, $args[0], $args[1], confirm => $o->{confirm}, id => $o->{id});
     my $row = $self->store->get($r->{domain});
     my $a = $row && $self->can_advance($row) ? $self->advance($row) : undef;
     if ($self->opt('json')) { $self->json({ %$r, advance => $a }); return 0 }
@@ -775,18 +777,18 @@ sub cmd_set_glue ($self, @args) {
 }
 
 sub cmd_remove ($self, @args) {
-    my $o = $self->getopts(\@args, 'confirm=s', 'force', 'restore-registrar-dns');
-    die "usage: hearth domains remove <domain> --confirm <domain> [--force] [--restore-registrar-dns]\n" unless @args == 1;
+    my $o = $self->getopts(\@args, 'confirm=s', 'id=s', 'force', 'restore-registrar-dns');
+    die "usage: hearth domains remove <domain> --confirm <domain> --id <uuid> [--force] [--restore-registrar-dns]\n" unless @args == 1;
     my $x = $self->manage_ctx;
     if ($self->dry_run) {
         my $p = Hearth::Domains::Manage::plan_remove($x, $args[0]);
-        if ($self->opt('json')) { $self->json({ domain => $p->{domain}, accounts => $p->{accounts}, aliases => $p->{aliases}, config => $p->{config}, words => $p->{words} }); return @{ $p->{accounts} } ? 1 : 0 }
+        if ($self->opt('json')) { $self->json({ domain => $p->{domain}, uuid => $p->{uuid}, accounts => $p->{accounts}, aliases => $p->{aliases}, config => $p->{config}, words => $p->{words} }); return @{ $p->{accounts} } ? 1 : 0 }
         $self->say("domains: removing $p->{domain} would" . (@{ $p->{accounts} } ? ' be refused:' : ':'), map { "  $_" } @{ $p->{words} });
         return @{ $p->{accounts} } ? 1 : 0;
     }
     my $before = $x->{store}->get(lc $args[0]);
     $x->{no_request} = 1 if $before && length($before->{registrar} // '') && $self->provider($before->{registrar});
-    my $r = Hearth::Domains::Manage::remove($x, $args[0], confirm => $o->{confirm}, force => $o->{force}, restore_registrar_dns => $o->{'restore-registrar-dns'});
+    my $r = Hearth::Domains::Manage::remove($x, $args[0], confirm => $o->{confirm}, id => $o->{id}, force => $o->{force}, restore_registrar_dns => $o->{'restore-registrar-dns'});
     my $row = $self->store->get($r->{domain});
     my $a = $row && $self->can_advance($row) ? $self->advance($row) : undef;
     if ($self->opt('json')) { $self->json({ %$r, advance => $a }); return 0 }
@@ -796,9 +798,9 @@ sub cmd_remove ($self, @args) {
 }
 
 sub cmd_buy ($self, @args) {
-    my $o = $self->getopts(\@args, 'registrar=s', 'years=i', 'confirm=s', 'cost=s', 'mark-failed');
-    die "usage: hearth domains buy <domain> [--registrar <name>] [--years 1] [--confirm <domain> --cost <usd>] [--mark-failed] [--dry-run]\n" unless @args == 1;
-    die "usage: hearth domains buy: --confirm and --cost go together (the domain and the price typed again)\n" if defined($o->{confirm}) xor defined($o->{cost});
+    my $o = $self->getopts(\@args, 'registrar=s', 'years=i', 'confirm=s', 'cost=s', 'quote=s', 'mark-failed');
+    die "usage: hearth domains buy <domain> [--registrar <name>] [--years 1] [--confirm <domain> --cost <usd> --quote <quote_id>] [--mark-failed] [--dry-run]\n" unless @args == 1;
+    die "usage: hearth domains buy: --confirm and --cost go together (the domain and the price typed again), with --quote (the dry run's)\n" if defined($o->{confirm}) xor defined($o->{cost});
     # one place makes the purchases: the vip holder (a pool of one holds everything)
     die 'domains: ' . $self->holder_why =~ s/it runs the check.*/it makes the purchases: run this there/r . "\n" unless $self->holder;
     $self->ready;
@@ -816,7 +818,7 @@ sub cmd_buy ($self, @args) {
         $self->say_err("domains: cannot be bought: $_") for @{ $q->{problems} };
         return @{ $q->{problems} } ? 1 : 0;
     }
-    my $r = Hearth::Domains::Buy::buy($x, $args[0], confirm => $o->{confirm}, cost => $o->{cost}, years => $o->{years} // 1);
+    my $r = Hearth::Domains::Buy::buy($x, $args[0], confirm => $o->{confirm}, cost => $o->{cost}, quote => $o->{quote}, years => $o->{years} // 1);
     if ($self->opt('json')) { $self->json($r); return 0 }
     $self->say("domains: $r->{said}");
     return 0;

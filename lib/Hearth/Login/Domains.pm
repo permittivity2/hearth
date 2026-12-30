@@ -21,8 +21,9 @@ use Mojo::ByteStream ();
 #                                       domains feature and the registrar account takes it within a minute)
 #   POST /admin/domains/add             domain, registrar, owner [, dry_run]: Add a domain (dry_run: the steps shown, nothing written)
 #   POST /admin/domains/assign          domain, owner ('' = no user): the owner and the catch-all in one step
-#   POST /admin/domains/glue            domain, to (suite|registrar), confirm (the name typed): the registrar write queued
-#   POST /admin/domains/remove          domain, confirm (the name typed) [, force, restore_registrar_dns]: the removal starts (a
+#   POST /admin/domains/glue            domain, id (the uuid, a hidden field), to (suite|registrar), confirm (the name typed): the
+#                                       registrar write queued
+#   POST /admin/domains/remove          domain, id, confirm (the name typed) [, force, restore_registrar_dns]: the removal starts (a
 #                                       tombstone: a config domain too; restorable for keep_days)
 #   POST /admin/domains/restore         domain: a removal undone (the Removed list's Restore, or the domain's page)
 #   GET  /admin/domains/show?domain=&fragment=1   the status panel alone: the page repaints it every 15 s while the domain
@@ -154,14 +155,14 @@ sub admin_domain_assign ($c) {
 sub admin_domain_glue ($c) {
     my $st = $c->domains_store or return $c->admin_domains(error => NO_TABLE);
     my $d = lc($c->param('domain') // '');
-    my $r = eval { Hearth::Domains::Manage::set_glue($c->manage_ctx, $d, $c->param('to') // '', confirm => $c->param('confirm')) } or do { $c->flash(error => _err($@)); return $c->redirect_to($st->get($d) ? _show($d) : '/admin/domains') };
+    my $r = eval { Hearth::Domains::Manage::set_glue($c->manage_ctx, $d, $c->param('to') // '', confirm => $c->param('confirm'), id => $c->param('id')) } or do { $c->flash(error => _err($@)); return $c->redirect_to($st->get($d) ? _show($d) : '/admin/domains') };
     $c->flash(notice => $r->{said});
     return $c->redirect_to(_show($r->{domain}));
 }
 sub admin_domain_remove ($c) {
     my $st = $c->domains_store or return $c->admin_domains(error => NO_TABLE);
     my $d = lc($c->param('domain') // '');
-    my $r = eval { Hearth::Domains::Manage::remove($c->manage_ctx, $d, confirm => $c->param('confirm'), force => ($c->param('force') ? 1 : 0), restore_registrar_dns => ($c->param('restore_registrar_dns') ? 1 : 0)) }
+    my $r = eval { Hearth::Domains::Manage::remove($c->manage_ctx, $d, confirm => $c->param('confirm'), id => $c->param('id'), force => ($c->param('force') ? 1 : 0), restore_registrar_dns => ($c->param('restore_registrar_dns') ? 1 : 0)) }
         or do { $c->flash(error => _err($@)); return $c->redirect_to($st->get($d) ? _show($d) : '/admin/domains') };
     $c->flash(notice => $r->{said});
     return $c->redirect_to(_show($r->{domain}));
@@ -191,7 +192,7 @@ sub buy_state ($c) {
     my $v = Hearth::Domains::Buy::settings_view($dbh, $c->app->hearth, config => Hearth::Domains::Buy::config_from_facts(\@facts, $c->app->hearth));
     return { %$v, on => ($v->{on} ? 1 : 0), registrars => [ Hearth::Domains::Buy::buy_registrars(\@facts) ], table_ok => ($dbh && Hearth::Domains::Buy::table_ok($dbh) ? 1 : 0), queue_ok => ($c->app->requests ? 1 : 0) };
 }
-# POST /admin/domains/buy  domain, registrar [, confirm, cost]: the dry run (no confirm), or the order
+# POST /admin/domains/buy  domain, registrar [, confirm, cost, quote_id]: the dry run (none of them), or the order (all three)
 sub admin_domain_buy ($c) {
     my $st = $c->domains_store or return $c->admin_domains(error => NO_TABLE);
     my $b = $c->buy_state;
@@ -200,12 +201,12 @@ sub admin_domain_buy ($c) {
     return $c->admin_domains(error => 'The purchases table is not in the realm\'s database yet (identity 024): sudo hearth apply on an identity node after the upgrade.', buy_form => \%form, status => 503) unless $b->{table_ok};
     my $rq = $c->app->requests or return $c->admin_domains(error => 'The request queue is not set up on this realm.', buy_form => \%form, status => 503);
     my $s = $c->current;
-    my $args = eval { Hearth::Domains::Buy::request_args(%form, confirm => scalar $c->param('confirm'), cost => scalar $c->param('cost'), by => $s->{email}) }
+    my $args = eval { Hearth::Domains::Buy::request_args(%form, confirm => scalar $c->param('confirm'), cost => scalar $c->param('cost'), quote => scalar $c->param('quote_id'), by => $s->{email}) }
         or return $c->admin_domains(error => ucfirst(Hearth::Util::errmsg($@)) . '.', buy_form => \%form, status => 400);
     my $real = defined $args->{confirm} ? 1 : 0;
     my $id = eval { $rq->add(kind => 'domains.buy', args => $args, target => undef, asked_by => $s->{email}) };
     return $c->admin_domains(error => 'The request could not be queued: ' . Hearth::Util::errmsg($@), buy_form => \%form, status => 503) unless defined $id;
-    eval { $c->app->store->audit($s->{account_id}, 'domain.buy-asked', { domain => $args->{domain}, request_id => $id + 0, dry_run => ($real ? 0 : 1), ($real ? (cost => $args->{cost}) : ()), registrar => $args->{registrar}, via => 'page' }) };
+    eval { $c->app->store->audit($s->{account_id}, 'domain.buy-asked', { domain => $args->{domain}, request_id => $id + 0, dry_run => ($real ? 0 : 1), ($real ? (cost => $args->{cost}, quote_id => $args->{quote}) : ()), registrar => $args->{registrar}, via => 'page' }) };
     $c->flash(notice => $real ? "The order of $args->{domain} at \$$args->{cost} is queued for the node that holds the registrar account (request $id): it is made there only if every guard holds."
                               : "A dry run of buying $args->{domain} is queued for the node that holds the registrar account (request $id). Nothing is bought.");
     return $c->redirect_to('/admin/domains/buy?request=' . ($id + 0));
@@ -484,12 +485,16 @@ __DATA__
 %   if (!$buy->{on}) {
 <p class="banner banner--info">Buying is off: set features.domains.buy.max_usd (or the ceiling under <a href="/admin/settings#domains-buy">Settings</a>).</p>
 %   } else {
-<p>This spends <strong>$<%= $ready->{price} %></strong> at the registrar account "<%= $ready->{registrar} %>". The node that holds it checks every guard again first (the price must still be $<%= $ready->{price} %>, under the ceiling of $<%= $buy->{max_usd} %>, the day's count) and makes the order only within 15 minutes of this click. An order whose answer is lost is never sent twice.</p>
+%     if (!defined $ready->{quote_id}) {
+<p class="banner banner--info">The node that answered made no quote (the quotes table, identity 025, is not in the realm's database yet, or the node runs an older hearthd): an order needs one. Run <code>sudo hearth apply</code> on an identity node, then a new dry run.</p>
+%     } else {
+<p>This spends <strong>$<%= $ready->{price} %></strong> at the registrar account "<%= $ready->{registrar} %>". The node that holds it checks every guard again first (the price must still be $<%= $ready->{price} %>, under the ceiling of $<%= $buy->{max_usd} %>, the day's count) and makes the order only within 15 minutes of this click, with this dry run's quote <code title="<%= $ready->{quote_id} %>"><%= substr($ready->{quote_id}, 0, 8) %></code> (good for one order, 15 minutes). An order whose answer is lost is never sent twice.</p>
 <form method="post" action="/admin/domains/buy">
-  <input type="hidden" name="domain" value="<%= $ready->{domain} %>"><input type="hidden" name="registrar" value="<%= $ready->{registrar} %>"><input type="hidden" name="cost" value="<%= $ready->{price} %>">
+  <input type="hidden" name="domain" value="<%= $ready->{domain} %>"><input type="hidden" name="registrar" value="<%= $ready->{registrar} %>"><input type="hidden" name="cost" value="<%= $ready->{price} %>"><input type="hidden" name="quote_id" value="<%= $ready->{quote_id} %>">
   <div class="form-row"><label class="form-label" for="buy-confirm">Type the domain again to confirm</label><input class="form-input" id="buy-confirm" name="confirm" type="text" placeholder="<%= $ready->{domain} %>" autocomplete="off" spellcheck="false" required></div>
   <div class="form-actions"><button type="submit" class="btn btn-danger">Buy <%= $ready->{domain} %> for $<%= $ready->{price} %></button></div>
 </form>
+%     }
 %   }
 </div></section>
 % } elsif ($real && $req->{state} eq 'done') {
@@ -531,14 +536,14 @@ __DATA__
 %   if (length($r->{registrar} // '') && !$r->{no_registrar}) {
 <section class="panel" id="glue-set"><div class="panel__head"><h2 class="panel__title">Nameservers at the registrar</h2></div><div class="panel__body">
 <p>Its DNS is meant to be <strong><%= $r->{delegate} eq 'registrar' ? "at the registrar's own nameservers" : "at the realm's nameservers" %></strong>. The registrar account "<%= $r->{registrar} %>" is changed by the node that holds it, once, after the realm's nameservers answer for the domain -- not at all when it is so already.</p>
-<form method="post" action="/admin/domains/glue"><input type="hidden" name="domain" value="<%= $d %>">
+<form method="post" action="/admin/domains/glue"><input type="hidden" name="domain" value="<%= $d %>"><input type="hidden" name="id" value="<%= $r->{uuid} // '' %>">
   <div class="form-row"><label class="form-label" for="glue-to">Point it at</label><select class="form-select" id="glue-to" name="to">
 %     if (!$gone) {
     <option value="suite"<%= $r->{delegate} eq 'suite' ? ' selected' : '' %>>the realm's nameservers</option>
 %     }
     <option value="registrar"<%= $r->{delegate} eq 'registrar' || $gone ? ' selected' : '' %>>the registrar's own DNS (hand it back)</option>
   </select></div>
-  <div class="form-row"><label class="form-label" for="glue-confirm">Type the domain to confirm</label><input class="form-input" id="glue-confirm" name="confirm" type="text" placeholder="<%= $d %>" autocomplete="off" spellcheck="false" required></div>
+  <div class="form-row"><label class="form-label" for="glue-confirm">Type the domain to confirm<% if (defined $r->{uuid}) { %> <small class="text-muted">(id <code title="<%= $r->{uuid} %>"><%= substr($r->{uuid}, 0, 8) %></code>)</small><% } %></label><input class="form-input" id="glue-confirm" name="confirm" type="text" placeholder="<%= $d %>" autocomplete="off" spellcheck="false" required></div>
   <div class="form-actions"><button type="submit" class="btn">Set the nameservers</button></div>
 </form>
 </div></section>
@@ -555,12 +560,12 @@ __DATA__
 <li><%= $l %></li>
 %       }
 </ul>
-<form method="post" action="/admin/domains/remove"><input type="hidden" name="domain" value="<%= $d %>">
+<form method="post" action="/admin/domains/remove"><input type="hidden" name="domain" value="<%= $d %>"><input type="hidden" name="id" value="<%= $r->{uuid} // '' %>">
 %       if (length($r->{registrar} // '') && !$r->{no_registrar} && !($rp && $rp->{expired})) {
   <div class="form-row"><label class="check"><input type="checkbox" name="restore_registrar_dns" value="1"> <span>Also hand its DNS back to the registrar "<%= $r->{registrar} %>" (its own nameservers)</span></label></div>
 %       }
   <div class="form-row"><label class="check"><input type="checkbox" name="force" value="1"> <span>Drop the zone at the next check, without waiting for the resolvers</span></label></div>
-  <div class="form-row"><label class="form-label" for="remove-confirm">Type the domain to confirm</label><input class="form-input" id="remove-confirm" name="confirm" type="text" placeholder="<%= $d %>" autocomplete="off" spellcheck="false" required></div>
+  <div class="form-row"><label class="form-label" for="remove-confirm">Type the domain to confirm<% if (defined $r->{uuid}) { %> <small class="text-muted">(id <code title="<%= $r->{uuid} %>"><%= substr($r->{uuid}, 0, 8) %></code>)</small><% } %></label><input class="form-input" id="remove-confirm" name="confirm" type="text" placeholder="<%= $d %>" autocomplete="off" spellcheck="false" required></div>
   <div class="form-actions"><button type="submit" class="btn btn-danger" onclick="return confirm('Remove <%= $d %> from the realm?')">Remove</button></div>
 </form>
 %     }
@@ -604,6 +609,9 @@ __DATA__
 <form method="post" action="/admin/domains/check"><input type="hidden" name="domain" value="<%= $r->{domain} %>"><input type="hidden" name="back" value="show"><button type="submit" class="btn btn-primary btn-sm">Check now</button></form></div>
 <div class="panel__body">
 <p><strong>State: <%= $r->{state} %></strong><%= $r->{state} eq 'glue-pending' ? " -- waiting for the public resolvers since " . Hearth::Domains::Check::ago($r->{state_epoch}, $now) : '' %></p>
+% if (defined $r->{uuid}) {
+<p class="text-muted">Id: <code><%= $r->{uuid} %></code></p>
+% }
 % for my $l (@{ $w->{lines} }) {
 %   if ($l =~ /^  (.*)$/) {
 <p class="text-muted" style="margin-left:1.5rem"><%= $1 %></p>

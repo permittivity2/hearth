@@ -127,7 +127,7 @@ NAMES = {
     # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     "list-domains": ("admin", "domains", "mail"), "show-domain": ("admin", "domain"),
     "domains-list": ("admin", "domains", "ls"), "domain-status": ("admin", "domains", "status"), "my-domains": ("account", "domains"),
-    "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"), "domain-restore": ("admin", "domains", "restore"), "domains-buy": ("admin", "domains", "buy"),
+    "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"), "domain-restore": ("admin", "domains", "restore"), "domains-buy": ("admin", "domains", "buy"), "domains-buy-status": ("admin", "domains", "buy-status"),
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     "billing": ("billing", "show"), "invoices": ("billing", "invoices"), "billing-checkout": ("billing", "buy"), "billing-customers": ("admin", "billing", "customers"),
 }
@@ -159,7 +159,7 @@ GROUP_HELP = {
     ("admin", "requests"): "the requests the admin page's buttons make: list, add, cancel",
     ("billing",): "your plan: show it (subscriptions, what they give, the prices), invoices, buy (prints a link to Stripe's page, where you confirm; nothing is charged here)",
     ("admin", "billing"): "billing: the realm's Stripe customers",
-    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar), status <domain> [--fresh], add, assign, set-glue, remove (a tombstone, config domains too), restore; mail (the mail domains' counts and DKIM keys)",
+    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar, the id), status <domain> [--fresh], add, assign, set-glue and remove (--confirm <domain> --id <uuid>; remove is a tombstone, config domains too), restore; buy (a dry run gives a quote; buy-status shows it; the order sends --confirm, --cost and --quote-id), buy-settings (a change asks for a fresh code); mail (the mail domains' counts and DKIM keys)",
 }
 
 # How a few commands take their arguments, where the record's rule (a required body field is a positional, the
@@ -188,6 +188,8 @@ ARGUMENTS = {
     # BEGIN pim-contacts-identities
     "contacts-empty-trash": [], "contacts-set-photo": [("file", "1")], "mail-identity-create": [("email", "1")], "mail-identity-update": [],
     # END pim-contacts-identities
+    # a change to a domain that cannot be taken back is confirmed with its name AND its id: --confirm <domain> --id <uuid>
+    "domain-set-glue": [("to", "1")], "domain-remove": [],
 }
 # fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
 LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "ids"), ("drive-zip", "ids"), ("drive-copy", "paths"), ("drive-copy", "ids"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc"),
@@ -234,7 +236,7 @@ TABLE_COLUMNS = {
     "contacts-duplicates": ("keep", "keep_name", "drop", "drop_name", "tier", "why"),
     # ---- end contacts-merge ----
     "list-domains": ("domain", "accounts", "aliases", "blocked", "dkim_selector", "mail_host", "dmarc_policy"),
-    "domains-list": ("domain", "owner", "registrar", "badge", "state", "level", "headline"), "my-domains": ("domain", "state", "level", "headline"),
+    "domains-list": ("domain", "owner", "registrar", "badge", "state", "level", "headline", "uuid"), "my-domains": ("domain", "state", "level", "headline"),
     "list-apps": ("client_id", "name", "scope", "granted_at", "last_used_at", "tokens"),
     "invoices": ("number", "status", "total", "currency", "period_start", "period_end", "paid"),
     "billing-customers": ("account", "stripe_customer_id", "created_at", "live_subscriptions", "invoices", "paid_cents"),
@@ -242,7 +244,7 @@ TABLE_COLUMNS = {
 }
 
 METHOD_WORD = {"GET": "show", "POST": "add", "PUT": "set", "PATCH": "set", "DELETE": "remove"}
-SECRET_PROMPTS = {"password": "password", "current": "current password", "new": "new password"}
+SECRET_PROMPTS = {"password": "password", "current": "current password", "new": "new password", "code": "a fresh authenticator code (the app's next one; or a recovery code)"}
 
 
 def shipped_index():
@@ -276,7 +278,11 @@ def placeholders(path):
 
 
 def is_secret(param):
-    """A field that holds a password is asked for at the prompt (Hearth's reference keeps the same rule for its examples)."""
+    """A field that holds a password -- or a fresh second-factor code, a field the record types `code` (the purchase guard's
+    set-domains-buy-settings) -- is asked for at the prompt, never taken from the command line (Hearth's reference keeps
+    the same rule for its examples)."""
+    if param.get("type") == "code":
+        return True
     text = f"{param.get('name', '')} {param.get('about') or ''}".lower()
     return "password" in text
 

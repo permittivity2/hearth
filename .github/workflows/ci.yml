@@ -190,7 +190,10 @@ jobs:
           sudo hearth domains list | grep -E "^other\.example\s+no user\s+TEST \(no registrar\)" >/dev/null      # --registrar none: a TEST domain (identity 023)
           sudo hearth domains status other.example | grep "^other.example: \[TEST (no registrar)\]" >/dev/null
           sudo hearth domains remove other.example --dry-run | grep "removing other.example would:" >/dev/null
-          sudo hearth domains remove other.example --confirm other.example --force | grep "other.example is being removed" >/dev/null
+          OTHER_ID=$(sudo hearth domains status other.example --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["uuid"])')     # identity 025: the domain's id
+          sudo hearth domains status other.example | grep "  id: $OTHER_ID" >/dev/null
+          { sudo hearth domains remove other.example --confirm other.example --force 2>&1 || true; } | grep "give other.example's id as well" >/dev/null     # the name alone: refused
+          sudo hearth domains remove other.example --confirm other.example --id "$OTHER_ID" --force | grep "other.example is being removed" >/dev/null
           sudo hearth domains check | grep "other.example: removed (forced)" >/dev/null
           sudo hearth domains list | grep -E "^other\.example\s.*\sremoved\s" >/dev/null       # the tombstone stays (restorable)
           sudo hearth dns refresh | grep "dropped zone other.example" >/dev/null
@@ -199,14 +202,18 @@ jobs:
           sudo hearth domains restore other.example | grep "other.example is restored" >/dev/null
           sudo hearth dns refresh >/dev/null
           sudo hearth dns zones | grep "other.example" >/dev/null                                    # the zone written anew
-          sudo hearth domains remove other.example --confirm other.example --force | grep "other.example is being removed" >/dev/null
+          sudo hearth domains list | grep "$OTHER_ID" >/dev/null                                     # the restore kept the id
+          sudo hearth domains remove other.example --confirm other.example --id "$OTHER_ID" --force | grep "other.example is being removed" >/dev/null
           sudo hearth domains check | grep "other.example: removed (forced)" >/dev/null
           sudo hearth dns refresh | grep "dropped zone other.example" >/dev/null
           # a config domain removed through the domains API: its tombstone overrules the config (identity 023)
           echo "features: { dns: { zones: [cfgzone.example] } }" | sudo tee /etc/hearth/config.d/ci-cfgzone.yml >/dev/null
           sudo hearth dns refresh >/dev/null
           sudo hearth dns zones | grep "cfgzone.example" >/dev/null
-          sudo hearth domains remove cfgzone.example --confirm cfgzone.example --force | grep "A config names it" >/dev/null
+          { sudo hearth domains remove cfgzone.example --confirm cfgzone.example --id 00000000-0000-4000-8000-000000000000 --force 2>&1 || true; } | grep "not recorded yet, so it has no id" >/dev/null     # no row, no id
+          sudo hearth domains import --no-check | grep "cfgzone.example" >/dev/null                  # recorded: it has an id now
+          CFG_ID=$(sudo hearth domains status cfgzone.example --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["uuid"])')
+          sudo hearth domains remove cfgzone.example --confirm cfgzone.example --id "$CFG_ID" --force | grep "A config names it" >/dev/null
           sudo hearth domains check | grep "cfgzone.example: removed (forced)" >/dev/null
           sudo hearth dns refresh | grep "dropped zone cfgzone.example" >/dev/null
           ! sudo hearth dns zones | grep -q "cfgzone.example"
@@ -216,15 +223,17 @@ jobs:
           sudo hearth enable registrar
           sudo hearth registrar provider add fk --type fake --state-file /var/lib/hearth/registrar-fake.json | grep "account fk added (fake" >/dev/null
           sudo hearth domains buy bought.example --registrar fk | grep "a dry run -- nothing is bought" >/dev/null
-          { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 2>&1 || true; } | grep "buying is switched off" >/dev/null     # max_usd 0: off
+          { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 --quote 00000000-0000-4000-8000-000000000000 2>&1 || true; } | grep "buying is switched off" >/dev/null     # max_usd 0: off
           echo "features: { domains: { buy: { max_usd: 20 } } }" | sudo tee /etc/hearth/config.d/ci-buy.yml >/dev/null
           { sudo hearth domains buy gold.example --registrar fk 2>&1 || true; } | grep "gold.example is a premium name" >/dev/null
-          { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.70 2>&1 || true; } | grep "price for bought.example is \$9.73 now" >/dev/null
-          sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 | grep "bought.example is bought: order fake-1" >/dev/null
-          sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 | grep "was bought already: order fake-1" >/dev/null
+          QUOTE=$(sudo hearth domains buy bought.example --registrar fk --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["quote_id"])')     # the dry run's quote (identity 025)
+          { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 2>&1 || true; } | grep "\-\-quote is the quote id the dry run gave" >/dev/null     # no quote: refused
+          { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.70 --quote "$QUOTE" 2>&1 || true; } | grep "price for bought.example is \$9.73 now" >/dev/null
+          sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 --quote "$QUOTE" | grep "bought.example is bought: order fake-1" >/dev/null
+          sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 --quote "$QUOTE" | grep "was bought already: order fake-1" >/dev/null
           # the realm's purchase guard (identity.settings) comes before the config file: a realm ceiling of 0 turns buying off
           sudo hearth domains buy-settings --max-usd 0 --per-day 2 | grep "buying is OFF (the ceiling is 0) (the realm's setting); at most 2 orders" >/dev/null
-          { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 2>&1 || true; } | grep "buying is switched off" >/dev/null
+          { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 --quote "$QUOTE" 2>&1 || true; } | grep "buying is switched off" >/dev/null
           sudo hearth domains buy-settings --max-usd default --per-day default | grep "at most \$20.00 an order (this node's config file)" >/dev/null
           test "$(sudo grep -c '"call" : "buy"' /var/lib/hearth/registrar-fake.json)" = 1                      # one order recorded at the registrar
           sudo hearth registrar provider remove fk >/dev/null

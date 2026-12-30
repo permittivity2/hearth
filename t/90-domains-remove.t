@@ -40,6 +40,7 @@ mkdir "$d/prom";
 require Pg; no warnings 'once';
 my $pg = Pg::start(modules => [qw(identity fleet mail certificates)]) or do { diag $Pg::why; done_testing; exit };
 my $dbh = $pg->{dbh};
+my $ID = sub ($d) { scalar $dbh->selectrow_array('SELECT uuid::text FROM identity.domains WHERE domain = ?', undef, lc $d) };     # a domain's id (identity 025): a confirming change carries it
 require Hearth::Identity::Store; require Hearth::Domains; require Hearth::Domains::Store; require Hearth::Domains::Manage; require Hearth::Fleet::Requests;
 require Hearth::Mail; require Hearth::DNS; require Hearth::Certificates; require Hearth::Registrar::Provider;
 my $ids = Hearth::Identity::Store->new(dbh => $dbh);
@@ -121,21 +122,21 @@ like $w, qr/It can be restored for 14 days/, 'words: restorable';
 ok $p->{expired}, 'expired';
 
 # ---- refusals ----------------------------------------------------------------------------------------------------------------
-like((eval { Hearth::Domains::Manage::remove($ctx, 'superchump.example', confirm => 'superchump.example', restore_registrar_dns => 1) } // $@),
+like((eval { Hearth::Domains::Manage::remove($ctx, 'superchump.example', confirm => 'superchump.example', id => $ID->('superchump.example'), restore_registrar_dns => 1) } // $@),
      qr/no registrar account is recorded for superchump\.example/, 'restore_registrar_dns with no registrar recorded: refused');
 $dbh->do(q{UPDATE identity.domains SET registrar = 't' WHERE domain = 'superchump.example'});
-like((eval { Hearth::Domains::Manage::remove($ctx, 'superchump.example', confirm => 'superchump.example', restore_registrar_dns => 1) } // $@),
+like((eval { Hearth::Domains::Manage::remove($ctx, 'superchump.example', confirm => 'superchump.example', id => $ID->('superchump.example'), restore_registrar_dns => 1) } // $@),
      qr/the registration of superchump\.example expired on \S+ at the registrar account "t": its DNS cannot be handed back -- a registrar takes no change to a domain that is not in good standing/, 'restore_registrar_dns for an expired registration: refused, explained');
 $dbh->do(q{UPDATE identity.domains SET registrar = '' WHERE domain = 'superchump.example'});
 is $store->get('superchump.example')->{state}, 'glue-pending', 'nothing changed by a refusal';
 my $carol = $ids->create(email => 'carol@exittenwest.example', display_name => 'Carol', secret_hash => undef, roles => ['user']);
-like((eval { Hearth::Domains::Manage::remove($ctx, 'exittenwest.example', confirm => 'exittenwest.example') } // $@), qr/cannot be removed while an account has its own address at it: carol\@exittenwest\.example/, 'an account at it: refused, named');
+like((eval { Hearth::Domains::Manage::remove($ctx, 'exittenwest.example', confirm => 'exittenwest.example', id => $ID->('exittenwest.example')) } // $@), qr/cannot be removed while an account has its own address at it: carol\@exittenwest\.example/, 'an account at it: refused, named');
 $ids->purge($carol);
-like((eval { Hearth::Domains::Manage::remove($ctx, 'nope.example', confirm => 'nope.example') } // $@), qr/nope\.example is not one of the realm's domains/, 'neither table nor config: not ours');
+like((eval { Hearth::Domains::Manage::remove($ctx, 'nope.example', confirm => 'nope.example', id => $ID->('nope.example')) } // $@), qr/nope\.example is not one of the realm's domains/, 'neither table nor config: not ours');
 
 # ---- remove the expired config domain: no registrar call, mail refused, out of every list ---------------------------------------
 my $calls = @{ $writes->() };
-$r = Hearth::Domains::Manage::remove($ctx, 'superchump.example', confirm => 'superchump.example');
+$r = Hearth::Domains::Manage::remove($ctx, 'superchump.example', confirm => 'superchump.example', id => $ID->('superchump.example'));
 like $r->{said}, qr/^superchump\.example is being removed: mail to it is refused from the next minute on \("superchump\.example was removed from this realm"\) \(2 addresses at it removed: \@superchump\.example, shop\@superchump\.example\)/, 'said: mail refused, the addresses';
 like $r->{said}, qr/The registration of superchump\.example expired on \S+ at the registrar: only the realm's side is removed, and no registrar is asked\./, 'said: only the realm\'s side, no registrar call';
 like $r->{said}, qr/A config names it \(features\.mail\.domains and features\.dns\.zones\): the removal overrules it on every node, and hearth domains import does not bring it back/, 'said: the config overruled';
@@ -231,7 +232,7 @@ like((eval { Hearth::Domains::Manage::restore($ctx, 'superchump.example') } // $
 
 # ---- the retention purge ----------------------------------------------------------------------------------------------------------
 # a config zone: removed, forced; its time over -- the tombstone stays while a config names it (the config would bring it back)
-$r = Hearth::Domains::Manage::remove($ctx, 'gamma.example', confirm => 'gamma.example', force => 1);
+$r = Hearth::Domains::Manage::remove($ctx, 'gamma.example', confirm => 'gamma.example', id => $ID->('gamma.example'), force => 1);
 $dm->()->run_check;
 is $store->get('gamma.example')->{state}, 'removed', 'forced: removed at the next check';
 $dbh->do(q{UPDATE identity.domains SET keep_until = now() - interval '1 day' WHERE domain = 'gamma.example'});
@@ -242,7 +243,7 @@ my $c = $dm->()->check;
 like "@{ $c->{notes} }", qr/gamma\.example: removed, its time to be restored ran out .*the row stays while .*dns-a \(dns\) still name/, 'the doctor says where to take it out';
 # a table-only domain: purged
 $r = Hearth::Domains::Manage::add($ctx, domain => 'test.example', registrar => 'none', owner => 'ann@example.com');
-Hearth::Domains::Manage::remove($ctx, 'test.example', confirm => 'test.example', force => 1);
+Hearth::Domains::Manage::remove($ctx, 'test.example', confirm => 'test.example', id => $ID->('test.example'), force => 1);
 $dm->()->run_check;
 is $store->get('test.example')->{state}, 'removed', 'removed';
 $r = $dm->(now => $NOW + 15 * 86400)->run_check;
@@ -266,7 +267,7 @@ like $item->{words}[1], qr/^TEST: it was added with no registrar \(--registrar n
 $l = $lists->();
 ok $in->('expired-test.example', $l->{mail}), 'its mail domain, from the table'; ok $in->('expired-test.example', $l->{zones}), 'its zone';
 ok !$in->('expired-test.example', $l->{certs}), 'in no certificate bundle while its glue does not check ok (it would break the bundle\'s renewals)';
-like((eval { Hearth::Domains::Manage::set_glue($ctx, 'expired-test.example', 'suite', confirm => 'expired-test.example') } // $@), qr/added with no registrar \(TEST\)/, 'set glue: refused, no call');
+like((eval { Hearth::Domains::Manage::set_glue($ctx, 'expired-test.example', 'suite', confirm => 'expired-test.example', id => $ID->('expired-test.example')) } // $@), qr/added with no registrar \(TEST\)/, 'set glue: refused, no call');
 # the node: no registrar call either -- once the realm answers it is glue-pending with words to set the nameservers by hand
 $W{$_}{'expired-test.example'}{SOA} = ['ns1.example.com h 1 1 1 1 1'] for qw(203.0.113.4 203.0.113.5);
 my $a = $dm->()->advance($store->get('expired-test.example'));
@@ -288,7 +289,7 @@ ok $in->('expired-test.example', $lists->()->{certs}), 'and now in a certificate
 }
 
 # ---- add a removed domain back; import --undo-remove ----------------------------------------------------------------------------------
-Hearth::Domains::Manage::remove($ctx, 'exittenwest.example', confirm => 'exittenwest.example', force => 1);
+Hearth::Domains::Manage::remove($ctx, 'exittenwest.example', confirm => 'exittenwest.example', id => $ID->('exittenwest.example'), force => 1);
 $dm->()->run_check;
 is $store->get('exittenwest.example')->{state}, 'removed', 'exittenwest removed';
 is_deeply Hearth::Domains::Manage::plan_add($ctx, domain => 'exittenwest.example', registrar => 'none')->{problems}, [], 'a removed domain may be added again (a config domain too)';
@@ -300,7 +301,7 @@ is_deeply Hearth::Domains::Manage::plan_add($ctx, domain => 'exittenwest.example
 }
 is $store->get('exittenwest.example')->{state}, 'active', 'active again';
 is_deeply $dbh->selectcol_arrayref(q{SELECT count(*) FROM identity.aliases WHERE address = '@exittenwest.example'}), [1], 'its catch-all back';
-Hearth::Domains::Manage::remove($ctx, 'exittenwest.example', confirm => 'exittenwest.example', force => 1);
+Hearth::Domains::Manage::remove($ctx, 'exittenwest.example', confirm => 'exittenwest.example', id => $ID->('exittenwest.example'), force => 1);
 $r = Hearth::Domains::Manage::add($ctx, domain => 'exittenwest.example', registrar => 'none', owner => 'ann@example.com');
 like $r->{said}, qr/^It was removed before \(removing\); it is back as a new domain\./, 'add brings it back as a new domain';
 $row = $store->get('exittenwest.example');
@@ -314,7 +315,7 @@ is $row->{state}, 'added', 'state added'; is $row->{removal}, undef, 'no removal
     like $out, qr/^domains: removing superchump\.example would:\n  Mail to superchump\.example is refused/m, 'the words';
     $cli->{opt} = {};
     $out = ''; seek $O, 0, 0;
-    is $v->cmd_remove('superchump.example', '--confirm', 'superchump.example', '--force'), 0, 'hearth domains remove';
+    is $v->cmd_remove('superchump.example', '--confirm', 'superchump.example', '--id', $ID->('superchump.example'), '--force'), 0, 'hearth domains remove';
     like $out, qr/superchump\.example is being removed/;
     $out = ''; seek $O, 0, 0;
     is $v->cmd_restore('superchump.example'), 0, 'hearth domains restore';
@@ -342,7 +343,7 @@ SKIP: {
       ->json_is('/mail_domain', Mojo::JSON->false)->json_is('/managed/domain', 'forge.example')->json_like('/said', qr/forge\.example is one of the realm's domains, but the realm takes no mail for it \(it serves: dns\)/);
     $t->get_ok('/api/v1/admin/domains/elsewhere.example' => $H)->status_is(404)->json_like('/error', qr/neither one of the realm's domains/);
     $t->get_ok('/api/v1/admin/domains/exittenwest.example' => $H)->status_is(200)->json_is('/mail_domain', Mojo::JSON->true)->json_is('/managed/badge', 'TEST (no registrar)', 'a mail domain: the old block and its status');
-    $t->delete_ok('/api/v1/admin/managed-domains/superchump.example' => $H => json => { confirm => 'superchump.example' })->status_is(202)->json_is('/state', 'removing')->json_like('/restore_until', qr/^\d{4}-/);
+    $t->delete_ok('/api/v1/admin/managed-domains/superchump.example' => $H => json => { id => $ID->('superchump.example'), confirm => 'superchump.example' })->status_is(202)->json_is('/state', 'removing')->json_like('/restore_until', qr/^\d{4}-/);
     delete $app->{mail_domains_memo};      # the API reads the mail domains at most once a minute
     $t->get_ok('/api/v1/admin/domains/superchump.example' => $H)->status_is(200)->json_is('/mail_domain', Mojo::JSON->false, 'a removed config domain: no mail domain here')->json_like('/said', qr/superchump\.example is removing: it takes no mail in this realm/);
     $t->get_ok('/api/v1/admin/managed-domains?state=removing' => $H)->status_is(200)->json_is('/items/0/domain', 'superchump.example');
@@ -374,10 +375,17 @@ SKIP: {
     my $api_ctx = { %$ctx, cfg => { base_domain => 'example.com', features => { api => {} } }, facts => $old_facts };
     my $p2 = Hearth::Domains::Manage::plan_remove($api_ctx, 'exitnet.example');
     like join(' ', @{ $p2->{words} }), qr/A config names it \(features\.mail\.domains and features\.dns\.zones on hearth-pdns74 \(dns\), hearth-pmail81 \(mail\)\)/, 'no row, but the nodes\' facts know it: the plan names them';
-    $r = Hearth::Domains::Manage::remove($api_ctx, 'exitnet.example', confirm => 'exitnet.example');
+    like join(' ', @{ $p2->{words} }), qr/not recorded yet .* so it has no id to confirm the removal with: sudo hearth domains import records it first/, 'the plan says it has no id yet';
+    # identity 025: a removal is confirmed with the domain's id, and a domain with no row has none -- refused, with the way
+    like((eval { Hearth::Domains::Manage::remove($api_ctx, 'exitnet.example', confirm => 'exitnet.example', id => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c01') } // $@),
+         qr/exitnet\.example is named by the config but not recorded yet, so it has no id to confirm the removal with: sudo hearth domains import records it/, 'no row, no id: refused, pointing at the import');
+    ok !$store->get('exitnet.example'), 'nothing written by the refusal';
+    # what `sudo hearth domains import` on a domains node records (its serves from what the configs say)
+    $store->add(domain => 'exitnet.example', registrar => '', state => 'active', added_by => 'import', serves => [qw(mail dns)]);
+    $r = Hearth::Domains::Manage::remove($api_ctx, 'exitnet.example', confirm => 'exitnet.example', id => $ID->('exitnet.example'));
     like $r->{said}, qr/^exitnet\.example is being removed/, 'removed from the API node';
     my $row2 = $store->get('exitnet.example');
-    is $row2->{state}, 'removing', 'a row made from the config\'s own knowledge, state removing (the tombstone)';
+    is $row2->{state}, 'removing', 'the recorded row, state removing (the tombstone)';
     is_deeply $row2->{serves}, [qw(mail dns)], 'serving what the configs say';
     $l2 = $lists2->();
     ok !$in->('exitnet.example', $l2->{mail}), 'mail refused now, though every config names it';
@@ -415,7 +423,7 @@ SKIP: {
       ->content_like(qr/A config names it \(features\.mail\.domains and features\.dns\.zones on mail-a \(mail\)\)/, 'the words: the config that names it')
       ->element_exists('form[action="/admin/domains/remove"] input[name=confirm]', 'confirmed by typing the name')
       ->element_exists_not('form[action="/admin/domains/remove"] input[name=restore_registrar_dns]', 'no hand-back for an expired registration');
-    $t->post_ok('/admin/domains/remove' => $P => form => { domain => 'superchump.example', confirm => 'superchump.example', force => 1 })->status_is(302);
+    $t->post_ok('/admin/domains/remove' => $P => form => { domain => 'superchump.example', id => $ID->('superchump.example'), confirm => 'superchump.example', force => 1 })->status_is(302);
     is $store->get('superchump.example')->{state}, 'removing', 'removing';
     $t->get_ok('/admin/domains' => $ck)->status_is(200)->element_exists('section#removed form[action="/admin/domains/restore"] input[name=domain][value="superchump.example"]', 'the Removed list, with Restore')
       ->element_exists_not('a.btn-danger[href="/admin/domains/show?domain=superchump.example#remove"]', 'not in the main table any more');

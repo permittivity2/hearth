@@ -369,18 +369,9 @@ sub code_wrong ($c, $me) {
 # sent. Six digits are the app's; ten are a code mailed for the token's session (send-mail-code: the session's challenge, spent
 # by the check); anything else in recovery_code is a recovery code.
 sub check_code ($c, $me, $b) {
-    my ($code, $rc) = (str($b, 'code'), str($b, 'recovery_code'));
-    return (undef, 'code (from the authenticator app or the mail) or recovery_code is required') unless length $code || length $rc;
-    my $store = $c->app->identity;
-    my $digits = Hearth::Identity::TOTP::normalize($code);
-    if (length $code && $digits =~ /^\d{10}$/ && $store->can('challenge_of_session')) {
-        my $ch = defined $me->{session_id} ? eval { $store->challenge_of_session($me->{session_id}) } : undef;
-        return (undef, undef) unless $ch && $ch->{status} eq 'sent' && $store->check_mail_code($ch->{challenge_id}, $digits);
-        $store->complete_challenge($ch->{challenge_id});
-        return ('mail', undef);
-    }
-    my $how = length $code ? ($store->verify_totp($me->{account_id}, $code) ? 'totp' : undef) : ($store->spend_recovery_code($me->{account_id}, $rc, via_of($me)) ? 'recovery' : undef);
-    return ($how, undef);
+    require Hearth::Identity::StepUp;
+    my ($how, $missing) = Hearth::Identity::StepUp::check($c->app->identity, $me->{account_id}, code => str($b, 'code'), recovery_code => str($b, 'recovery_code'), session_id => $me->{session_id}, via_of($me));
+    return ($how, $missing);
 }
 # does the account have a confirmed factor of any kind (a store from before identity 013 knows the app alone)
 sub has_factor ($c, $me) {

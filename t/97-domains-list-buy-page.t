@@ -28,6 +28,11 @@ my $dbh = $pg->{dbh};
 my $ids = Hearth::Identity::Store->new(dbh => $dbh);
 my $ann = $ids->create(email => 'ann@example.com', display_name => 'Ann', secret_hash => undef, roles => [qw(user admin)]);
 my $bob = $ids->create(email => 'bob@example.com', display_name => 'Bob', secret_hash => undef, roles => ['user']);
+# Ann's authenticator app (a changed purchase guard asks for a fresh code: Hearth::Identity::StepUp); her recovery codes
+# stand in for the codes here -- each good once, no clock to wait on
+$ids->{key} = 'k' x 32;
+my @RC = @{ $ids->enrol_totp($ann)->{recovery_codes} };
+{ require Hearth::Identity::TOTP; my ($sec) = $ids->pending_totp($ann); $ids->confirm_totp($ann, Hearth::Identity::TOTP::code($sec, time - 90), time => time - 90) or die "the test's factor was not confirmed\n" }
 my $st = Hearth::Domains::Store->new(dbh => $dbh);
 $st->add(domain => 'example.com', base => 1, state => 'active', added_by => 'import', serves => [qw(mail dns)]);
 # 300 domains: every third Bob's, every fifth at registrar pb, the rest at main; glue ok on the even ones; expiries spread out
@@ -87,7 +92,7 @@ $RQ->set_facts(feature => 'dns', node => 'dns-a', facts => { nameservers => [qw(
     is Hearth::Domains::Query::cell("=a,\"b\""), qq{"'=a,""b"""}, 'both'; is Hearth::Domains::Query::cell("two\nlines"), qq{"two\nlines"}, 'a line break quoted';
     my $csv = Hearth::Domains::Query::csv([ grep { $_->{domain} eq 'site002.example' } @rows ], resolvers => [qw(8.8.8.8 1.1.1.1)]);
     my @l = split /\r\n/, $csv;
-    is $l[0], 'domain,owner,registrar,state,state_since,expires,days_left,glue_8.8.8.8,glue_1.1.1.1,auto_renew,locked,whois_privacy,level,headline', 'the header';
+    is $l[0], 'domain,owner,registrar,state,state_since,expires,days_left,glue_8.8.8.8,glue_1.1.1.1,auto_renew,locked,whois_privacy,level,headline,uuid', 'the header (uuid, identity 025, last)';
     like $l[1], qr/^site002\.example,,main,active,\d{4}-\d\d-\d\dT[\d:]+Z,\d{4}-\d\d-\d\d,2,ok,ok,no,yes,,problem,"the registration expires in 2 days/, 'a row';
     like $csv, qr/\r\n\z/, 'CRLF line ends';
 }
@@ -113,14 +118,21 @@ $RQ->set_facts(feature => 'dns', node => 'dns-a', facts => { nameservers => [qw(
     # the guard itself reads them: a realm per_day of 0 stops an order before anything is asked
     Hearth::Domains::Buy::set_realm($dbh, $cfg, per_day => 0);
     like exception(sub { Hearth::Domains::Buy::buy({ dbh => $dbh, provider => Hearth::Registrar::Provider->create('t', { type => 'fake', state_file => '/nonexistent' }), registrar => 't', cfg => $cfg }, 'x.example', confirm => 'x.example', cost => '1') }),
+         qr/--quote is the quote id the dry run gave/, 'an order names its quote';
+    my $xq = $dbh->selectrow_array(q{INSERT INTO identity.domain_quotes (domain, registrar, cost_cents) VALUES ('x.example', 't', 100) RETURNING quote_id::text});
+    like exception(sub { Hearth::Domains::Buy::buy({ dbh => $dbh, provider => Hearth::Registrar::Provider->create('t', { type => 'fake', state_file => '/nonexistent' }), registrar => 't', cfg => $cfg }, 'x.example', confirm => 'x.example', cost => '1', quote => $xq) }),
          qr/0 orders in the last 24 hours already \(the realm's setting is 0\)/, 'the realm\'s per_day is the guard\'s';
     Hearth::Domains::Buy::set_realm($dbh, $cfg, per_day => 'default');
     is_deeply Hearth::Domains::Buy::config_from_facts([ { feature => 'domains', facts => { buy => { max_usd => '7.00', per_day => 3 } } } ]), { max_cents => 700, per_day => 3 }, 'the config file as the domains nodes report it';
     is_deeply [ Hearth::Domains::Buy::buy_registrars([ { feature => 'domains', facts => { registrars => [ { name => 'nc', type => 'namecheap', can_buy => JSON::PP::false }, { name => 'pb', type => 'porkbun', can_buy => JSON::PP::true }, { name => 'old', type => 'fake' } ] } } ]) ], [qw(old pb)], 'the accounts that buy';
-    my $a = Hearth::Domains::Buy::request_args(domain => 'New.Example.', confirm => 'new.example', cost => '$9.7', registrar => 'pb', by => 'ann@example.com', now => 5);
-    is_deeply $a, { domain => 'new.example', years => 1, asked_by => 'ann@example.com', asked_at => 5, registrar => 'pb', confirm => 'new.example', cost => '9.70' }, 'the request\'s arguments';
-    like exception(sub { Hearth::Domains::Buy::request_args(domain => 'new.example', confirm => 'other.example', cost => '1') }), qr/type the domain's name, new\.example/, 'confirm must be the name';
-    is_deeply Hearth::Domains::Buy::ready_line("x: a dry run\nready to buy: cheap.example for \$9.73 at t"), { domain => 'cheap.example', price => '9.73', registrar => 't' }, 'the dry run\'s last line, read back';
+    my $QID = '0b7e8c2a-4f61-4d0e-8a3b-2c9d1e5f7a60';
+    my $a = Hearth::Domains::Buy::request_args(domain => 'New.Example.', confirm => 'new.example', cost => '$9.7', quote => uc $QID, registrar => 'pb', by => 'ann@example.com', now => 5);
+    is_deeply $a, { domain => 'new.example', years => 1, asked_by => 'ann@example.com', asked_at => 5, registrar => 'pb', confirm => 'new.example', cost => '9.70', quote => $QID }, 'the request\'s arguments';
+    like exception(sub { Hearth::Domains::Buy::request_args(domain => 'new.example', confirm => 'other.example', cost => '1', quote => $QID) }), qr/type the domain's name, new\.example/, 'confirm must be the name';
+    like exception(sub { Hearth::Domains::Buy::request_args(domain => 'new.example', confirm => 'new.example', cost => '1') }), qr/confirm, cost and quote_id go together/, 'an order names the dry run\'s quote';
+    like exception(sub { Hearth::Domains::Buy::request_args(domain => 'new.example', confirm => 'new.example', cost => '1', quote => 'q-1') }), qr/quote_id is the id the dry run gave/, 'a quote is a uuid';
+    is_deeply Hearth::Domains::Buy::ready_line("x: a dry run\nready to buy: cheap.example for \$9.73 at t"), { domain => 'cheap.example', price => '9.73', registrar => 't', quote_id => undef }, 'the dry run\'s last line, read back (a node before identity 025: no quote)';
+    is_deeply Hearth::Domains::Buy::ready_line("x: a dry run\nready to buy: cheap.example for \$9.73 at t (quote $QID)"), { domain => 'cheap.example', price => '9.73', registrar => 't', quote_id => $QID }, 'and with its quote';
     is Hearth::Domains::Buy::ready_line("x\ncannot be bought: premium"), undef, 'no such line: no second step';
 }
 
@@ -138,7 +150,10 @@ $RQ->set_facts(feature => 'dns', node => 'dns-a', facts => { nameservers => [qw(
     my $dm = Hearth::Domains->new(cli => $cli, name => 'domains', config => $hc, fcfg => $hc->feature('domains'), connect => sub ($c) { $dbh }, providers => sub ($n) { $n eq 't' ? $fake : undef }, holder => 1);
     $dm->{provider_names} = ['t'];
     my @l = $dm->request_buy({ domain => 'cheap.example', asked_by => 'ann@example.com' });
-    is $l[-1], 'ready to buy: cheap.example for $9.73 at t', 'nothing in the way: the last line says the price';
+    like $l[-1], qr/^ready to buy: cheap\.example for \$9\.73 at t \(quote ([0-9a-f-]{36})\)$/, 'nothing in the way: the last line says the price and the quote';
+    my ($lq) = $l[-1] =~ /quote (\S+)\)/;
+    my $qr = Hearth::Domains::Buy::quote_row($dbh, $lq);
+    ok $qr && $qr->{domain} eq 'cheap.example' && $qr->{registrar} eq 't' && $qr->{cost_cents} == 973 && !$qr->{used} && !$qr->{expired}, 'the quote: this domain, this account, this price, unused, in its time';
     @l = $dm->request_buy({ domain => 'gold.example', asked_by => 'ann@example.com' });
     unlike "@l", qr/ready to buy/, 'a premium name: no such line';
     ok $dm->provider_can_buy('t'), 'the fake registers by API';
@@ -193,13 +208,15 @@ $RQ->set_facts(feature => 'dns', node => 'dns-a', facts => { nameservers => [qw(
     $t->get_ok('/api/v1/admin/settings/domains-buy' => $H)->status_is(200)->json_is('/max_usd', '0.00')->json_is('/on', Mojo::JSON->false)->json_is('/from/max_usd', 'config')->json_is('/stored', Mojo::JSON->true);
     $RQ->set_facts(feature => 'domains', node => 'ops-a', facts => { registrars => [ { name => 'pb', type => 'porkbun', can_buy => JSON::PP::true } ], buy => { max_usd => '5.00', per_day => 1 } });
     $t->get_ok('/api/v1/admin/settings/domains-buy' => $H)->status_is(200)->json_is('/max_usd', '5.00')->json_is('/config/max_usd', '5.00', 'the domains nodes\' config file, from their facts');
-    $t->put_ok('/api/v1/admin/settings/domains-buy' => $H => json => { max_usd => '25', per_day => 2 })->status_is(200)->json_is('/max_usd', '25.00')->json_is('/per_day', 2)
+    $t->put_ok('/api/v1/admin/settings/domains-buy' => $H => json => { max_usd => '25', per_day => 2, code => shift @RC })->status_is(200)->json_is('/max_usd', '25.00')->json_is('/per_day', 2)
       ->json_is('/from/max_usd', 'realm')->json_is('/on', Mojo::JSON->true)->json_like('/said', qr/Buying is on: at most \$25\.00 an order, 2 orders in any 24 hours/);
     $t->put_ok('/api/v1/admin/settings/domains-buy' => $H => json => {})->status_is(400);
     $t->put_ok('/api/v1/admin/settings/domains-buy' => $H => json => { per_day => -1 })->status_is(400)->json_like('/error', qr/0 to 1000/);
-    $t->put_ok('/api/v1/admin/settings/domains-buy' => $H => json => { per_day => 'default' })->status_is(200)->json_is('/per_day', 1)->json_is('/from/per_day', 'config');
+    $t->put_ok('/api/v1/admin/settings/domains-buy' => $H => json => { per_day => 3 })->status_is(400)->json_like('/error', qr/needs a fresh second-factor code: a code is required/)->json_is('/reason', 'missing');
+    $t->put_ok('/api/v1/admin/settings/domains-buy' => $H => json => { per_day => 'default', recovery_code => shift @RC })->status_is(200)->json_is('/per_day', 1)->json_is('/from/per_day', 'config');
     $t->put_ok('/api/v1/admin/settings/domains-buy' => { Authorization => "Bearer $tok{bob}" } => json => { max_usd => 1 })->status_is(403);
     is $dbh->selectrow_array(q{SELECT count(*) FROM identity.audit WHERE event = 'settings.changed' AND details->>'via' = 'api'}), 3, 'audited through the API';
+    is $dbh->selectrow_array(q{SELECT count(*) FROM identity.audit WHERE event = 'step_up.confirmed' AND details->>'purpose' = 'domains.buy-settings' AND details->>'via' = 'api'}), 2, 'each change\'s fresh code audited with its purpose';
     require Hearth::API::CLI; require Hearth::API::Abilities;
     my %idx = map { $_->{id} => $_ } Hearth::API::Abilities::all();
     like Hearth::API::CLI::usage($idx{'domains-list'}), qr/^hearth-cli admin domains ls .*\[--q <value>\].*\[--expires-within-days <value>\].*\[--sort <value>\].*\[--limit <value>\].*\[--format <value>\]/, 'hearth-cli admin domains ls takes them';
@@ -247,7 +264,9 @@ $RQ->set_facts(feature => 'dns', node => 'dns-a', facts => { nameservers => [qw(
     # Settings -> Buying domains
     $t->get_ok('/admin/settings' => $ck)->status_is(200)->element_exists('section#domains-buy form[action="/admin/settings/domains-buy"] input[name=max_usd]')->content_like(qr/buying is off/);
     $t->post_ok('/admin/settings/domains-buy' => $P => form => { max_usd => 'lots', per_day => 1 })->status_is(400)->content_like(qr/The ceiling is dollars/);
-    $t->post_ok('/admin/settings/domains-buy' => $P => form => { max_usd => '30', per_day => '1' })->status_is(302)->header_is(Location => '/admin/settings#domains-buy');
+    $t->post_ok('/admin/settings/domains-buy' => $P => form => { max_usd => '30', per_day => '1' })->status_is(400)->content_like(qr/needs a fresh code: A code is required/, 'no code: refused');
+    $t->post_ok('/admin/settings/domains-buy' => $P => form => { max_usd => '30', per_day => '1', code => '000000' })->status_is(403)->content_like(qr/needs a fresh code: That code is not right/, 'a wrong code: refused');
+    $t->post_ok('/admin/settings/domains-buy' => $P => form => { max_usd => '30', per_day => '1', code => shift @RC })->status_is(302)->header_is(Location => '/admin/settings#domains-buy');
     my $v = Hearth::Domains::Buy::settings_view($dbh, {}, config => { max_cents => 0, per_day => 1 });
     is $v->{max_usd}, '30.00', 'the ceiling set'; is $v->{from}{per_day}, 'config', 'per_day left at the config file\'s number stays the config file\'s';
     $t->get_ok('/admin/settings' => $ck)->content_like(qr/at most \$30\.00 an order/)->content_like(qr/Buying domains is on/)->element_exists('form[action="/admin/settings/domains-buy"] input[name=default][value=both]');
@@ -265,17 +284,19 @@ $RQ->set_facts(feature => 'dns', node => 'dns-a', facts => { nameservers => [qw(
       ->element_exists_not('form[action="/admin/domains/buy"]', 'no second step yet');
     # the node answers (as request_buy would)
     my $c = $RQ->claim(node => 'ops-a', kinds => ['domains.buy']);
-    $RQ->finish($c->{request_id}, ok => 1, result => "new.example: a dry run -- nothing bought\nnew.example at the registrar account pb: available, \$9.73 for 1 year.\nThe registrar's dry run: nothing bought; the account's credit: \$50.00.\nready to buy: new.example for \$9.73 at pb");
+    $RQ->finish($c->{request_id}, ok => 1, result => "new.example: a dry run -- nothing bought\nnew.example at the registrar account pb: available, \$9.73 for 1 year.\nThe registrar's dry run: nothing bought; the account's credit: \$50.00.\nready to buy: new.example for \$9.73 at pb (quote 0b7e8c2a-4f61-4d0e-8a3b-2c9d1e5f7a60)");
     $t->get_ok("/admin/domains/buy?request=$rid&fragment=1" => $ck)->status_is(200)->element_exists_not('#buy-status[data-every]', 'done: no more repaint')
       ->content_like(qr/available, \$9\.73 for 1 year/)->content_like(qr/the account&#39;s credit: \$50\.00/)->content_unlike(qr/ready to buy:/, 'the machine line is not shown')
       ->element_exists('form[action="/admin/domains/buy"] input[type=hidden][name=cost][value="9.73"]')->element_exists('form[action="/admin/domains/buy"] input[name=confirm][required]')
+      ->element_exists('form[action="/admin/domains/buy"] input[type=hidden][name=quote_id][value="0b7e8c2a-4f61-4d0e-8a3b-2c9d1e5f7a60"]', 'the quote in a hidden field')->content_like(qr/quote <code[^>]*>0b7e8c2a<\/code>/, 'its first eight characters shown')
       ->content_like(qr/Buy new\.example for \$9\.73/);
     # the order: the domain typed again
-    $t->post_ok('/admin/domains/buy' => $P => form => { domain => 'new.example', registrar => 'pb', cost => '9.73', confirm => 'nope.example' })->status_is(400)->content_like(qr/Type the domain&#39;s name, new\.example/);
-    $t->post_ok('/admin/domains/buy' => $P => form => { domain => 'new.example', registrar => 'pb', cost => '9.73', confirm => 'new.example' })->status_is(302);
+    $t->post_ok('/admin/domains/buy' => $P => form => { domain => 'new.example', registrar => 'pb', cost => '9.73', quote_id => '0b7e8c2a-4f61-4d0e-8a3b-2c9d1e5f7a60', confirm => 'nope.example' })->status_is(400)->content_like(qr/Type the domain&#39;s name, new\.example/);
+    $t->post_ok('/admin/domains/buy' => $P => form => { domain => 'new.example', registrar => 'pb', cost => '9.73', confirm => 'new.example' })->status_is(400)->content_like(qr/quote_id go together/, 'the order without the quote: refused');
+    $t->post_ok('/admin/domains/buy' => $P => form => { domain => 'new.example', registrar => 'pb', cost => '9.73', quote_id => '0b7e8c2a-4f61-4d0e-8a3b-2c9d1e5f7a60', confirm => 'new.example' })->status_is(302);
     ($rid) = $t->tx->res->headers->location =~ /(\d+)$/;
     $q = $RQ->get($rid);
-    is $q->{args}{confirm}, 'new.example', 'the order queued: confirmed'; is $q->{args}{cost}, '9.73', 'at the dry run\'s price'; like $q->{args}{asked_at}, qr/^\d+$/, 'when (the node refuses one older than 15 minutes)';
+    is $q->{args}{confirm}, 'new.example', 'the order queued: confirmed'; is $q->{args}{cost}, '9.73', 'at the dry run\'s price'; is $q->{args}{quote}, '0b7e8c2a-4f61-4d0e-8a3b-2c9d1e5f7a60', 'naming its quote'; like $q->{args}{asked_at}, qr/^\d+$/, 'when (the node refuses one older than 15 minutes)';
     $t->get_ok("/admin/domains/buy?request=$rid" => $ck)->status_is(200)->content_like(qr/The order of new\.example at \$9\.73 is queued/)->content_like(qr/Buying new\.example/);
     $c = $RQ->claim(node => 'ops-a', kinds => ['domains.buy']);
     $RQ->finish($c->{request_id}, ok => 1, result => 'new.example is bought: order fake-1, $9.73 at pb.');

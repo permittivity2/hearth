@@ -12,11 +12,15 @@ use Hearth::Util ();
 #                                     then the registrar's own dry run of the order (nothing bought, no row written);
 #                                     { domain, registrar, years, available, premium, price_cents, price, ceiling_cents,
 #                                       dry_run => 1, words => [...], problems => [...], open => the unresolved row or undef }
-#   buy($x, $domain, confirm => $typed, cost => '9.73', years => 1)
+#                                     a dry run with nothing in the way also mints a QUOTE (identity 025: quote_id, the
+#                                     price, good for QUOTE_MINUTES and one order): { ..., quote_id, quote_expires_at }
+#   buy($x, $domain, confirm => $typed, cost => '9.73', quote => $quote_id, years => 1)
 #                                     the real order, refused unless every guard holds:
 #     1. features.domains.buy.max_usd above 0 (0, the default: buying is off) and the price at or under it;
-#     2. the domain typed again (confirm) and the price typed in dollars (cost) EQUAL to the registrar's own price now
-#        (from its availability answer, never a caller's number alone; the registrar refuses a wrong one too: COST_MISMATCH);
+#     2. the domain typed again (confirm), the dry run's quote (quote: for this domain, at this registrar account, not used,
+#        not expired -- it is spent by the order, never twice) and the price typed in dollars (cost) EQUAL to the quote's
+#        and to the registrar's own price now (from its availability answer, never a caller's number alone; the registrar
+#        refuses a wrong one too: COST_MISMATCH);
 #     3. available and not premium; the registrar's dry run passes;
 #     4. at most features.domains.buy.per_day orders (1) in any 24 hours, one at a time (a database lock);
 #     5. the Idempotency-Key is WRITTEN DOWN (identity.domain_purchases, state sent) before the order leaves: a crash, a
@@ -32,6 +36,7 @@ use Hearth::Util ();
 
 use constant LOCK => 'hearth.domains.buy';
 use constant REPLAY_SECONDS => 24 * 3600;     # the registrar replays an Idempotency-Key's answer this long
+use constant QUOTE_MINUTES => 15;              # a dry run's quote is good this long (identity 025), and for one order
 
 # The guard's two numbers: the realm's settings (identity.settings, the admin page's Settings, the API's
 # domains-buy-settings, `hearth domains buy-settings`) where an administrator set them, else the config file's
@@ -102,25 +107,31 @@ sub buy_registrars ($facts) {
     return sort keys %n;
 }
 # the fleet request domains.buy's arguments from what an administrator typed (the API's domains-buy and the admin page's
-# Buy a domain); dies with the sentence. A real order needs confirm (the domain again) and cost (the dry run's price).
+# Buy a domain); dies with the sentence. A real order needs confirm (the domain again), cost (the dry run's price) and
+# quote (the dry run's quote_id): all three, or none for a dry run.
 sub request_args (%o) {
     my $d = lc(($o{domain} // '') =~ s/^\s+|\s+$|\.$//gr);
     die "'$d' is not a domain name\n" unless Hearth::Util::valid_domain($d) && $d =~ /\./;
-    my ($confirm, $cost) = map { defined $_ && length($_ =~ s/^\s+|\s+$//gr) ? $_ : undef } @o{qw(confirm cost)};
-    die "confirm and cost go together: the domain and the registrar's price typed again (leave both out for a dry run)\n" if defined($confirm) xor defined($cost);
-    my $real = defined $confirm ? 1 : 0;
+    my ($confirm, $cost, $quote) = map { defined $_ && !ref $_ && length($_ =~ s/^\s+|\s+$//gr) ? $_ : undef } @o{qw(confirm cost quote)};
+    my $n = grep { defined } $confirm, $cost, $quote;
+    die "confirm, cost and quote_id go together: the domain typed again, the registrar's price and the dry run's quote (leave all three out for a dry run)\n" if $n && $n < 3;
+    my $real = $n ? 1 : 0;
     if ($real) {
         die "type the domain's name, $d, to confirm the purchase\n" unless lc($confirm =~ s/^\s+|\s+$//gr) eq $d;
         die "cost is the price in dollars as the dry run said it (e.g. 9.73)\n" unless defined usd_to_cents($cost);
+        die "quote_id is the id the dry run gave (a uuid): run the dry run again for one\n" unless defined norm_quote($quote);
     }
     return { domain => $d, years => 1, asked_by => $o{by}, asked_at => $o{now} // time, (defined $o{registrar} && length $o{registrar} ? (registrar => "$o{registrar}") : ()),
-             ($real ? (confirm => "$confirm", cost => usd(usd_to_cents($cost))) : ()) };
+             ($real ? (confirm => "$confirm", cost => usd(usd_to_cents($cost)), quote => norm_quote($quote)) : ()) };
 }
-# the result of a domains.buy dry run, read back: the line request_buy ends with when nothing stands in the way
+# a quote id as typed: a uuid, any case; undef for anything else
+sub norm_quote ($v) { my $t = lc($v // ''); $t =~ s/^\s+|\s+$//g; return $t =~ /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/ ? $t : undef }
+# the result of a domains.buy dry run, read back: the line request_buy ends with when nothing stands in the way --
+# "ready to buy: <d> for $<p> at <registrar> (quote <uuid>)" (a node before identity 025 writes no quote)
 sub ready_line ($result) {
     return undef unless defined $result;
-    my ($d, $p, $r) = $result =~ /^ready to buy: (\S+) for \$(\d+\.\d\d) at (\S+)$/m or return undef;
-    return { domain => $d, price => $p, registrar => $r };
+    my ($d, $p, $r, $q) = $result =~ /^ready to buy: (\S+) for \$(\d+\.\d\d) at (\S+?)(?: \(quote ([0-9a-f-]{36})\))?$/m or return undef;
+    return { domain => $d, price => $p, registrar => $r, quote_id => $q };
 }
 sub settings_table_ok ($dbh) { my ($ok) = eval { $dbh->selectrow_array("SELECT to_regclass('identity.settings') IS NOT NULL") }; return $ok ? 1 : 0 }
 # Set the realm's values: max_usd => / per_day => (a key left out stays as it is; undef, '' or 'default' = the config
@@ -165,6 +176,32 @@ sub settings_view ($dbh, $cfg, %o) {
 
 sub table_ok ($dbh) { my ($ok) = eval { $dbh->selectrow_array("SELECT to_regclass('identity.domain_purchases') IS NOT NULL") }; return $ok ? 1 : 0 }
 sub need_table ($dbh) { die "domains: the purchases table is not in the database yet (identity 024): sudo hearth apply on an identity node after the upgrade\n" unless table_ok($dbh); return 1 }
+sub quotes_ok ($dbh) { my ($ok) = eval { $dbh->selectrow_array("SELECT to_regclass('identity.domain_quotes') IS NOT NULL") }; return $ok ? 1 : 0 }
+sub need_quotes ($dbh) { die "domains: the quotes table is not in the database yet (identity 025): sudo hearth apply on an identity node after the upgrade\n" unless quotes_ok($dbh); return 1 }
+
+# ---- quotes (identity 025): a dry run's price, for one domain at one registrar account, good for QUOTE_MINUTES and one order
+sub mint_quote ($x, $d, $cents, $years) {
+    return undef unless quotes_ok($x->{dbh});
+    return $x->{dbh}->selectrow_hashref(q{INSERT INTO identity.domain_quotes (domain, registrar, years, cost_cents, by_who, node, expires_at) VALUES (?, ?, ?, ?, ?, ?, now() + make_interval(mins => ?))
+                                          RETURNING quote_id::text AS quote_id, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at},
+                                        undef, $d, $x->{registrar}, $years, $cents, $x->{by} // '', $x->{node} // '', QUOTE_MINUTES);
+}
+sub quote_row ($dbh, $qid) {
+    return undef unless defined $qid && quotes_ok($dbh);
+    return $dbh->selectrow_hashref(q{SELECT quote_id::text AS quote_id, domain, registrar, years, cost_cents, purchase_id, used_at::text AS used_at, expires_at::text AS expires_at,
+                                            (used_at IS NOT NULL) AS used, (expires_at <= now()) AS expired FROM identity.domain_quotes WHERE quote_id = ?::uuid}, undef, $qid);
+}
+# what is wrong with the quote for this order (empty: fine) -- every refusal says to run the dry run again
+sub quote_refusals ($x, $q, $qid, $d, $years) {
+    return ("no such quote ($qid): run the dry run again for one") unless $q;
+    my @p;
+    push @p, "that quote is for $q->{domain}, not $d" if $q->{domain} ne $d;
+    push @p, "that quote is at the registrar account $q->{registrar}, not $x->{registrar}" if $q->{registrar} ne $x->{registrar};
+    push @p, "that quote is for $q->{years} year" . ($q->{years} == 1 ? '' : 's') . ", not $years" if $q->{years} != $years;
+    push @p, "that quote was used already (on $q->{used_at}): a quote is good for one order" if $q->{used};
+    push @p, "that quote expired ($q->{expires_at}): a quote is good for " . QUOTE_MINUTES . ' minutes' if !$q->{used} && $q->{expired};
+    return map { "$_ -- run the dry run again for a new quote" } @p;
+}
 
 # '9.73', '$9.73', '9' -> cents; undef for anything else
 sub usd_to_cents ($v) {
@@ -277,8 +314,13 @@ sub quote ($x, $domain, %o) {
     push @w, requirement_words($req) if $req;
     push @w, 'Ceiling: ' . ($s->{max_cents} ? "\$" . usd($s->{max_cents}) . ' an order' . ($s->{from}{max_usd} eq 'realm' ? ' (the realm\'s setting)' : '') : 'none set -- buying is off (features.domains.buy.max_usd)') . "; at most $s->{per_day} order" . ($s->{per_day} == 1 ? '' : 's') . ' in any 24 hours.';
     push @w, "An earlier order of $d is " . ($open->{state} eq 'ordered' ? "done: order $open->{order_id} on $open->{sent_at}" : "unresolved since $open->{sent_at}: running the order again sends the same key and gets its first answer") . '.' if $open;
-    push @w, "To buy it: sudo hearth domains buy $d --registrar $x->{registrar} --confirm $d --cost " . usd($a->{price_cents}) unless @p;
-    return { domain => $d, registrar => $x->{registrar}, years => $years, available => ($a->{available} ? 1 : 0), premium => ($a->{premium} ? 1 : 0), price_cents => $a->{price_cents}, price => usd($a->{price_cents}),
+    my $qt = @p ? undef : mint_quote($x, $d, $a->{price_cents}, $years);
+    if ($qt) {
+        push @w, "Quote $qt->{quote_id}: \$" . usd($a->{price_cents}) . " for $d, good until $qt->{expires_at} and for one order.";
+        push @w, "To buy it: sudo hearth domains buy $d --registrar $x->{registrar} --confirm $d --cost " . usd($a->{price_cents}) . " --quote $qt->{quote_id}";
+    }
+    elsif (!@p) { push @w, 'No quote could be made: the quotes table is not in the database yet (identity 025): sudo hearth apply on an identity node after the upgrade.' }
+    return { quote_id => ($qt ? $qt->{quote_id} : undef), quote_expires_at => ($qt ? $qt->{expires_at} : undef), domain => $d, registrar => $x->{registrar}, years => $years, available => ($a->{available} ? 1 : 0), premium => ($a->{premium} ? 1 : 0), price_cents => $a->{price_cents}, price => usd($a->{price_cents}),
              renewal_price => $a->{renewal_price}, requirements => ($req ? { map { ($_ => $req->{$_}) } qw(tld api_registerable requires_validated_address whois_privacy_supported years) } : undef), ceiling_cents => $s->{max_cents}, per_day => $s->{per_day}, dry_run => 1, registrar_dry_run => ($dry ? { balance => $dry->{balance}, request_id => $dry->{request_id} } : undef),
              words => \@w, problems => \@p, open => item($open) };
 }
@@ -294,16 +336,18 @@ sub buy ($x, $domain, %o) {
     my $s = settings($x->{cfg}, $x->{dbh});
     die "domains: buying is switched off: features.domains.buy.max_usd is 0 (set the ceiling on the admin page's Settings, or e.g. 25 in a config drop-in on the domains nodes)\n" unless $s->{max_cents} > 0;
     die "domains: \$" . usd($typed) . " is over the ceiling " . ($s->{from}{max_usd} eq 'realm' ? "the realm's setting" : 'features.domains.buy.max_usd') . " (\$" . usd($s->{max_cents}) . ")\n" if $typed > $s->{max_cents};
+    need_quotes($dbh);
+    my $qid = norm_quote($o{quote}) // die "domains: --quote is the quote id the dry run gave (sudo hearth domains buy $d without --confirm): a purchase names the quote it was priced by\n";
     my ($got) = $dbh->selectrow_array('SELECT pg_try_advisory_lock(hashtext(?))', undef, LOCK);
     die "domains: another purchase is being made right now (one at a time): try again in a minute\n" unless $got;
-    my $r = eval { _buy_locked($x, $p, $d, $typed, $years, $s) };
+    my $r = eval { _buy_locked($x, $p, $d, $typed, $years, $s, $qid) };
     my $err = $@;
     $dbh->selectrow_array('SELECT pg_advisory_unlock(hashtext(?))', undef, LOCK);
     die $err unless $r;
     return $r;
 }
 
-sub _buy_locked ($x, $p, $d, $typed, $years, $s) {
+sub _buy_locked ($x, $p, $d, $typed, $years, $s, $qid) {
     my $dbh = $x->{dbh};
     # an order the registrar took is never sent again
     if (my $done = ordered_row($dbh, $d)) {
@@ -317,9 +361,16 @@ sub _buy_locked ($x, $p, $d, $typed, $years, $s) {
         die "domains: the order of $d sent $row->{sent_at} (key $row->{idem_key}) never got an answer, and the registrar replays a key for 24 hours only: look in the account (sudo hearth registrar domains --provider $row->{registrar}); "
           . "if $d is not there, sudo hearth domains buy $d --mark-failed, then buy again\n"
             if _now($x) - $row->{sent_epoch} > REPLAY_SECONDS;
+        # the order that was sent named its quote: running it again names the same one (an order from before identity 025 had none)
+        my ($was) = $dbh->selectrow_array('SELECT quote_id::text FROM identity.domain_quotes WHERE purchase_id = ?', undef, $row->{purchase_id});
+        die "domains: the unresolved order of $d was made with the quote $was: run it again with --quote $was (the same order, the same key)\n" if defined $was && $was ne $qid;
         _audit($x, 'domain.buy-resent', domain => $d, idempotency_key => $row->{idem_key}, cost_cents => $row->{cost_cents}, purchase_id => $row->{purchase_id});
         return _send($x, $p, $row, resent => 1);
     }
+    # the dry run's quote: this domain, this account, unused, within its time (the price is compared below, after the registrar's)
+    my $q = quote_row($dbh, $qid);
+    my @qp = quote_refusals($x, $q, $qid, $d, $years);
+    die "domains: $qp[0]\n" if @qp;
     my $n = _count_today($x, $d);
     die "domains: $n order" . ($n == 1 ? '' : 's') . " in the last 24 hours already (" . ($s->{from}{per_day} eq 'realm' ? 'the realm\'s setting' : 'features.domains.buy.per_day') . " is $s->{per_day})\n" if $n >= $s->{per_day};
     # the TLD first: one the registrar registers only on its website is refused before anything else
@@ -330,14 +381,20 @@ sub _buy_locked ($x, $p, $d, $typed, $years, $s) {
     my @no = refusals($x, $d, $a);
     die "domains: $d cannot be bought: " . join('; ', @no) . "\n" if @no;
     die "domains: the registrar's price for $d is \$" . usd($a->{price_cents}) . " now, not \$" . usd($typed) . ": nothing was bought (run the dry run again and confirm its price)\n" unless $a->{price_cents} == $typed;
+    die "domains: the quote $qid priced $d at \$" . usd($q->{cost_cents}) . ", not \$" . usd($typed) . ": nothing was bought (run the dry run again for a new quote)\n" unless $q->{cost_cents} == $typed;
     my $dry = eval { $p->buy($d, cost_cents => $typed, years => $years, dry_run => 1) };
     die "domains: the registrar's dry run refused the order: " . (Hearth::Util::errmsg($@) =~ s/^\S+ \([^)]*\): //r) . " -- nothing was bought\n" unless $dry;
-    # the key goes into the database BEFORE the order leaves (committed: a crash after this line still knows it)
+    # the quote is spent first (one statement: two orders naming one quote cannot both pass), then the key goes into the
+    # database BEFORE the order leaves (committed: a crash after this still knows it); a quote spent by an order that then
+    # failed stays spent -- a new attempt runs the dry run again
+    my $spent = $dbh->do(q{UPDATE identity.domain_quotes SET used_at = now() WHERE quote_id = ?::uuid AND used_at IS NULL AND expires_at > now()}, undef, $qid);
+    die "domains: the quote $qid was used or ran out just now: nothing was bought (run the dry run again for a new quote)\n" unless $spent && $spent ne '0E0';
     my $key = $p->can('new_key') ? $p->new_key : _uuid();
     $dbh->do(q{INSERT INTO identity.domain_purchases (domain, registrar, years, cost_cents, idem_key, state, by_who, node) VALUES (?, ?, ?, ?, ?, 'sent', ?, ?)}, undef,
              $d, $x->{registrar}, $years, $typed, $key, $x->{by} // '', $x->{node} // '');
     $row = open_row($dbh, $d);
-    _audit($x, 'domain.buy-sent', domain => $d, idempotency_key => $key, cost_cents => $typed, purchase_id => $row->{purchase_id});
+    $dbh->do('UPDATE identity.domain_quotes SET purchase_id = ? WHERE quote_id = ?::uuid', undef, $row->{purchase_id}, $qid);
+    _audit($x, 'domain.buy-sent', domain => $d, idempotency_key => $key, cost_cents => $typed, purchase_id => $row->{purchase_id}, quote_id => $qid);
     return _send($x, $p, $row);
 }
 

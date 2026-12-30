@@ -7,8 +7,9 @@ Three places, kept apart on purpose:
                                             own CA. Nothing secret, still mode 0600 in a directory of mode 0700.
     ~/.config/hearth-cli/tokens/<bd>.json   that profile's tokens, mode 0600: token, refresh_token, expires_at, and
                                             after a step-up admin_token and admin_expires_at.
-    ~/.cache/hearth-cli/<bd>.json           the realm's ability index (GET /api/v1) with when it was fetched; the
-                                            command tree is built from it, so it is refreshed when a day old and by
+    ~/.cache/hearth-cli/<bd>.json           the realm's ability index (GET /api/v1) with when it was fetched and by which
+                                            hearth-cli; the command tree is built from it, so it is refreshed when a day
+                                            old, when another hearth-cli version fetched it, and by
                                             `hearth-cli update`.
 
 HEARTH_CLI_CONFIG names another config directory (tests, a second set of identities); XDG_CACHE_HOME moves the
@@ -189,7 +190,8 @@ def clear_tokens(name):
 
 # ---- the ability index cache -----------------------------------------------------------------------------------------
 
-INDEX_MAX_AGE = 86400   # a day: the tree follows a new hearthd within that, and `hearth-cli update` at once
+INDEX_MAX_AGE = 86400   # a day: the tree follows a new hearthd within that, and `hearth-cli update` at once; a hearth-cli
+                        # of another version than the one that fetched the cache fetches it again at once (index_stale)
 
 
 def load_index(name):
@@ -216,10 +218,35 @@ def index_age(name):
         return None
 
 
-def save_index(name, index):
+def index_cli_version(name):
+    """The hearth-cli version that fetched the cached index; None when there is none or the cache is from before it was
+    recorded."""
+    path = cache_dir() / f"{name}.json"
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        v = data.get("cli_version")
+        return v if isinstance(v, str) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def index_stale(name, cli_version, max_age=None):
+    """Should the cached index be fetched again: there is none, it is older than max_age (INDEX_MAX_AGE), or another
+    hearth-cli fetched it -- a new hearth-cli comes with a new hearthd, so its commands should show at once, not a day later."""
+    age = index_age(name)
+    if age is None or age > (INDEX_MAX_AGE if max_age is None else max_age):
+        return True
+    return index_cli_version(name) != cli_version
+
+
+def save_index(name, index, cli_version=None):
+    """The index, when it was fetched and by which hearth-cli (this one unless named)."""
+    from . import __version__
     path = cache_dir() / f"{name}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
+    entry = {"fetched_at": time.time(), "index": index, "cli_version": __version__ if cli_version is None else cli_version}
     with open(tmp, "w") as f:
-        json.dump({"fetched_at": time.time(), "index": index}, f)
+        json.dump(entry, f)
     os.replace(tmp, path)

@@ -22,7 +22,7 @@
 The groups and commands come from the ability index (hearth_cli/abilities.py) as the account sees it: GET /api/v1
 answers a bearer token alone and lists what that account may use -- an administrator's index has the admin
 abilities, a plain account's has none -- so the index is fetched right after the sign-in (and by `update`, and by
-itself when a day old) and cached per profile; before a sign-in only login, profile and --help work, and the help
+itself when a day old or fetched by another hearth-cli version) and cached per profile; before a sign-in only login, profile and --help work, and the help
 says so. -j prints the server's JSON; it goes before the command, as a global option does. Errors are one line
 on stderr in the server's words; the exit status is 1 for an error, 2 for a command line that could not be
 understood, 130 when interrupted.
@@ -46,7 +46,7 @@ import time
 import argcomplete
 
 from . import __version__, abilities, render, store
-from .client import ApiError, Bytes, Client, MultipartBody, NeedsSecondFactor, RawBody, Session, NotSignedIn
+from .client import EXPIRY_MARGIN, ApiError, Bytes, Client, MultipartBody, NeedsSecondFactor, RawBody, Session, NotSignedIn
 
 PROG = "hearth-cli"
 SLEEP = time.sleep   # the wait between polls for a mailed code's approval (a test hands in its own)
@@ -206,7 +206,7 @@ def cmd_login(args, ctx):
     store.set_profile(profile, api, email, ca)
     fetched = None
     try:
-        store.save_index(profile, fetch_index(session))
+        store.save_index(profile, fetch_index(session), __version__)
         fetched = len(store.load_index(profile)["abilities"])
     except ApiError as e:
         fetched = e.message
@@ -269,7 +269,7 @@ def cmd_update(args, ctx):
         raise ApiError(1, "no profile is in use: hearth-cli login <email>")
     before = {a["id"] for a in (store.load_index(ctx.profile) or {}).get("abilities") or []}
     index = fetch_index(ctx.session())
-    store.save_index(ctx.profile, index)
+    store.save_index(ctx.profile, index, __version__)
     ids = [a["id"] for a in index["abilities"]]
     new = [i for i in ids if i not in before]
     ctx.say(f"the index of {ctx.profile}: {len(ids)} abilities from hearthd {index.get('hearthd', '?')}" + (f", {len(new)} new here: {', '.join(new)}" if new and before else ""),
@@ -579,6 +579,12 @@ def run_ability(cmd, args, ctx):
         return run_one_file(cmd, args, ctx)
     if cmd.multipart:
         return run_upload(cmd, args, ctx)
+    if any(p.get("type") == "code" for p in cmd.secret_required) and (cmd.ability.get("who") == "admin"):
+        # a fresh code goes in the body (the purchase guard): the step-up, when one is due, is asked for FIRST, so the two
+        # prompts come in the order the server checks them -- and the body's code must then be the app's next one
+        session = ctx.session()
+        if session.offers_step_up and session.admin_seconds_left() <= EXPIRY_MARGIN:
+            session.step_up()
     method, path, query, body = abilities.build_call(cmd, args, read_secret, read_text)
     # a required option may come in the raw body instead, so argparse does not insist on it; here it is checked
     missing = abilities.missing_required(cmd, query, body)
@@ -1090,7 +1096,7 @@ def build_parser(index=None, profile_names=None):
     p.set_defaults(func=cmd_login)
     sub.add_parser("logout", help="sign out: the session ends and the tokens are dropped").set_defaults(func=cmd_logout)
     sub.add_parser("whoami", help="who the token is: account, kind, scope, until when").set_defaults(func=cmd_whoami)
-    sub.add_parser("update", help="fetch the realm's ability index again (it is refreshed by itself when a day old)").set_defaults(func=cmd_update)
+    sub.add_parser("update", help="fetch the realm's ability index again (it is refreshed by itself when a day old, and after hearth-cli itself changed)").set_defaults(func=cmd_update)
 
     p = sub.add_parser("profile", help="the realms this box knows: list, use, remove")
     ps = p.add_subparsers(dest="profile_command", metavar="<command>", required=True)
@@ -1183,17 +1189,17 @@ def pre_scan_profile(argv):
 
 
 def index_for(profile, entry, completing):
-    """The profile's cached index -- what the sign-in fetched -- or None before one. A cached index a day old is fetched
+    """The profile's cached index -- what the sign-in fetched -- or None before one. A cached index a day old, or one
+    another hearth-cli version fetched (a new hearth-cli comes with a new hearthd: its commands show at once), is fetched
     again with the stored token when there is one (never while completing: a tab press must not wait on the network;
     never without a token: the index is the account's own, the server answers it to a bearer alone)."""
     if not profile or not entry:
         return None
     index = store.load_index(profile)
-    age = store.index_age(profile)
-    if index and not completing and (age is None or age > store.INDEX_MAX_AGE) and store.load_tokens(profile):
+    if index and not completing and store.index_stale(profile, __version__) and store.load_tokens(profile):
         try:
             index = fetch_index(Session(profile, entry["api"], ca=entry.get("ca")))
-            store.save_index(profile, index)
+            store.save_index(profile, index, __version__)
         except ApiError:
             pass
     return index

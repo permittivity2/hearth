@@ -1083,7 +1083,10 @@ sub code_ok ($c, $s, $code) {
         eval { $store->complete_challenge($ch->{challenge_id}) };
         return 'mail';
     }
-    my $how = eval { $store->second_factor_ok($s->{account_id}, $code, via => 'page') };
+    # the app's six digits or a recovery code: the one check (Hearth::Identity::StepUp, the API's too)
+    require Hearth::Identity::StepUp;
+    my $typed = $code // '';
+    my $how = eval { (Hearth::Identity::StepUp::check($store, $s->{account_id}, ($digits =~ /^\d{6}$/ ? (code => $typed) : (recovery_code => $typed)), via => 'page'))[0] };
     if (my $e = $@) { $c->app->log->error('second factor: ' . Hearth::Util::errmsg($e)); return 'error' }
     return $how;
 }
@@ -1621,6 +1624,18 @@ sub admin_settings_domains_buy ($c) {
     }
     return $c->admin_settings(error => 'Give a ceiling in dollars or a number of orders a day.', status => 400) unless %set;
     my $store = $c->app->store;
+    # the numbers are read before the code is checked (a typo must not spend a code), then money asks for a FRESH second
+    # factor on top of the admin page's step-up (Hearth::Identity::StepUp, audited with the purpose)
+    eval { Hearth::Domains::Buy::parse_max_usd($set{max_usd}) if exists $set{max_usd}; Hearth::Domains::Buy::parse_per_day($set{per_day}) if exists $set{per_day}; 1 }
+        or return $c->admin_settings(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?\s*$//r) . '.', status => 400);
+    require Hearth::Identity::StepUp;
+    my ($ok, $why, $reason) = Hearth::Identity::StepUp::confirm($store, $s->{account_id}, Hearth::Identity::StepUp::typed(scalar $c->param('code')), purpose => 'domains.buy-settings',
+                                                                session_id => $s->{session_id}, client => $c->tx->remote_address, via => 'page');
+    unless ($ok) {
+        $c->app->log->warn('domain purchase guard: the step-up for ' . Hearth::Util::one_line($s->{email}) . " was refused: $reason");
+        $c->res->headers->header('Retry-After' => 600) if $reason eq 'too_many';
+        return $c->admin_settings(error => 'Changing the purchase guard needs a fresh code: ' . ucfirst($why) . '.', status => ($reason eq 'too_many' ? 429 : $reason eq 'missing' ? 400 : 403));
+    }
     my $v = eval { Hearth::Domains::Buy::set_realm($dbh, $c->app->hearth, %set, by => { account_id => $s->{account_id}, email => $s->{email} }, via => 'page', audit => sub ($id, $event, $d) { $store->audit($id, $event, $d) }) }
         or return $c->admin_settings(error => ucfirst(Hearth::Util::errmsg($@) =~ s/\.?$//r) . '.', status => 400);
     $c->app->log->info('domain purchase guard set by ' . Hearth::Util::one_line($s->{email}) . ": max_usd $v->{max_usd}, per_day $v->{per_day}");
@@ -3638,10 +3653,13 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <input class="form-input" id="db-max" name="max_usd" type="text" inputmode="decimal" pattern="\$?[0-9]{1,6}(\.[0-9]{1,2})?" value="<%= $db->{max_usd} %>" style="max-width:9rem">
   <label class="form-label" for="db-pd">Orders in any 24 hours</label>
   <input class="form-input" id="db-pd" name="per_day" type="number" min="0" max="<%= $db->{per_day_max} %>" step="1" value="<%= $db->{per_day} %>" style="max-width:7rem">
+  <label class="form-label" for="db-code">Code <small>(authenticator app, or a recovery code)</small></label>
+  <input class="form-input" id="db-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required style="max-width:9rem">
   <button type="submit" class="btn btn-primary">Save</button>
 </form>
+<p class="text-muted">Money: a change here asks for a fresh code from your second factor, besides the admin page's step-up (a code is good once).</p>
 %   if ($db->{custom}) {
-<form method="post" action="/admin/settings/domains-buy"><input type="hidden" name="default" value="both"><button type="submit" class="btn btn-sm">Back to the config file's ($<%= $db->{config}{max_usd} %>, <%= $db->{config}{per_day} %> a day)</button></form>
+<form method="post" action="/admin/settings/domains-buy" class="search-row"><input type="hidden" name="default" value="both"><label class="form-label" for="db-code2">Code</label><input class="form-input" id="db-code2" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required style="max-width:9rem"><button type="submit" class="btn btn-sm">Back to the config file's ($<%= $db->{config}{max_usd} %>, <%= $db->{config}{per_day} %> a day)</button></form>
 %   }
 </div></section>
 % }

@@ -22,6 +22,21 @@ What a row says:
 | expected | what the glue was compared with: the realm's nameservers (ns1/ns2.<base_domain>, `features.dns.nameservers`) at their public addresses (the i-th name at the i-th `features.dns.public_ip`, as the zone and the registrar's glue have them) |
 | registration | the registrar's word at its last ask: good standing (not expired, an ordinary status, owned by the account), the expiry and days left, transfer lock, auto-renew, WHOIS privacy, the nameservers it holds; or the error when it could not be asked |
 
+## The domain's id
+
+Every row of the table has a **uuid** (identity 025): made with the row (a realm's rows from before 025 got theirs when
+the migration ran, each its own), unique, never changed -- a removal and a restore keep it; a domain added again after
+its tombstone is a new row with a new id. `hearth domains list` (column ID) and `status` (`id:`), the admin page (the
+domain's page, and the first 8 characters beside each confirming box), the CSV (last column) and the API (`uuid` on every
+item of domains-list and domain-status: an added field) show it.
+
+A change that cannot be taken back is confirmed with **both** the domain's name and its id, and both must be the row's:
+set-glue and remove (`--confirm <domain> --id <uuid>`; the API's `confirm` and `id` -- `uuid` is taken too; the page puts
+the id in a hidden field beside the typed name). A name typed from memory, or a script run against the wrong realm, does
+nothing: the refusal says where the id is and never names it. A domain only a config names has no row, so no id yet:
+`sudo hearth domains import` records it first. A purchase has no row before it is made: it is confirmed by the dry run's
+**quote** instead (below).
+
 ## The list: search, filters, sorting, CSV
 
 The admin page's Domains and the API's domains-list read the same list the same way (`Hearth::Domains::Query`), built
@@ -29,7 +44,7 @@ for a realm of thousands of domains:
 
 | what | the page (`/admin/domains?...`) | the API (`domains-list`) |
 |---|---|---|
-| part of the name, any case | the search box (answers as you type; Enter without JavaScript) | `q` |
+| part of the name, any case (or the first 8+ characters of its id) | the search box (answers as you type; Enter without JavaScript) | `q` |
 | one state | State | `state` |
 | one level (ok, note, waiting, problem, not checked, removed) | Level | `level` |
 | one registrar account, or none (TEST, or not recorded) | Registrar account | `registrar` (`none`) |
@@ -46,7 +61,7 @@ repaint the list in place. The removed domains stay in their own list under it (
 
 The CSV (RFC 4180, CRLF, UTF-8) has the columns domain, owner, registrar, state, state_since, expires, days_left,
 glue_8.8.8.8, glue_1.1.1.1 (one per resolver the realm asks), auto_renew, locked, whois_privacy (yes/no, empty when the
-registrar has not said), level, headline. A cell that starts with `=`, `+`, `-`, `@` (or a tab or a carriage return) gets
+registrar has not said), level, headline, uuid (the domain's id; last, so the columns before it never move). A cell that starts with `=`, `+`, `-`, `@` (or a tab or a carriage return) gets
 a `'` in front, so a spreadsheet never takes a domain's words for a formula.
 
 ## Enabling and importing
@@ -264,13 +279,16 @@ where the realm holds several accounts that register by API, which one -> **Dry 
 confirm; its page (`/admin/domains/buy?request=N`) repaints until the holder answers, then shows the registrar's words
 (available, the price, the TLD's requirements, how it is paid and the account's balance from the registrar's own dry run,
 the ceiling and the day's count). When nothing stands in the way (the dry run's last line `ready to buy: <d> for $X at
-<account>`), a second step **Buy <domain> for $X** asks for the domain typed again and queues the order with that price;
-the holder checks every guard again. The box says `Buying is off: set features.domains.buy.max_usd` while the ceiling is 0.
+<account> (quote <uuid>)`), a second step **Buy <domain> for $X** (the quote's first 8 characters shown, the whole in a
+hidden field) asks for the domain typed again and queues the order with that price and quote; the holder checks every
+guard again. The box says `Buying is off: set features.domains.buy.max_usd` while the ceiling is 0.
 
 ```sh
-sudo hearth domains buy newname.example --registrar pb                     # a DRY RUN (the default): nothing bought, nothing written
-sudo hearth domains buy newname.example --registrar pb --confirm newname.example --cost 9.73      # the order
-hearth-cli admin domains buy newname.example [--registrar pb] [--confirm newname.example --cost 9.73]   # the API: domains-buy
+sudo hearth domains buy newname.example --registrar pb                     # a DRY RUN (the default): nothing bought; it gives a quote
+sudo hearth domains buy newname.example --registrar pb --confirm newname.example --cost 9.73 --quote <quote_id>   # the order
+hearth-cli admin domains buy newname.example [--registrar pb]              # the API: domains-buy, a dry run queued (request_id)
+hearth-cli admin domains buy-status newname.example <request_id>           # domains-buy-status: its words, price and quote_id
+hearth-cli admin domains buy newname.example --confirm newname.example --cost 9.73 --quote-id <quote_id>
 ```
 
 - **Off by default.** `features.domains.buy.max_usd` (0) is the ceiling of one order in dollars on the domains nodes;
@@ -279,7 +297,10 @@ hearth-cli admin domains buy newname.example [--registrar pb] [--confirm newname
   (`set-domains-buy-settings`) or with `sudo hearth domains buy-settings --max-usd <usd> --per-day <N>` (identity.settings:
   `domains_buy_max_usd`, `domains_buy_per_day`; audited `settings.changed`); the node that buys reads them before its config
   file, and `default` puts one back to the config file's. A realm ceiling of 0 turns buying off wherever the config
-  allows it.
+  allows it. **Changing them asks for a fresh second-factor code** on top of the admin page's step-up or the admin token
+  (the page's Code box; the API's `code`; `hearth-cli admin domains buy-settings set` asks for it at the prompt, after its
+  step-up): `Hearth::Identity::StepUp` for the purpose `domains.buy-settings` (docs/login.md "A fresh code for one
+  action"). `sudo hearth domains buy-settings` on a domains node stays root's, with no code.
 - **The TLD first.** The registrar's registration requirements for the TLD are read (Porkbun
   `getRegistrationRequirements`): a TLD it registers only on its website (`.us`, for one) is refused at once, in a
   sentence; for the others the dry run says whether the registrant's address must be validated, whether WHOIS privacy
@@ -288,9 +309,15 @@ hearth-cli admin domains buy newname.example [--registrar pb] [--confirm newname
   registered by the API), its price. The dry run then asks the registrar's own dry run of the order (nothing bought: the
   account's state shows -- an unverified phone and email answer `VERIFICATION_REQUIRED`), and prints it in words with the
   exact line that buys.
-- **Typed again.** The real order needs `--confirm <domain>` and `--cost <usd>` equal to the registrar's price now (a
-  different price is refused; the registrar refuses a wrong one too: `COST_MISMATCH`), at or under the ceiling, and the
-  registrar's dry run passing.
+- **A quote, typed again.** A dry run with nothing in the way writes a **quote** (identity 025, `identity.domain_quotes`):
+  a uuid for that domain at that registrar account at that price, good for **15 minutes and one order**. The real order
+  needs `--confirm <domain>`, `--quote <quote_id>` and `--cost <usd>` equal to the quote's price and to the registrar's
+  price now (a different price is refused; the registrar refuses a wrong one too: `COST_MISMATCH`), at or under the
+  ceiling, and the registrar's dry run passing. A quote that is unknown, used, past its 15 minutes, or for another
+  domain, account, term or price is refused in words ("run the dry run again for a new quote"); the order spends it (one
+  statement: two orders naming one quote cannot both pass) and links it to its purchase row. Running an unresolved
+  order again names the same quote. The quote is no second factor: **a purchase itself asks for no code** (the admin
+  token is enough; when people buy for themselves that is another decision).
 - **One place, one at a time.** Only on the domains vip holder with the registrar account (`hearth domains buy` refuses on
   a member; the API queues the fleet request `domains.buy` for the holder, carried out only within 15 minutes of the
   ask), one purchase at a time (the advisory lock `hearth.domains.buy`), never by a timer or the checker of its own.
@@ -323,11 +350,13 @@ by `hearth apply` on a mail node; until then the domain answers "User unknown" a
 ## Set glue: the domain's nameservers
 
 ```sh
-sudo hearth domains set-glue example.org suite --confirm example.org         # setCustom: the realm's nameservers
-sudo hearth domains set-glue example.org registrar --confirm example.org     # setDefault: the registrar's own DNS again
+sudo hearth domains status example.org                                      # its id: the line `id: <uuid>`
+sudo hearth domains set-glue example.org suite --confirm example.org --id <uuid>       # setCustom: the realm's nameservers
+sudo hearth domains set-glue example.org registrar --confirm example.org --id <uuid>   # setDefault: the registrar's own DNS again
+hearth-cli admin domains set-glue example.org suite --confirm example.org --id <uuid>  # domain-set-glue
 ```
 
-The domain typed to confirm. The write is the node's that holds the registrar account (`domains.set-glue`), with the same
+The domain's name and its id to confirm ("The domain's id", above). The write is the node's that holds the registrar account (`domains.set-glue`), with the same
 care as on Add. Handed back to the registrar, the domain keeps being served by the realm (zone and mail) and the checks no
 longer call its delegation a fault (a doctor note says it is handed back). The base domain's own glue records (ns1/ns2 at
 their addresses) are not this: they stay with `hearth registrar glue`, by hand -- the whole realm rides on them.
@@ -336,15 +365,16 @@ their addresses) are not this: they stay with `hearth registrar glue`, by hand -
 
 ```sh
 sudo hearth domains remove example.org --dry-run                                  # what it would do, in words
-sudo hearth domains remove example.org --confirm example.org [--force] [--restore-registrar-dns]
+sudo hearth domains remove example.org --confirm example.org --id <uuid> [--force] [--restore-registrar-dns]
 sudo hearth domains restore example.org                                           # within keep_days
-hearth-cli admin domains remove example.org example.org [--force]                 # or the admin page: Domains -> Remove
+hearth-cli admin domains remove example.org --confirm example.org --id <uuid> [--force]   # or the admin page: Domains -> Remove
 hearth-cli admin domains restore example.org                                      # or Domains -> Removed -> Restore
 ```
 
 Refused while an account has its own address at the domain (named: give them another address or delete them first) and
 for the base domain. **A config domain is removed like any other**: the removal is a tombstone that overrules the config
-on every node (a config domain the table has no row for gets one, recorded at its removal). At once: state `removing`,
+on every node. A config domain the table has no row for has no id to confirm with: `sudo hearth domains import` records
+it first (the removal's refusal says so). At once: state `removing`,
 every alias row at the domain goes (listed in the answer and the audit, and kept in the removal's record for restore),
 the mail nodes refuse its mail from the next minute with "<domain> was removed from this realm" and move its DKIM keys to
 `/var/lib/hearth/dkim-archive/<domain>-<stamp>`, and it leaves its certificate bundle at the bundle's next renewal --
@@ -378,9 +408,10 @@ without it.
 ## The fleet requests and who writes
 
 - `domains.check { domain }`: Check now's registrar half (any node with the domains feature).
-- `domains.buy { domain, registrar?, years, confirm?, cost?, asked_at, asked_by }`: the admin ability domains-buy, carried
-  out by the holder with the registrar account behind every guard of "Buying a domain" (a dry run without confirm and
-  cost; a real order only within 15 minutes of the ask).
+- `domains.buy { domain, registrar?, years, confirm?, cost?, quote?, asked_at, asked_by }`: the admin ability domains-buy,
+  carried out by the holder with the registrar account behind every guard of "Buying a domain" (a dry run without confirm,
+  cost and quote -- its last line names the quote; a real order only within 15 minutes of the ask, and only with a quote:
+  one asked by an older page or API node is refused, ask again).
 - `domains.set-glue { domain, to }`: the registrar write, served only where a registrar account is configured
   (`features.registrar.providers`) -- and, in a pool with a vip, only by the holder (both kinds are). The same write is tried every minute by that node (`follow_domains`) and every 5
   minutes by the checker, one node at a time (the advisory lock `hearth.domains.write`), so a request that comes before the

@@ -20,8 +20,9 @@ use Hearth::Domains::Store;
 #   plan_add($x, domain => , registrar => , owner => )   { domain, registrar, owner, account_id, steps => [ words ], problems => [] }  (no write)
 #   add($x, same)                                          { domain, request_id, said, steps }      dies with words when refused
 #   assign($x, $domain, $owner | undef)                    { domain, from, to, said }
-#   set_glue($x, $domain, $to, confirm => $typed)          { domain, to, request_id, said }
-#   remove($x, $domain, confirm => , force => , restore_registrar_dns => )   { domain, aliases, request_id, said, keep_until }
+#   set_glue($x, $domain, $to, confirm => $typed, id => $uuid)   { domain, to, request_id, said }
+#   remove($x, $domain, confirm => , id => , force => , restore_registrar_dns => )   { domain, aliases, request_id, said, keep_until }
+#   (confirm is the domain's name typed again, id its uuid (identity 025): both must be the row's -- _confirm)
 #   restore($x, $domain)                                   { domain, state, aliases, said }   (a removal undone, within keep_days)
 #   plan_remove($x, $domain)                               { domain, row, accounts, aliases, config, expired, no_registrar, words => [ ... ] }  (no write)
 #   owner_of($x, $text)                                    the account for an address or an id (dies), undef for none/''
@@ -278,9 +279,18 @@ sub assign ($x, $domain, $owner) {
 
 # ---- set glue ---------------------------------------------------------------------------------------------------------------
 
-sub _confirm ($d, $typed, $what) {
+# a change that cannot be taken back is confirmed with BOTH the domain's name and its id (identity 025: the uuid domains ls,
+# status and the admin page show), and both must be the row's. The id is never given back in a refusal: it is read where
+# the domain is shown, so a name typed from memory or a script pointed at the wrong realm does nothing.
+sub _confirm ($x, $row, $typed, $id, $what) {
+    my $d = $row->{domain};
     my $t = lc($typed // ''); $t =~ s/^\s+|\s+$//g;
     die "domains: type the domain's name, $d, to confirm $what\n" unless $t eq $d;
+    $x->{store}->need_025;
+    my $where = "hearth domains status $d, hearth-cli admin domains status $d, or the domain's page on the admin page";
+    die "domains: give ${d}'s id as well to confirm $what (--id <uuid>; the id is in $where)\n" unless defined $id && length($id =~ s/\s+//gr);
+    die "domains: that id is not ${d}'s: nothing was changed (its id is in $where)\n" unless Hearth::Domains::Store::same_id($row, $id);
+    return 1;
 }
 
 sub set_glue ($x, $domain, $to, %o) {
@@ -293,7 +303,7 @@ sub set_glue ($x, $domain, $to, %o) {
     die "domains: $d was added with no registrar (TEST): Hearth makes no registrar call for it -- change its nameservers at the registrar by hand\n" if $row->{no_registrar};
     die "domains: no registrar account is recorded for $d: Hearth makes no registrar call for it -- change its nameservers at the registrar by hand\n" unless length($row->{registrar} // '');
     die "domains: " . registration_words($row) . " -- a registrar takes no change to such a domain; nothing is asked of it\n" if $to eq 'registrar' && registration_bad($row);
-    _confirm($d, $o{confirm}, $to eq 'suite' ? "pointing its nameservers at the realm" : "handing its DNS back to the registrar");
+    _confirm($x, $row, $o{confirm}, $o{id}, $to eq 'suite' ? "pointing its nameservers at the realm" : "handing its DNS back to the registrar");
     my $pending = { action => 'set-glue', to => $to, by => $x->{by}, at => _now_iso() };
     $x->{store}->set_delegate($d, $to);
     $x->{store}->set_pending($d, $pending);
@@ -347,7 +357,8 @@ sub plan_remove ($x, $domain) {
     elsif ($expired) { push @w, ucfirst(registration_words($row)) . ": only the realm's side is removed; no registrar is asked, and its DNS cannot be handed back to the registrar." }
     elsif (!length($row->{registrar} // '')) { push @w, "No registrar account is recorded for it: no registrar is asked; only the realm's side is removed." }
     else { push @w, "The registrar account \"$row->{registrar}\" is left alone unless you ask to hand its DNS back to the registrar." }
-    return { domain => $d, row => $row, accounts => \@acc, aliases => [ map { $_->{address} } @aliases ], config => $named // [], config_nodes => \@nodes, expired => $expired, no_registrar => ($row->{no_registrar} ? 1 : 0), words => \@w };
+    push @w, "It is not recorded yet (only a config names it), so it has no id to confirm the removal with: sudo hearth domains import records it first." if $row->{config_only};
+    return { domain => $d, uuid => $row->{uuid}, row => $row, accounts => \@acc, aliases => [ map { $_->{address} } @aliases ], config => $named // [], config_nodes => \@nodes, expired => $expired, no_registrar => ($row->{no_registrar} ? 1 : 0), words => \@w };
 }
 
 sub remove ($x, $domain, %o) {
@@ -358,7 +369,9 @@ sub remove ($x, $domain, %o) {
     die "domains: $d is the realm's own domain: it cannot be removed\n" if $d eq _bd($x) || ($known && $known->{base});
     die "domains: $d is " . ($known->{state} eq 'removed' ? 'removed already' : 'being removed already') . "\n" if $known && Hearth::Domains::Store::gone_state($known->{state});
     die "domains: $d is not one of the realm's domains\n" unless $known || config_named($x)->{$d};
-    _confirm($d, $o{confirm}, 'the removal');
+    # a domain only a config names has no row yet, so no id to confirm with: recording it first gives it one
+    die "domains: $d is named by the config but not recorded yet, so it has no id to confirm the removal with: sudo hearth domains import records it (with its id), then remove it\n" unless $known;
+    _confirm($x, $known, $o{confirm}, $o{id}, 'the removal');
     my @acc = $x->{store}->accounts_at($d);
     die "domains: $d cannot be removed while " . (@acc == 1 ? 'an account has its own address' : scalar(@acc) . ' accounts have their own address') . ' at it: ' . join(', ', @acc) . " -- give them another address or delete them first\n" if @acc;
     my $restore = $o{restore_registrar_dns} ? 1 : 0;

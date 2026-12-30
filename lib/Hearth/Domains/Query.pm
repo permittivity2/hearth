@@ -23,7 +23,7 @@ use constant PAGE_SIZES => (50, 100, 250);
 use constant PAGE_SIZE  => 50;
 use constant LIMIT_MAX  => 10000;
 use constant CSV_COLUMNS_HEAD => qw(domain owner registrar state state_since expires days_left);
-use constant CSV_COLUMNS_TAIL => qw(auto_renew locked whois_privacy level headline);
+use constant CSV_COLUMNS_TAIL => qw(auto_renew locked whois_privacy level headline uuid);     # uuid (identity 025) last: the columns before it never move
 
 sub _s ($v) { return undef unless defined $v && !ref $v; $v =~ s/^\s+|\s+$//g; return length $v ? $v : undef }
 
@@ -66,7 +66,8 @@ sub params ($q, %over) {
 }
 
 sub _matches ($r, $q, $now) {
-    return 0 if defined $q->{q} && index($r->{domain}, $q->{q}) < 0;
+    # q: a part of the name, or the start of the domain's id (eight characters or more of its uuid)
+    return 0 if defined $q->{q} && index($r->{domain}, $q->{q}) < 0 && !(length $q->{q} >= 8 && defined $r->{uuid} && index(lc $r->{uuid}, $q->{q}) == 0);
     return 0 if defined $q->{state} && $r->{state} ne $q->{state};
     if (defined $q->{registrar}) {
         my $reg = $r->{registrar} // '';
@@ -137,7 +138,7 @@ sub csv_row ($r, %o) {
              state => $r->{state}, state_since => (defined $r->{state_epoch} ? POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime $r->{state_epoch}) : ''),
              expires => $r->{reg_expires} // '', days_left => $r->{reg_days_left} // '',
              auto_renew => _yn($r->{reg_auto_renew}), locked => _yn($r->{reg_locked}), whois_privacy => _yn($r->{reg_whois_privacy}),
-             level => $w->{level}, headline => $w->{headline},
+             level => $w->{level}, headline => $w->{headline}, uuid => $r->{uuid} // '',
              (map { my $x = $g->{$_}; ("glue_$_" => (ref $x eq 'HASH' ? ($x->{ok} ? 'ok' : 'no') : '')) } @{ $o{resolvers} // [ Hearth::Domains::Check::RESOLVERS ] }));
     return join(',', map { cell($v{$_}) } columns(%o)) . "\r\n";
 }

@@ -275,6 +275,8 @@ sub item ($r, %o) {
                                                     state_before => $r->{removal}{prev_state}, restore_until => $iso->($r->{keep_epoch}), registration_expired => $tf->($r->{removal}{registration_expired} ? 1 : 0) } : undef),
         # identity 023: a domain added with no registrar (a test domain): TEST beside it
         no_registrar => $tf->($r->{no_registrar} ? 1 : 0), badge => badge($r), restore_until => $iso->($r->{keep_epoch}),
+        # identity 025: the domain's id -- a change that cannot be taken back (set-glue, remove) carries it beside the name
+        uuid => $r->{uuid},
     };
 }
 

@@ -817,6 +817,20 @@ sub verify_totp ($self, $id, $code, %o) {
     my $n = $self->{dbh}->do("UPDATE identity.second_factors SET last_used_at = now(), last_code_at = ? WHERE account_id = ? AND kind = 'totp' AND (last_code_at IS NULL OR last_code_at < ?)", undef, $step, $id, $step);
     return ($n && $n ne '0E0') ? 1 : 0;
 }
+# a code from the confirmed app that is right for this half-minute but was accepted before (its step is not past
+# last_code_at): the reason a step-up says "used already" rather than "wrong" (Hearth::Identity::StepUp). Changes nothing.
+sub totp_code_reused ($self, $id, $code, %o) {
+    my $row = $self->{dbh}->selectrow_hashref("SELECT secret, last_code_at FROM identity.second_factors WHERE account_id = ? AND kind = 'totp' AND confirmed_at IS NOT NULL", undef, $id) or return 0;
+    return 0 unless defined $row->{last_code_at};
+    my $step = Hearth::Identity::TOTP::verify(Hearth::Identity::TOTP::unseal($row->{secret}, $self->second_factor_key), $code, $o{time} // time) // return 0;
+    return $step <= $row->{last_code_at} ? 1 : 0;
+}
+# a recovery code of the account that was spent already (the same reason). Changes nothing.
+sub recovery_code_spent ($self, $id, $code) {
+    return 0 unless length Hearth::Identity::TOTP::normalize_recovery($code);
+    my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.recovery_codes WHERE code_hash = ? AND account_id = ? AND used_at IS NOT NULL', undef, _recovery_hash($id, $code), $id);
+    return $n ? 1 : 0;
+}
 sub _recovery_hash ($id, $code) { return sha256_hex("$id\n" . Hearth::Identity::TOTP::normalize_recovery($code)) }
 # how many of the account's recovery codes are unspent
 sub recovery_codes_left ($self, $id) {

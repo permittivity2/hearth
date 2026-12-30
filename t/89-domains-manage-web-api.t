@@ -16,6 +16,7 @@ my $pg = Pg::start(modules => [qw(identity fleet)]) or plan skip_all => $Pg::why
 $ENV{MOJO_REVERSE_PROXY} = 1; $ENV{MOJO_LOG_LEVEL} = 'fatal';
 require Hearth::Identity::Store; require Hearth::Domains::Store; require Hearth::Fleet::Requests;
 my $dbh = $pg->{dbh};
+my $ID = sub ($d) { scalar $dbh->selectrow_array('SELECT uuid::text FROM identity.domains WHERE domain = ?', undef, lc $d) };     # a domain's id (identity 025): a confirming change carries it
 my $ids = Hearth::Identity::Store->new(dbh => $dbh);
 my $ann = $ids->create(email => 'ann@example.com', display_name => 'Ann', secret_hash => undef, roles => [qw(user admin)]);
 my $bob = $ids->create(email => 'bob@example.com', display_name => 'Bob', secret_hash => undef, roles => ['user']);
@@ -65,14 +66,14 @@ my $probe = sub ($server, $name, $type) { return { rcode => 'NXDOMAIN', answers 
     $t->put_ok('/api/v1/admin/managed-domains/new.example/owner' => $H->('admin') => json => { owner => undef })->status_is(200)->json_is('/to', undef)->json_like('/said', qr/belongs to no user now/);
     $t->put_ok('/api/v1/admin/managed-domains/new.example/owner' => $H->('admin') => json => {})->status_is(400, 'no owner field: refused');
     $t->put_ok('/api/v1/admin/managed-domains/nope.example/owner' => $H->('admin') => json => { owner => 'none' })->status_is(404);
-    $t->put_ok('/api/v1/admin/managed-domains/new.example/nameservers' => $H->('admin') => json => { to => 'registrar', confirm => 'wrong.example' })->status_is(400)->json_like('/error', qr/type the domain's name, new\.example, to confirm/);
-    $t->put_ok('/api/v1/admin/managed-domains/new.example/nameservers' => $H->('admin') => json => { to => 'registrar', confirm => 'new.example' })->status_is(202)
+    $t->put_ok('/api/v1/admin/managed-domains/new.example/nameservers' => $H->('admin') => json => { id => $ID->('new.example'), to => 'registrar', confirm => 'wrong.example' })->status_is(400)->json_like('/error', qr/type the domain's name, new\.example, to confirm/);
+    $t->put_ok('/api/v1/admin/managed-domains/new.example/nameservers' => $H->('admin') => json => { id => $ID->('new.example'), to => 'registrar', confirm => 'new.example' })->status_is(202)
       ->json_is('/to', 'registrar')->json_like('/request_id', qr/^\d+$/)->json_is('/item/delegate', 'registrar')->json_is('/item/pending/to', 'registrar');
-    $t->put_ok('/api/v1/admin/managed-domains/example.com/nameservers' => $H->('admin') => json => { to => 'registrar', confirm => 'example.com' })->status_is(400)->json_like('/error', qr/hearth registrar glue/);
+    $t->put_ok('/api/v1/admin/managed-domains/example.com/nameservers' => $H->('admin') => json => { id => $ID->('example.com'), to => 'registrar', confirm => 'example.com' })->status_is(400)->json_like('/error', qr/hearth registrar glue/);
     my $carol = $ids->create(email => 'carol@new.example', display_name => 'Carol', secret_hash => undef, roles => ['user']);
-    $t->delete_ok('/api/v1/admin/managed-domains/new.example' => $H->('admin') => json => { confirm => 'new.example' })->status_is(400)->json_like('/error', qr/carol\@new\.example/, 'an account at it: named');
+    $t->delete_ok('/api/v1/admin/managed-domains/new.example' => $H->('admin') => json => { id => $ID->('new.example'), confirm => 'new.example' })->status_is(400)->json_like('/error', qr/carol\@new\.example/, 'an account at it: named');
     $ids->purge($carol);
-    $t->delete_ok('/api/v1/admin/managed-domains/new.example' => $H->('admin') => json => { confirm => 'new.example', force => JSON::PP::true })->status_is(202)
+    $t->delete_ok('/api/v1/admin/managed-domains/new.example' => $H->('admin') => json => { id => $ID->('new.example'), confirm => 'new.example', force => JSON::PP::true })->status_is(202)
       ->json_is('/state', 'removing')->json_is('/force', Mojo::JSON->true)->json_is('/restore_registrar_dns', Mojo::JSON->false)->json_like('/said', qr/The registrar is left alone/);
     is $st->get('new.example')->{state}, 'removing', 'removing';
     $t->get_ok('/api/v1/admin/managed-domains/new.example' => $H->('admin'))->status_is(200)->json_is('/removal/force', Mojo::JSON->true)->json_is('/level', 'waiting')->json_is('/headline', 'being removed');
@@ -82,9 +83,10 @@ my $probe = sub ($server, $name, $type) { return { rcode => 'NXDOMAIN', answers 
     my %idx = map { $_->{id} => $_ } Hearth::API::Abilities::all();
     is Hearth::API::CLI::usage($idx{'domain-add'}), 'hearth-cli admin domains add <domain> [--registrar <value>] [--owner <value>] [--dry-run]', 'hearth-cli admin domains add';
     is Hearth::API::CLI::usage($idx{'domain-assign'}), 'hearth-cli admin domains assign <domain> <owner>', 'admin domains assign';
-    is Hearth::API::CLI::usage($idx{'domain-set-glue'}), 'hearth-cli admin domains set-glue <domain> <to> <confirm>', 'admin domains set-glue';
-    is Hearth::API::CLI::usage($idx{'domain-remove'}), 'hearth-cli admin domains remove <domain> <confirm> [--force] [--restore-registrar-dns]', 'admin domains remove';
-    like Hearth::API::CLI::usage($idx{'domains-buy'}), qr/^hearth-cli admin domains buy <domain> .*--confirm <value>.*--cost <value>/, 'admin domains buy';
+    is Hearth::API::CLI::usage($idx{'domain-set-glue'}), 'hearth-cli admin domains set-glue <domain> <to> --confirm <value> --id <value>', 'admin domains set-glue: the name and the id (identity 025)';
+    is Hearth::API::CLI::usage($idx{'domain-remove'}), 'hearth-cli admin domains remove <domain> --confirm <value> --id <value> [--force] [--restore-registrar-dns]', 'admin domains remove: the name and the id';
+    like Hearth::API::CLI::usage($idx{'domains-buy'}), qr/^hearth-cli admin domains buy <domain> .*--confirm <value>.*--cost <value>.*--quote-id <value>/, 'admin domains buy';
+    is Hearth::API::CLI::usage($idx{'domains-buy-status'}), 'hearth-cli admin domains buy-status <domain> <request_id>', 'admin domains buy-status';
     # domains-buy (identity 024): queued for the node that holds the registrar account; a dry run unless confirm + cost
     $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('bob') => json => {})->status_is(403, 'buy: a plain account refused');
     $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { registrar => 'main' })->status_is(202)
@@ -92,15 +94,25 @@ my $probe = sub ($server, $name, $type) { return { rcode => 'NXDOMAIN', answers 
       ->json_like('/said', qr/A dry run of buying new2\.example is queued .* Nothing is bought/);
     my ($bq) = $RQ->list(kind => 'domains.buy');
     is $bq->{args}{domain}, 'new2.example', 'the request: domains.buy'; ok !exists $bq->{args}{confirm}, 'a dry run carries no confirm'; is $bq->{args}{registrar}, 'main', 'the account';
-    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example' })->status_is(400)->json_like('/error', qr/confirm and cost go together/);
-    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'other.example', cost => '4.43' })->status_is(400)->json_like('/error', qr/type the domain's name, new2\.example/);
-    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => 'lots' })->status_is(400)->json_like('/error', qr/cost is the price in dollars/);
-    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => '4.43', years => 3 })->status_is(400);
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example' })->status_is(400)->json_like('/error', qr/confirm, cost and quote_id go together/);
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => '4.43' })->status_is(400)->json_like('/error', qr/confirm, cost and quote_id go together/, 'an order without the dry run\'s quote: refused');
+    my $QID = '0b7e8c2a-4f61-4d0e-8a3b-2c9d1e5f7a60';
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => '4.43', quote_id => 'not-a-uuid' })->status_is(400)->json_like('/error', qr/quote_id is the id the dry run gave/);
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'other.example', cost => '4.43', quote_id => $QID })->status_is(400)->json_like('/error', qr/type the domain's name, new2\.example/);
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => 'lots', quote_id => $QID })->status_is(400)->json_like('/error', qr/cost is the price in dollars/);
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => '4.43', quote_id => $QID, years => 3 })->status_is(400);
     $dbh->do(q{INSERT INTO identity.domain_purchases (domain, registrar, cost_cents, idem_key, state, order_id) VALUES ('new2.example', 'main', 443, 'k-1', 'ordered', '123456')});
-    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => '4.43' })->status_is(202)
+    $t->post_ok('/api/v1/admin/managed-domains/new2.example/buy' => $H->('admin') => json => { confirm => 'new2.example', cost => '4.43', quote_id => uc $QID })->status_is(202)
       ->json_is('/dry_run', Mojo::JSON->false)->json_is('/price', '4.43')->json_is('/order_id', '123456')->json_is('/purchases/0/state', 'ordered')->json_like('/said', qr/was bought already \(order 123456\)/);
     ($bq) = $RQ->list(kind => 'domains.buy');
-    is $bq->{args}{cost}, '4.43', 'the real order\'s request carries the typed price'; like $bq->{args}{asked_at}, qr/^\d+$/, 'and when it was asked (the node refuses one older than 15 minutes)';
+    is $bq->{args}{cost}, '4.43', 'the real order\'s request carries the typed price'; is $bq->{args}{quote}, $QID, 'and the quote (as a uuid in lower case)';
+    # domains-buy-status: the request read back, the quote of a dry run with nothing in the way
+    my ($dq) = grep { !exists $_->{args}{confirm} } $RQ->list(kind => 'domains.buy');
+    $dbh->do(q{UPDATE fleet.requests SET state = 'done', result = ? WHERE request_id = ?}, undef, "new2.example: a dry run -- nothing bought\nready to buy: new2.example for \$4.43 at main (quote $QID)", $dq->{request_id});
+    $t->get_ok("/api/v1/admin/managed-domains/new2.example/buy/$dq->{request_id}" => $H->('admin'))->status_is(200)->json_is('/state', 'done')->json_is('/dry_run', Mojo::JSON->true)->json_is('/ready', Mojo::JSON->true)
+      ->json_is('/price', '4.43')->json_is('/quote_id', $QID)->json_is('/registrar', 'main')->json_like('/said', qr/send domains-buy with confirm new2\.example, cost 4\.43 and quote_id \Q$QID\E/);
+    $t->get_ok("/api/v1/admin/managed-domains/other.example/buy/$dq->{request_id}" => $H->('admin'))->status_is(404, 'buy-status: another domain\'s request is not this one');
+    $t->get_ok("/api/v1/admin/managed-domains/new2.example/buy/$dq->{request_id}" => $H->('bob'))->status_is(403, 'buy-status: admin only'); like $bq->{args}{asked_at}, qr/^\d+$/, 'and when it was asked (the node refuses one older than 15 minutes)';
 }
 
 # ---- the admin page ------------------------------------------------------------------------------------------------------------
@@ -132,12 +144,12 @@ my $probe = sub ($server, $name, $type) { return { rcode => 'NXDOMAIN', answers 
     $t->get_ok('/admin/domains/show?domain=alpha.example' => $ck)->status_is(200)->element_exists_not('section#words[data-every]', 'an active domain with nothing waiting does not repaint');
     $t->post_ok('/admin/domains/assign' => $P => form => { domain => 'page.example', none => 1 })->status_is(302);
     is $st->get('page.example')->{owner}, undef, 'no user';
-    $t->post_ok('/admin/domains/glue' => $P => form => { domain => 'page.example', to => 'registrar', confirm => 'nope' })->status_is(302);
+    $t->post_ok('/admin/domains/glue' => $P => form => { domain => 'page.example', id => $ID->('page.example'), to => 'registrar', confirm => 'nope' })->status_is(302);
     $t->get_ok('/admin/domains/show?domain=page.example' => $ck)->content_like(qr/Type the domain&#39;s name, page\.example, to confirm/, 'a wrong name: said');
-    $t->post_ok('/admin/domains/remove' => $P => form => { domain => 'page.example', confirm => 'page.example' })->status_is(302);
+    $t->post_ok('/admin/domains/remove' => $P => form => { domain => 'page.example', id => $ID->('page.example'), confirm => 'page.example' })->status_is(302);
     is $st->get('page.example')->{state}, 'removing', 'removing';
     $t->get_ok('/admin/domains/show?domain=page.example' => $ck)->content_like(qr/page\.example is being removed/)->element_exists_not('form[action="/admin/domains/remove"]', 'no second Remove');
-    $t->post_ok('/admin/domains/remove' => $ck => form => { domain => 'alpha.example', confirm => 'alpha.example' })->status_is(403, 'a post from elsewhere is refused');
+    $t->post_ok('/admin/domains/remove' => $ck => form => { domain => 'alpha.example', id => $ID->('alpha.example'), confirm => 'alpha.example' })->status_is(403, 'a post from elsewhere is refused');
     $t->get_ok('/admin/activity' => $ck)->status_is(200)->content_like(qr/domain added: page\.example/)->content_like(qr/domain removal started: page\.example/);
 }
 

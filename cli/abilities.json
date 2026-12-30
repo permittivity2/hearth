@@ -4942,7 +4942,7 @@
           "required" : false
         },
         {
-          "about" : "Part of the name, any case: the domains whose name contains it.",
+          "about" : "Part of the name, any case: the domains whose name contains it (or whose uuid starts with it, eight characters or more).",
           "in" : "query",
           "name" : "q",
           "required" : false
@@ -4990,7 +4990,7 @@
           "required" : false
         },
         {
-          "about" : "`csv`: the same rows as text/csv (RFC 4180; columns domain, owner, registrar, state, state_since, expires, days_left, glue_<resolver> per resolver, auto_renew, locked, whois_privacy, level, headline; a cell that starts with = + - @ gets a ' in front). Left out: JSON.",
+          "about" : "`csv`: the same rows as text/csv (RFC 4180; columns domain, owner, registrar, state, state_since, expires, days_left, glue_<resolver> per resolver, auto_renew, locked, whois_privacy, level, headline, uuid; a cell that starts with = + - @ gets a ' in front). Left out: JSON.",
           "in" : "query",
           "name" : "format",
           "required" : false
@@ -5104,11 +5104,17 @@
           "in" : "body",
           "name" : "confirm",
           "required" : true
+        },
+        {
+          "about" : "The domain's id: its uuid as domains-list and domain-status answer it (`uuid` is taken under that name too).",
+          "in" : "body",
+          "name" : "id",
+          "required" : true
         }
       ],
       "path" : "/api/v1/admin/managed-domains/{domain}/nameservers",
       "scope" : "admin",
-      "summary" : "Point a domain's nameservers at the realm (setCustom) or hand its DNS back to the registrar (setDefault), the domain typed to confirm.",
+      "summary" : "Point a domain's nameservers at the realm (setCustom) or hand its DNS back to the registrar (setDefault), confirmed with the domain's name and its id.",
       "title" : "Set a domain's nameservers",
       "who" : "admin"
     },
@@ -5129,6 +5135,12 @@
           "required" : true
         },
         {
+          "about" : "The domain's id: its uuid as domains-list and domain-status answer it (`uuid` is taken under that name too).",
+          "in" : "body",
+          "name" : "id",
+          "required" : true
+        },
+        {
           "about" : "true: drop the zone at the next check, without waiting for the resolvers.",
           "in" : "body",
           "name" : "force",
@@ -5143,7 +5155,7 @@
       ],
       "path" : "/api/v1/admin/managed-domains/{domain}",
       "scope" : "admin",
-      "summary" : "Take a domain out of the realm -- one a node's config names too -- its name typed to confirm: mail to it is refused at once, its zone goes once the registrar no longer sends the world here; restorable for 14 days. Mailboxes stay.",
+      "summary" : "Take a domain out of the realm -- one a node's config names too -- confirmed with its name and its id: mail to it is refused at once, its zone goes once the registrar no longer sends the world here; restorable for 14 days. Mailboxes stay.",
       "title" : "Remove a domain",
       "who" : "admin"
     },
@@ -5193,16 +5205,45 @@
           "required" : false
         },
         {
-          "about" : "The price in dollars exactly as the dry run said it: with confirm, a real order.",
+          "about" : "The price in dollars exactly as the dry run said it: with confirm and quote_id, a real order.",
           "in" : "body",
           "name" : "cost",
+          "required" : false
+        },
+        {
+          "about" : "The dry run's quote (a uuid, from domains-buy-status): with confirm and cost, a real order. Good for 15 minutes and one order.",
+          "in" : "body",
+          "name" : "quote_id",
           "required" : false
         }
       ],
       "path" : "/api/v1/admin/managed-domains/{domain}/buy",
       "scope" : "admin",
-      "summary" : "Buy a domain at a registrar account that registers by API -- a dry run unless the domain and the registrar's own price are typed again (confirm, cost). Money: off unless the realm sets a ceiling.",
+      "summary" : "Buy a domain at a registrar account that registers by API -- a dry run (it gives a quote) unless the domain, the registrar's own price and the dry run's quote are sent again (confirm, cost, quote_id). Money: off unless the realm sets a ceiling.",
       "title" : "Buy a domain",
+      "who" : "admin"
+    },
+    {
+      "id" : "domains-buy-status",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        },
+        {
+          "about" : "The request_id domains-buy answered.",
+          "in" : "path",
+          "name" : "request_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/managed-domains/{domain}/buy/{request_id}",
+      "scope" : "admin",
+      "summary" : "What became of one domains-buy request: its state, the node's words and -- a dry run with nothing in the way -- the quote the order names.",
+      "title" : "Show a purchase request",
       "who" : "admin"
     },
     {
@@ -5290,6 +5331,13 @@
           "in" : "body",
           "name" : "per_day",
           "required" : false
+        },
+        {
+          "about" : "A fresh second-factor code: the authenticator app's six digits (or a recovery code, or a code mailed for this session). Asked for at the prompt by hearth-cli.",
+          "in" : "body",
+          "name" : "code",
+          "required" : true,
+          "type" : "code"
         }
       ],
       "path" : "/api/v1/admin/settings/domains-buy",

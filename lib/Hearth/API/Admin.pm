@@ -53,11 +53,12 @@ use Hearth::Domains::Store ();
 #   GET    /api/v1/admin/managed-domains/<domain>     domain-status: one of them in words; ?fresh=1 asks the resolvers now and queues domains.check
 #   POST   /api/v1/admin/managed-domains              domain-add: {domain, registrar?, owner?, dry_run?} -- the row, then domains.set-glue for the registrar's node
 #   PUT    /api/v1/admin/managed-domains/<d>/owner    domain-assign: {owner: address | id | none}: the owner and the catch-all in one step
-#   PUT    /api/v1/admin/managed-domains/<d>/nameservers  domain-set-glue: {to: suite|registrar, confirm: <d>}: queued for the registrar's node
-#   DELETE /api/v1/admin/managed-domains/<d>          domain-remove: {confirm: <d>, force?, restore_registrar_dns?}: state removing (Hearth::Domains::Manage), a tombstone
+#   PUT    /api/v1/admin/managed-domains/<d>/nameservers  domain-set-glue: {to: suite|registrar, confirm: <d>, id: <uuid>}: queued for the registrar's node
+#   DELETE /api/v1/admin/managed-domains/<d>          domain-remove: {confirm: <d>, id: <uuid>, force?, restore_registrar_dns?}: state removing (Hearth::Domains::Manage), a tombstone
 #   POST   /api/v1/admin/managed-domains/<d>/restore  domain-restore: a removal undone within keep_days
-#   POST   /api/v1/admin/managed-domains/<d>/buy      domains-buy: {registrar?, years?, confirm?, cost?}: the fleet request domains.buy for the vip
-#                                                     holder (a dry run unless confirm + cost; Hearth::Domains::Buy guards the money)
+#   POST   /api/v1/admin/managed-domains/<d>/buy      domains-buy: {registrar?, years?, confirm?, cost?, quote_id?}: the fleet request domains.buy for the
+#                                                     vip holder (a dry run unless confirm + cost + quote_id; Hearth::Domains::Buy guards the money)
+#   GET    /api/v1/admin/managed-domains/<d>/buy/<n>  domains-buy-status: that request's state, its words, and the dry run's quote
 #   GET    /api/v1/admin/billing/customers         billing-customers: the realm's Stripe customers (Hearth::API::Billing)
 #   GET    /api/v1/admin/oauth-clients                oauth-clients: the apps registered with the login service (OAuth 2.1), each with how
 #                                                     many accounts allowed it (docs/api.md "Apps and AI clients")
@@ -72,7 +73,8 @@ use Hearth::Domains::Store ();
 #   GET    /api/v1/admin/settings/second-factor-lifetime   second-factor-lifetime: how long a step-up holds, in minutes (identity 019)
 #   PUT    /api/v1/admin/settings/second-factor-lifetime   set-second-factor-lifetime: {minutes: 5..1440} or {default: true}; new step-ups only
 #   GET    /api/v1/admin/settings/domains-buy         domains-buy-settings: the purchase guard (the realm's settings over the config file)
-#   PUT    /api/v1/admin/settings/domains-buy         set-domains-buy-settings: {max_usd?, per_day?} (a number or default); audited
+#   PUT    /api/v1/admin/settings/domains-buy         set-domains-buy-settings: {max_usd?, per_day?, code} (a number or default; code: a FRESH second
+#                                                     factor, Hearth::Identity::StepUp, beside the admin token); audited
 #
 # Without the fleet.requests table (nodes before 0.89.0) the requests abilities answer 503 with the page's sentence.
 
@@ -189,7 +191,22 @@ sub set_domains_buy_settings ($c) {
     return $c->api_error(400, 'give max_usd and/or per_day (a number, or default)') unless %set;
     require Hearth::Domains::Buy;
     return $c->api_error(503, 'the realm\'s settings are not in the database yet (identity 019): sudo hearth apply on an identity node') unless $dbh && Hearth::Domains::Buy::settings_table_ok($dbh);
+    # the values are read before the code is checked: a typo must not spend a code
+    eval { Hearth::Domains::Buy::parse_max_usd(JSON::PP::is_bool($set{max_usd}) ? '' : $set{max_usd}) if exists $set{max_usd}; Hearth::Domains::Buy::parse_per_day(JSON::PP::is_bool($set{per_day}) ? '' : $set{per_day}) if exists $set{per_day}; 1 }
+        or return $c->api_error(400, Hearth::Util::errmsg($@));
     my $store = $app->identity;
+    # money: a FRESH second factor on top of the admin token (Hearth::Identity::StepUp; audited with the purpose)
+    for my $k (qw(code recovery_code)) { return $c->api_error(400, "$k is a single value") if ref $b->{$k} }
+    require Hearth::Identity::StepUp;
+    # `code` takes a recovery code too (hearth-cli's one prompt); `recovery_code` is the API's usual field for one
+    my %code = defined $b->{recovery_code} && !(defined $b->{code} && length $b->{code}) ? (recovery_code => $b->{recovery_code}) : Hearth::Identity::StepUp::typed($b->{code});
+    my ($ok, $why, $reason) = Hearth::Identity::StepUp::confirm($store, $me->{account_id}, %code, purpose => 'domains.buy-settings',
+                                                                session_id => $me->{session_id}, client => $c->tx->remote_address, via => 'api');
+    unless ($ok) {
+        $c->app->log->warn('domain purchase guard: the step-up for ' . Hearth::Util::one_line($me->{email}) . " was refused: $reason");
+        $c->res->headers->header('Retry-After' => 600) if $reason eq 'too_many';
+        return $c->api_error($reason eq 'missing' ? 400 : $reason eq 'too_many' ? 429 : 403, "changing the purchase guard needs a fresh second-factor code: $why", reason => $reason);
+    }
     eval { Hearth::Domains::Buy::set_realm($dbh, $app->hearth, %set, by => { account_id => $me->{account_id}, email => $me->{email} }, via => 'api', audit => sub ($id, $event, $d) { $store->audit($id, $event, $d) }); 1 }
         or return $c->api_error(400, Hearth::Util::errmsg($@));
     my $v = domains_buy_settings_json($app, $dbh);
@@ -637,6 +654,8 @@ sub manage_ctx ($c, $st) {
     require Hearth::Domains::Manage;
     return { store => $st, identity => $app->identity, requests => requests($app), cfg => $app->hearth, facts => facts($app), by => $me->{email}, by_id => $me->{account_id}, via => 'api' };
 }
+# the domain's id a confirming change carries: `id`, or `uuid` (the name domains-list answers it under)
+sub _id_of ($b) { my $v = $b->{id} // $b->{uuid}; return defined $v && !ref $v ? "$v" : undef }
 sub _flag ($v) { return (defined $v && !ref $v && $v =~ /^(?:1|true|yes|on)$/i) || (ref $v && JSON::PP::is_bool($v) && $v) ? 1 : 0 }
 sub _refused ($c, $e) { my $m = Hearth::Util::errmsg($e) =~ s/^domains: //r; return $c->api_error(($m =~ /^\S+ is not one of the realm's domains$/ ? 404 : 400), $m) }
 sub domain_add ($c) {
@@ -664,13 +683,13 @@ sub domain_assign ($c) {
 sub domain_set_glue ($c) {
     my $st = Hearth::API::Account::domains_store($c->app) or return $c->api_error(503, NO_DOMAINS);
     my $b = body($c) // return;
-    my $r = eval { Hearth::Domains::Manage::set_glue(manage_ctx($c, $st), $c->param('domain'), (ref $b->{to} ? '' : $b->{to} // ''), confirm => (ref $b->{confirm} ? '' : $b->{confirm})) } or return _refused($c, $@);
+    my $r = eval { Hearth::Domains::Manage::set_glue(manage_ctx($c, $st), $c->param('domain'), (ref $b->{to} ? '' : $b->{to} // ''), confirm => (ref $b->{confirm} ? '' : $b->{confirm}), id => _id_of($b)) } or return _refused($c, $@);
     return $c->render(status => 202, json => { domain => $r->{domain}, to => $r->{to}, request_id => (defined $r->{request_id} ? $r->{request_id} + 0 : undef), said => $r->{said}, item => Hearth::Domains::Check::item($st->get($r->{domain})) });
 }
 sub domain_remove ($c) {
     my $st = Hearth::API::Account::domains_store($c->app) or return $c->api_error(503, NO_DOMAINS);
     my $b = body($c) // return;
-    my $r = eval { Hearth::Domains::Manage::remove(manage_ctx($c, $st), $c->param('domain'), confirm => (ref $b->{confirm} ? '' : $b->{confirm}), force => _flag($b->{force}), restore_registrar_dns => _flag($b->{restore_registrar_dns})) } or return _refused($c, $@);
+    my $r = eval { Hearth::Domains::Manage::remove(manage_ctx($c, $st), $c->param('domain'), confirm => (ref $b->{confirm} ? '' : $b->{confirm}), id => _id_of($b), force => _flag($b->{force}), restore_registrar_dns => _flag($b->{restore_registrar_dns})) } or return _refused($c, $@);
     return $c->render(status => 202, json => { domain => $r->{domain}, state => 'removing', aliases => $r->{aliases}, request_id => (defined $r->{request_id} ? $r->{request_id} + 0 : undef), force => jbool($r->{force}), restore_registrar_dns => jbool($r->{restore_registrar_dns}),
                                                restore_until => $st->get($r->{domain}) ? Hearth::Domains::Check::item($st->get($r->{domain}))->{restore_until} : undef, said => $r->{said} });
 }
@@ -692,30 +711,53 @@ sub domains_buy ($c) {
     my $b = body($c) // return;
     my $d = lc($c->param('domain') // '');
     return $c->api_error(400, "'$d' is not a domain name") unless Hearth::Util::valid_domain($d) && $d =~ /\./;
-    for my $k (qw(registrar years confirm cost)) { return $c->api_error(400, "$k is a single value") if ref $b->{$k} }
-    my ($confirm, $cost) = @$b{qw(confirm cost)};
-    return $c->api_error(400, 'confirm and cost go together: the domain and the registrar\'s price typed again (leave both out for a dry run)') if defined($confirm) xor defined($cost);
-    my $real = defined $confirm ? 1 : 0;
+    for my $k (qw(registrar years confirm cost quote_id)) { return $c->api_error(400, "$k is a single value") if ref $b->{$k} }
+    my ($confirm, $cost, $quote) = @$b{qw(confirm cost quote_id)};
+    my $given = grep { defined } $confirm, $cost, $quote;
+    return $c->api_error(400, 'confirm, cost and quote_id go together: the domain typed again, the registrar\'s price and the dry run\'s quote (leave all three out for a dry run)') if $given && $given < 3;
+    my $real = $given ? 1 : 0;
     if ($real) {
         return $c->api_error(400, "type the domain's name, $d, in confirm to buy it") unless lc($confirm =~ s/^\s+|\s+$//gr) eq $d;
         return $c->api_error(400, 'cost is the price in dollars as the dry run said it (e.g. 9.73)') unless defined Hearth::Domains::Buy::usd_to_cents($cost);
+        return $c->api_error(400, 'quote_id is the id the dry run gave (domains-buy-status shows it once the node answered): run the dry run again for one') unless defined Hearth::Domains::Buy::norm_quote($quote);
+        return $c->api_error(503, 'the quotes table is not in the realm\'s database yet (identity 025): hearth apply on an identity node after the upgrade') unless Hearth::Domains::Buy::quotes_ok($dbh);
     }
     my $years = $b->{years} // 1;
     return $c->api_error(400, 'years is 1 (the registrar\'s minimum term) for now') unless "$years" eq '1';
     my $me = $c->api_current;
     my %args = (domain => $d, years => 1, asked_by => $me->{email}, asked_at => time, (defined $b->{registrar} && length $b->{registrar} ? (registrar => "$b->{registrar}") : ()),
-                ($real ? (confirm => "$confirm", cost => "$cost") : ()));
+                ($real ? (confirm => "$confirm", cost => "$cost", quote => Hearth::Domains::Buy::norm_quote($quote)) : ()));
     my $rid = eval { $rq->add(kind => 'domains.buy', args => \%args, target => undef, asked_by => $me->{email}) };
     return $c->api_error(503, 'the request could not be queued: ' . Hearth::Util::errmsg($@)) unless defined $rid;
-    $c->audit('domain.buy-asked', domain => $d, request_id => $rid + 0, dry_run => ($real ? 0 : 1), ($real ? (cost => "$cost") : ()), registrar => $args{registrar});
+    $c->audit('domain.buy-asked', domain => $d, request_id => $rid + 0, dry_run => ($real ? 0 : 1), ($real ? (cost => "$cost", quote_id => $args{quote}) : ()), registrar => $args{registrar});
     my @rows = Hearth::Domains::Buy::rows($dbh, $d);
     my ($ordered) = grep { $_->{state} eq 'ordered' } @rows;
     my $said = $real ? "The order of $d at \$$cost is queued for the node that holds the registrar account (request $rid): it is made there only if every guard holds -- the result is in list-requests within a minute."
-                     : "A dry run of buying $d is queued for the node that holds the registrar account (request $rid): its words are in list-requests within a minute. Nothing is bought.";
+                     : "A dry run of buying $d is queued for the node that holds the registrar account (request $rid): its words and its quote_id are in domains-buy-status (GET .../$d/buy/$rid) within a minute. Nothing is bought.";
     $said = "$d was bought already (order $ordered->{order_id}): asking again sends no second order. $said" if $ordered;
     return $c->render(status => 202, json => { domain => $d, registrar => $args{registrar}, dry_run => jbool(!$real), request_id => $rid + 0,
         price => (@rows ? Hearth::Domains::Buy::usd($rows[0]{cost_cents}) : undef), order_id => ($ordered ? $ordered->{order_id} : undef),
         purchases => [ map { Hearth::Domains::Buy::item($_) } @rows ], said => $said });
+}
+# one purchase request of the domain: its state, its words, and -- a dry run with nothing in the way -- the quote the order names
+sub domains_buy_status ($c) {
+    my $app = $c->app;
+    my $rq = requests($app) or return $c->api_error(503, NO_QUEUE);
+    require Hearth::Domains::Buy;
+    my $d = lc($c->param('domain') // '');
+    my $id = $c->param('request_id') // '';
+    my $r = $id =~ /^\d{1,12}$/ ? eval { $rq->get($id) } : undef;
+    return $c->api_error(404, 'no such purchase request of that domain') unless $r && $r->{kind} eq 'domains.buy' && ref $r->{args} eq 'HASH' && ($r->{args}{domain} // '') eq $d;
+    my $a = $r->{args};
+    my $real = defined $a->{confirm} ? 1 : 0;
+    my $ready = !$real && $r->{state} eq 'done' ? Hearth::Domains::Buy::ready_line($r->{result}) : undef;
+    my @lines = grep { length } split /\n/, $r->{result} // '';
+    my $said = $r->{state} =~ /^(?:queued|running)$/ ? "The node that holds the registrar account has not answered yet ($r->{state}): ask again in a minute."
+             : $ready && defined $ready->{quote_id} ? "Ready to buy $d for \$$ready->{price} at $ready->{registrar}: send domains-buy with confirm $d, cost $ready->{price} and quote_id $ready->{quote_id} within 15 minutes."
+             : $ready ? "Ready to buy $d, but the node made no quote (identity 025 missing, or an older hearthd there): an order needs one."
+             : $r->{state} eq 'done' && !$real ? "$d cannot be bought now: the words say why." : "The request is $r->{state}.";
+    return $c->render(json => { domain => $d, request_id => $r->{request_id} + 0, state => $r->{state}, dry_run => jbool(!$real), registrar => $a->{registrar} // ($ready ? $ready->{registrar} : undef),
+                                result => \@lines, ready => jbool($ready ? 1 : 0), price => ($ready ? $ready->{price} : ($real ? $a->{cost} : undef)), quote_id => ($ready ? $ready->{quote_id} : ($real ? $a->{quote} : undef)), said => $said });
 }
 # the public resolvers the realm asks (features.domains.resolvers here, else 8.8.8.8 and 1.1.1.1)
 sub resolvers_of ($app) { my $r = $app->feature('domains')->{resolvers}; return ref $r eq 'ARRAY' && @$r ? [ @$r ] : [ Hearth::Domains::Check::RESOLVERS ] }

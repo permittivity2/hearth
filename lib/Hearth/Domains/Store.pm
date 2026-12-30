@@ -14,6 +14,8 @@ use JSON::PP ();
 #   (identity 022) set_pending($domain, \%pending | undef)  set_delegate($domain, 'suite'|'registrar')  set_serves($domain, [...])
 #   start_removal($domain, \%removal)  pending_rows  removing_rows  aliases_at($domain)  accounts_at($domain)  set_owner_and_catchall(...)
 #   (identity 023) tombstone($domain)  removed_rows  purge_due  restore_row($domain, $state)  set_no_registrar($domain, 0|1)
+#   (identity 025) uuid on every row (made at the insert, kept for the row's life: a removal and a restore keep it)
+#   same_id($row, $typed)  whether what was typed is the row's id (any case, braces and spaces ignored)
 # A database before identity 022 (a login node reading ahead of the leader's apply) is read without its columns: serves
 # empty, delegate 'suite', nothing pending -- and nothing that writes them works there (has_022 says why).
 
@@ -38,6 +40,13 @@ sub has_023 ($self) {
     return $self->{has_023} = (($n // 0) == 2 ? 1 : 0);
 }
 sub need_023 ($self) { die "domains: the domains table has no columns of identity 023 yet: sudo hearth apply on an identity node after the upgrade\n" unless $self->has_023; return 1 }
+# identity 025's column (uuid): the domain's id a confirming change carries beside its name
+sub has_025 ($self) {
+    return $self->{has_025} if defined $self->{has_025};
+    my ($n) = eval { $self->{dbh}->selectrow_array(q{SELECT count(*) FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'domains' AND column_name = 'uuid'}) };
+    return $self->{has_025} = (($n // 0) == 1 ? 1 : 0);
+}
+sub need_025 ($self) { die "domains: the domains table has no ids yet (identity 025): sudo hearth apply on an identity node after the upgrade\n" unless $self->has_025; return 1 }
 sub need_022 ($self) { die "domains: the domains table has no columns of identity 022 yet: sudo hearth apply on an identity node after the upgrade\n" unless $self->has_022; return 1 }
 use constant SERVES_ALL => qw(mail dns names);
 
@@ -55,7 +64,9 @@ my $COLS_022 = q{, array_to_json(d.serves)::text AS serves, d.delegate, d.pendin
 my $COLS_021 = q{, '[]' AS serves, 'suite' AS delegate, NULL::text AS pending, NULL::text AS removal};
 my $COLS_023 = q{, d.keep_until::text AS keep_until, extract(epoch FROM d.keep_until)::bigint AS keep_epoch, d.no_registrar};
 my $COLS_022b = q{, NULL::text AS keep_until, NULL::bigint AS keep_epoch, false AS no_registrar};
-sub _cols ($self) { return $COLS . ($self->has_022 ? $COLS_022 : $COLS_021) . ($self->has_023 ? $COLS_023 : $COLS_022b) }
+my $COLS_025 = q{, d.uuid::text AS uuid};
+my $COLS_024 = q{, NULL::text AS uuid};
+sub _cols ($self) { return $COLS . ($self->has_022 ? $COLS_022 : $COLS_021) . ($self->has_023 ? $COLS_023 : $COLS_022b) . ($self->has_025 ? $COLS_025 : $COLS_024) }
 
 sub _row ($r) {
     return undef unless $r;
@@ -84,6 +95,10 @@ sub list ($self, %o) {
 sub get ($self, $domain) {
     return _row($self->{dbh}->selectrow_hashref('SELECT ' . $self->_cols . " FROM identity.domains d LEFT JOIN identity.accounts a ON a.account_id = d.account_id WHERE d.domain = ?", undef, lc($domain // '')));
 }
+
+# what was typed is the row's id: a uuid, any case, with or without braces and spaces around it
+sub norm_id ($v) { my $t = lc($v // ''); $t =~ s/^[\s{]+|[\s}]+$//g; return $t =~ /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/ ? $t : undef }
+sub same_id ($row, $typed) { my $t = norm_id($typed); return defined $t && defined $row->{uuid} && $t eq lc $row->{uuid} ? 1 : 0 }
 
 sub counts ($self) {
     my $rows = $self->{dbh}->selectall_arrayref('SELECT state, count(*) FROM identity.domains GROUP BY state');

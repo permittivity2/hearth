@@ -249,7 +249,7 @@ SKIP: {
     $cli->{opt} = {};
     $out = ''; seek $o, 0, 0;
     my $rc = $dm->cmd_list;
-    like $out, qr/^DOMAIN\s+OWNER\s+REGISTRAR\s+STATE\s+EXPIRES\s+GLUE 8\.8\.8\.8\s+GLUE 1\.1\.1\.1\s+CHECKED\s+SAYS/m, 'hearth domains list: the columns';
+    like $out, qr/^DOMAIN\s+OWNER\s+REGISTRAR\s+STATE\s+EXPIRES\s+GLUE 8\.8\.8\.8\s+GLUE 1\.1\.1\.1\s+CHECKED\s+ID\s+SAYS/m, 'hearth domains list: the columns (the id, identity 025, before the words)';
     like $out, qr/^alpha\.example\s+ann\@example\.com\s+t\s+active\s+\S+ \(40[01]d\)\s+ok\s+ok/m, 'a row';
     like $out, qr/^example\.com\s+\(the realm\)/m, 'the base domain first';
     is $rc, 1, 'a problem anywhere: exit 1';

@@ -275,8 +275,13 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   domain purchase (`max_usd`, dollars as a string, "0.00" = off), `per_day`, `on`, `from` per number (`realm` or
   `config`), `config` (the domains nodes' config file, from their facts), `custom`, `updated_at`, `updated_by`, `stored`;
   `PUT` the same path (`set-domains-buy-settings`) with `{"max_usd": "25", "per_day": 1}` (either alone; `"default"` puts
-  one back to the config file's) -- audited `settings.changed`. The node that buys reads these before its config file.
-  `hearth-cli admin domains buy-settings show|set`; on a node `sudo hearth domains buy-settings [--max-usd] [--per-day]`.
+  one back to the config file's) and **`code`: a fresh second-factor code** (the app's six digits, a recovery code, or ten
+  digits mailed for the session) on top of the admin token -- `Hearth::Identity::StepUp` for the purpose
+  `domains.buy-settings` (docs/login.md "A fresh code for one action"): no code 400, no factor / a wrong code / a code
+  used already / an expired mailed code 403, too many wrong codes 429, each with `reason` and the words -- audited
+  `settings.changed` and `step_up.confirmed`. The node that buys reads these before its config file.
+  `hearth-cli admin domains buy-settings show|set` (set asks for the code at the prompt, after its own step-up); on a
+  node `sudo hearth domains buy-settings [--max-usd] [--per-day]` (root's, no code).
 - **Mail out while limited.** An account in good standing has no limit on mail out. `GET /admin/send-limit`
   (`send-limit-settings`) answers the realm's number of recipients a day for a LIMITED account (`per_day`, `default` 20,
   `min` 0, `max` 100000, `custom`, `updated_at`, `updated_by`, `editable`); `PUT` the same path
@@ -840,14 +845,16 @@ standing, status, expiry and days left, transfer lock, auto-renew, WHOIS privacy
 once, records the answer (a pending domain whose delegation arrived becomes active) and queues the fleet request
 `domains.check` for the registrar's half: the API holds no registrar key, a node with the domains feature and the
 registrar account takes it within a minute (`request_id`; list-requests shows the result). A signed-in account's
-`GET /account/domains` (my-domains) lists the domains it owns, the same rows.
+`GET /account/domains` (my-domains) lists the domains it owns, the same rows. Every item carries `uuid` (identity 025;
+null before it): the domain's id, which the changes that cannot be taken back carry beside the name (below).
 
 domains-list takes optional query parameters that add up (Hearth::Domains::Query, the admin page's list too): `q` (part
 of the name, any case), `state`, `owner` (an address, an id, `none`), `registrar` (an account, `none`), `level` (ok, note,
 waiting, problem, unknown, removed), `expires_within_days`, `glue` (`ok` | `bad`), `sort` (domain, owner, registrar,
 state, expires, checked; a leading `-` reverses), `limit` (1-10000) and `offset`, and `format=csv` (text/csv, RFC 4180:
 domain, owner, registrar, state, state_since, expires, days_left, glue_<resolver> per resolver, auto_renew, locked,
-whois_privacy, level, headline; a cell starting with = + - @ gets a `'` in front). With none of them the answer is the
+whois_privacy, level, headline, uuid; a cell starting with = + - @ gets a `'` in front; `q` also finds a domain by the
+first eight or more characters of its uuid). With none of them the answer is the
 one it always was. `total` counts every match before `limit`/`offset`, `counts` the matches per state; `limit` and
 `offset` come back when given. Paging and the CSV are what they are for; an ad-hoc question stays a jq over `-j`:
 `hearth-cli admin domains ls --registrar pb --sort=-expires --limit 50`, `hearth-cli admin domains ls --format csv >
@@ -864,31 +871,37 @@ The changes (docs/domains.md "Adding a domain" and after), each on the admin tok
 - `PUT /admin/managed-domains/{domain}/owner` (domain-assign) `{owner: address | id | "none"}` -- the owner and the
   catch-all `@<domain>` in one step; with no user, mail to the domain is refused at RCPT ("Nobody receives mail at
   <domain> here: the domain has no owner in this realm").
-- `PUT /admin/managed-domains/{domain}/nameservers` (domain-set-glue) `{to: "suite" | "registrar", confirm: <domain>}`
+- `PUT /admin/managed-domains/{domain}/nameservers` (domain-set-glue) `{to: "suite" | "registrar", confirm: <domain>, id: <uuid>}`
+  (`uuid` is taken for `id`; both must be the domain's, 400 otherwise -- the refusal never names the id)
   -- 202: setCustom or setDefault, queued as `domains.set-glue`; the row's `pending` shows it until it is made (or
   refused, with `pending.error`). The realm's own domain's glue stays with `hearth registrar glue`.
-- `DELETE /admin/managed-domains/{domain}` (domain-remove) `{confirm: <domain>, force?, restore_registrar_dns?}` -- 202,
+- `DELETE /admin/managed-domains/{domain}` (domain-remove) `{confirm: <domain>, id: <uuid>, force?, restore_registrar_dns?}` -- 202,
   state `removing`, a tombstone (identity 023): refused while an account has its own address at the domain (named);
   a domain a node's config names is removed all the same (the tombstone overrules the config, and the import does not
   bring it back). The addresses at it go, mail is refused ("<domain> was removed from this realm"), the zone is dropped
   once the public resolvers no longer send the domain here (`force`: at the next check; state `removed`), it leaves its
   certificate bundle at the next renewal; `restore_until` says until when it can be restored. No registrar call unless
   `restore_registrar_dns` -- refused for a TEST domain and for a registration not in good standing (expired: nothing
-  to hand back). Mailboxes stay.
+  to hand back). Mailboxes stay. A domain only a config names has no row and no id yet: `sudo hearth domains import`
+  records it first.
 - `POST /admin/managed-domains/{domain}/restore` (domain-restore) -- the removal undone within its time
   (features.domains.keep_days, 14): the state it had, the mail, the zone, the DKIM keys, the addresses at it.
-- `POST /admin/managed-domains/{domain}/buy` (domains-buy) `{registrar?, years?, confirm?, cost?}` -- 202: queued as
-  `domains.buy` for the domains vip holder with the registrar account (the API holds no key). A dry run unless `confirm`
-  (the domain) and `cost` (the registrar's price in dollars, as the dry run said it) are both given; the holder makes the
+- `POST /admin/managed-domains/{domain}/buy` (domains-buy) `{registrar?, years?, confirm?, cost?, quote_id?}` -- 202:
+  queued as `domains.buy` for the domains vip holder with the registrar account (the API holds no key). A dry run unless
+  `confirm` (the domain), `cost` (the registrar's price in dollars, as the dry run said it) and `quote_id` (the dry run's
+  quote: a uuid good for 15 minutes and one order of that domain at that account at that price, identity 025) are all
+  given; `GET /admin/managed-domains/{domain}/buy/{request_id}` (domains-buy-status) answers the request's `state`,
+  `result` (its words), `ready`, `price` and `quote_id` once the holder has answered. The holder makes the
   order only behind every guard of docs/domains.md "Buying a domain" (a ceiling, `features.domains.buy.max_usd`, 0 = off;
   the registrar's own price; not premium; the TLD registrable by API; one at a time; the Idempotency-Key in the
   database first, so asking again never orders twice). The answer: `dry_run`, `request_id`, `price` and `order_id` from
   the purchases recorded for the domain (null before any), `purchases`; the result in words is in list-requests.
 
 hearth-cli: `admin domains add <domain> [--registrar] [--owner] [--dry-run]`, `admin domains assign <domain> <owner>`,
-`admin domains set-glue <domain> <to> <confirm>`, `admin domains remove <domain> <confirm> [--force]
-[--restore-registrar-dns]`, `admin domains restore <domain>`, `admin domains buy <domain> [--registrar] [--confirm
---cost]` (MCP: the tool `domains-buy`, an admin token); the mail domains' counts and DKIM keys are `admin domains
+`admin domains set-glue <domain> <to> --confirm <domain> --id <uuid>`, `admin domains remove <domain> --confirm <domain>
+--id <uuid> [--force] [--restore-registrar-dns]`, `admin domains restore <domain>`, `admin domains buy <domain>
+[--registrar] [--confirm --cost --quote-id]`, `admin domains buy-status <domain> <request_id>` (MCP: the tools
+`domains-buy`, `domains-buy-status`, an admin token); the mail domains' counts and DKIM keys are `admin domains
 mail`. `admin domain <d>` (show-domain) is one domain whatever the realm knows of it: its status from the table
 (`managed`) and, for a mail domain, the counts, DKIM and DNS block; a domain of the table that takes no mail answers
 with `mail_domain` false and the reason, never "no such mail domain".
@@ -1025,7 +1038,8 @@ hearth-cli mail send --to ann@example.com --subject "The plan" --text @plan.txt
 ```
 
 **The tree is the index.** `hearth-cli` reads `GET /api/v1` -- with the account's token, right after `login`
-(and on `hearth-cli update`, and by itself when the cached copy is a day old): the index, like the rest of the
+(and on `hearth-cli update`, and by itself when the cached copy is a day old or another hearth-cli version fetched it --
+a newly installed hearth-cli shows the new commands at once): the index, like the rest of the
 reference, answers a bearer token alone and lists the abilities that account may use, so an administrator's tree
 has the `admin` group and a plain account's has not, and before a sign-in only `login`, `profile` and `--help`
 are there (the help says `sign in first: hearth-cli login <email>`) -- and turns every ability into a subcommand,
