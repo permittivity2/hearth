@@ -181,7 +181,7 @@ GROUP_HELP = {
     ("domains",): "the domains you lease from the realm (it registers them and stays the registrant; you lease their mail for a term): list (your personal <local>.<base domain> first), status, search <regex> (the realm's pool and yours), lease [--years N], renew [--years N], remove (end a lease), give <domain> <account> (offer your lease on), offers, offer accept|decline|withdraw, requests, request ask|approve|decline|withdraw; check <name> [tlds] (can the realm register a name for you)",
     ("domains", "offer"): "an offer of a lease: accept or decline one made to you, withdraw one you made",
     ("domains", "request"): "a request for a lease: ask for one, withdraw yours, approve or decline one for a lease you hold",
-    ("admin", "domains", "account-settings"): "the settings of leases for accounts: the pool (none | unassigned), max_leases, max_open_requests, offer_days, request_days",
+    ("admin", "domains", "account-settings"): "the settings of leases for accounts: the pool (none | unassigned), max_leases, max_open_requests, max_new_per_day, offer_days, request_days",
     ("admin", "domains", "lease-settings"): "the lease terms: lease_max_years (10), lease_grace_days (14), lease_reminder_days (30; 0 = none)",
 }
 

@@ -90,6 +90,21 @@ SKIP: {
     is $rq->expire(minutes => 60), 1, 'one expired'; is $rq->get($id5)->{state}, 'failed', 'failed'; is $rq->get($id5)->{result}, 'no node took it within an hour', 'with the reason';
     $dbh->do("UPDATE fleet.requests SET asked_at = now() - interval '61 minutes', state = 'queued', result = NULL WHERE request_id = ?", undef, $id5);
     is $rq->expire(minutes => 90), 0, 'a longer window: not yet'; is $rq->expire(minutes => 30), 1, 'a shorter one: expired'; is $rq->get($id5)->{result}, 'no node took it within 30 minutes', 'the window in the words';
+    # F4 (the review of 2026-12-30): a row that ends keeps no sealed secret -- expired, cancelled, done or failed
+    my %sealed = (name => 'pb', sealed_key => 'v1:x', key_ref => 'r');
+    my $s1 = $rq->add(kind => 'domains.registrar-add', args => { %sealed }, asked_by => 'cli');
+    $dbh->do("UPDATE fleet.requests SET asked_at = now() - interval '61 minutes' WHERE request_id = ?", undef, $s1);
+    $rq->expire(minutes => 60);
+    is_deeply $rq->get($s1)->{args}, { name => 'pb' }, 'expired: the sealed key and its ref gone, the rest kept';
+    my $s2 = $rq->add(kind => 'domains.registrar-add', args => { %sealed }, asked_by => 'cli');
+    is_deeply $rq->get($s2)->{args}, { %sealed }, 'queued: still there (the node that serves it opens it)';
+    $rq->cancel($s2); is_deeply $rq->get($s2)->{args}, { name => 'pb' }, 'cancelled: gone';
+    my $s3 = $rq->add(kind => 'domains.registrar-add', args => { %sealed }, asked_by => 'cli');
+    my $c3 = $rq->claim(node => 'n', kinds => ['domains.registrar-add']); is $c3->{args}{sealed_key}, 'v1:x', 'claimed: the node gets it';
+    $rq->finish($s3, ok => 0, result => 'x'); is_deeply $rq->get($s3)->{args}, { name => 'pb' }, 'finished: gone';
+    $dbh->do(q{UPDATE fleet.requests SET args = ?::jsonb WHERE request_id = ?}, undef, '{"name":"pb","sealed_key":"v1:x","key_ref":"r"}', $s3);
+    $rq->expire(minutes => 60); is_deeply $rq->get($s3)->{args}, { name => 'pb' }, 'an ended row from before: gone at the next expire';
+    $dbh->do('DELETE FROM fleet.requests WHERE request_id IN (?, ?, ?)', undef, $s1, $s2, $s3);
     # live_account: a purge-account is carried out only for an address that is no live account (the worker asks it first)
     like $rq->live_account('ann@example.com'), qr/^unknown \(the accounts table could not be read/, 'no identity schema: unknown, so refused';
     $schema->apply('identity');

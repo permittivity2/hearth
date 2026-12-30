@@ -100,6 +100,11 @@ my $code = sub () { shift @RC };
     $t->post_ok('/api/v1/admin/registrars' => $H => json => { name => 'x1', type => 'namecheap', user => 'me', client_ip => 'nope', key => 'k' })->status_is(400)->json_like('/error', qr/client_ip must be the IPv4/);
     $t->post_ok('/api/v1/admin/registrars' => $H => json => { name => 'x1', type => 'fake', state_file => '/etc/passwd' })->status_is(400)->json_like('/error', qr/under \/var\/lib\/hearth/);
     $t->post_ok('/api/v1/admin/registrars' => $H => json => { name => 'x1', type => 'fake', state_file => '/var/lib/hearth/x.json', key => 'k' })->status_is(400)->json_like('/error', qr/takes no key/);
+    # F6 (the review of 2026-12-30): a login at a registrar is a short plain word -- it lands in the config
+    $t->post_ok('/api/v1/admin/registrars' => $H => json => { name => 'x1', type => 'namecheap', user => "me\nevil: 1", client_ip => '203.0.113.5', key => 'k' })->status_is(400)->json_like('/error', qr/^user is letters, digits/);
+    $t->post_ok('/api/v1/admin/registrars' => $H => json => { name => 'x1', type => 'namecheap', user => 'u' x 129, client_ip => '203.0.113.5', key => 'k' })->status_is(400)->json_like('/error', qr/1 to 128/);
+    $t->post_ok('/api/v1/admin/registrars' => $H => json => { name => 'x1', type => 'namecheap', user => 'me', username => 'a b', client_ip => '203.0.113.5', key => 'k' })->status_is(400)->json_like('/error', qr/^username is letters, digits/);
+    $t->post_ok('/api/v1/admin/registrars' => $H => json => { name => 'x1', type => 'fake', state_file => '/var/lib/hearth/sub/x.json' })->status_is(400)->json_like('/error', qr/under \/var\/lib\/hearth/);
     $t->post_ok('/api/v1/admin/registrars' => $H => json => { name => 'x1', type => 'fake', color => 'red' })->status_is(400)->json_like('/error', qr/not a field of registrar-add: color/);
     is $dbh->selectrow_array('SELECT count(*) FROM fleet.requests'), $n0, 'nothing queued by any of them';
 }

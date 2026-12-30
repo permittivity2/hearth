@@ -64,6 +64,13 @@ my $P = 'Hearth::Domains::Policy';
     like $may->($ids, $ann, 'pb')->[1], qr/deny rule is "all" \(the default/, 'default: deny all again';
     is $may->($ids, 'nobody@example.com', 'pb')->[0], 0, 'no such account'; like $may->($ids, 'nobody@example.com', 'pb')->[1], qr/no such account/;
     like $may->($ids, $ann, 'Bad Name')->[1], qr/which registrar account/, 'a name that is no account name';
+    # may_register: domains check and a lease of a name the realm does not hold -- no registrar named: the default; an
+    # administrator always, even with no registrar account to name
+    my $reg = sub (@a) { [ Hearth::Domains::Policy::may_register(@a) ] };
+    is_deeply $reg->($ids, $adm, undef), [ 1, undef, undef ], 'may_register: an administrator with no registrar at all';
+    is_deeply $reg->($ids, $adm, undef, candidates => ['pb']), [ 1, undef, 'pb' ], '... the default registrar named back';
+    like $reg->($ids, $ann, undef)->[1], qr/no default registrar/, 'anyone else with no registrar to ask through: refused in words';
+    like $reg->($ids, $ann, undef, candidates => ['pb'])->[1], qr/deny rule is "all"/, '... and with the default: its rules';
     $ids->disable('ann@example.com') if $ids->can('disable');
     $dbh->do(q{UPDATE identity.accounts SET status = 'disabled' WHERE account_id = ?}, undef, $ann);
     like $may->($ids, $ann, 'pb')->[1], qr/ann\@example\.com is not an active account/, 'a suspended account';

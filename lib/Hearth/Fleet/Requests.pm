@@ -99,13 +99,16 @@ RETURNING request_id, kind, args::text AS args, target, asked_by, extract(epoch 
 SQL
 }
 
+# a sealed secret a request carried (a registrar key: sealed_key, key_ref) is for the node that serves it only: a row that
+# ends -- done, failed, cancelled, expired -- keeps none of it (the review of 2026-12-30, F4)
+use constant SCRUB => q{args = args - 'sealed_key' - 'key_ref'};
 sub finish ($self, $id, %o) {
-    my $n = $self->{dbh}->do("UPDATE fleet.requests SET state = ?, ended_at = now(), result = ? WHERE request_id = ? AND state = 'running'", undef, ($o{ok} ? 'done' : 'failed'), $o{result}, $id);
+    my $n = $self->{dbh}->do("UPDATE fleet.requests SET state = ?, ended_at = now(), result = ?, " . SCRUB . " WHERE request_id = ? AND state = 'running'", undef, ($o{ok} ? 'done' : 'failed'), $o{result}, $id);
     return $n && $n > 0 ? 1 : 0;
 }
 
 sub cancel ($self, $id) {
-    my $n = $self->{dbh}->do("UPDATE fleet.requests SET state = 'cancelled', ended_at = now() WHERE request_id = ? AND state = 'queued'", undef, $id);
+    my $n = $self->{dbh}->do("UPDATE fleet.requests SET state = 'cancelled', ended_at = now(), " . SCRUB . " WHERE request_id = ? AND state = 'queued'", undef, $id);
     return $n && $n > 0 ? 1 : 0;
 }
 
@@ -114,7 +117,9 @@ sub cancel ($self, $id) {
 sub expire ($self, %o) {
     my $m = $o{minutes} // 60;
     my $words = $m == 60 ? 'an hour' : $m % 60 == 0 ? ($m / 60) . ' hours' : "$m minutes";
-    my $n = $self->{dbh}->do("UPDATE fleet.requests SET state = 'failed', ended_at = now(), result = ? WHERE state = 'queued' AND asked_at < now() - make_interval(mins => ?)", undef, "no node took it within $words", $m + 0);
+    my $n = $self->{dbh}->do("UPDATE fleet.requests SET state = 'failed', ended_at = now(), result = ?, " . SCRUB . " WHERE state = 'queued' AND asked_at < now() - make_interval(mins => ?)", undef, "no node took it within $words", $m + 0);
+    # and any row that ended before this release with a sealed secret still in it
+    $self->{dbh}->do("UPDATE fleet.requests SET " . SCRUB . " WHERE state IN ('done', 'failed', 'cancelled') AND ((args -> 'sealed_key') IS NOT NULL OR (args -> 'key_ref') IS NOT NULL)");
     return $n && $n > 0 ? $n + 0 : 0;
 }
 

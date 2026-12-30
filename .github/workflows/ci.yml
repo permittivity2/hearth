@@ -153,6 +153,7 @@ jobs:
           hearth-cli -j account domains | grep '"items"' >/dev/null       # an account's own domains (my-domains)
           hearth-cli -j domains list | grep '"personal_domain"' >/dev/null     # leasing domains (identity 028): the personal <local>.<bd> first
           hearth-cli -j admin domains account-settings show | grep '"pool": "none"' >/dev/null      # the pool is off by default
+          hearth-cli -j admin domains account-settings show | grep '"max_new_per_day": 10' >/dev/null      # requests and offers an account makes a day (the review of 2026-12-30, F1)
           hearth-cli -j admin domains lease-settings show | grep '"lease_max_years": 10' >/dev/null      # the lease terms' defaults
           hearth-cli -j admin domains add other.example --registrar none --dry-run | grep '"steps"' >/dev/null      # domain-add's plan (identity 022): nothing written
           hearth-cli logout >/dev/null

@@ -254,7 +254,9 @@ the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or
   relay carries it, the MCP server runs on it, and the same scope rule holds (a `read` token answers `403 this
   token may only read` on a write). **What it may not do:** the account's own doors -- every `/auth/` ability but
   `introspect` (sessions, the password, personal tokens, the second factor, the connected apps themselves) and
-  `set-account` (the recovery address) -- answer `403 {"error": "an app's token may not do this: ..."}`: an AI client
+  `set-account` (the recovery address), and what hands a leased domain away (`domains-remove`, `domains-give`,
+  `domains-request-approve`, whether or not the account has a second factor) -- answer
+  `403 {"error": "an app's token may not do this: ..."}`: an AI client
   must never change a password, mint a token that outlives its consent or move the recovery address (the sign-out
   ability is among them: the person disconnects the app, or the app revokes its token at the login). A write
   through an app's token is audited with `app: <its name>` beside `via: api`, so Activity says which app did it.

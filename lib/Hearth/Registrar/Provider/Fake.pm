@@ -30,10 +30,17 @@ sub validate_cfg ($class, $name, $cfg) {
     return ();
 }
 
+# where an added account's state file may be: a JSON file right under /var/lib/hearth (root writes it at the account's
+# first write, so an account added through a request of the queue -- registrar-add -- never names another file;
+# Hearth::API::Admin::registrar_add refuses the same before it queues anything)
+use constant STATE_FILE_RE => qr{^/var/lib/hearth/[A-Za-z0-9._-]+\.json$};
+sub state_file_ok ($class, $f) { return defined $f && !ref $f && $f =~ STATE_FILE_RE ? 1 : 0 }
+
 # `hearth registrar provider add <name> --type fake --state-file <path>`: no key at all
 sub add_spec ($class) {
     return { secret_lines => 0, secret_what => '', refuse => [qw(user client-ip sandbox username key-file)], cfg => sub ($o) {
         die "usage: hearth registrar provider add: --state-file <path> is required for type fake\n" unless defined $o->{'state-file'} && length $o->{'state-file'};
+        die "usage: hearth registrar provider add: --state-file must be a JSON file right under /var/lib/hearth/ (e.g. /var/lib/hearth/registrar-fake.json)\n" unless $class->state_file_ok($o->{'state-file'});
         return ({ state_file => $o->{'state-file'} }, "fake, state in $o->{'state-file'}");
     } };
 }

@@ -44,9 +44,14 @@ use Hearth::Domains::Store ();
 
 use constant POOLS  => qw(none unassigned);
 # name => [ default, min, max ] (pool: one of POOLS)
-use constant NUMBERS => { offer_days => [ 14, 1, 365 ], request_days => [ 14, 1, 365 ], max_open_requests => [ 5, 0, 100 ], max_leases => [ 3, 0, 1000 ],
+# max_new_per_day: the requests and offers one account may make in any 24 hours (each mails someone: the holder, the
+# administrators, the account offered to), so no account turns them into a stream of mail
+use constant NUMBERS => { offer_days => [ 14, 1, 365 ], request_days => [ 14, 1, 365 ], max_open_requests => [ 5, 0, 100 ], max_leases => [ 3, 0, 1000 ], max_new_per_day => [ 10, 0, 1000 ],
                           lease_max_years => [ 10, 1, 10 ], lease_grace_days => [ 14, 0, 365 ], lease_reminder_days => [ 30, 0, 365 ] };
-use constant ACCOUNT_SETTINGS => qw(pool max_leases max_open_requests offer_days request_days);
+use constant ACCOUNT_SETTINGS => qw(pool max_leases max_open_requests max_new_per_day offer_days request_days);
+# the administrators are mailed about one account's requests for domains leased to nobody at most this often a day (the
+# requests beyond it are still made: admin-domain-requests lists them)
+use constant ADMIN_MAILS_PER_DAY => 3;
 use constant LEASE_SETTINGS => qw(lease_max_years lease_grace_days lease_reminder_days);
 use constant SETTING_NAMES => (ACCOUNT_SETTINGS, LEASE_SETTINGS);
 use constant DEFAULT_POOL => 'none';
@@ -539,6 +544,26 @@ sub remove ($x, $me, $domain, %o) {
 
 sub _note ($t) { my $n = $t // ''; $n =~ s/[\r\n\t]+/ /g; $n =~ s/^\s+|\s+$//g; _x(400, 'the note is at most 500 characters') if length $n > 500; return $n }
 
+# F1 (the 2026-12-30 review): a request or an offer mails someone, so an account makes at most max_new_per_day of them in
+# any 24 hours (both kinds together), and asks again for a domain -- or offers it again to the same account -- only once
+# request_days / offer_days have passed since its last one was withdrawn or declined
+sub _new_today ($x, $me) {
+    my ($n) = _dbh($x)->selectrow_array(q{SELECT (SELECT count(*) FROM identity.domain_requests WHERE account_id = ? AND created_at > now() - interval '1 day')
+                                               + (SELECT count(*) FROM identity.domain_offers WHERE from_account = ? AND created_at > now() - interval '1 day')}, undef, $me->{account_id}, $me->{account_id});
+    return $n + 0;
+}
+sub _daily_refusal ($x, $me) {
+    my $max = _settings($x)->{max_new_per_day};
+    my $n = _new_today($x, $me);
+    _x(429, "you made $n requests and offers of leases in the last day: the realm allows $max a day (try again tomorrow)") if $n >= $max;
+    return 1;
+}
+sub _again_refusal ($x, $what, $d, $sql, @bind) {
+    my ($until) = _dbh($x)->selectrow_array($sql, undef, @bind);
+    _x(429, "your last $what for $d was withdrawn or declined: it may be made again from " . _iso($until)) if defined $until;
+    return 1;
+}
+
 sub _offer ($x, $row, $from, $to, %o) {
     my $d = $row->{domain};
     my $s = _settings($x);
@@ -553,13 +578,19 @@ sub give ($x, $me, $domain, $to_text, %o) {
     my $d = _norm($domain);
     _personal_refusal($x, $me, $d);
     my $note = _note($o{note});
-    my $to = _account($x, $to_text);
-    _x(400, 'you cannot offer a lease to yourself') if $to->{account_id} == $me->{account_id};
-    _x(409, "$to->{email} is not active: it cannot take a lease") unless ($to->{status} // '') eq 'active';
+    # an unknown address and an account that is not active answer alike: the answer never says which addresses are accounts
+    my $to = eval { _account($x, $to_text) };
+    _x(400, 'name the account by its address') unless length _norm($to_text);
+    _x(400, 'you cannot offer a lease to yourself') if $to && $to->{account_id} == $me->{account_id};
+    _x(400, 'the lease cannot be offered to that address') unless $to && ($to->{status} // '') eq 'active';
+    my $s = _settings($x);
     my $offer = _locked($x, $d, sub ($row) {
         _x(404, "$d is not one of the realm's domains") unless $row && !_gone($row);
         _x(403, "you do not lease $d") unless _mine($me, $row);
         _accounts_at_refusal($x, $d);
+        _daily_refusal($x, $me);
+        _again_refusal($x, 'offer of it to that account', $d, q{SELECT ended_at + make_interval(days => ?::int) FROM identity.domain_offers WHERE domain = ? AND from_account = ? AND to_account = ? AND state IN ('withdrawn', 'declined')
+                                                                  AND ended_at > now() - make_interval(days => ?::int) ORDER BY ended_at DESC LIMIT 1}, $s->{offer_days}, $d, $me->{account_id}, $to->{account_id}, $s->{offer_days});
         return _offer($x, $row, $me, $to, note => $note);
     });
     _audit($x, $me->{account_id}, 'domain.offered', domain => $d, to => $to->{email}, offer_id => $offer->{offer_id} + 0);
@@ -654,6 +685,9 @@ sub request ($x, $me, $domain, %o) {
         _x(409, "you have $open open request" . ($open == 1 ? '' : 's') . ": the realm allows $s->{max_open_requests} at a time (withdraw one, or wait for an answer)") if $open >= $s->{max_open_requests};
         my ($dup) = _dbh($x)->selectrow_array(q{SELECT request_id FROM identity.domain_requests WHERE account_id = ? AND domain = ? AND state = 'open'}, undef, $me->{account_id}, $d);
         _x(409, "you asked for $d already (request $dup): wait for the answer") if $dup;
+        _daily_refusal($x, $me);
+        _again_refusal($x, 'request', $d, q{SELECT ended_at + make_interval(days => ?::int) FROM identity.domain_requests WHERE domain = ? AND account_id = ? AND state IN ('withdrawn', 'declined')
+                                             AND ended_at > now() - make_interval(days => ?::int) ORDER BY ended_at DESC LIMIT 1}, $s->{request_days}, $d, $me->{account_id}, $s->{request_days});
         my ($id) = _dbh($x)->selectrow_array(q{INSERT INTO identity.domain_requests (domain, account_id, holder_id, message, term_years, expires_at) VALUES (?, ?, ?, ?, ?, now() + make_interval(days => ?::int)) RETURNING request_id},
                                               undef, $d, $me->{account_id}, $row->{account_id}, $msg, $years, $s->{request_days});
         return _dbh($x)->selectrow_hashref('SELECT * FROM identity.domain_requests WHERE request_id = ?', undef, $id);
@@ -662,9 +696,11 @@ sub request ($x, $me, $domain, %o) {
     my $until = _iso($req->{expires_at});
     my $holder = _email_of($x, $req->{holder_id});
     my $body = "$me->{email} asks for the lease of $d." . (length $msg ? "\nTheir message: $msg" : '') . "\n\nThe request runs until $until.";
+    # the administrators hear of one account's requests at most ADMIN_MAILS_PER_DAY times a day (this one counted)
+    my ($to_admins) = defined $holder ? (0) : _dbh($x)->selectrow_array(q{SELECT count(*) FROM identity.domain_requests WHERE account_id = ? AND holder_id IS NULL AND created_at > now() - interval '1 day'}, undef, $me->{account_id});
     my @told = defined $holder
         ? _mail($x, $holder, "$me->{email} asks for your lease of $d", "$body\nApprove (the lease goes to them at once, with what is left of its term): " . _cli_hint() . " request approve $d $me->{email}\nDecline: " . _cli_hint() . " request decline $d $me->{email}")
-        : map { _mail($x, $_, "$me->{email} asks for a lease of $d", "$body\n$d is leased to nobody (asked for $years year" . ($years == 1 ? '' : 's') . "). Answer with: hearth-cli admin domains answer-request $req->{request_id} approve|decline") } _admins($x);
+        : map { _mail($x, $_, "$me->{email} asks for a lease of $d", "$body\n$d is leased to nobody (asked for $years year" . ($years == 1 ? '' : 's') . "). Answer with: hearth-cli admin domains answer-request $req->{request_id} approve|decline") } ($to_admins <= ADMIN_MAILS_PER_DAY ? _admins($x) : ());
     my @mine = _mail($x, $me->{email}, "You asked for the lease of $d", "Your request for $d went to " . (defined $holder ? 'its holder' : 'the administrators') . ". It runs until $until.\nWithdraw it: " . _cli_hint() . " request withdraw $d");
     # the asker is never told the holder's address: `mailed` names the asker's own, `notified` whether the holder (or the administrators) got theirs
     return { %{ request_item($x, $req, $me) }, said => "Your request for $d went to " . (defined $holder ? 'its holder' : 'the realm\'s administrators') . "; it runs until $until.", mailed => \@mine, notified => (@told ? JSON::PP::true : JSON::PP::false) };

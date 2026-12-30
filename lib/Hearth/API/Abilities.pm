@@ -430,7 +430,7 @@ my @ACCOUNT = (
         id => 'domains-remove', title => 'End a lease', method => 'DELETE', path => '/domains/#domain', who => 'signed-in', scope => 'write',
         summary => 'End your lease of a domain now: it goes back to the realm leased to nobody, and mail to addresses at it is refused from now on.',
         description => 'Type the domain\'s name again in `confirm`. The catch-all goes, and so do your own address rows at the domain (an alias or a block of an address at it): the realm\'s mail servers refuse mail to it at RCPT ("Nobody receives mail at <domain> here"). The lease ends (`removed`), an open offer of it is void; the open requests for it go to the administrators. The realm\'s registration, its DNS and your mailbox are untouched. '
-                     . 'With a second factor enrolled, `code` (or `recovery_code`) is needed too. Your personal <local>.<base_domain> can never be removed. Audited (domain.released) and mailed to you.',
+                     . 'With a second factor enrolled, `code` (or `recovery_code`) is needed too. Your personal <local>.<base_domain> can never be removed. Audited (domain.released) and mailed to you. Never with an app\'s token (OAuth): an app does not hand a lease away, whether or not the account has a second factor (403).',
         params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.org' },
                     { name => 'confirm', in => 'body', required => 1, about => 'The domain\'s name, typed again.', example => 'example.org' },
                     { name => 'code', in => 'body', about => 'With a second factor enrolled: the app\'s six digits or a mailed code\'s ten.', example => '492039' },
@@ -443,7 +443,8 @@ my @ACCOUNT = (
         id => 'domains-give', title => 'Offer my lease to another account', method => 'POST', path => '/domains/#domain/offer', who => 'signed-in', scope => 'write', status => 201,
         summary => 'Offer the lease of a domain you hold to another account of the realm, with what is left of its term. It stays yours until they accept; the offer runs 14 days.',
         description => 'Makes an offer (domains-offers lists it) and mails both of you. The lease stays yours -- the domain\'s mail still comes to you -- until the other account accepts (domains-offer-accept), and then goes on with the same end; you may withdraw the offer until then (domains-offer-withdraw). It runs `offer_days` (14 by default) and then expires. One open offer per domain at a time. Nothing changes at the registrar: the realm stays the registrant. '
-                     . 'With a second factor enrolled, `code` (or `recovery_code`) is needed too. Audited (domain.offered).',
+                     . 'An account makes at most `max_new_per_day` (10 by default) requests and offers together in any 24 hours, and offers a domain to the same account again only `offer_days` after its last offer to it was withdrawn or declined (429 says from when). '
+                     . 'With a second factor enrolled, `code` (or `recovery_code`) is needed too. Audited (domain.offered). Never with an app\'s token (OAuth): an app does not hand a lease away, whether or not the account has a second factor (403).',
         params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.org' },
                     { name => 'to', in => 'body', required => 1, about => 'The address of the account to offer the lease to.', example => 'ann@example.com' },
                     { name => 'note', in => 'body', about => 'A line for them (500 characters at most).', example => 'yours if you want it' },
@@ -451,7 +452,7 @@ my @ACCOUNT = (
                     { name => 'recovery_code', in => 'body', about => 'A recovery code instead.', example => 'K7PQ2-XM4HC' } ],
         body => '{"to": "ann@example.com", "note": "yours if you want it"}',
         response => '{"offer_id": 4, "domain": "example.org", "from": "you@example.com", "from_realm": false, "to": "ann@example.com", "state": "open", "note": "yours if you want it", "created_at": "2026-12-30T10:00:00Z", "expires_at": "2027-01-13T10:00:00Z", "ended_at": null, "lease": {"carried": true, "expires_at": "2027-12-30T10:00:00Z", "days_left": 365, "term_years": 1}, "direction": "outgoing", "said": "The lease of example.org is offered to ann@example.com until 2027-01-13T10:00:00Z: it stays yours until they accept.", "mailed": ["ann@example.com", "you@example.com"]}',
-        notes => [ 'Not leased by you: 403. No such account: 404. An open offer of it already: 409.' ],
+        notes => [ 'Not leased by you: 403. An address that is no active account of the realm: 400, the same words whether it is unknown or not active. An open offer of it already: 409. Over the day\'s limit, or offered to that account again too soon: 429.' ],
     },
     {
         id => 'domains-offer-withdraw', title => 'Withdraw an offer I made', method => 'DELETE', path => '/domains/#domain/offer', who => 'signed-in', scope => 'write',
@@ -477,13 +478,14 @@ my @ACCOUNT = (
         id => 'domains-request', title => 'Ask for the lease of a domain', method => 'POST', path => '/domains/#domain/request', who => 'signed-in', scope => 'write', status => 201,
         summary => 'Ask the holder of a domain\'s lease to hand it on to you -- or the realm\'s administrators for a domain leased to nobody. Runs 14 days; at most 5 open at a time.',
         description => 'Mails the holder (who answers with domains-request-approve or -decline: approving hands the lease on with what is left of its term) or, for a domain leased to nobody that the realm does not lease from its pool, every administrator (admin-domain-request-answer: approving begins a new lease of the `years` asked). The holder\'s address is not shown to you. A domain free to lease answers 409 (domains-lease takes it). '
-                     . 'One open request per domain; at most `max_open_requests` (5 by default) open at a time; each runs `request_days` (14 by default). Your personal <local>.<base_domain> cannot be requested. Audited (domain.requested).',
+                     . 'One open request per domain; at most `max_open_requests` (5 by default) open at a time; each runs `request_days` (14 by default). Your personal <local>.<base_domain> cannot be requested. '
+                     . 'At most `max_new_per_day` (10 by default) requests and offers together in any 24 hours, and a domain is asked for again only `request_days` after your last request for it was withdrawn or declined (429 says from when). The administrators are mailed about one account\'s requests at most 3 times a day: the rest are made all the same (`notified` false; admin-domain-requests lists them). Audited (domain.requested).',
         params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.org' },
                     { name => 'message', in => 'body', about => 'A line for the holder (500 characters at most).', example => 'I run the shop of that name' },
                     { name => 'years', in => 'body', about => 'For a domain leased to nobody: the term asked for, 1 to lease_max_years (1 when left out).', example => '1' } ],
         body => '{"message": "I run the shop of that name"}',
         response => '{"request_id": 9, "domain": "example.org", "from": "you@example.com", "to": "the holder", "state": "open", "message": "I run the shop of that name", "created_at": "2026-12-30T10:00:00Z", "expires_at": "2027-01-13T10:00:00Z", "ended_at": null, "lease": {"carried": true, "expires_at": "2027-12-30T10:00:00Z", "days_left": 365}, "direction": "outgoing", "said": "Your request for example.org went to its holder; it runs until 2027-01-13T10:00:00Z.", "mailed": ["you@example.com"], "notified": true}',
-        notes => [ '`mailed` names your own address only; `notified` says whether the holder (or the administrators) got theirs -- the holder\'s address is never in the answer.', 'Your personal domain, the realm\'s base domain, one you lease already: 409. A domain free to lease: 409.' ],
+        notes => [ '`mailed` names your own address only; `notified` says whether the holder (or the administrators) got theirs -- the holder\'s address is never in the answer.', 'Your personal domain, the realm\'s base domain, one you lease already: 409. A domain free to lease: 409. Over the day\'s limit, or asked again too soon after a withdrawal or a decline: 429.' ],
     },
     {
         id => 'domains-request-withdraw', title => 'Withdraw my request for a lease', method => 'DELETE', path => '/domains/#domain/request', who => 'signed-in', scope => 'write',
@@ -494,7 +496,7 @@ my @ACCOUNT = (
     {
         id => 'domains-request-approve', title => 'Hand my lease to the account that asked', method => 'POST', path => '/domains/#domain/request/approve', who => 'signed-in', scope => 'write',
         summary => 'Approve a request for a lease you hold: it goes on to the account that asked at once, with what is left of its term (asking was its consent); both of you are mailed.',
-        description => '`account` names the asker when several ask for the domain (one alone is taken by itself). The holder and the catch-all move in one step, your own address rows at the domain go, an open offer of it is void; the lease keeps its end. With a second factor enrolled, `code` (or `recovery_code`) is needed too. Audited (domain.request-approved).',
+        description => '`account` names the asker when several ask for the domain (one alone is taken by itself). The holder and the catch-all move in one step, your own address rows at the domain go, an open offer of it is void; the lease keeps its end. With a second factor enrolled, `code` (or `recovery_code`) is needed too. Audited (domain.request-approved). Never with an app\'s token (OAuth): an app does not hand a lease away, whether or not the account has a second factor (403).',
         params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.org' },
                     { name => 'account', in => 'body', about => 'The address of the account that asked (needed when several ask).', example => 'bob@example.com' },
                     { name => 'code', in => 'body', about => 'With a second factor enrolled: the app\'s six digits or a mailed code\'s ten.', example => '492039' },
@@ -2445,21 +2447,22 @@ my @ADMIN = (
     {
         id => 'domains-account-settings', title => 'Show the settings of leases for accounts', method => 'GET', path => '/admin/settings/domains-account', who => 'admin',
         summary => 'Whether the realm leases its domains leased to nobody from a pool, how many an account may lease, and how long offers and requests run.',
-        description => '`pool`: `none` (the default: nothing is leased from a pool; requests for a domain leased to nobody go to the administrators) or `unassigned` (every domain leased to nobody may be leased by any account in good standing); `max_leases` (3): how many domains an account may lease; `max_open_requests` (5); `offer_days` (14); `request_days` (14). '
+        description => '`pool`: `none` (the default: nothing is leased from a pool; requests for a domain leased to nobody go to the administrators) or `unassigned` (every domain leased to nobody may be leased by any account in good standing); `max_leases` (3): how many domains an account may lease; `max_open_requests` (5); `max_new_per_day` (10): the requests and offers one account may make in any 24 hours (each mails someone); `offer_days` (14); `request_days` (14) -- also how long after a withdrawal or a decline the same request (or offer to the same account) waits. '
                      . 'The realm\'s settings (identity.settings) over features.domains.accounts.<name> in the config over the defaults; `custom` names the ones set here. The term, the grace and the reminder are domains-lease-settings.',
-        response => '{"pool": "none", "max_leases": 3, "max_open_requests": 5, "offer_days": 14, "request_days": 14, "custom": [], "updated_at": null, "updated_by": null}',
+        response => '{"pool": "none", "max_leases": 3, "max_open_requests": 5, "max_new_per_day": 10, "offer_days": 14, "request_days": 14, "custom": [], "updated_at": null, "updated_by": null}',
     },
     {
         id => 'set-domains-account-settings', title => 'Set the settings of leases for accounts', method => 'PUT', path => '/admin/settings/domains-account', who => 'admin',
-        summary => 'Change any of pool, max_leases, max_open_requests, offer_days, request_days -- or put one back to its default.',
-        description => 'A field left out stays as it is; `default` (the word) or null puts it back. `pool` is none or unassigned; the numbers are whole: offer_days and request_days 1 to 365, max_open_requests 0 to 100, max_leases 0 to 1000. An offer or request already made keeps its time. Audited (domains.account-settings).',
+        summary => 'Change any of pool, max_leases, max_open_requests, max_new_per_day, offer_days, request_days -- or put one back to its default.',
+        description => 'A field left out stays as it is; `default` (the word) or null puts it back. `pool` is none or unassigned; the numbers are whole: offer_days and request_days 1 to 365, max_open_requests 0 to 100, max_new_per_day 0 to 1000, max_leases 0 to 1000. An offer or request already made keeps its time. Audited (domains.account-settings).',
         params => [ { name => 'pool', in => 'body', about => 'none or unassigned (or default).', example => 'unassigned' },
                     { name => 'max_leases', in => 'body', about => 'Domains an account may lease (or default).', example => '3' },
                     { name => 'max_open_requests', in => 'body', about => 'Open requests an account may have (or default).', example => '5' },
+                    { name => 'max_new_per_day', in => 'body', about => 'Requests and offers an account may make in any 24 hours (or default).', example => '10' },
                     { name => 'offer_days', in => 'body', about => 'How long an offer runs (or default).', example => '14' },
                     { name => 'request_days', in => 'body', about => 'How long a request runs (or default).', example => '14' } ],
         body => '{"pool": "unassigned"}',
-        response => '{"pool": "unassigned", "max_leases": 3, "max_open_requests": 5, "offer_days": 14, "request_days": 14, "custom": ["pool"], "updated_at": "2026-12-30T10:00:00Z", "updated_by": "admin@example.com", "said": "Set: pool unassigned."}',
+        response => '{"pool": "unassigned", "max_leases": 3, "max_open_requests": 5, "max_new_per_day": 10, "offer_days": 14, "request_days": 14, "custom": ["pool"], "updated_at": "2026-12-30T10:00:00Z", "updated_by": "admin@example.com", "said": "Set: pool unassigned."}',
     },
     {
         id => 'domains-lease-settings', title => 'Show the lease terms', method => 'GET', path => '/admin/settings/domains-lease', who => 'admin',
@@ -2552,6 +2555,10 @@ sub chat    { return map { complete($_) } @CHAT }
 sub admin   { return map { complete($_) } @ADMIN }
 sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), billing(), chat(), admin()) }
 
+# what an app's token (OAuth, kind app) may never do: the auth group but check-token, the recovery address (set-account), and
+# what hands a leased domain away (remove, give, approve a request) -- Hearth::API::App refuses them, the reference says so
+use constant NOT_FOR_APPS_IDS => qw(set-account domains-remove domains-give domains-request-approve);
+sub not_for_apps ($a) { return (($a->{path} // '') =~ m{^/auth(?:/|$)} && ($a->{id} // '') ne 'check-token') || (grep { $_ eq ($a->{id} // '') } NOT_FOR_APPS_IDS) ? 1 : 0 }
 sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
 sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }
 

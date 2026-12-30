@@ -180,8 +180,11 @@ sub provider_add ($self, @args) {
 # { name, type, impl, cfg, desc, key_file, lines }; write_account writes the key file (0600, root) and then the config
 # drop-in, and answers { path }. Both die with the sentence. $o holds the add options as the command line names them
 # (type, user, client-ip, sandbox, username, state-file, key-file).
+# a login at a registrar (--user, --username): a short plain word, since it is written into the config
+use constant LOGIN_RE => qr/^[\w.\@+-]{1,128}$/a;
 sub plan_account ($self, $name, $o) {
     die "usage: hearth registrar provider add: the name '$name' must be lower-case letters, digits and dashes\n" unless $name =~ /^[a-z][a-z0-9-]*$/;
+    for my $k (qw(user username)) { die "usage: hearth registrar provider add: --$k is letters, digits and . _ \@ + - (1 to 128 of them)\n" if defined $o->{$k} && $o->{$k} !~ LOGIN_RE }
     my $type = $o->{type} // 'namecheap';
     my $impl = Hearth::Registrar::Provider->class_of($type)
         or die "usage: hearth registrar provider add: unknown type '$type' (one of: " . join(', ', Hearth::Registrar::Provider->types) . ")\n";

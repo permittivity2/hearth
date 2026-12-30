@@ -656,8 +656,9 @@ sub request_buy ($self, $args = {}) {
         if $real && (!defined $args->{asked_at} || $args->{asked_at} !~ /^\d+$/ || $self->now - $args->{asked_at} > BUY_FRESH);
     die "domains.buy: the order names no quote (it was asked by a page or an API node older than identity 025) -- ask again: a dry run first gives the quote\n" if $real && !defined $args->{quote};
     my $x = $self->buy_ctx($args->{registrar}, by => $args->{asked_by} // 'the admin page');
-    # (an administrator asked: domains-buy is the administrator's ability, so no may_purchase here -- an order for an
-    # ordinary account names it as $x->{buyer}, and Hearth::Domains::Buy asks Hearth::Domains::Policy::may_purchase)
+    # the account that asked is the buyer: Hearth::Domains::Buy asks Hearth::Domains::Policy::may_purchase for it (an
+    # administrator always may -- domains-buy is the administrator's ability -- so the rules hold the day another path asks)
+    $x->{buyer} = $args->{asked_by} if defined $args->{asked_by} && !ref $args->{asked_by} && $args->{asked_by} =~ /\@/;
     if (!$real) {
         my $q = Hearth::Domains::Buy::quote($x, $d, years => $args->{years} // 1);
         # the last line, when nothing stands in the way, is the one the admin page reads for its second step (Buy <d> for $X)

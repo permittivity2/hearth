@@ -350,7 +350,7 @@ hearth-cli admin domains registrars ls                        # registrars: ever
 hearth-cli admin domains registrars types                     # registrar-types: what adding each type takes, what each can do
 hearth-cli admin domains registrars show pb                   # registrar: one account and its recent purchases
 hearth-cli admin domains registrars add pb --type porkbun --wait    # registrar-add: the key asked for at the prompt (two lines for porkbun)
-hearth-cli admin domains registrars add nc --type namecheap --user you --client-ip 203.0.113.5
+hearth-cli admin domains registrars add nc --type namecheap --user you --client-ip 203.0.113.5    # user/username: letters, digits, . _ @ + - (1-128)
 hearth-cli admin domains registrars verify pb                 # registrar-verify: one cheap read at the registrar; status <request_id> shows it
 hearth-cli admin domains registrars default pb                # set-registrar-default (a fresh code is asked for)
 hearth-cli admin domains registrars cap pb --max-usd 25 --days 7    # set-registrar-cap (0 = no limit; default = $0.01 a day, off)
@@ -369,8 +369,11 @@ sudo hearth domains registrars ls|types|show|add|verify|default|cap|allow|deny .
   (`Hearth::Registrar::Seal`: AES-256-GCM under a key derived from the realm's login secret, bound to the account's name
   and the request): the holder opens it, writes `/etc/hearth/secrets/registrar-<name>.key` (root, 0600) and the config
   drop-in (what `hearth registrar provider add` does), checks the account once and records the check. The sealed copy is
-  removed from the queue the minute the request has run, failed or expired; list-requests never answers it; the key is
-  never answered, logged or audited. The holder needs the registrar feature enabled; the other members of a pool take the
+  removed from the queue the minute the request has run, failed or expired -- by the domains node, and by
+  `Hearth::Fleet::Requests` itself whenever a row ends (done, failed, cancelled, or expired by any node's worker, so a realm
+  with no domains node up keeps no copy either); list-requests never answers it; the key is never answered, logged or
+  audited. A fake account's `state_file` must be a JSON file right under `/var/lib/hearth/`, and `user`/`username` are
+  letters, digits and `. _ @ + -` (1 to 128): checked by the API and again by the node that writes the config. The holder needs the registrar feature enabled; the other members of a pool take the
   account with `sudo hearth export | sudo hearth import` (the request's words say so).
 - **The default registrar for buying** is the realm's choice (`identity.settings` `domains_default_registrar`), else the
   only account that registers by API. A purchase that names no account uses it (where the node holds it). When a second
@@ -387,7 +390,8 @@ sudo hearth domains registrars ls|types|show|add|verify|default|cap|allow|deny .
   $account, $registrar_account)` answers (1) or (0, the reason)): administrators always; anyone else is refused when
   `deny` names them and allowed when `allow` does. Each rule is "all", "none" or a list of addresses and account ids; the
   defaults are allow "none", deny "all" -- **deny wins**, so nobody but the administrators buys until an administrator
-  sets deny to none or a list, and allows the account.
+  sets deny to none or a list, and allows the account. The fleet request `domains.buy` names the account that asked
+  (`asked_by`) as the buyer, so every order is asked this question (the administrator who asked always may).
 - **Changing a cap, a rule or the default asks for a fresh second-factor code** on top of the admin token
   (`Hearth::Identity::StepUp`, purpose `registrars.settings`); a bad value is refused before the code is looked at. Every
   change is audited `settings.changed` (name registrar_cap, registrar_allow, registrar_deny or domains_default_registrar,
@@ -522,12 +526,21 @@ administrators) or `unassigned`. An account leases at most `max_leases` domains 
 **Offers** hand a lease on with what is left of its term (the same `expires_at`); the lease stays with the giver until
 the offer is accepted; one open offer per domain; offers run `offer_days` (14) and then expire (read lazily). An offer
 whose lease changed hands meanwhile is void when it is accepted. An administrator offers a lease of a domain leased to
-nobody for a term (`admin domains give <domain> <account> --years N`); it begins when the account accepts.
+nobody for a term (`admin domains give <domain> <account> --years N`); it begins when the account accepts. An offer to an
+address that is no active account of the realm answers one 400, the same whether the address is unknown or the account
+is not active, so the answer never tells which addresses are accounts.
 
 **Requests** go to the holder (whose address the asker never sees) or, for a domain leased to nobody, to every
 administrator; at most `max_open_requests` (5) open at a time, each runs `request_days` (14). Approving hands the lease on
 at once with what is left of its term (asking was the asker's consent); the administrators' approval begins a new lease
 of the years the asker asked for (`admin domains answer-request <id> approve|decline`).
+
+**No stream of mail.** Every request and offer mails someone, so: an account makes at most `max_new_per_day` (10)
+requests and offers together in any 24 hours (a withdrawal gives none back; 429 beyond it); a domain is asked for again
+only `request_days` after the account's last request for it was withdrawn or declined, and offered to the same account
+again only `offer_days` after its last offer to it was withdrawn or declined (429, saying from when); and the
+administrators are mailed about one account's requests at most 3 times a day -- the rest are made all the same
+(`notified` false) and `admin domains requests` lists them.
 
 **The search** takes a small, safe part of a regex: at most 64 characters; letters, digits, `-`; `\.` `\-` `\d`; `.`;
 classes `[a-z0-9.-]` (with `^` and ranges); groups `( | )` with no quantifier after them; `^ $`; at most four quantifiers
@@ -536,11 +549,14 @@ forms. Perl cannot interrupt one regex match with a signal, so the bound is the 
 written) plus a half-second clock checked between names.
 
 **A second factor.** An account with one enrolled sends `code` (or `recovery_code`) with remove, give and request
-approve, as with changing its recovery address.
+approve, as with changing its recovery address. **Never an app:** an OAuth app's token is refused those three (403),
+whether or not the account has a factor -- an app reads leases and may ask for one, but never hands one away (as with
+`set-account`; `Hearth::API::Abilities::not_for_apps`).
 
 **Can the realm register a name for you?** `domains check` asks the realm's registrar whether names are free and at
 what price, for the accounts that may ask the realm to register through that registrar account
-(`Hearth::Domains::Policy::may_purchase`: the administrators until the registrar settings say more) -- a read through
+(`Hearth::Domains::Policy::may_register`: with no `registrar` named, the default registrar; the administrators always,
+anyone else as that registrar account's allow and deny rules say, below "Registrar accounts") -- a read through
 the node that holds the registrar account (the fleet request `domains.available`), never a registration. The realm
 registering a new domain for a lease is not built yet: an administrator registers it (domains-buy, above) and offers its
 lease; `domains lease` of a name the realm does not hold answers 409 saying so.
@@ -548,7 +564,7 @@ lease; `domains lease` of a name the realm does not hold answers 409 saying so.
 **The administrator** (`hearth-cli admin domains ...`): `offers [--state] [--domain]`, `requests`, `give <domain> <account>
 [--years N]` (a domain leased to nobody), `revoke <domain> --confirm <domain> [--reason]` (ends an account's lease; for a
 domain leased to nobody, withdraws the realm's open offer), `answer-request <id> approve|decline`, `account-settings
-show|set` (`--pool none|unassigned`, `--max-leases`, `--max-open-requests`, `--offer-days`, `--request-days`) and
+show|set` (`--pool none|unassigned`, `--max-leases`, `--max-open-requests`, `--max-new-per-day`, `--offer-days`, `--request-days`) and
 `lease-settings show|set` (`--lease-max-years`, `--lease-grace-days`, `--lease-reminder-days`), each `default` to clear;
 identity.settings `domains.<name>` over `features.domains.accounts.<name>` over the defaults.
 

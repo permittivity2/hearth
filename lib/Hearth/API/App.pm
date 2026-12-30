@@ -129,8 +129,10 @@ sub roles_of ($me) { my $r = $me->{roles}; return ref $r eq 'ARRAY' ? @$r : grep
 # what an app's token may never do (the person does these on the account page, with hearth-cli or a personal token): the auth
 # group -- sessions, the password, personal tokens, the second factor, the connected apps themselves -- but check-token, and
 # the recovery address
-use constant NOT_FOR_APPS => 'an app\'s token may not do this: the account\'s own doors (sessions, password, tokens, the second factor, connected apps, the recovery address) are the person\'s, on the account page or with hearth-cli';
-sub not_for_apps ($a) { return ($a->{path} =~ m{^/auth(?:/|$)} && $a->{id} ne 'check-token') || $a->{id} eq 'set-account' ? 1 : 0 }
+# -- and what hands a leased domain away (remove, give, approve a request): an app with a write token never ends or moves the
+# account's leases, whether or not the account has a second factor (docs/domains.md "Leasing domains")
+use constant NOT_FOR_APPS => 'an app\'s token may not do this: the account\'s own doors (sessions, password, tokens, the second factor, connected apps, the recovery address, handing a leased domain away) are the person\'s, on the account page or with hearth-cli';
+sub not_for_apps ($a) { return Hearth::API::Abilities::not_for_apps($a) }
 # what the index says of one ability (GET /api/v1, and the copy hearth-cli ships as cli/abilities.json -- t/64-cli-abilities.t keeps
 # it current): the record without its prose and code, the path with placeholders in braces, and the parameters with name, in,
 # required and about, enough for a client to build the call -- a path parameter is an argument, a body one a field, a query one a ?name=;

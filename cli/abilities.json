@@ -6177,6 +6177,12 @@
           "required" : false
         },
         {
+          "about" : "Requests and offers an account may make in any 24 hours (or default).",
+          "in" : "body",
+          "name" : "max_new_per_day",
+          "required" : false
+        },
+        {
           "about" : "How long an offer runs (or default).",
           "in" : "body",
           "name" : "offer_days",
@@ -6191,7 +6197,7 @@
       ],
       "path" : "/api/v1/admin/settings/domains-account",
       "scope" : "admin",
-      "summary" : "Change any of pool, max_leases, max_open_requests, offer_days, request_days -- or put one back to its default.",
+      "summary" : "Change any of pool, max_leases, max_open_requests, max_new_per_day, offer_days, request_days -- or put one back to its default.",
       "title" : "Set the settings of leases for accounts",
       "who" : "admin"
     },

@@ -237,7 +237,7 @@ sub errors ($ab) {
         }
         else {
             push @e, [ 403, '`this token may only read`: a `read` token on an ability that changes something' ] if ($ab->{scope} // '') eq 'write';
-            push @e, [ 403, 'an app\'s token (OAuth) may not do this: the account\'s own doors are the person\'s' ] if ($ab->{path} =~ m{^/auth(?:/|$)} && $ab->{id} ne 'check-token') || $ab->{id} eq 'set-account';
+            push @e, [ 403, 'an app\'s token (OAuth) may not do this: the account\'s own doors are the person\'s' ] if Hearth::API::Abilities::not_for_apps($ab);
         }
         push @e, [ 400, 'the request was wrong (a missing field, a body that is not JSON, a value that will not do): `error` says what' ];
         push @e, [ 404, 'no such thing of yours' ] if $ab->{path} =~ /[:#*]/ || $ab->{method} ne 'GET' || grep { /\b404\b/ } @{ $ab->{notes} // [] };

@@ -300,12 +300,14 @@ sub registrar_add ($c) {
         if ($f->{name} eq 'sandbox') { $args{sandbox} = (JSON::PP::is_bool($v) ? ($v ? 1 : 0) : (lc("$v") =~ /^(?:1|true|yes|on)$/ ? 1 : 0)); delete $args{sandbox} unless $args{sandbox}; next }
         $args{ $f->{option} } = "$v";
     }
-    # what plan_account would refuse on the node, refused here first (nothing queued for a typo)
+    # what plan_account would refuse on the node, refused here first (nothing queued for a typo); a login at the registrar
+    # is a short plain word (it lands in /etc/hearth/config.d/registrar.yml)
+    for my $k (qw(user username)) { return $c->api_error(400, "$k is letters, digits and . _ @ + - (1 to 128 of them)") if defined $args{$k} && $args{$k} !~ /^[\w.\@+-]{1,128}$/a }
     return $c->api_error(400, 'user (the login at the registrar) is required for type namecheap') if $type eq 'namecheap' && !length($args{user} // '');
     return $c->api_error(400, 'client_ip must be the IPv4 address the registrar has whitelisted') if $type eq 'namecheap' && !Hearth::Util::valid_ipv4($args{'client-ip'} // '');
     if ($type eq 'fake') {
         my $sf = $args{'state-file'} // '';
-        return $c->api_error(400, 'state_file is required for type fake: a JSON file under /var/lib/hearth/') unless $sf =~ m{^/var/lib/hearth/[A-Za-z0-9._-]+\.json$};
+        return $c->api_error(400, 'state_file is required for type fake: a JSON file under /var/lib/hearth/') unless Hearth::Registrar::Provider->class_of('fake')->state_file_ok($sf);
     }
     my $key;
     if ($spec->{secret_lines}) {

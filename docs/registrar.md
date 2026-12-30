@@ -47,7 +47,9 @@ optional `default_nameservers: [...]` (what `ns <domain> default` sets; Porkbun'
 
 ### The fake driver
 
-`sudo hearth registrar provider add test --type fake --state-file /var/lib/hearth/registrar-fake.json` (no key).
+`sudo hearth registrar provider add test --type fake --state-file /var/lib/hearth/registrar-fake.json` (no key). The
+state file must be a JSON file right under `/var/lib/hearth/` (root writes it at the account's first write), whether the
+account is added here or through registrar-add; `--user` and `--username` are letters, digits and `. _ @ + -`, 1 to 128.
 
 The same in config form:
 

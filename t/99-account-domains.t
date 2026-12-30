@@ -42,6 +42,9 @@ sub owner ($d) { return scalar $dbh->selectrow_array('SELECT a.email FROM identi
 sub catchall ($d) { return scalar $dbh->selectrow_array(q{SELECT a.email FROM identity.aliases l JOIN identity.accounts a USING (account_id) WHERE lower(l.address) = '@' || ?}, undef, $d) }
 sub mailed (@to) { my @got = map { $_->[0] } @sent; @sent = (); return is_deeply [ sort @got ], [ sort @to ], 'mailed: ' . (join(', ', @to) || 'nobody') }
 sub code_of ($e) { return ($e // '') =~ /^(\d{3}) domains:/ ? $1 : 'none' }
+# time passes: the offers and requests ended withdrawn or declined are a year old, and every one was made days ago (the
+# limits of F1, the review of 2026-12-30: no new one for the same domain soon after, max_new_per_day a day)
+sub cool () { for my $t (qw(domain_offers domain_requests)) { $dbh->do(qq{UPDATE identity.$t SET ended_at = ended_at - interval '400 days' WHERE state IN ('withdrawn', 'declined')}); $dbh->do(qq{UPDATE identity.$t SET created_at = created_at - interval '2 days'}) } }
 
 # ---- the migration ---------------------------------------------------------------------------------------------------------
 {
@@ -56,7 +59,7 @@ sub code_of ($e) { return ($e // '') =~ /^(\d{3}) domains:/ ? $1 : 'none' }
 # ---- settings ---------------------------------------------------------------------------------------------------------------
 {
     my $s = Hearth::Domains::Account::settings($dbh, {});
-    is_deeply [ @$s{qw(offer_days request_days max_open_requests max_leases pool)} ], [ 14, 14, 5, 3, 'none' ], 'the defaults: 14, 14, 5, 3, the pool off';
+    is_deeply [ @$s{qw(offer_days request_days max_open_requests max_leases pool max_new_per_day)} ], [ 14, 14, 5, 3, 'none', 10 ], 'the defaults: 14, 14, 5, 3, the pool off, 10 new a day';
     $s = Hearth::Domains::Account::settings($dbh, { features => { domains => { accounts => { offer_days => 7, pool => 'unassigned', max_leases => 'x' } } } });
     is_deeply [ @$s{qw(offer_days pool max_leases)} ], [ 7, 'unassigned', 3 ], 'the config over the defaults (a bad value ignored)';
     like exception(sub { Hearth::Domains::Account::set_settings($dbh, { pool => 'all' }) }), qr/^400 domains: pool is none or unassigned/, 'a bad pool refused';
@@ -148,7 +151,13 @@ sub code_of ($e) { return ($e // '') =~ /^(\d{3}) domains:/ ? $1 : 'none' }
 {
     @sent = ();
     is code_of(exception(sub { Hearth::Domains::Account::give(X(), $ME{bob}, 'annshop.example', 'carol@example.com') })), 403, 'not his to give';
-    is code_of(exception(sub { Hearth::Domains::Account::give(X(), $ME{ann}, 'annshop.example', 'nobody@example.com') })), 404, 'no such account';
+    # an unknown address and an account that is not active answer alike (F5: the answer never says which addresses are accounts)
+    my $unknown = exception(sub { Hearth::Domains::Account::give(X(), $ME{ann}, 'annshop.example', 'nobody@example.com') });
+    is code_of($unknown), 400, 'no such account: 400';
+    $dbh->do(q{UPDATE identity.accounts SET status = 'disabled' WHERE account_id = ?}, undef, $carol);
+    is exception(sub { Hearth::Domains::Account::give(X(), $ME{ann}, 'annshop.example', 'carol@example.com') }), $unknown, 'an account not active: the very same answer';
+    $dbh->do(q{UPDATE identity.accounts SET status = 'active' WHERE account_id = ?}, undef, $carol);
+    like $unknown, qr/^400 domains: the lease cannot be offered to that address$/, 'in words that name nothing';
     is code_of(exception(sub { Hearth::Domains::Account::give(X(), $ME{ann}, 'annshop.example', 'ann@example.com') })), 400, 'not to herself';
     my $o = Hearth::Domains::Account::give(X(), $ME{ann}, 'annshop.example', 'bob@example.com', note => 'for the shop');
     is $o->{state}, 'open'; is $o->{to}, 'bob@example.com'; is $o->{direction}, 'outgoing'; like $o->{expires_at}, qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'times in UTC, ISO 8601';
@@ -163,11 +172,17 @@ sub code_of ($e) { return ($e // '') =~ /^(\d{3}) domains:/ ? $1 : 'none' }
     Hearth::Domains::Account::offer_answer(X(), $ME{bob}, 'annshop.example', 'decline');
     mailed('ann@example.com');
     is owner('annshop.example'), 'ann@example.com', 'declined: stays';
+    # F1: not offered to the same account again within offer_days of a decline (no mail goes)
+    like exception(sub { Hearth::Domains::Account::give(X(), $ME{ann}, 'annshop.example', 'bob@example.com') }), qr/^429 domains: your last offer of it to that account for annshop\.example was withdrawn or declined: it may be made again from \d{4}-/, 'declined: not again so soon (429)';
+    mailed();
+    cool();
     Hearth::Domains::Account::give(X(), $ME{ann}, 'annshop.example', 'bob@example.com'); @sent = ();
     is code_of(exception(sub { Hearth::Domains::Account::offer_withdraw(X(), $ME{bob}, 'annshop.example') })), 404, 'only the giver withdraws';
     Hearth::Domains::Account::offer_withdraw(X(), $ME{ann}, 'annshop.example');
     mailed('bob@example.com');
     is code_of(exception(sub { Hearth::Domains::Account::offer_answer(X(), $ME{bob}, 'annshop.example', 'accept') })), 404, 'a withdrawn offer cannot be accepted';
+    is code_of(exception(sub { Hearth::Domains::Account::give(X(), $ME{ann}, 'annshop.example', 'bob@example.com') })), 429, 'withdrawn: not again so soon either';
+    cool();
     # expiry
     Hearth::Domains::Account::give(X(), $ME{ann}, 'annshop.example', 'bob@example.com'); @sent = ();
     $dbh->do(q{UPDATE identity.domain_offers SET expires_at = now() - interval '1 second' WHERE state = 'open'});
@@ -217,6 +232,10 @@ sub code_of ($e) { return ($e // '') =~ /^(\d{3}) domains:/ ? $1 : 'none' }
     is $dbh->selectrow_array(q{SELECT state FROM identity.domain_requests WHERE request_id = ?}, undef, $q->{request_id}), 'approved';
     Hearth::Domains::Account::request_withdraw(X(), $ME{ann}, 'pool4.example');
     is code_of(exception(sub { Hearth::Domains::Account::request_withdraw(X(), $ME{ann}, 'pool4.example') })), 404, 'withdrawn once';
+    @sent = ();
+    like exception(sub { Hearth::Domains::Account::request(X(), $ME{ann}, 'pool4.example') }), qr/^429 domains: your last request for pool4\.example was withdrawn or declined: it may be made again from /, 'F1: asked again right after a withdrawal: 429';
+    is code_of(exception(sub { Hearth::Domains::Account::request(X(), $ME{carol}, 'annshop.example') })), 429, '... and right after a decline';
+    mailed();
     # expiry
     my $q3 = Hearth::Domains::Account::request(X(), $ME{carol}, 'pool4.example'); @sent = ();
     $dbh->do(q{UPDATE identity.domain_requests SET expires_at = now() - interval '1 second' WHERE request_id = ?}, undef, $q3->{request_id});
@@ -352,6 +371,35 @@ sub code_of ($e) { return ($e // '') =~ /^(\d{3}) domains:/ ? $1 : 'none' }
     is $dbh->selectrow_array(q{SELECT count(*) FROM identity.domain_leases WHERE domain = 'race.example' AND ended_at IS NULL}), 1, 'one open lease';
 }
 
+# ---- F1 (the review of 2026-12-30): requests and offers are no stream of mail ----------------------------------------------------
+{
+    my $dave = $ids->create(email => 'dave@example.com', display_name => 'Dave', secret_hash => undef, roles => ['user']);
+    my $me = { account_id => $dave, email => 'dave@example.com', roles => ['user'] };
+    $st->add(domain => "f1$_.example", registrar => 'main', state => 'active', added_by => 'import', serves => [qw(mail dns names)]) for 'a' .. 'f';
+    my $pool_was = Hearth::Domains::Account::settings($dbh, {})->{pool};
+    Hearth::Domains::Account::set_settings($dbh, { max_open_requests => 10, max_new_per_day => 5, pool => 'none' });
+    is Hearth::Domains::Account::settings($dbh, {})->{max_new_per_day}, 5, 'max_new_per_day is a setting';
+    @sent = ();
+    for my $l ('a' .. 'c') { my $q = Hearth::Domains::Account::request(X(), $me, "f1$l.example"); ok $q->{notified}, "request $l: the administrators are told" }
+    mailed(('admin@example.com', 'dave@example.com') x 3);
+    my $q4 = Hearth::Domains::Account::request(X(), $me, 'f1d.example');
+    ok !$q4->{notified}, 'the fourth of the day: the administrators are not mailed again'; mailed('dave@example.com');
+    is $dbh->selectrow_array(q{SELECT count(*) FROM identity.domain_requests WHERE account_id = ? AND state = 'open'}, undef, $dave), 4, '... though the request is made (admin-domain-requests lists it)';
+    Hearth::Domains::Account::request(X(), $me, 'f1e.example'); @sent = ();
+    like exception(sub { Hearth::Domains::Account::request(X(), $me, 'f1f.example') }), qr/^429 domains: you made 5 requests and offers of leases in the last day: the realm allows 5 a day/, 'the sixth of the day: 429';
+    mailed();
+    # withdrawing does not give one back, and an offer counts too
+    Hearth::Domains::Account::request_withdraw(X(), $me, 'f1a.example');
+    is code_of(exception(sub { Hearth::Domains::Account::request(X(), $me, 'f1f.example') })), 429, 'a withdrawal gives none back';
+    $dbh->do(q{UPDATE identity.domains SET account_id = ? WHERE domain = 'f1f.example'}, undef, $dave);
+    is code_of(exception(sub { Hearth::Domains::Account::give(X(), $me, 'f1f.example', 'bob@example.com') })), 429, 'an offer counts with the requests';
+    mailed();
+    $dbh->do(q{UPDATE identity.domains SET account_id = NULL WHERE domain = 'f1f.example'});
+    $dbh->do(q{UPDATE identity.domain_requests SET state = 'withdrawn', ended_at = now() WHERE account_id = ? AND state = 'open'}, undef, $dave);
+    cool();
+    Hearth::Domains::Account::set_settings($dbh, { max_open_requests => 'default', max_new_per_day => 'default', pool => $pool_was });
+}
+
 # ---- the API ----------------------------------------------------------------------------------------------------------------------
 SKIP: {
     skip 'Mojolicious is not installed', 1 unless eval { require Test::Mojo; 1 };
@@ -365,16 +413,23 @@ SKIP: {
     my $RQ = Hearth::Fleet::Requests->new(dbh => $dbh);
     $app->store_for('requests', 'Hearth::Fleet::Requests', $RQ);
     $app->{api_mailer} = $mailer;
-    my %tok = (admin => 'm' x 48, ann => 'n' x 48, bob => 'b' x 48, carol => 'c' x 48);
+    my %tok = (admin => 'm' x 48, ann => 'n' x 48, bob => 'b' x 48, carol => 'c' x 48, bobapp => 'a' x 48);
     no warnings 'redefine';
     my %FACTOR;
     local *Hearth::API::Auth::has_factor = sub ($c, $me) { return $FACTOR{ $me->{email} } ? 1 : 0 };
     local *Hearth::Identity::Store::api_token_resolve = sub ($self, $raw) {
         my ($who) = grep { $tok{$_} eq ($raw // '') } keys %tok or return undef;
-        my $m = $ME{$who};
-        return { account_id => $m->{account_id}, email => $m->{email}, display_name => ucfirst $who, status => 'active', roles => $m->{roles}, kind => ($who eq 'admin' ? 'admin' : 'session'), scope => ($who eq 'admin' ? 'admin' : 'write'), session_id => undef, expires_at => '2099-01-01 00:00:00+00' };
+        my $m = $ME{ $who eq 'bobapp' ? 'bob' : $who };
+        return { account_id => $m->{account_id}, email => $m->{email}, display_name => ucfirst $who, status => 'active', roles => $m->{roles}, kind => ($who eq 'admin' ? 'admin' : $who eq 'bobapp' ? 'app' : 'session'), scope => ($who eq 'admin' ? 'admin' : 'write'), session_id => undef, expires_at => '2099-01-01 00:00:00+00' };
     };
     my $H = sub ($w) { { Authorization => "Bearer $tok{$w}" } };
+    # F9 (the review of 2026-12-30): an app's token (OAuth) never hands a lease away, factor or not -- it may read and ask
+    $t->get_ok('/api/v1/domains' => $H->('bobapp'))->status_is(200, 'an app reads the leases');
+    $t->delete_ok('/api/v1/domains/pool1.example' => $H->('bobapp') => json => { confirm => 'pool1.example' })->status_is(403)->json_like('/error', qr/^an app's token may not do this: .*handing a leased domain away/);
+    $t->post_ok('/api/v1/domains/pool1.example/offer' => $H->('bobapp') => json => { to => 'carol@example.com' })->status_is(403)->json_like('/error', qr/^an app's token may not do this/);
+    $t->post_ok('/api/v1/domains/pool1.example/request/approve' => $H->('bobapp') => json => {})->status_is(403)->json_like('/error', qr/^an app's token may not do this/);
+    ok Hearth::API::Abilities::not_for_apps($_), "$_->{id}: not for apps (the reference says so too)" for grep { $_->{id} =~ /^(?:domains-remove|domains-give|domains-request-approve)$/ } Hearth::API::Abilities::all();
+    ok !Hearth::API::Abilities::not_for_apps($_), "$_->{id}: for apps too" for grep { $_->{id} =~ /^(?:domains-mine|domains-request|domains-offer-accept)$/ } Hearth::API::Abilities::all();
     $t->get_ok('/api/v1/domains' => $H->('bob'))->status_is(200)->json_is('/personal_domain', 'bob.example.com')->json_is('/items/0/kind', 'personal')->json_is('/items/0/removable', Mojo::JSON->false);
     $t->get_ok('/api/v1/domains/search?q=^pool3' => $H->('bob'))->status_is(200)->json_is('/items/0/domain', 'pool3.example')->json_is('/items/0/available', Mojo::JSON->true);
     $t->get_ok('/api/v1/domains/search?q=(a%2B)%2B' => $H->('bob'))->status_is(400)->json_like('/error', qr/quantifier after a group/);

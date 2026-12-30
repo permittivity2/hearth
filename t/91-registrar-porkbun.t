@@ -385,7 +385,14 @@ SKIP: {
     my $member = Hearth::Domains->new(cli => $cli, name => 'domains', config => $hc, fcfg => { %{ $hc->feature('domains') }, vip => '198.51.100.243' }, connect => sub ($c) { $dbh }, providers => sub ($n) { $fake }, holder => 0);
     $member->{provider_names} = ['t'];
     like exception(sub { $member->cmd_buy('cheap.example') }), qr/held by another node: it makes the purchases: run this there/, 'only the vip holder buys';
-    # the fleet request (the admin ability domains-buy): a dry run, and a real order only within 15 minutes of the ask
+    # the fleet request (the admin ability domains-buy): a dry run, and a real order only within 15 minutes of the ask --
+    # the account that asked is the buyer (Policy::may_purchase; the review of 2026-12-30, F7): an administrator always may
+    require Hearth::Identity::Store;
+    my $ids = Hearth::Identity::Store->new(dbh => $dbh);
+    $ids->create(email => 'ann@example.com', display_name => 'Ann', secret_hash => undef, roles => [qw(user admin)]);
+    $ids->create(email => 'bob@example.com', display_name => 'Bob', secret_hash => undef, roles => [qw(user)]);
+    like exception(sub { $dm->request_buy({ domain => 'cheap.example', confirm => 'cheap.example', cost => '9.73', quote => $cq, asked_at => time, asked_by => 'bob@example.com' }) }),
+         qr/bob\@example\.com may not buy at the registrar account t/, 'an asker who is no administrator and not allowed there: refused by the rules';
     my @l = $dm->request_buy({ domain => 'cheap.example', asked_by => 'ann@example.com' });
     like "@l", qr/a dry run -- nothing bought/, 'domains.buy without confirm: a dry run';
     like exception(sub { $dm->request_buy({ domain => 'cheap.example', confirm => 'cheap.example', cost => '9.73', asked_at => time - 3600, asked_by => 'ann@example.com' }) }), qr/asked for 60 minutes ago: a purchase is made only within 15 minutes/, 'a stale request: refused';

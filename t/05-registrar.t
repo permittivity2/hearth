@@ -239,8 +239,13 @@ is_deeply [ Hearth::Registrar::Provider->validate('pb', { type => 'porkbun', api
 ($rc, $out, $err) = run('registrar', 'provider', 'remove', 'pb');
 is $rc, 0, 'removed again'; ok !-e "$d/secrets/registrar-pb.key", 'with its key file';
 # fake: no key at all, a state file
-($rc, $out, $err) = run('registrar', 'provider', 'add', 'fk', '--type', 'fake', '--state-file', "$d/fake.json");
-is $rc, 0, 'fake added with no key' or diag $err; like slurp("$d/config.d/registrar.yml"), qr/state_file: \S+fake\.json/, 'its state file in the config';
+# its state file only right under /var/lib/hearth (root writes it; the review of 2026-12-30, F3)
+for my $bad ('/etc/hearth/hearth.conf', "$d/fake.json", '/var/lib/hearth/../../etc/x.json', '/var/lib/hearth/sub/x.json', '/var/lib/hearth/x.yml') {
+    ($rc, $out, $err) = run('registrar', 'provider', 'add', 'fk', '--type', 'fake', '--state-file', $bad);
+    isnt $rc, 0, "fake refused with --state-file $bad"; like $err, qr/right under \/var\/lib\/hearth/, '... in words';
+}
+($rc, $out, $err) = run('registrar', 'provider', 'add', 'fk', '--type', 'fake', '--state-file', '/var/lib/hearth/registrar-fk.json');
+is $rc, 0, 'fake added with no key' or diag $err; like slurp("$d/config.d/registrar.yml"), qr/state_file: \/var\/lib\/hearth\/registrar-fk\.json/, 'its state file in the config';
 ($rc, $out, $err) = run('registrar', 'provider', 'remove', 'fk');
 
 ($rc, $out, $err) = run('registrar', 'providers');

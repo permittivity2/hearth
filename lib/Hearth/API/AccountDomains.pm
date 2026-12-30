@@ -14,7 +14,8 @@ use Hearth::Domains::Account ();
 # module that registers it -- still holds.
 #
 # A change that moves a lease away from the account (remove, give, approving a request) asks for a current code when
-# the account has a second factor enrolled -- the same rule as changing the recovery address (set-account).
+# the account has a second factor enrolled -- the same rule as changing the recovery address (set-account) -- and is never
+# an app's token (Hearth::API::Abilities::not_for_apps: refused before the handler, factor or not).
 
 use constant ACCOUNT_HANDLERS => qw(domains_mine domains_search domains_offers domains_requests domains_check domains_check_status domains_status
                                     domains_lease domains_renew domains_remove domains_give domains_offer_withdraw domains_offer_accept domains_offer_decline
