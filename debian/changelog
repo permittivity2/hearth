@@ -1,3 +1,26 @@
+hearthd (0.136.0) unstable; urgency=medium
+
+  * app passwords: a password Hearth makes (xxxx-xxxx-xxxx-xxxx, shown
+    once) for one device or program, good only for IMAP, mail submission,
+    calendars, contacts and files (scopes), never for the web, the account
+    page or the API. Many per account, named, optionally tied to a device
+    (removing the device revokes them), revocable one by one; created on
+    the account page, over the API (`app-passwords`, `app-password-create`,
+    `-rename`, `-revoke`, `app-passwords-require`; admin list and revoke)
+    and with `hearth-cli app-passwords`, with a fresh authenticator code
+    when the account has a second factor. A lock and a reset that revokes
+    tokens revoke them too. schema identity/031.
+  * an account with a second factor now needs an app password on those
+    services: the main password keeps working for a grace period (14 days,
+    realm setting `app_passwords_grace_days`; `app_passwords_enforce`
+    second_factor|all|off), each use mails the owner a notice once a day
+    and the account page shows a banner; after the grace the main password
+    is refused there. An owner may opt in at once. Every account that
+    already has a second factor starts its grace when this is applied.
+  * the login's HTTP Basic answer carries `credential` (app_password or
+    password).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 30 Dec 2026 16:45:36 -0600
 hearthd (0.135.0) unstable; urgency=medium
 
   * security notices: a mail to the account and its confirmed backup
