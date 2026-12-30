@@ -1,3 +1,19 @@
+hearthd (0.131.0) unstable; urgency=medium
+
+  * domains: every domain has a uuid (`uuid` in domains-list, domain-status,
+    the CSV, `hearth domains list|status`, the admin page). Set glue and
+    Remove need the name AND the id to match (`--confirm <d> --id <uuid>`);
+    hearth-cli `set-glue` and `remove` take `--confirm` and `--id`.
+  * domains buy: the dry run mints a quote (15 minutes, one use, for that
+    domain and price); the order needs `quote_id` beside confirm and cost.
+    New ability domains-buy-status.
+  * Hearth::Identity::StepUp: one place that asks for a fresh authenticator
+    code and answers yes or no with a reason, audited. Changing the purchase
+    limits (web, API `code` field, hearth-cli) uses it; purchases do not.
+  * hearth-cli: the ability list is fetched again when the installed
+    hearth-cli version changes.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 30 Dec 2026 07:10:39 -0600
 hearthd (0.130.0) unstable; urgency=medium
 
   * domains page: a long list of domains is searchable (part of a name),
