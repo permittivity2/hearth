@@ -128,6 +128,11 @@ NAMES = {
     # the mail domains' counts and DKIM (admin domains mail; admin domain <d>) and the realm's domains (docs/domains.md)
     "list-domains": ("admin", "domains", "mail"), "show-domain": ("admin", "domain"),
     "domains-list": ("admin", "domains", "ls"), "domain-status": ("admin", "domains", "status"), "my-domains": ("account", "domains"),
+    # the registrar accounts (docs/domains.md "Registrar accounts"): `registrars add` is a built-in (the key at the prompt)
+    "registrar-types": ("admin", "domains", "registrars", "types"), "registrars": ("admin", "domains", "registrars", "ls"), "registrar": ("admin", "domains", "registrars", "show"),
+    "registrar-add": None, "registrar-verify": ("admin", "domains", "registrars", "verify"), "registrar-request": ("admin", "domains", "registrars", "status"),
+    "set-registrar-default": ("admin", "domains", "registrars", "default"), "set-registrar-cap": ("admin", "domains", "registrars", "cap"),
+    "set-registrar-allow": ("admin", "domains", "registrars", "allow"), "set-registrar-deny": ("admin", "domains", "registrars", "deny"),
     "domain-add": ("admin", "domains", "add"), "domain-assign": ("admin", "domains", "assign"), "domain-set-glue": ("admin", "domains", "set-glue"), "domain-remove": ("admin", "domains", "remove"), "domain-restore": ("admin", "domains", "restore"), "domains-buy": ("admin", "domains", "buy"), "domains-buy-status": ("admin", "domains", "buy-status"),
     # billing (docs/billing.md): `billing buy` prints a link, never a charge
     "billing": ("billing", "show"), "invoices": ("billing", "invoices"), "billing-checkout": ("billing", "buy"), "billing-customers": ("admin", "billing", "customers"),
@@ -160,7 +165,8 @@ GROUP_HELP = {
     ("admin", "requests"): "the requests the admin page's buttons make: list, add, cancel",
     ("billing",): "your plan: show it (subscriptions, what they give, the prices), invoices, buy (prints a link to Stripe's page, where you confirm; nothing is charged here)",
     ("admin", "billing"): "billing: the realm's Stripe customers",
-    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar, the id), status <domain> [--fresh], add, assign, set-glue and remove (--confirm <domain> --id <uuid>; remove is a tombstone, config domains too), restore; buy (a dry run gives a quote; buy-status shows it; the order sends --confirm, --cost and --quote-id), buy-settings (a change asks for a fresh code); mail (the mail domains' counts and DKIM keys)",
+    ("admin", "domains", "registrars"): "the registrar accounts: ls, show <name>, types (what each driver takes and can do), add <name> --type <type> (the key at the prompt), verify <name>, status <request_id>, default <name>|none, cap <name> --max-usd --days, allow and deny <name> all|none|default|<who>... (a change asks for a fresh code)",
+    ("admin", "domains"): "the realm's domains: ls (owner, registrar, state, glue, expiry, TEST for no registrar, the id), status <domain> [--fresh], add, assign, set-glue and remove (--confirm <domain> --id <uuid>; remove is a tombstone, config domains too), restore; buy (a dry run gives a quote; buy-status shows it; the order sends --confirm, --cost and --quote-id), buy-settings (a change asks for a fresh code); registrars (the registrar accounts: their caps, who may buy, the default); mail (the mail domains' counts and DKIM keys)",
 }
 
 # How a few commands take their arguments, where the record's rule (a required body field is a positional, the
@@ -191,12 +197,14 @@ ARGUMENTS = {
     # END pim-contacts-identities
     # a change to a domain that cannot be taken back is confirmed with its name AND its id: --confirm <domain> --id <uuid>
     "domain-set-glue": [("to", "1")], "domain-remove": [],
+    "set-registrar-default": [("name", "1")], "set-registrar-allow": [("who", "+")], "set-registrar-deny": [("who", "+")],
 }
 # fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
 LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "ids"), ("drive-zip", "ids"), ("drive-copy", "paths"), ("drive-copy", "ids"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc"),
                ("mail-draft-save", "to"), ("mail-draft-save", "cc"), ("mail-draft-save", "bcc"),
                ("contacts-create", "emails"), ("contacts-create", "tels"), ("contacts-create", "urls"), ("contacts-create", "labels"),
-               ("contacts-update", "emails"), ("contacts-update", "tels"), ("contacts-update", "urls"), ("contacts-update", "labels"), ("contacts-label", "labels")}
+               ("contacts-update", "emails"), ("contacts-update", "tels"), ("contacts-update", "urls"), ("contacts-update", "labels"), ("contacts-label", "labels"),
+               ("set-registrar-allow", "who"), ("set-registrar-deny", "who")}
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
 TEXT_FIELDS = ("text", "body", "content")
 # abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
@@ -282,7 +290,7 @@ def is_secret(param):
     """A field that holds a password -- or a fresh second-factor code, a field the record types `code` (the purchase guard's
     set-domains-buy-settings) -- is asked for at the prompt, never taken from the command line (Hearth's reference keeps
     the same rule for its examples)."""
-    if param.get("type") == "code":
+    if param.get("type") in ("code", "secret"):
         return True
     text = f"{param.get('name', '')} {param.get('about') or ''}".lower()
     return "password" in text

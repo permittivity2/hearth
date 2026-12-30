@@ -189,7 +189,7 @@ sub buy_state ($c) {
     my $st = $c->domains_store;
     my $dbh = $st ? $st->dbh : undef;
     my @facts = $c->facts;
-    my $v = Hearth::Domains::Buy::settings_view($dbh, $c->app->hearth, config => Hearth::Domains::Buy::config_from_facts(\@facts, $c->app->hearth));
+    my $v = Hearth::Domains::Buy::settings_view($dbh, $c->app->hearth, config => Hearth::Domains::Buy::config_from_facts(\@facts, $c->app->hearth), candidates => [ Hearth::Domains::Buy::buy_registrars(\@facts) ]);
     return { %$v, on => ($v->{on} ? 1 : 0), registrars => [ Hearth::Domains::Buy::buy_registrars(\@facts) ], table_ok => ($dbh && Hearth::Domains::Buy::table_ok($dbh) ? 1 : 0), queue_ok => ($c->app->requests ? 1 : 0) };
 }
 # POST /admin/domains/buy  domain, registrar [, confirm, cost, quote_id]: the dry run (none of them), or the order (all three)

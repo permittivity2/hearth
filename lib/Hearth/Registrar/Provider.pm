@@ -127,6 +127,51 @@ sub standing ($self, $domain, %o) {
     };
 }
 
+# What a driver can do, from the methods it has (never guessed, never asked of the registrar): each capability is true
+# when the type's class defines the methods behind it itself (the base class's stand-ins die "not supported").
+#   Hearth::Registrar::Provider->capabilities($type) -> { list, info, nameservers, set_nameservers, glue, set_glue, contacts,
+#       set_contacts, search, purchase, tld_rules, auto_renew, renew, transfer, verify }  (1|0 each; undef for an unknown type)
+my @CAPS = (
+    [ verify => [qw(verify)], 'prove the credentials with a cheap call' ],
+    [ list => [qw(domains)], 'list the domains in the account' ],
+    [ info => [qw(info)], 'a domain\'s registration: status, expiry, nameservers' ],
+    [ nameservers => [qw(nameservers)], 'read a domain\'s nameservers' ],
+    [ set_nameservers => [qw(set_nameservers set_default_nameservers)], 'point a domain\'s nameservers at the realm, or back at the registrar' ],
+    [ glue => [qw(glue)], 'read a glue record (a nameserver host under the domain)' ],
+    [ set_glue => [qw(glue_set glue_delete)], 'create, change and delete glue records' ],
+    [ contacts => [qw(contacts)], 'read the registrant, admin, tech and billing contacts' ],
+    [ set_contacts => [qw(set_contacts)], 'replace the contacts' ],
+    [ search => [qw(check_available)], 'availability and price of a name' ],
+    [ purchase => [qw(buy)], 'register a new domain through the API (behind the purchase guard)' ],
+    [ tld_rules => [qw(registration_requirements)], 'what a TLD asks of a registration' ],
+    [ auto_renew => [qw(set_auto_renew)], 'switch auto-renew on or off' ],
+    [ renew => [qw(renew)], 'renew a registration' ],
+    [ transfer => [qw(transfer)], 'transfer a domain in' ],
+);
+sub capability_words ($class) { return { map { ($_->[0] => $_->[2]) } @CAPS } }
+sub capability_names ($class) { return map { $_->[0] } @CAPS }
+sub capabilities ($class, $type) {
+    my $impl = $class->class_of($type) or return undef;
+    my %c;
+    for my $cap (@CAPS) {
+        my ($name, $methods) = @$cap;
+        $c{$name} = (grep { my $m = $impl->can($_); !$m || ($class->can($_) && $m == $class->can($_)) } @$methods) ? 0 : 1;
+    }
+    return \%c;
+}
+# what `provider add` takes for a type, for a form or the API: { secret_lines, secret_what, fields => [ settings it takes ] }
+# (the fields are the add options a type does not refuse, key-file aside: a key arrives as text, never a path)
+my @ADD_FIELDS = ([ user => 'api_user', 'the login at the registrar' ], [ 'client-ip' => 'client_ip', 'the IPv4 address the registrar has whitelisted' ],
+                  [ sandbox => 'sandbox', 'the registrar\'s sandbox API (true or false)' ], [ username => 'username', 'the account\'s user name where it differs from the login' ],
+                  [ 'state-file' => 'state_file', 'the JSON file the test driver keeps its domains in' ]);
+sub add_fields ($class, $type) {
+    my $impl = $class->class_of($type) or return undef;
+    my $spec = $impl->add_spec;
+    my %refuse = map { $_ => 1 } @{ $spec->{refuse} // [] };
+    return { secret_lines => $spec->{secret_lines} // 1, secret_what => $spec->{secret_what} // 'API key',
+             fields => [ map { { option => $_->[0], name => ($_->[0] =~ tr/-/_/r), setting => $_->[1], about => $_->[2] } } grep { !$refuse{ $_->[0] } } @ADD_FIELDS ] };
+}
+
 for my $m (qw(domains info nameservers set_nameservers set_default_nameservers glue glue_set glue_delete
               contacts set_contacts check_available verify buy)) {
     no strict 'refs';

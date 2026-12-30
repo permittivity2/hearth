@@ -15,6 +15,9 @@
     hearth-cli ai consent <use> [--agree|--withdraw]                          one use of the AI (search, calendar, calendar-auto, contacts):
                                                                             its notice read, agreed to after a yes, or withdrawn
     hearth-cli mail headers <uid> [--mailbox <folder>]                     one message's header section, as received (-j: with headers_list)
+    hearth-cli admin domains registrars add <name> --type <type> [--user <login> --client-ip <ipv4> [--sandbox] [--username <u>]] [--state-file <path>] [--wait]
+                                                                            set up a registrar account: the key is asked for at the prompt
+                                                                            (porkbun: the API key, then the secret API key), never an argument
     hearth-cli <group> <command> [<arguments>] [--<field> <value>] [--body <json>] [--body-file <path>] [-o <file>] [--attach <path>]
                                                                             every ability of the realm, from its index (--attach: a local file
                                                                             on an ability that takes one, mail send; the call goes up as multipart)
@@ -552,6 +555,58 @@ def cmd_ai_consent(args, ctx):
     ctx.say(f"you agreed: {item.get('name') or use} is on for you", body)
     return 0
 # END pim-contacts-identities
+
+
+# ---- the registrar accounts: `admin domains registrars add` asks for the key at the prompt (registrar-add) ----------------------
+REGISTRAR_WAIT_SECONDS = 150
+
+
+def cmd_registrar_add(args, ctx):
+    session = ctx.session()
+    _, types, _ = session.call("GET", "/api/v1/admin/registrars/types", who="admin")
+    spec = next((t for t in (types.get("items") or []) if t.get("type") == args.type), None)
+    if spec is None:
+        raise UsageError(f"admin domains registrars add: unknown type {args.type} (one of: {', '.join(t.get('type') for t in types.get('items') or [])})")
+    takes = {f.get("name") for f in spec.get("fields") or []}
+    body = {"name": args.name, "type": args.type}
+    for field in ("user", "client_ip", "username", "state_file"):
+        value = getattr(args, f"r_{field}", None)
+        if value is not None:
+            if field not in takes:
+                raise UsageError(f"admin domains registrars add: type {args.type} takes no --{field.replace('_', '-')}")
+            body[field] = value
+    if args.r_sandbox:
+        if "sandbox" not in takes:
+            raise UsageError(f"admin domains registrars add: type {args.type} takes no --sandbox")
+        body["sandbox"] = True
+    lines = int(spec.get("secret_lines") or 0)
+    if lines == 1:
+        body["key"] = read_secret(f"API key for {args.name} (not echoed): ")
+    elif lines == 2:
+        body["key"] = read_secret(f"API key for {args.name} (line 1 of 2, not echoed): ")
+        body["secret"] = read_secret(f"secret API key for {args.name} (line 2 of 2, not echoed): ")
+    _, answer, _ = session.call("POST", "/api/v1/admin/registrars", who="admin", json=body)
+    body.pop("key", None)
+    body.pop("secret", None)
+    if not args.wait:
+        ctx.say(answer.get("said") or "queued", answer)
+        return 0
+    rid = answer.get("request_id")
+    if not ctx.json:
+        print(answer.get("said") or "queued")
+    waited = 0
+    while True:
+        _, st, _ = session.call("GET", f"/api/v1/admin/registrars/requests/{rid}", who="admin")
+        if st.get("state") not in ("queued", "running") or waited >= REGISTRAR_WAIT_SECONDS:
+            break
+        SLEEP(5)
+        waited += 5
+    if ctx.json:
+        ctx.emit(st)
+    else:
+        for line in st.get("result") or [st.get("said") or st.get("state")]:
+            print(line)
+    return 0 if st.get("state") == "done" else 1
 
 
 # the header section of one message as it was received (mail-headers): printed as text, --json the whole answer
@@ -1161,6 +1216,18 @@ def build_parser(index=None, profile_names=None):
         g.add_argument("--withdraw", action="store_true", help="withdraw the agreement: nothing more is sent")
         p.set_defaults(func=cmd_ai_consent)
     # END pim-contacts-identities
+    if ("admin", "domains", "registrars") in parsers and "registrar-add" in ids:
+        p = parsers[("admin", "domains", "registrars")].add_parser("add", help="set up a registrar account: the key is asked for at the prompt, never an argument",
+                                                                    description="Set up a registrar account (registrar-add): the node that holds the domains vip writes it and checks it. What each type takes: admin domains registrars types. The key is asked for at the prompt (porkbun: the API key, then the secret API key); with no terminal, one line each from standard input.")
+        p.add_argument("name", metavar="<name>", help="the account's name in the realm: lower-case letters, digits and dashes")
+        p.add_argument("--type", required=True, metavar="<type>", help="namecheap, porkbun or fake")
+        p.add_argument("--user", dest="r_user", metavar="<login>", help="namecheap: the login at the registrar")
+        p.add_argument("--client-ip", dest="r_client_ip", metavar="<ipv4>", help="namecheap: the IPv4 address the registrar has whitelisted")
+        p.add_argument("--sandbox", dest="r_sandbox", action="store_true", help="namecheap: the registrar's sandbox API")
+        p.add_argument("--username", dest="r_username", metavar="<user>", help="namecheap: the account's user name where it differs from the login")
+        p.add_argument("--state-file", dest="r_state_file", metavar="<path>", help="fake (tests): the JSON file under /var/lib/hearth/")
+        p.add_argument("--wait", action="store_true", help="wait (up to two and a half minutes) for the node's words: the account added, the check, what it can do")
+        p.set_defaults(func=cmd_registrar_add)
     if ("mail",) in parsers and "mail-headers" in ids:
         p = parsers[("mail",)].add_parser("headers", help="print one message's header section as it was received (--json: with headers_list)",
                                            description="The header section of one message, as the mail server stores it: folded lines kept, encoded words as written. Read without marking the message read.")

@@ -236,6 +236,13 @@ jobs:
           { sudo hearth domains buy bought.example --registrar fk --confirm bought.example --cost 9.73 --quote "$QUOTE" 2>&1 || true; } | grep "buying is switched off" >/dev/null
           sudo hearth domains buy-settings --max-usd default --per-day default | grep "at most \$20.00 an order (this node's config file)" >/dev/null
           test "$(sudo grep -c '"call" : "buy"' /var/lib/hearth/registrar-fake.json)" = 1                      # one order recorded at the registrar
+          # the registrar accounts' rules (docs/domains.md "Registrar accounts: caps and who may buy"; identity 027): fk is the default (the only one that buys)
+          sudo hearth domains registrars ls | grep -E "^fk \(default\)\s+fake\s" >/dev/null
+          sudo hearth domains registrars show fk | grep "^  can: .*purchase" >/dev/null
+          sudo hearth domains registrars cap fk --max-usd 5 --days 2 | grep 'the cap of fk: \$5.00 in any 2 days' >/dev/null
+          sudo hearth domains registrars deny fk none | grep "fk allow none (the default); deny none" >/dev/null
+          sudo hearth domains registrars verify fk | grep "^fk: ok" >/dev/null
+          sudo hearth domains registrars cap fk --max-usd default --days default >/dev/null; sudo hearth domains registrars deny fk default >/dev/null
           sudo hearth registrar provider remove fk >/dev/null
           sudo rm /etc/hearth/config.d/ci-buy.yml /var/lib/hearth/registrar-fake.json
           sudo hearth disable registrar

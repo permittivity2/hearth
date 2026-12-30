@@ -93,6 +93,8 @@ sub request_words ($kind, $args = {}, $target = undef) {
     return 'back up ' . ($target // 'a node') . ' now' if $kind eq 'backup.run';
     return 'upgrade the fleet' . ($target ? " from $target" : '') if $kind eq 'fleet.upgrade';
     return 'check the domain ' . ($args->{domain} // '?') . ' now (glue and registration)' if $kind eq 'domains.check';
+    return 'set up the registrar account ' . ($args->{name} // '?') . (defined $args->{type} ? " ($args->{type})" : '') if $kind eq 'domains.registrar-add';
+    return 'check the registrar account ' . ($args->{name} // '?') if $kind eq 'domains.registrar-verify';
     return 'set the nameservers of ' . ($args->{domain} // '?') . (($args->{to} // 'suite') eq 'registrar' ? ' back to the registrar\'s own DNS' : ' to the realm\'s') if $kind eq 'domains.set-glue';
     if ($kind =~ /^(\w+)\.purge-account$/) {
         my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts', webmail => 'webmail identities and settings');
@@ -188,6 +190,14 @@ sub event_words ($event, $d) {
     $w = "a limited account's mail out set to $d->{to} recipients a day" . ($d->{default} ? ' (the default)' : '') . (defined $d->{from} ? " (was $d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'settings.changed' && ($d->{name} // '') eq 'limited_daily_sends' && defined $d->{to};
     $w = "the ceiling of one domain purchase set to \$$d->{to}" . ($d->{to} =~ /^0(?:\.00)?$/ ? ' (buying off)' : '') . ($d->{default} ? " (the config file's)" : '') . (defined $d->{from} ? " (was \$$d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'settings.changed' && ($d->{name} // '') eq 'domains_buy_max_usd' && defined $d->{to};
     $w = "domain purchases a day set to $d->{to}" . ($d->{default} ? " (the config file's)" : '') . (defined $d->{from} ? " (was $d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'settings.changed' && ($d->{name} // '') eq 'domains_buy_per_day' && defined $d->{to};
+    # the registrar rules (identity 027, Hearth::Domains::Policy)
+    if ($event eq 'settings.changed' && ($d->{name} // '') =~ /^(?:registrar_(cap|allow|deny)|domains_default_registrar)$/) {
+        my $what = !defined $1 ? 'the default registrar for buying' : $1 eq 'cap' ? 'the spend cap of the registrar account ' . ($d->{registrar} // '?') : "who may " . ($1 eq 'deny' ? 'not ' : '') . 'buy at the registrar account ' . ($d->{registrar} // '?');
+        $w = "$what set to " . ($d->{to} // 'none') . ($d->{default} ? ' (the default)' : '') . (defined $d->{from} ? " (was $d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '');
+    }
+    $w = 'registrar account ' . ($d->{registrar} // '?') . ' set up' . (defined $d->{type} ? " ($d->{type})" : '') if $event eq 'registrar.added';
+    $w = 'asked to set up the registrar account ' . ($d->{registrar} // '?') if $event eq 'registrar.add-asked';
+    $w = 'asked to check the registrar account ' . ($d->{registrar} // '?') if $event eq 'registrar.verify-asked';
     $w .= ': ' . ($d->{to} eq 'default' ? "the realm's number" : $d->{to} eq 'unlimited' ? 'no limit even while limited' : "$d->{to} recipients a day") . (defined $d->{from} ? " (was $d->{from})" : '') . (defined $d->{by} ? " (by $d->{by})" : '') if $event eq 'send.limit' && defined $d->{to};
     $w = 'a mail could not be sent' . (defined $d->{what} ? " ($d->{what})" : '') . (defined $d->{error} ? ": $d->{error}" : '') if $event eq 'mail.failed';
     $w .= " through the API" . (defined $d->{token} ? " (token $d->{token})" : '') if ($d->{via} // '') eq 'api' && $event !~ /^alias\.blocked$/;

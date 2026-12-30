@@ -161,6 +161,26 @@ sub provider_add ($self, @args) {
     my $o = $self->getopts(\@args, 'type=s', 'user=s', 'client-ip=s', 'sandbox', 'key-file=s', 'username=s', 'state-file=s');
     my $name = shift @args;
     die "usage: hearth registrar provider $ADD\n" if !defined $name || @args;
+    my $plan = $self->plan_account($name, $o);
+    if ($self->dry_run) { $self->say("registrar: would add account $name ($plan->{desc})" . (defined $plan->{key_file} ? " with its key in $plan->{key_file}" : '')); return 0 }
+    my $key;
+    my $lines = $plan->{lines};
+    if ($lines && !defined $o->{'key-file'}) {
+        $key = join "\n", map { $self->read_secret_stdin($lines == 1 ? "API key for $name" : ($_ == 1 ? "API key for $name (line 1 of 2)" : "secret API key for $name (line 2 of 2)")) } 1 .. $lines;
+    }
+    my $r = $self->write_account($name, $plan, $key);
+    $self->say("registrar: account $name added ($plan->{desc})", (defined $plan->{key_file} ? ("  key:    $plan->{key_file}") : ()), "  config: $r->{path}",
+               "  next:   sudo hearth registrar provider check $name");
+    return 0;
+}
+
+# The two halves of adding an account, shared by `provider add` (the key from stdin) and the fleet request
+# domains.registrar-add (the admin ability registrar-add: the key sealed in the request, opened on the node that holds the
+# domains vip). plan_account checks everything that can be checked before a key is read and answers
+# { name, type, impl, cfg, desc, key_file, lines }; write_account writes the key file (0600, root) and then the config
+# drop-in, and answers { path }. Both die with the sentence. $o holds the add options as the command line names them
+# (type, user, client-ip, sandbox, username, state-file, key-file).
+sub plan_account ($self, $name, $o) {
     die "usage: hearth registrar provider add: the name '$name' must be lower-case letters, digits and dashes\n" unless $name =~ /^[a-z][a-z0-9-]*$/;
     my $type = $o->{type} // 'namecheap';
     my $impl = Hearth::Registrar::Provider->class_of($type)
@@ -176,20 +196,24 @@ sub provider_add ($self, @args) {
     die "registrar: --key-file $key_file does not exist\n" if defined $key_file && !-f $key_file;
     $key_file //= secrets_dir() . "/registrar-$name.key" if $lines;
     my %cfg = (type => $type, %$tcfg, (defined $key_file ? (api_key_file => $key_file) : ()));
-    if ($self->dry_run) { $self->say("registrar: would add account $name ($desc)" . (defined $key_file ? " with its key in $key_file" : '')); return 0 }
-    my $key;
-    if ($lines && !defined $o->{'key-file'}) {
-        $key = join "\n", map { $self->read_secret_stdin($lines == 1 ? "API key for $name" : ($_ == 1 ? "API key for $name (line 1 of 2)" : "secret API key for $name (line 2 of 2)")) } 1 .. $lines;
-        if ($impl->can('key_problems')) { my @p = $impl->can('key_problems')->($key); die "registrar: what came on stdin is not a $type key: " . join('; ', @p) . " -- nothing written\n" if @p }
+    return { name => $name, type => $type, impl => $impl, cfg => \%cfg, desc => $desc, key_file => $key_file, lines => $lines, own_key_file => (defined $o->{'key-file'} ? 0 : 1) };
+}
+sub write_account ($self, $name, $plan, $key) {
+    my $impl = $plan->{impl};
+    if ($plan->{lines} && $plan->{own_key_file}) {
+        die "registrar: no key was given for $name\n" unless defined $key && length $key;
+        my @l = grep { length } map { s/^\s+|\s+$//gr } split /\r?\n/, $key;
+        die "registrar: the key for $name must be $plan->{lines} line" . ($plan->{lines} == 1 ? '' : 's') . " -- nothing written\n" unless @l == $plan->{lines};
+        $key = join "\n", @l;
+        if ($impl->can('key_problems')) { my @p = $impl->can('key_problems')->($key); die "registrar: what came on stdin is not a $plan->{type} key: " . join('; ', @p) . " -- nothing written\n" if @p }
     }
-    write_secret($key_file, $key) if defined $key;
+    write_secret($plan->{key_file}, $key) if defined $key && $plan->{own_key_file} && $plan->{lines};
     my $path = $self->config->update_feature('registrar', sub ($f) {
         $f->{providers} = {} unless ref $f->{providers} eq 'HASH';
-        $f->{providers}{$name} = \%cfg;
+        $f->{providers}{$name} = $plan->{cfg};
     });
-    $self->say("registrar: account $name added ($desc)", (defined $key_file ? ("  key:    $key_file") : ()), "  config: $path",
-               "  next:   sudo hearth registrar provider check $name");
-    return 0;
+    $self->{fcfg}{providers}{$name} = $plan->{cfg} if ref $self->{fcfg} eq 'HASH' && (ref $self->{fcfg}{providers} eq 'HASH' || !defined $self->{fcfg}{providers});   # this process sees it too
+    return { path => $path };
 }
 
 sub provider_remove ($self, @args) {

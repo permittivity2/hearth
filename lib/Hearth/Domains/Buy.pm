@@ -3,6 +3,7 @@ use v5.36;
 use JSON::PP ();
 use POSIX ();
 use Hearth::Util ();
+use Hearth::Domains::Policy ();
 
 # Buying a domain (docs/domains.md "Buying a domain"): the one place Hearth spends money at a registrar, so every step is
 # guarded. `hearth domains buy` and the fleet request domains.buy (the admin ability domains-buy) both come here, on the
@@ -16,7 +17,11 @@ use Hearth::Util ();
 #                                     price, good for QUOTE_MINUTES and one order): { ..., quote_id, quote_expires_at }
 #   buy($x, $domain, confirm => $typed, cost => '9.73', quote => $quote_id, years => 1)
 #                                     the real order, refused unless every guard holds:
-#     1. features.domains.buy.max_usd above 0 (0, the default: buying is off) and the price at or under it;
+#     1. the registrar account's cap (Hearth::Domains::Policy, identity 027): what it may spend in any window of days -- the
+#        price with the window's orders at that account at or under it. Not set: $0.01 a day (off), but for the default
+#        registrar, whose cap not set is the realm's older guard (identity.settings domains_buy_max_usd, else
+#        features.domains.buy.max_usd: 0, the default, means off; a number above 0 is its cap per day); the buyer
+#        (x->{buyer}, an account) may buy there (Policy::may_purchase: an administrator always);
 #     2. the domain typed again (confirm), the dry run's quote (quote: for this domain, at this registrar account, not used,
 #        not expired -- it is spent by the order, never twice) and the price typed in dollars (cost) EQUAL to the quote's
 #        and to the registrar's own price now (from its availability answer, never a caller's number alone; the registrar
@@ -32,7 +37,9 @@ use Hearth::Util ();
 #                                     its key): marked failed by hand after the administrator looked in the account
 #
 # A context ($x): { dbh, provider (a Hearth::Registrar::Provider with buy), registrar (its name), cfg (the hearth config),
-# by (who asks), node (this host), audit => sub ($event, %details) (optional), now (tests) }
+# by (who asks), node (this host), audit => sub ($event, %details) (optional), now (tests), registrars (optional: the
+# accounts here that register by API -- the candidates for the default registrar; without it the account named is taken
+# as the default unless the realm chose another), buyer (optional: the account the order is for, checked by may_purchase) }
 
 use constant LOCK => 'hearth.domains.buy';
 use constant REPLAY_SECONDS => 24 * 3600;     # the registrar replays an Idempotency-Key's answer this long
@@ -151,6 +158,16 @@ sub set_realm ($dbh, $cfg, %o) {
         if (defined $val) { $dbh->do('INSERT INTO identity.settings (name, value, updated_at, updated_by) VALUES (?, ?, now(), ?) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = EXCLUDED.updated_by', undef, $name, $val, $who) }
         else { $dbh->do('DELETE FROM identity.settings WHERE name = ?', undef, $name) }
     }
+    # the shipped guard sets the DEFAULT registrar's cap (identity 027): a cap of its own that account had gives way to this one
+    if (exists $to{max} && Hearth::Domains::Policy::table_ok($dbh)) {
+        my ($def) = Hearth::Domains::Policy::default_registrar($dbh, candidates => $o{candidates});
+        my $row = defined $def ? Hearth::Domains::Policy::row($dbh, $def) : undef;
+        if ($row && defined $row->{max_cents}) {
+            my $was = Hearth::Domains::Policy::cap_words(Hearth::Domains::Policy::cap($dbh, $cfg, $def, default => $def));
+            $dbh->do('UPDATE identity.registrar_policies SET max_cents = NULL, window_days = NULL, updated_at = now(), updated_by = ? WHERE registrar = ?', undef, $who, $def);
+            $o{audit}->($by->{account_id}, 'settings.changed', { name => 'registrar_cap', registrar => $def, from => $was, to => Hearth::Domains::Policy::cap_words(Hearth::Domains::Policy::cap($dbh, $cfg, $def, default => $def)), ($o{via} ? (via => $o{via}) : ()), (defined $by->{email} ? (by => $by->{email}) : ()) }) if $o{audit};
+        }
+    }
     my $after = settings($cfg, $dbh);
     if ($o{audit}) {
         for my $k (sort keys %to) {
@@ -158,17 +175,28 @@ sub set_realm ($dbh, $cfg, %o) {
             $o{audit}->($by->{account_id}, 'settings.changed', { name => $name, from => $from, to => $now, ($src eq 'config' ? (default => JSON::PP::true) : ()), ($o{via} ? (via => $o{via}) : ()), (defined $by->{email} ? (by => $by->{email}) : ()) });
         }
     }
-    return settings_view($dbh, $cfg);
+    return settings_view($dbh, $cfg, candidates => $o{candidates});
 }
 # the two numbers for the page, the API and the CLI: { max_usd ("25.00"), per_day, on, from {..}, config {max_usd, per_day},
 # custom, updated_at, updated_by, stored }. cfg is the asking node's config: on a login or API node the config's fallback is
 # the domains nodes' (their facts, config => {...} given by the caller) -- the purchase reads its own node's.
+# Since identity 027 the ceiling is the DEFAULT registrar's cap (Hearth::Domains::Policy): where that account has a cap of
+# its own, max_usd and on say it ("0.00" with on true and unlimited true: no limit), from.max_usd is realm; beside the
+# fields as they were: registrar (the default registrar, or null), registrar_from (realm|only), days, unlimited, cap_from
+# (registrar|realm|config|default). candidates => [ the accounts that buy by API ] names the default when none is chosen.
 sub settings_view ($dbh, $cfg, %o) {
     my $c = $o{config} // config_values($cfg);
     my $r = $dbh ? realm_values($dbh) : { };
     my $max = $r->{max_cents} // $c->{max_cents};
-    return { max_usd => usd($max), per_day => $r->{per_day} // $c->{per_day}, on => ($max > 0 ? JSON::PP::true : JSON::PP::false),
-             from => { max_usd => (defined $r->{max_cents} ? 'realm' : 'config'), per_day => (defined $r->{per_day} ? 'realm' : 'config') },
+    my ($def, $def_from) = $dbh ? Hearth::Domains::Policy::default_registrar($dbh, candidates => $o{candidates}) : (undef, undef);
+    my $cap = defined $def ? Hearth::Domains::Policy::cap($dbh, $cfg, $def, default => $def, config => $c) : undef;
+    my $own = $cap && $cap->{from} eq 'registrar' ? 1 : 0;
+    $max = $cap->{unlimited} ? 0 : $cap->{max_cents} if $own;
+    my $on = $own ? 1 : $max > 0 ? 1 : 0;
+    return { max_usd => usd($max), per_day => $r->{per_day} // $c->{per_day}, on => ($on ? JSON::PP::true : JSON::PP::false),
+             registrar => $def, registrar_from => $def_from, days => ($own ? $cap->{days} : 1), unlimited => (($own && $cap->{unlimited}) ? JSON::PP::true : JSON::PP::false),
+             cap_from => ($cap ? $cap->{from} : ($max > 0 ? (defined $r->{max_cents} ? 'realm' : 'config') : 'default')),
+             from => { max_usd => (($own || defined $r->{max_cents}) ? 'realm' : 'config'), per_day => (defined $r->{per_day} ? 'realm' : 'config') },
              config => { max_usd => usd($c->{max_cents}), per_day => $c->{per_day} },
              custom => ((defined $r->{max_cents} || defined $r->{per_day}) ? JSON::PP::true : JSON::PP::false), updated_at => $r->{updated_at}, updated_by => $r->{updated_by},
              stored => ($dbh && settings_table_ok($dbh) ? JSON::PP::true : JSON::PP::false), max_usd_max => MAX_USD_MAX, per_day_max => PER_DAY_MAX };
@@ -271,16 +299,35 @@ sub requirement_words ($r) {
     return @l ? (".$r->{tld}: " . join('; ', @l) . '.') : ();
 }
 
+# the registrar account's cap (Hearth::Domains::Policy): the options that say which account is the default registrar --
+# the candidates the context names, else the realm's choice, else the account named here (a context from before the
+# registrar rules, a test, a pool of one)
+sub cap_opts ($x) {
+    return (candidates => $x->{registrars}) if ref $x->{registrars} eq 'ARRAY';
+    my ($def) = Hearth::Domains::Policy::default_registrar($x->{dbh});
+    return (default => $def // $x->{registrar});
+}
+sub cap_of ($x) { return Hearth::Domains::Policy::cap($x->{dbh}, $x->{cfg}, $x->{registrar}, cap_opts($x)) }
+# the cap's verdict on $cents for $d (undef: fine); typed => 1 for the price as typed (the older words)
+sub cap_refusal ($x, $cents, $d, %o) {
+    return Hearth::Domains::Policy::cap_refusal($x->{dbh}, $x->{cfg}, $x->{registrar}, $cents, cap_opts($x), except => $d, %o);
+}
+# the buyer may buy at this account (Hearth::Domains::Policy::may_purchase); () when no buyer is named (root, a test)
+sub buyer_refusal ($x) {
+    return () unless defined $x->{buyer} && length $x->{buyer};
+    my ($ok, $why) = Hearth::Domains::Policy::may_purchase($x->{dbh}, $x->{buyer}, $x->{registrar});
+    return $ok ? () : ($why);
+}
+
 # what is wrong with buying $d at the registrar's word $a (empty: fine)
 sub refusals ($x, $d, $a) {
-    my $s = settings($x->{cfg}, $x->{dbh});
     my @p;
     push @p, "$d is not available at the registrar" unless $a->{available};
     push @p, "$d is a premium name: the registrar's API does not register those (buy it at the registrar's site if at all)" if $a->{premium};
     push @p, "the registrar gave no price for $d" unless defined $a->{price_cents} && $a->{price_cents} > 0;
-    push @p, 'buying is switched off: features.domains.buy.max_usd is 0 (set the ceiling on the admin page\'s Settings, or e.g. 25 in a config drop-in on the domains nodes)' unless $s->{max_cents} > 0;
-    push @p, "the price, \$" . usd($a->{price_cents}) . ", is over the ceiling " . ($s->{from}{max_usd} eq 'realm' ? "the realm's setting" : 'features.domains.buy.max_usd') . " (\$" . usd($s->{max_cents}) . ')'
-        if $s->{max_cents} > 0 && defined $a->{price_cents} && $a->{price_cents} > $s->{max_cents};
+    my $why = cap_refusal($x, $a->{price_cents}, $d);
+    push @p, $why if defined $why;
+    push @p, buyer_refusal($x);
     return @p;
 }
 
@@ -300,7 +347,7 @@ sub quote ($x, $domain, %o) {
     my $a = availability($p, $d);
     my @p = refusals($x, $d, $a);
     my $dry;
-    if (!grep { !/^buying is switched off|over the ceiling/ } @p) {      # the registrar's own dry run, whenever the name itself may be bought
+    if (!grep { !/^buying is switched off|over the ceiling|over the cap/ } @p) {      # the registrar's own dry run, whenever the name itself may be bought
         $dry = eval { $p->buy($d, cost_cents => $a->{price_cents}, years => $years, dry_run => 1) };
         push @p, 'the registrar\'s dry run refused it: ' . (Hearth::Util::errmsg($@) =~ s/^\S+ \([^)]*\): //r) unless $dry;
     }
@@ -312,7 +359,10 @@ sub quote ($x, $domain, %o) {
                . (join('', map { defined $ans->{$_} && !ref $ans->{$_} ? "; $_: $ans->{$_}" : '' } qw(payWith paymentMethod message)) ) . (defined $dry->{request_id} ? " (request $dry->{request_id})" : '') . '.';
     }
     push @w, requirement_words($req) if $req;
-    push @w, 'Ceiling: ' . ($s->{max_cents} ? "\$" . usd($s->{max_cents}) . ' an order' . ($s->{from}{max_usd} eq 'realm' ? ' (the realm\'s setting)' : '') : 'none set -- buying is off (features.domains.buy.max_usd)') . "; at most $s->{per_day} order" . ($s->{per_day} == 1 ? '' : 's') . ' in any 24 hours.';
+    my $cap = cap_of($x);
+    push @w, "Cap at $x->{registrar}: " . ($cap->{off} ? 'none set -- buying is off' . ($cap->{is_default} ? ' (features.domains.buy.max_usd, or a cap of its own)' : ' (it has the default cap, $0.01 a day)')
+                                          : Hearth::Domains::Policy::cap_words($cap) . ($cap->{from} eq 'realm' ? ' (the realm\'s setting)' : $cap->{from} eq 'config' ? ' (features.domains.buy.max_usd)' : ''))
+           . "; at most $s->{per_day} order" . ($s->{per_day} == 1 ? '' : 's') . ' in any 24 hours.';
     push @w, "An earlier order of $d is " . ($open->{state} eq 'ordered' ? "done: order $open->{order_id} on $open->{sent_at}" : "unresolved since $open->{sent_at}: running the order again sends the same key and gets its first answer") . '.' if $open;
     my $qt = @p ? undef : mint_quote($x, $d, $a->{price_cents}, $years);
     if ($qt) {
@@ -321,7 +371,8 @@ sub quote ($x, $domain, %o) {
     }
     elsif (!@p) { push @w, 'No quote could be made: the quotes table is not in the database yet (identity 025): sudo hearth apply on an identity node after the upgrade.' }
     return { quote_id => ($qt ? $qt->{quote_id} : undef), quote_expires_at => ($qt ? $qt->{expires_at} : undef), domain => $d, registrar => $x->{registrar}, years => $years, available => ($a->{available} ? 1 : 0), premium => ($a->{premium} ? 1 : 0), price_cents => $a->{price_cents}, price => usd($a->{price_cents}),
-             renewal_price => $a->{renewal_price}, requirements => ($req ? { map { ($_ => $req->{$_}) } qw(tld api_registerable requires_validated_address whois_privacy_supported years) } : undef), ceiling_cents => $s->{max_cents}, per_day => $s->{per_day}, dry_run => 1, registrar_dry_run => ($dry ? { balance => $dry->{balance}, request_id => $dry->{request_id} } : undef),
+             renewal_price => $a->{renewal_price}, requirements => ($req ? { map { ($_ => $req->{$_}) } qw(tld api_registerable requires_validated_address whois_privacy_supported years) } : undef), ceiling_cents => (($cap->{off} || $cap->{unlimited}) ? 0 : $cap->{max_cents}), per_day => $s->{per_day},
+             cap => { max_usd => usd($cap->{unlimited} ? 0 : $cap->{max_cents}), days => $cap->{days}, unlimited => ($cap->{unlimited} ? 1 : 0), off => ($cap->{off} ? 1 : 0), from => $cap->{from} }, dry_run => 1, registrar_dry_run => ($dry ? { balance => $dry->{balance}, request_id => $dry->{request_id} } : undef),
              words => \@w, problems => \@p, open => item($open) };
 }
 
@@ -334,8 +385,10 @@ sub buy ($x, $domain, %o) {
     die "domains: type the domain's name, $d, to confirm the purchase (--confirm $d)\n" unless lc(($o{confirm} // '') =~ s/^\s+|\s+$//gr) eq $d;
     my $typed = usd_to_cents($o{cost}) // die "domains: --cost is the price in dollars as the dry run said it (e.g. 9.73)\n";
     my $s = settings($x->{cfg}, $x->{dbh});
-    die "domains: buying is switched off: features.domains.buy.max_usd is 0 (set the ceiling on the admin page's Settings, or e.g. 25 in a config drop-in on the domains nodes)\n" unless $s->{max_cents} > 0;
-    die "domains: \$" . usd($typed) . " is over the ceiling " . ($s->{from}{max_usd} eq 'realm' ? "the realm's setting" : 'features.domains.buy.max_usd') . " (\$" . usd($s->{max_cents}) . ")\n" if $typed > $s->{max_cents};
+    my $why = cap_refusal($x, $typed, $d, typed => 1);
+    die "domains: $why\n" if defined $why;
+    my ($no) = buyer_refusal($x);
+    die "domains: $no\n" if defined $no;
     need_quotes($dbh);
     my $qid = norm_quote($o{quote}) // die "domains: --quote is the quote id the dry run gave (sudo hearth domains buy $d without --confirm): a purchase names the quote it was priced by\n";
     my ($got) = $dbh->selectrow_array('SELECT pg_try_advisory_lock(hashtext(?))', undef, LOCK);
