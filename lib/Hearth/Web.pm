@@ -295,7 +295,8 @@ sub _limit_problems ($site, $l) {
         push @q, "site $site: $what: zone must be a word of lower-case letters, digits and underscores" unless defined $h->{zone} && !ref $h->{zone} && $h->{zone} =~ /^[a-z][a-z0-9_]*$/;
         push @q, "site $site: $what: rate must be requests a second or a minute, like 20r/s or 5r/m" unless defined $h->{rate} && !ref $h->{rate} && $h->{rate} =~ m{^[1-9]\d*r/[sm]$};
         push @q, "site $site: $what: burst must be a whole number" if defined $h->{burst} && (ref $h->{burst} || $h->{burst} !~ /^\d+$/);
-        push @q, "site $site: $what: unknown key '$_'" for grep { $nested ? !/^(?:zone|rate|burst)$/ : !/^(?:zone|rate|burst|paths)$/ } sort keys %$h;
+        push @q, "site $site: $what: unknown key '$_'" for grep { $nested ? !/^(?:zone|rate|burst|log)$/ : !/^(?:zone|rate|burst|paths)$/ } sort keys %$h;
+        push @q, "site $site: $what: log is off or absent (off: the path writes no access log)" if $nested && exists $h->{log} && ($h->{log} // q()) ne q(off);
         return @q;
     };
     my @p = _site_wide($l) ? $one->('limit', $l, 0) : map { "site $site: limit: unknown key '$_' (paths alone: nothing else)" } grep { $_ ne 'paths' } sort keys %$l;
@@ -530,7 +531,7 @@ EOT
         my $req = sub ($z) { return "limit_req zone=$z->{zone}" . ($z->{burst} ? " burst=$z->{burst} nodelay" : '') . ';' };
         my $wide = _site_wide($l);      # paths alone: no limit_req on the server, only the 429 handler the paths' locations share
         $limit_pre = ($wide ? '    ' . $req->($l) . "\n" : '') . "    limit_req_status 429;\n    error_page 429 = \@hearth_too_many;\n    location \@hearth_too_many {\n        default_type application/json;\n        return 429 '{\"error\": \"too many requests\"}';\n    }\n";
-        $limit_paths .= "    location = $_ {\n" . ($wide ? '        ' . $req->($l) . "\n" : '') . '        ' . $req->($l->{paths}{$_}) . "\n$auth_in$proxy    }\n" for sort keys %{ $l->{paths} // {} };
+        $limit_paths .= "    location = $_ {\n" . ($wide ? '        ' . $req->($l) . "\n" : '') . '        ' . $req->($l->{paths}{$_}) . "\n" . (($l->{paths}{$_}{log} // q()) eq q(off) ? "        access_log off;\n" : q()) . "$auth_in$proxy    }\n" for sort keys %{ $l->{paths} // {} };
     }
     my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
 $metrics$own$auth_pre$limit_pre    location / {

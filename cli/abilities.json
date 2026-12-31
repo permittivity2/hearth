@@ -1551,6 +1551,35 @@
       "who" : "signed-in"
     },
     {
+      "id" : "mail-recipients",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "What was typed so far: 0 to 100 characters.",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        },
+        {
+          "about" : "How many, 8 by default, 25 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "contacts, recent, or both separated by a comma (the default).",
+          "in" : "query",
+          "name" : "kinds",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/recipients",
+      "scope" : "read",
+      "summary" : "The people to offer as you type a To, Cc or Bcc: your contacts and the addresses you wrote to lately, merged and ranked.",
+      "title" : "Suggest recipients",
+      "who" : "signed-in"
+    },
+    {
       "id" : "mail-identity-list",
       "method" : "GET",
       "params" : [

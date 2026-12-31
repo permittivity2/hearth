@@ -22,7 +22,7 @@ def test_the_new_groups_are_named_as_the_contract_lists_them():
                                                                        "empty-trash", "shares", "share", "unshare", "grant", "revoke-grant", "shared", "zip"}
     assert {w[1] for i, w in by_id.items() if i.startswith("notes-") or i == "notebooks"} == {"ls", "new", "show", "edit", "rm", "restore", "versions", "notebooks", "export"}
     assert by_id["search"] == ("search",), "one command at the top of the tree"
-    assert {w[1] for i, w in by_id.items() if i.startswith("mail") and not i.startswith("mail-identity-") and i != "mail-identity"} == {"boxes", "ls", "changes", "read", "attachment", "raw", "part", "send", "mv", "flag", "rm", "usage", "drafts", "draft-save", "draft-rm", "identities"}
+    assert {w[1] for i, w in by_id.items() if i.startswith("mail") and not i.startswith("mail-identity-") and i != "mail-identity"} == {"boxes", "ls", "changes", "read", "attachment", "raw", "part", "send", "mv", "flag", "rm", "usage", "drafts", "draft-save", "draft-rm", "identities", "recipients"}
     # the webmail's identities have a group of their own (mail identities is the list of addresses one may send from)
     assert {w for i, w in by_id.items() if i.startswith("mail-identity")} == {("identities", "ls"), ("identities", "show"), ("identities", "new"), ("identities", "edit"), ("identities", "rm")}
     assert by_id["ai-consents"] == ("ai", "consents") and "ai-consent-agree" not in by_id, "the agreement is a built-in: the notice read first"
@@ -33,6 +33,7 @@ def test_the_new_groups_are_named_as_the_contract_lists_them():
 def test_the_arguments_read_as_a_command_line():
     cmds = {c.ability["id"]: c for c in abilities.commands(phase2_index())}
     assert cmds["search"].usage_words() == "search <q>... [--in <value>] [--from <value>] [--to <value>] [--ai]"
+    assert cmds["mail-recipients"].usage_words() == "mail recipients [--q <value>] [--limit <value>] [--kinds <value>]", "recipient suggestions: every parameter an option"
     assert cmds["drive-move"].usage_words() == "drive mv [<paths>...] <to> [--ids <value>] [--to-id <value>] [--on-conflict <value>]"
     assert cmds["drive-copy"].usage_words() == "drive cp [<paths>...] <to> [--ids <value>] [--to-id <value>]"
     assert cmds["drive-zip"].usage_words() == "drive zip [<paths>...] [--ids <value>] [--dir <value>] [-o <file>]", "by paths, by ids, or both"

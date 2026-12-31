@@ -671,6 +671,16 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is_deeply [ Hearth::Web::limit_zones($s) ], [ { hearth_shop => '20r/s', hearth_shop_login => '5r/s' }, [] ], 'the zones every site asks for, with their rates';
     is $wl->limits_text({ hearth_shop => '20r/s', hearth_shop_login => '5r/s' }), "# Managed by hearth (web feature) -- do not edit. The request-rate zones the sites ask for (a module's http_sites\n# entry's limit; docs/web.md \"Rate limits\"), keyed by the client's address; it goes when no site asks for one.\nlimit_req_zone \$binary_remote_addr zone=hearth_shop:10m rate=20r/s;\nlimit_req_zone \$binary_remote_addr zone=hearth_shop_login:10m rate=5r/s;\n", 'the http-context file: one limit_req_zone per zone, by the client address, 10 MB each';
     is $wl->limits_text({}), '', 'no zones: no file';
+    unlike $r, qr/^        access_log off;$/m, 'a path logs as the site does unless it says log: off';
+    # log: off -- a path whose query is private (the API's recipient suggestions): its location writes no access log
+    { local *Hearth::Module::Shop::http_sites = sub { $shop->(paths => { '/api/v1/q' => { zone => 'hearth_shop_q', rate => '10r/s', burst => 30, log => 'off' } }) };
+      my ($s2, $p2) = web()->sites; is_deeply $p2, [], 'log: off is no problem' or diag explain $p2;
+      my ($site2) = grep { $_->{name} eq 'shop' } @$s2;
+      my $r2 = web()->render($site2);
+      like $r2, qr/^    location = \/api\/v1\/q \{\n        limit_req zone=hearth_shop burst=60 nodelay;\n        limit_req zone=hearth_shop_q burst=30 nodelay;\n        access_log off;\n        proxy_pass http:\/\/127\.0\.0\.1:4000;\n/m, 'the path\'s location: its limits, then no access log, then the pass' or diag $r2;
+      is scalar(() = $r2 =~ /^        access_log off;$/mg), 1, 'only that location is quiet' }
+    { local *Hearth::Module::Shop::http_sites = sub { $shop->(paths => { '/x' => { zone => 'l', rate => '1r/s', log => 'on' } }) };
+      like "@{ (web()->sites)[1] }", qr/site shop: limit \/x: log is off or absent/, 'log is off or nothing' }
     # a burst of none: the zone alone
     like web()->render({ %{ $b{shop} }, limit => { zone => 'z', rate => '1r/m' } }), qr/^    limit_req zone=z;\n/m, 'no burst: limit_req with the zone alone';
     # what is refused

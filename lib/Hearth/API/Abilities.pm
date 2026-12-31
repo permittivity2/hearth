@@ -778,6 +778,21 @@ my @MAIL = (
         notes => [ 'The same list fills the webmail\'s identities (Settings > Identities) at each sign-in; the mail server enforces the rule at the submission port whatever a client sends.',
                    'Read from the realm\'s accounts, not the mailbox: it answers without a mail server.' ],
     },
+    {
+        id => 'mail-recipients', title => 'Suggest recipients', method => 'GET', path => '/mail/recipients', who => 'signed-in', scope => 'read',
+        summary => 'The people to offer as you type a To, Cc or Bcc: your contacts and the addresses you wrote to lately, merged and ranked.',
+        description => 'Two sources, `kinds` says which (both by default): `contacts` -- your address book (the contacts app\'s cards, the trash apart; one row for every email address of a card, `contact_id` the card\'s uid for contacts-get, `label` the address\'s type such as work or home, `favorite` true for a starred card); `recent` -- the addresses you wrote to, from the To, Cc and Bcc lines of the newest 300 messages of your Sent folder, scored by how often and how lately (each message counts half as much for every 30 days of its age; `last_used` the newest). Your own addresses are never suggested from Sent: your address, any address at your own domain, your aliases (blocked ones too) and any address at a domain whose catch-all is yours. '
+                     . 'A contact you also wrote to is one row with `source` contact, the card\'s name and your last use. Matching ignores case and accents: `q` matches the name, the address or the company from its start, or every word typed starts a word of them (`ann ot` finds Ann Other, `exa` ann@example.com). '
+                     . 'Ranked: an exact match first (the whole address or name), then a prefix of the name, address or company, then a word prefix; within each, favorites, then how often and how lately, then the name. An empty `q` answers the top rows by the same order -- what a phone shows before anything is typed. `total` counts every match, `items` holds `limit` of them. '
+                     . '`unavailable` names a source that could not answer (its reason in words; empty when both did): the other source\'s rows still come. Every answer says `Cache-Control: no-store`.',
+        params => [ { name => 'q', in => 'query', about => 'What was typed so far: 0 to 100 characters.', example => 'ann' },
+                    { name => 'limit', in => 'query', about => 'How many, 8 by default, 25 at most.', example => '8' },
+                    { name => 'kinds', in => 'query', about => 'contacts, recent, or both separated by a comma (the default).', example => 'contacts,recent' } ],
+        response => '{"items": [{"name": "Ann Other", "address": "ann@example.com", "source": "contact", "last_used": "2026-12-28T16:02:11Z", "contact_id": "8d2e1f", "label": "work", "favorite": true}, {"name": "Annabel Lee", "address": "annabel@example.org", "source": "recent", "last_used": "2026-12-20T09:15:00Z", "contact_id": null, "label": null, "favorite": false}], "total": 2, "q": "ann", "unavailable": {}}',
+        notes => [ 'Each source is read once a minute at most per account and kept that long on the API node (a card added shows within a minute); the answer itself is never kept, and the words of `q` are never logged.',
+                   'A `q` over 100 characters, or a `kinds` that is neither contacts nor recent, answers 400; more than 10 calls a second from one account 429 with `Retry-After`.',
+                   'When neither source can answer, the first one\'s reason: 503 (no contacts node, no mail server known) or 502.' ],
+    },
     # BEGIN pim-contacts-identities: the person's identities as the webmail keeps them (docs/webmail.md "Your identities, over the API and on the account page")
     {
         id => 'mail-identity-list', title => 'List my identities', method => 'GET', path => '/mail/identities/list', who => 'signed-in', scope => 'read',

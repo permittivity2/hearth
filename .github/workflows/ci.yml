@@ -656,6 +656,18 @@ jobs:
           curl -fsS -u ann@example.test:ci-password -X REPORT -H "Depth: 1" -H "Content-Type: application/xml" -H "Host: calendar.example.com" --data '<CR:addressbook-query xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav"><D:prop><CR:address-data/></D:prop><CR:filter test="allof"/></CR:addressbook-query>' http://127.0.0.1/ann@example.test/contacts/ > /tmp/cards2.xml
           grep -c "BEGIN:VCARD" /tmp/cards2.xml | grep -x 3 >/dev/null; grep -cE "Friends|Customers" /tmp/cards2.xml | grep -x 0 >/dev/null; grep "CATEGORIES:Starred" /tmp/cards2.xml >/dev/null     # the labels gone, the three cards and the star kept
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/labels | grep -c 'href="/?label=' | grep -x 0 >/dev/null
+          # recipient suggestions (docs/api.md "Recipient suggestions"): a throwaway mailbox with one contact and one sent mail; mail-recipients answers both, the one written to first, each with its source; q's words in no access log
+          echo "ci-password" | sudo hearth account add recip@example.com --name Recip >/dev/null
+          printf 'BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ci-r1\r\nFN:Rhoda Contact\r\nEMAIL;TYPE=work:rhoda@example.org\r\nEND:VCARD\r\n' > /tmp/recip.vcf
+          sudo hearth contacts import recip@example.com /tmp/recip.vcf | grep "added 1 contact," >/dev/null
+          printf 'From: recip@example.com\r\nTo: Rhys Recent <rhys@example.net>\r\nSubject: ci recipients\r\nDate: %s\r\nMessage-ID: <ci-recip@example.com>\r\n\r\nhi\r\n' "$(date -R)" > /tmp/recip-sent.eml
+          sudo doveadm mailbox create -u recip@example.com Sent 2>/dev/null || true
+          sudo doveadm save -u recip@example.com -m Sent < /tmp/recip-sent.eml
+          echo "ci-password" | hearth-cli -p example.com login --api http://127.0.0.1:8087 recip@example.com >/dev/null
+          hearth-cli -j mail recipients --q rh > /tmp/recip.json || { cat /tmp/recip.json; sudo journalctl -u hearth-api -n 20 --no-pager; exit 1; }
+          python3 -c "import json; d = json.load(open('/tmp/recip.json')); i = d['items']; assert d['total'] == 2 and d['unavailable'] == {}, d; assert [(x['address'], x['source']) for x in i] == [('rhys@example.net', 'recent'), ('rhoda@example.org', 'contact')], d; assert i[0]['name'] == 'Rhys Recent' and i[0]['last_used'] and i[1]['contact_id'] == 'ci-r1' and i[1]['label'] == 'work', d"
+          hearth-cli logout
+          if sudo grep -rh "mail/recipients?q=" /var/log/nginx/ 2>/dev/null | grep . >/dev/null; then echo "an access log carries the words typed"; exit 1; fi
           sudo hearth doctor
           # importers: a directory tree into the drive folder (seen through the page and WebDAV, the daemon's owner and modes), notes from JSON lines, a two-event .ics as a calendar over CalDAV
           mkdir -p /tmp/old-drive/Letters; echo "from the old system" > /tmp/old-drive/Letters/hello.txt; ln -s /etc/hostname /tmp/old-drive/leak

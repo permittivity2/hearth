@@ -33,6 +33,7 @@ use Digest::SHA ();
 #   GET    /api/v1/mail/messages/:uid/parts/:id        mail-part        one MIME part's decoded bytes by its section number (mail-read's parts); charset=utf-8, download=1
 #   GET    /api/v1/mail/messages/:uid/headers          mail-headers     the header section alone (BODY.PEEK[HEADER]): headers, headers_list
 #   GET    /api/v1/mail/identities                     mail-identities  the addresses the account may write from (own, the own-domain pattern, aliases, catch-all domains): no mail server asked
+#   GET    /api/v1/mail/recipients?q=&limit=&kinds=  mail-recipients  the people to offer in a To/Cc/Bcc box: contacts (relayed) + the Sent folder's recipients, ranked (Hearth::API::Recipients)
 #   POST   /api/v1/mail/send                           mail-send        {to[], cc[], bcc[], subject, text, from?, in_reply_to?, attachments: [{drive_id}]} -> 202; from must
 #                                                                       be the account's (Hearth::Identity::Store::address_kind: the rule Postfix enforces); or
 #                                                                       multipart/form-data with the same fields, `file` parts and `drive_id` fields -- the files
@@ -634,6 +635,8 @@ sub mail_identities ($c) {
     my @items = map { { address => $_->{address}, kind => $_->{kind}, name => $_->{name}, default => ($_->{default} ? JSON::PP::true : JSON::PP::false), note => $_->{note}, identity => $_->{identity} } } @rows;
     return $c->render(json => { default => lc $me->{email}, own_domain => $pattern, items => \@items, total => scalar @items, rule => 'you may send from ' . Hearth::Identity::Account::from_words(@rows) });
 }
+# mail-recipients: the people a compose box offers, from the contacts and the Sent folder (Hearth::API::Recipients)
+sub mail_recipients ($c) { require Hearth::API::Recipients; return Hearth::API::Recipients::handle($c) }
 # BEGIN pim-contacts-identities: the person's identities as the webmail keeps them (Hearth::API::Identities)
 sub mail_identity_list ($c)   { require Hearth::API::Identities; return Hearth::API::Identities::list($c) }
 sub mail_identity ($c)        { require Hearth::API::Identities; return Hearth::API::Identities::get($c) }

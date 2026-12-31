@@ -187,6 +187,12 @@ the photo: `GET /api/contacts/<uid>/photo`, `PUT` and `DELETE` the same ("The ph
 is `{"error": "..."}`: 400 with the form's own sentence, 404, 409, 503 when Radicale did not answer. The full list is in the header of
 `lib/Hearth/Contacts/App.pm` and on the API's reference pages.
 
+The address book also feeds **recipient suggestions**: the API's `mail-recipients` (`docs/api.md`, "Recipient
+suggestions") reads `GET /api/contacts` page by page as the person, offers one row per email address of a card
+(starred cards first, the address's type as its label) merged with the addresses the account wrote to from its Sent
+folder, and keeps the rows a minute per account on the API node -- a card added or starred here shows in a phone's
+To field within a minute.
+
 ## The photo
 
 A card's photo is the vCard's `PHOTO`, stored on the card as a phone stores it (3.0: `ENCODING=b;TYPE=JPEG`, 4.0: a

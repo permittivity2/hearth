@@ -478,7 +478,8 @@ sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} 
 }
 my $m = mod();
 is_deeply [ $m->http_sites ], [ { name => 'api', host => 'api', proxy => 'http://127.0.0.1:8087', metrics => 'http://127.0.0.1:8087', extra => "    client_max_body_size 64m;\n",
-                                  limit => { zone => 'hearth_api', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 } } } },
+                                  limit => { zone => 'hearth_api', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 },
+                                                    '/api/v1/mail/recipients' => { zone => 'hearth_api_recipients', rate => '10r/s', burst => 30, log => 'off' } } } },
                                 { name => 'developer', host => 'developer', redirect => 'https://api.example.com/', keep_path => 0, yield => 1 } ],
     'the sites: the api (no auth_request -- the daemon checks the token -- big bodies allowed, 20 requests a second per client with a burst of 60 and 5 a second on the sign-in path, which the web feature renders) and developer.<bd>, a 301 to the reference\'s front page for every path, which yields to a site of the config';
 is $m->service_user, 'hearth-api'; is $m->unit, 'hearth-api.service'; is $m->default_port, 8087; is_deeply [ $m->service_groups ], [];

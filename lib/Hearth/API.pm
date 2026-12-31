@@ -97,7 +97,11 @@ sub config_view ($self) {
 # sign-in path 5 a second with a burst of 10 on top -- guessing a password is the one thing worth hammering; a
 # client over its rate is answered 429 as JSON before the daemon sees the call (docs/api.md "Limits"). Behind the
 # edges the address is the client's own (the PROXY protocol).
-use constant LIMIT => { zone => 'hearth_api', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 } } };
+# The recipient suggestions' path (mail-recipients, a call a keystroke) gets a location of its own: 10 a second with a burst
+# of 30 per address, and no access log -- the query is what the person is typing, never written down (docs/api.md
+# "Recipient suggestions"); the daemon keeps 10 a second per account itself.
+use constant LIMIT => { zone => 'hearth_api', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 },
+                                                                      '/api/v1/mail/recipients' => { zone => 'hearth_api_recipients', rate => '10r/s', burst => 30, log => 'off' } } };
 # ... and developer.<base_domain>, the address the reference had before Hearth: every path answers a 301 to the reference's
 # front page at https://api.<bd>/ (keep_path 0: an old link's path means nothing here), so old links keep working; one more
 # site record, with its A record and its name on the certificate like any site's, and it yields to a site of the config on

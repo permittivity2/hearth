@@ -847,6 +847,54 @@ server's certificate is not trusted (it must carry the name imap.example.com)").
 `hearth apply`) and a way to 993 and 587 on the mail server -- on a pool, the mail nodes' firewall opens them
 to the nodes the API runs on as it does for the web pool's Roundcube.
 
+### Recipient suggestions
+
+`GET /mail/recipients?q=<what was typed>&limit=8&kinds=contacts,recent` (the ability `mail-recipients`, a read
+token; hearth-cli `mail recipients --q ann`) answers the people a compose box offers under a To, Cc or Bcc field:
+
+```json
+{"items": [{"name": "Ann Other", "address": "ann@example.com", "source": "contact", "last_used": "2026-12-28T16:02:11Z",
+            "contact_id": "8d2e1f", "label": "work", "favorite": true},
+           {"name": "Annabel Lee", "address": "annabel@example.org", "source": "recent", "last_used": "2026-12-20T09:15:00Z",
+            "contact_id": null, "label": null, "favorite": false}],
+ "total": 2, "q": "ann", "unavailable": {}}
+```
+
+Two sources, merged by address. **contacts** -- the account's address book, read through the contacts app's own
+JSON with the caller's token (the relay, above), one row for every email address of a card: `contact_id` is the
+card's uid (contacts-get), `label` the address's type (work, home; null when none), `favorite` a starred card.
+**recent** -- the addresses the account wrote to: the To, Cc and Bcc lines of the newest 300 messages of its Sent
+folder, read over IMAP as the person like `mail-list`, each message counting half as much for every 30 days of its
+age (frequency x recency); `last_used` the newest. The account's own addresses never come from Sent: its address,
+anything at its own domain (the masked addresses), its aliases -- blocked ones too -- and any address at a domain
+whose catch-all is its. A contact it also wrote to is one row, `source` contact, with the card's name and the last use.
+
+Matching ignores case and accents (`zoe` finds Zoë, `elo` Élodie): the name, the address or the company from its
+start, or every word typed starts one of their words (`ann ot` finds Ann Other). The order: an exact match (the
+whole address or name), then a prefix, then a word prefix; within each the favorites, then frequency x recency,
+then the last use, then the name. An empty `q` answers the top rows by the same order. `limit` is 8 by default and
+25 at most; `total` counts every match. `unavailable` names a source that could not answer, with its reason
+(`{"contacts": "no node runs contacts in this realm"}`) -- the other's rows still come; when no source answers,
+the first one's reason is the error (503 or 502). A `q` over 100 characters, or a `kinds` that is not contacts
+and/or recent, is 400.
+
+**Privacy.** The words typed are never written down: the relay's journal line names the contacts path and its
+paging, the daemon logs no query, and the api site's nginx location for this path (`location =
+/api/v1/mail/recipients`) writes no access log (the web feature's `log: off`, `docs/web.md` "Rate limits"). Every
+answer says `Cache-Control: no-store`. The API node keeps each source a minute per account (the contacts' rows and
+the Sent rows, keyed by the account; never an answer, never one account's for another), so a card added shows
+within a minute. **Rate:** ten calls a second per account, kept by the daemon (429 with `Retry-After: 1`), and ten a
+second with a burst of 30 per client address at nginx; a client asks after a short pause in typing (150-250 ms), not
+on every key.
+
+**For an app.** Ask once with an empty `q` when the compose screen opens and keep the answer (it is the list to show
+before anything is typed); then ask as the person types, dropping an answer that comes back for an older `q`. Rows
+the app keeps itself -- the phone's own address book (the Android and iOS contacts the person allowed), addresses
+typed on this device not yet sent -- stay on the device: merge them in the app, never send them to the server. Merge
+by the address lower-cased; a server row's `contact_id` and `favorite` win, a name the server has wins over a
+device's empty one; rank the server's rows as answered and put the device's matches after them unless they are an
+exact match. An address the person removes from a suggestion list is the app's to remember, not the server's.
+
 ## The mail domains
 
 The administrator's `GET /admin/domains` and `GET /admin/domains/{domain}` (`Hearth::API::Admin`, on the admin token
@@ -1226,7 +1274,8 @@ build runs them too.
 - Bodies up to 64 MB (`client_max_body_size`, for the uploads the relay carries to the drive).
 - **A request limit per client address, kept by nginx** (`docs/web.md`, "Rate limits"): 20 requests a second
   with a burst of 60 on the whole site, and on `POST /api/v1/auth/login` 5 a second with a burst of 10 on top --
-  guessing a password is the one thing worth hammering. A client over its rate is answered **`429`** with the JSON
+  guessing a password is the one thing worth hammering. `GET /api/v1/mail/recipients` has 10 a second with a burst of 30
+  on top, and its location writes no access log (the words typed; "Recipient suggestions", above). A client over its rate is answered **`429`** with the JSON
   body `{"error": "too many requests"}` by nginx itself, before the daemon sees the call; the site's error log
   names the client (`limiting requests, excess: ... by zone "hearth_api"`). Behind the edges the address is the
   client's own (the PROXY protocol). The count is each node's own: behind the edges a trio of API nodes lets a client

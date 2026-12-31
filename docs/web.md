@@ -102,7 +102,10 @@ and nginx logs a refused request in the site's error log (`limiting requests, ex
 A `limit` of `paths` alone -- `limit => { paths => { '/oauth/token' => { ... } } }` -- limits those paths and nothing
 else of the site: the server block gets the 429 handler but no `limit_req` of its own, and each path's location its
 own limit alone. The login site does this for the OAuth 2.1 token and registration endpoints (`docs/login.md`, "Apps
-and AI clients"), whose pages want no limit.
+and AI clients"), whose pages want no limit. A path may also say `log => 'off'` (the only value): its location
+writes **no access log** -- for a path whose query string is private. The api site does this for
+`/api/v1/mail/recipients` (zone `hearth_api_recipients`, 10 a second, burst 30), whose `q` is what a person is
+typing in a To field (`docs/api.md`, "Recipient suggestions").
 
 ## Sites behind the login
 
