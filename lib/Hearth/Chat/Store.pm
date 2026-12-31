@@ -336,6 +336,15 @@ sub _wake ($self, $gid, $seq) {
     return 1;
 }
 
+# a device added again: the span it had ends where it left -- kept (chat.member_spans) so its own past stays fetchable up to
+# and including the commit that removed it; a span with nothing in it (joined and left at once) is not worth keeping
+sub _keep_span ($self, $gid, $device_id) {
+    return unless $self->m1;
+    my $m = $self->_member($gid, $device_id) or return;
+    return unless defined $m->{left_seq} && $m->{left_seq} > $m->{joined_seq};
+    $self->_exec('INSERT INTO chat.member_spans (group_id, device_id, joined_seq, left_seq) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING', \$gid, $device_id, $m->{joined_seq}, $m->{left_seq});
+}
+
 sub _member ($self, $gid, $device_id) {
     return $self->_row('SELECT joined_seq, left_seq FROM chat.group_members WHERE group_id = ? AND device_id = ?', \$gid, $device_id);
 }
@@ -394,6 +403,7 @@ sub commit ($self, $dev, $gid, %o) {
         $self->_exec('UPDATE chat.group_members SET left_seq = ? WHERE group_id = ? AND device_id = ?', $s, \$gid, $_) for @$removed;
         my %state = $self->_admit($gid, $dev->{account_id}, values %$acct_of);
         my ($in, $out) = _served(\%state, $acct_of, @added);
+        $self->_keep_span($gid, $_) for @added;
         $self->_exec('INSERT INTO chat.group_members (group_id, device_id, joined_seq) VALUES (?, ?, ?) ON CONFLICT (group_id, device_id) DO UPDATE SET joined_seq = EXCLUDED.joined_seq, left_seq = NULL', \$gid, $_, $s) for @$in;
         $self->_exec('INSERT INTO chat.group_members (group_id, device_id, joined_seq, left_seq) VALUES (?, ?, ?, ?) ON CONFLICT (group_id, device_id) DO UPDATE SET joined_seq = EXCLUDED.joined_seq, left_seq = EXCLUDED.left_seq', \$gid, $_, $s, $s) for @$out;
         local $self->{welcome_sender} = $dev->{device_id};
@@ -453,7 +463,9 @@ sub changes ($self, $dev, $since = 0, $limit = 100) {
     my $m1 = $self->m1;
     my $rows = $self->_all(q{
         SELECT m.seq, m.kind, m.group_id, m.body, m.sender_device, m.epoch, m.added_devices, m.removed_devices, m.created_at, NULL::boolean AS request
-          FROM chat.messages m JOIN chat.group_members gm ON gm.group_id = m.group_id AND gm.device_id = ?
+          FROM chat.messages m JOIN } . ($m1 ? q{(SELECT group_id, joined_seq, left_seq FROM chat.group_members WHERE device_id = ?
+                                      UNION ALL SELECT group_id, joined_seq, left_seq FROM chat.member_spans WHERE device_id = ?)} : q{(SELECT group_id, joined_seq, left_seq FROM chat.group_members WHERE device_id = ?)})
+        . q{ gm ON gm.group_id = m.group_id
          WHERE m.seq > ? AND m.seq > gm.joined_seq AND (gm.left_seq IS NULL OR m.seq <= gm.left_seq)
            AND m.sender_device IS DISTINCT FROM ? AND (m.expires_at IS NULL OR m.expires_at > now()) }
         . ($m1 ? q{AND NOT (m.kind = 'app' AND EXISTS (SELECT 1 FROM chat.devices sd JOIN chat.blocks b ON b.blocked_account_id = sd.account_id AND b.account_id = ?
@@ -462,7 +474,7 @@ sub changes ($self, $dev, $since = 0, $limit = 100) {
         SELECT w.seq, 'welcome', w.group_id, w.body, } . ($m1 ? 'w.sender_device' : 'NULL') . q{, NULL, NULL, NULL, w.created_at, }
         . ($m1 ? q{coalesce((SELECT ga.state = 'request' FROM chat.group_accounts ga WHERE ga.group_id = w.group_id AND ga.account_id = ?), false)} : q{(?::bigint IS NULL)})
         . q{ FROM chat.welcomes w WHERE w.device_id = ? AND w.seq > ?
-        ORDER BY 1 LIMIT ?}, $id, $since, $id, $dev->{account_id}, $dev->{account_id}, $id, $since, $limit + 1);
+        ORDER BY 1 LIMIT ?}, ($m1 ? ($id, $id) : ($id)), $since, $id, $dev->{account_id}, $dev->{account_id}, $id, $since, $limit + 1);
     my $more = @$rows > $limit ? 1 : 0;
     splice @$rows, $limit if $more;
     my $cursor = @$rows ? $rows->[-1]{seq} : $since;
@@ -487,8 +499,10 @@ sub prune ($self, %o) {
     my $days = $o{retention_days} // 30;
     die "retention_days is a whole number\n" unless $days =~ /^\d+$/;
     my $dbh = $self->{dbh};
-    my $acked = $dbh->do(q{DELETE FROM chat.messages m WHERE NOT EXISTS (
-                               SELECT 1 FROM chat.group_members gm JOIN chat.devices d ON d.device_id = gm.device_id
+    my $spans = $self->m1 ? q{ UNION ALL SELECT s.group_id, s.device_id, s.joined_seq, s.left_seq FROM chat.member_spans s} : '';
+    my $acked = $dbh->do(qq{DELETE FROM chat.messages m WHERE NOT EXISTS (
+                               SELECT 1 FROM (SELECT group_id, device_id, joined_seq, left_seq FROM chat.group_members$spans) gm
+                                 JOIN chat.devices d ON d.device_id = gm.device_id
                                  LEFT JOIN chat.cursors c ON c.device_id = gm.device_id
                                 WHERE gm.group_id = m.group_id AND d.revoked_at IS NULL AND m.seq > gm.joined_seq
                                   AND (gm.left_seq IS NULL OR m.seq <= gm.left_seq) AND gm.device_id IS DISTINCT FROM m.sender_device
@@ -498,6 +512,8 @@ sub prune ($self, %o) {
     return { acked => $acked + 0, old => $old + 0, welcomes => $w + 0 } unless $self->m1;
     # stage M1: the rate counters' old windows; attachments past their day (M3 stores them: the hook deletes the blob)
     my $rate = $dbh->do("DELETE FROM chat.rate WHERE window_start < now() - interval '2 days'");
+    $dbh->do(q{DELETE FROM chat.member_spans s USING chat.cursors c WHERE c.device_id = s.device_id AND c.acked_seq >= s.left_seq});
+    $dbh->do(q{DELETE FROM chat.member_spans WHERE created_at < now() - make_interval(days => ?)}, undef, $days);
     my $adays = $o{attachment_days} // 45;
     die "attachment_days is a whole number\n" unless $adays =~ /^\d+$/;
     my $gone = $dbh->selectall_arrayref(q{DELETE FROM chat.attachments WHERE expires_at <= now() OR (expires_at IS NULL AND created_at < now() - make_interval(days => ?))

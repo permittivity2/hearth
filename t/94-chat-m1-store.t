@@ -221,6 +221,36 @@ is_deeply $s->reports, [], 'no open report left';
 is scalar @{ $s->reports(state => 'all') }, 1;
 refused { $s->report_set(999999, 'resolved') } 404, 'no such report';
 
+# ---- removed while away, then added again: the device still gets everything up to and including the commit that removed
+# it, then the Welcome of its new membership, then what follows -- nothing of the time it was out, no gap, no repeat
+{
+    $dbh->do(q{DELETE FROM chat.rate});
+    my $bob2 = $s->device_add($bob, kind => 'web', label => 'bob away');
+    $s->kp_upload($bob2, [ map { ct(279) } 1 .. 3 ], ct(279));
+    my $g = ct(16);
+    $s->create($dev{ann}, $g, epoch => 1, devices => [ $dev{bob}{device_id}, $bob2->{device_id} ], welcomes => { $dev{bob}{device_id} => ct(), $bob2->{device_id} => ct() });
+    my $c0 = $s->changes($bob2, 0, 500)->{cursor};      # bob2 read its Welcome, then went away
+    my $m1 = $s->send_message($dev{ann}, $g, epoch => 1, body => ct(), client_id => 'away-msg-1')->{seq};
+    my $rm = $s->commit($dev{ann}, $g, epoch => 1, body => ct(), removed => [ $bob2->{device_id} ])->{seq};
+    my $m2 = $s->send_message($dev{ann}, $g, epoch => 2, body => ct(), client_id => 'away-msg-2')->{seq};
+    my $add = $s->commit($dev{ann}, $g, epoch => 2, body => ct(), added => [ $bob2->{device_id} ], welcomes => { $bob2->{device_id} => ct() })->{seq};
+    my $m3 = $s->send_message($dev{ann}, $g, epoch => 3, body => ct(), client_id => 'away-msg-3')->{seq};
+    my @got = map { [ $_->{seq}, $_->{kind} ] } grep { $_->{group_id} eq $g } @{ $s->changes($bob2, $c0, 500)->{items} };
+    my ($w) = grep { $_->[1] eq 'welcome' } @got;
+    is_deeply \@got, [ [ $m1, 'app' ], [ $rm, 'commit' ], [ $w->[0], 'welcome' ], [ $m3, 'app' ] ],
+        'back: the message before, the commit that removed it, the new Welcome, the message after -- not the one while out, not the commit that added it';
+    ok $w->[0] > $add && $w->[0] < $m3, 'the Welcome sits after the commit that added it';
+    my ($cur, @paged) = ($c0);
+    while (1) { my $p = $s->changes($bob2, $cur, 1); push @paged, map { $_->{seq} } grep { $_->{group_id} eq $g } @{ $p->{items} }; $cur = $p->{cursor}; last unless $p->{more} }
+    is_deeply \@paged, [ map { $_->[0] } @got ], 'a page at a time: the same items, in order, none twice, none skipped';
+    my ($rmi) = grep { $_->{seq} == $rm } @{ $s->changes($bob2, $c0, 500)->{items} };
+    is_deeply $rmi->{removed_devices}, [ $bob2->{device_id} ], 'the removal says so in clear';
+    is $dbh->selectrow_array('SELECT count(*) FROM chat.member_spans WHERE device_id = ?', undef, $bob2->{device_id}), 1, 'its old span is kept';
+    $s->ack($bob2, $cur);
+    $s->prune(retention_days => 30);
+    is $dbh->selectrow_array('SELECT count(*) FROM chat.member_spans WHERE device_id = ?', undef, $bob2->{device_id}), 0, 'acked past it: the span goes with the clean-up';
+}
+
 # ---- the content-free notification: one per account and conversation while unread
 my $uuid = sub { sprintf '3f0c9a52-7d1e-4b8a-9c2f-%012x', $_[0] };
 Hearth::Identity::Devices::register($dbh, $bob, uuid => $uuid->(1), kind => 'android');

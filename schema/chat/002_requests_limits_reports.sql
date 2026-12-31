@@ -77,3 +77,17 @@ ALTER TABLE chat.reports ADD COLUMN IF NOT EXISTS reason text NOT NULL DEFAULT '
 ALTER TABLE chat.reports ADD COLUMN IF NOT EXISTS comment text NOT NULL DEFAULT '' CHECK (length(comment) <= 1000);
 ALTER TABLE chat.reports ADD COLUMN IF NOT EXISTS resolved_by bigint REFERENCES identity.accounts (account_id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS chat_reports_state_idx ON chat.reports (state, created_at);
+
+-- a device's earlier spans in a conversation: when a device that was removed (or declined) is added again, the span it
+-- had -- (joined_seq, left_seq] -- moves here before its membership row starts afresh, so the device still fetches
+-- every post up to and including the commit that removed it, then its new Welcome, then what follows, and nothing of
+-- the time it was out. Gone once the device has acked past left_seq (or after the retention). NEVER: anything but seqs.
+CREATE TABLE chat.member_spans (
+    group_id   bytea       NOT NULL REFERENCES chat.groups (group_id) ON DELETE CASCADE,
+    device_id  text        NOT NULL REFERENCES chat.devices (device_id) ON DELETE CASCADE,
+    joined_seq bigint      NOT NULL,
+    left_seq   bigint      NOT NULL CHECK (left_seq > joined_seq),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (group_id, device_id, joined_seq)
+);
+CREATE INDEX chat_member_spans_device_idx ON chat.member_spans (device_id);

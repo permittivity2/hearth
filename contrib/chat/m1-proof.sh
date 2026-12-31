@@ -134,6 +134,23 @@ C bob bob2 send "$G" "bob's second device says hi -- $CANARY-4"
 C ann ann sync
 C bob bob1 sync
 
+log; log "== 4b. bob's laptop is removed while it is away, then added again (a fresh key package): what chat-changes hands it"
+C bob bob2 sync
+SINCE=$(sudo -u postgres psql -Atc "select acked_seq from chat.cursors where device_id = '$BOB2'" hearth)
+log "bob's laptop has acked up to c1.$SINCE, then goes away"
+C ann ann send "$G" "before the removal -- $CANARY-7"
+C ann ann remove "$G" "$BOB2"
+C ann ann send "$G" "while the laptop is out -- $CANARY-8"
+C ann ann add "$G" chat-m1-bob@example.com
+C ann ann send "$G" "after it is back -- $CANARY-9"
+log "-- chat-changes for the laptop since c1.$SINCE (seq kind [removed_devices]), as the server answers it:"
+curl -sS --resolve api.example.com:443:127.0.0.1 --cacert "$CA" -H "Authorization: Bearer $(cat "$W/token-bob")" -H "X-Hearth-Device: $BOB2" "$API/chat/changes?since=c1.$SINCE" \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); [print("  ", i["seq"], i["kind"], ",".join(i.get("removed_devices") or []), ",".join(i.get("added_devices") or [])) for i in d["items"]]; print("   cursor", d["cursor"], "more", d["more"])' | tee -a "$OUT/proof.log"
+log "-- the posts of the conversation in that time, as stored (seq kind):"
+sudo -u postgres psql -Atc "select '   c1.' || seq || ' ' || kind from chat.messages where seq > $SINCE order by seq" hearth | tee -a "$OUT/proof.log"
+C bob bob2 sync
+C bob bob1 sync
+
 log; log "== 5. ann leaves (a proposal); bob's phone commits it; ann reads nothing after"
 C ann ann leave "$G"
 C bob bob1 sync

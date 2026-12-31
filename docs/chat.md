@@ -76,7 +76,10 @@ the order they were given and a device's cursor never skips one.
 - **The membership change is said in clear** (`added_devices`, `removed_devices`); every member's app checks it against
   the commit itself and refuses a commit it does not match. A lying server can delay or drop, never add a member.
 - **A removed device** receives the commit that removed it (so it learns it was removed) and nothing after it; its
-  posts are refused. A device removed from its account (`chat-device-remove`) gets nothing at all any more.
+  posts are refused. **Added again later** (a fresh key package, a new Welcome), its old span is kept (`chat.member_spans`,
+  schema 002): `chat-changes` hands it everything up to and including the commit that removed it, then the Welcome of its
+  new membership, then what follows -- nothing posted while it was out (nor the commit that added it again), no gap and
+  no repeat in the cursor. The span goes once the device has acked past it, or after the retention. A device removed from its account (`chat-device-remove`) gets nothing at all any more.
 - **Idempotent sends.** `client_id` is the app's own random key for a post, unrelated to the message's id inside the
   encryption: the same one again answers the first post's number and stores nothing.
 - **Clean-up** (`Hearth::Chat::Store::prune`, once a minute: below): a post every member device has acked goes, and so
