@@ -125,10 +125,15 @@ $dbh->do(q{DELETE FROM chat.rate});
 $t->put_ok('/api/v1/chat/identity' => H('ann', $dev{ann}) => json => { identity_key => b64('k' x 31), device_list => b64('x') })->status_is(400);
 $t->put_ok('/api/v1/chat/identity' => H('ann', $dev{ann}) => json => { identity_key => b64(substr('ann' x 32, 0, 32)), device_list => b64(rnd(300)) })->status_is(200, 'a new signed list under the SAME key: free (a device approved)');
 # replacing the KEY (set up again) by an account WITHOUT a second factor: once an hour, audited, the owner told
+require Hearth::Identity::Devices;
+my $phone = Hearth::Identity::Devices::register($dbh, $acct{ann}, uuid => '0f0e0d0c-0b0a-4908-8706-050403020100', name => 'ann phone', kind => 'android');
 $t->put_ok('/api/v1/chat/identity' => H('ann', $dev{ann}) => json => { identity_key => b64('k' x 32), device_list => b64(rnd(300)) })->status_is(200)->json_like('/updated_at' => qr/^\d{4}-/);
 is $dbh->selectrow_array(q{SELECT coalesce(sum(n), 0) FROM chat.rate WHERE account_id = ? AND what = 'identity'}, undef, $acct{ann}), 1, 'the malformed key (400) and the same-key list did not spend the hour\'s one';
 my ($row) = grep { $_->[1] eq 'chat.identity.set' && $_->[2]{key_changed} } @{ $ids->{audit_rows} };
 ok $row, 'the replacement is audited as a key change'; is $row->[2]{via}, 'chat'; ok !defined $row->[2]{confirmed}, '...with no code (no second factor)';
+my $sec = $dbh->selectall_arrayref(q{SELECT kind, payload::text FROM identity.notifications WHERE account_id = ? AND kind = 'security'}, undef, $acct{ann});
+is scalar @$sec, 1, 'a `security` notification to ann\'s app device';
+like $sec->[0][1], qr/chat_identity_changed/, '...saying what happened'; unlike $sec->[0][1], qr/identity_key|device_list/, '...never a key';
 $t->put_ok('/api/v1/chat/identity' => H('ann', $dev{ann}) => json => { identity_key => b64('K' x 32), device_list => b64(rnd(300)) })->status_is(429, 'a second replacement in the hour: 429')
   ->header_like('Retry-After' => qr/^\d+$/)->json_like('/error' => qr/identity replacements an hour/);
 $t->get_ok('/api/v1/chat/identity/ann@example.com' => H('bob'))->status_is(200)->json_is('/address' => 'ann@example.com')->json_is('/identity_key' => b64('k' x 32), 'the first replacement stands, the refused one did not');
