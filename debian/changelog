@@ -1,3 +1,30 @@
+hearthd (0.144.0) unstable; urgency=medium
+
+  * chat (an independent review's findings): an unanswered message request
+    no longer makes the sender "known" (only an accepted member counts);
+    the chat site's cookie writes need the exact chat origin and the header
+    X-Hearth-Chat (a sibling site under the realm can no longer accept
+    requests, fill device slots or read the live stream as you), the live
+    WebSocket checks its Origin exactly; per-account limits: 64 MiB of
+    undelivered messages (429), 256 KiB per app message (413), pages of at
+    most 100 items and 4 MiB, the live push waits for each page to be
+    written; key-package claims are limited per person and per target (6 an
+    hour, 20 a day; the last-resort package once an hour); identity reads
+    count as lookups, refuse suspended/archived/locked accounts, and
+    `lookup` says `exists` only for accounts that have a chat identity;
+    replacing a chat identity key needs a fresh authenticator code
+    (`code`, purpose chat.identity-replace) on an account with a second
+    factor, and on one without it is limited to once an hour with an
+    immediate security notice (new kind chat_identity_changed) and a
+    notification to the account's other devices. schema chat/003.
+  * chat web client: "Verify this page" says exactly what it proves and
+    prints the manifest's sha256; the animal picks are masked by default
+    ("Show my picks"); the default device label is the browser name only;
+    hearth-cli prints no control characters from administrators' reports.
+  * docs/chat.md says what the operator can see and that the on-device
+    attempt counters are advisory.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 31 Dec 2026 14:51:25 -0600
 hearthd (0.143.0) unstable; urgency=medium
 
   * chat, setting chat up again: when an account sets chat up again (a
