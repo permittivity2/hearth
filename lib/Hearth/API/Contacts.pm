@@ -14,6 +14,7 @@ use Hearth::API::Abilities ();
 #   POST   /api/v1/contacts {...}                    contacts-create  -> POST   /api/contacts
 #   GET    /api/v1/contacts/trash                    contacts-trash   -> GET    /api/trash
 #   GET    /api/v1/contacts/labels                   contacts-labels  -> GET    /api/labels
+#   GET    /api/v1/contacts/export?format=&book=&label=&q=&starred=&bom=   contacts-export -> GET /api/export   (the file: text/vcard, text/csv or text/markdown, streamed)
 #   POST   /api/v1/contacts/import                   contacts-import  -> POST   /api/import   (the body as it came: JSON {text}, a .vcf, multipart; 200 done or 202 queued)
 #   GET    /api/v1/contacts/imports?limit=           contacts-imports        -> GET  /api/imports
 #   GET    /api/v1/contacts/imports/<id>             contacts-import-status  -> GET  /api/imports/<id>
@@ -40,7 +41,7 @@ use Hearth::API::Abilities ();
 #   PUT    /api/v1/contacts/<uid>/photo              contacts-set-photo    -> PUT    /api/contacts/<uid>/photo   (the body as it came: an image, multipart, JSON)
 #   DELETE /api/v1/contacts/<uid>/photo              contacts-remove-photo -> DELETE /api/contacts/<uid>/photo
 #
-# books, trash, labels, import, imports, duplicates, merge, not-duplicates and ai-consent are registered before contacts-get, so
+# books, trash, labels, export, import, imports, duplicates, merge, not-duplicates and ai-consent are registered before contacts-get, so
 # /contacts/trash is never read as a uid (a card whose uid is one of those words is reached through the page).
 
 sub register ($class, $app) {
@@ -66,6 +67,7 @@ sub contacts_list ($c) { return relay($c, path => '/api/contacts', query => quer
 sub contacts_create ($c) { return relay($c, path => '/api/contacts', method => 'POST', body => 1) }
 sub contacts_trash ($c) { return relay($c, path => '/api/trash') }
 sub contacts_labels ($c) { return relay($c, path => '/api/labels') }
+sub contacts_export ($c) { return relay($c, path => '/api/export', query => query($c), stream => 1) }
 sub contacts_import ($c) { return relay($c, path => '/api/import', method => 'POST', body => 1, query => query($c)) }
 # ---- BEGIN contacts import: a queued import's row, the list, the cancel, the failed cards (docs/contacts.md "Importing") ----
 sub import_id ($c) { my $id = $c->param('import_id') // ''; return $id if $id =~ /^\d{1,18}$/; $c->api_error(404, 'No such import.'); return undef }

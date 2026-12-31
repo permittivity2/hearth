@@ -414,12 +414,17 @@ sub from_google_csv ($text) {
 sub google_csv_card ($hdr, $r) {
     my @h = @$hdr;
     {
-        my %f = map { $h[$_] => _trim($r->[$_] // '') } grep { length $h[$_] } 0 .. $#h;
+        # a cell a spreadsheet export guarded against a formula (' in front of = + - @: Hearth::Util::csv_cell) loses the '; the
+        # note and a street keep their line breaks (Hearth's own export round-trips them)
+        my %raw = map { $h[$_] => (($r->[$_] // '') =~ s/^'(?=[=+\-\@\t])//r) } grep { length $h[$_] } 0 .. $#h;
+        my %f = map { $_ => _trim($raw{$_}) } keys %raw;
         my $get = sub (@names) { for (@names) { return $f{$_} if defined $f{$_} && length $f{$_} } return '' };
+        my $lines = sub ($name) { return _trim_lines($raw{$name}) };
         my %n = (given => $get->('Given Name', 'First Name'), additional => $get->('Additional Name', 'Middle Name'), family => $get->('Family Name', 'Last Name'), prefix => $get->('Name Prefix'), suffix => $get->('Name Suffix'));
         my $fn = $get->('Name') || join(' ', grep { length } @n{qw(prefix given additional family suffix)});
         my $key = join "\x1f", @$r; utf8::encode($key);
-        my $card = __PACKAGE__->new(uid => "hearth-" . substr(sha1_hex($key), 0, 32));
+        my $uid = $get->('UID');      # Hearth's export writes the card's own UID last: imported again, the same cards
+        my $card = __PACKAGE__->new(uid => (length $uid ? $uid : "hearth-" . substr(sha1_hex($key), 0, 32)));
         $card->set_fn($fn);
         $card->set_n(%n);
         $card->set_nickname($get->('Nickname'));
@@ -427,13 +432,16 @@ sub google_csv_card ($hdr, $r) {
         $card->set_title($get->('Organization 1 - Title', 'Organization Title'));
         my $b = $get->('Birthday');
         $card->set_bday($b =~ /^(\d{4})-(\d\d)-(\d\d)$/ ? $b : $b =~ /^--?(\d\d)-(\d\d)$/ ? "--$1-$2" : $b =~ /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/ ? sprintf('%04d-%02d-%02d', $3, $1, $2) : '');
-        $card->set_note($get->('Notes'));
+        $card->set_note($lines->('Notes'));
         my (@em, @tel, @adr, @url);
         for my $i (1 .. 20) {
-            my $v = $get->("E-mail $i - Value"); push @em, { value => $v, type => _gtype($get->("E-mail $i - Type", "E-mail $i - Label"), \%G_EMAIL), pref => 0 } if length $v;
-            $v = $get->("Phone $i - Value"); push @tel, { value => $v, type => _gtype($get->("Phone $i - Type", "Phone $i - Label"), \%G_TEL), pref => 0 } if length $v;
+            # Google marks the primary one with a * in front of its type ("* Home")
+            my $v = $get->("E-mail $i - Value"); my $l = $get->("E-mail $i - Type", "E-mail $i - Label");
+            push @em, { value => $v, type => _gtype($l, \%G_EMAIL), pref => ($l =~ /^\*/ ? 1 : 0) } if length $v;
+            $v = $get->("Phone $i - Value"); $l = $get->("Phone $i - Type", "Phone $i - Label");
+            push @tel, { value => $v, type => _gtype($l, \%G_TEL), pref => ($l =~ /^\*/ ? 1 : 0) } if length $v;
             $v = $get->("Website $i - Value"); push @url, { value => $v, type => _gtype($get->("Website $i - Type", "Website $i - Label"), \%G_EMAIL), pref => 0 } if length $v;
-            my %a = (street => $get->("Address $i - Street"), city => $get->("Address $i - City"), pobox => $get->("Address $i - PO Box"), region => $get->("Address $i - Region"), code => $get->("Address $i - Postal Code"), country => $get->("Address $i - Country"), ext => $get->("Address $i - Extended Address"));
+            my %a = (street => $lines->("Address $i - Street"), city => $get->("Address $i - City"), pobox => $get->("Address $i - PO Box"), region => $get->("Address $i - Region"), code => $get->("Address $i - Postal Code"), country => $get->("Address $i - Country"), ext => $get->("Address $i - Extended Address"));
             if (!grep { length } values %a) { my $t = $get->("Address $i - Formatted"); $a{street} = $t if length $t }
             push @adr, { %a, type => _gtype($get->("Address $i - Type", "Address $i - Label"), \%G_EMAIL) } if grep { length } values %a;
         }

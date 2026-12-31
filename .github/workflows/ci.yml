@@ -608,6 +608,14 @@ jobs:
           curl -fsS -u ann@example.test:ci-password -X PROPFIND -H "Depth: 1" -H "Host: calendar.example.com" http://127.0.0.1/ann@example.test/trash/ | grep "ci-c1.vcf" >/dev/null     # the trash is an address book of its own
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: contacts.example.com" -H "Origin: http://contacts.example.com" --data "uid=ci-c1" http://127.0.0.1/trash/restore | grep 302 >/dev/null
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/export | grep -c "BEGIN:VCARD" | grep -x 3 >/dev/null
+          # the export's other formats (docs/contacts.md "Exporting"): Google-shaped CSV (a header row + one per contact; nosniff from the site), a Markdown table, the page's three buttons; the CSV imported back adds nothing (the UID column)
+          curl -fsS -b /tmp/jar -D /tmp/export.h -H "Host: contacts.example.com" "http://127.0.0.1/export?format=csv" > /tmp/contacts.csv
+          grep -i "^content-type: text/csv; charset=utf-8" /tmp/export.h >/dev/null; grep -i "^x-content-type-options: nosniff" /tmp/export.h >/dev/null; grep -i '^content-disposition: attachment; filename="contacts-.*\.csv"' /tmp/export.h >/dev/null
+          head -1 /tmp/contacts.csv | grep "^Name,First Name,Middle Name,Last Name," >/dev/null; grep -c "^" /tmp/contacts.csv | grep -x 4 >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" "http://127.0.0.1/export?format=md" | grep -E "^3 contacts, exported [0-9]{4}-" >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" "http://127.0.0.1/export?format=xml" -o /dev/null -w "%{http_code}\n" | grep -x 400 >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/export/choose | grep -o 'href="/export?format=' | wc -l | grep -x 4 >/dev/null
+          sudo hearth contacts import ann@example.test /tmp/contacts.csv | grep "added 0 contacts, 3 already there" >/dev/null
           sudo hearth contacts export ann@example.test | grep -c "BEGIN:VCARD" | grep -x 3 >/dev/null
           sudo hearth contacts purge | grep "dropped 0 contacts" >/dev/null
           # webmail sees the realm's address book: config.inc.php learnt Radicale's address when calendar was enabled (webmail's reconcile, no apply by hand), the plugin's PHP parses, and Roundcube lists the three cards and completes an address from them as ann

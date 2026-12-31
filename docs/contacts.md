@@ -78,10 +78,9 @@ Laid out like Google Contacts, on the realm's shared look (`docs/theme.md`):
   A small file is in the list when the page comes back; a big one is imported in the background ("Importing" below)
   and the page says at once how many contacts it found. The form lists the account's imports.
 
-- **Export** (`/export`) hands over every contact (the trash left out) as one `contacts-YYYY-MM-DD.vcf`, each
-  card as it is stored except for the `X-HEARTH-NOT-DUP` lines, which are left out (they name cards of this
-  address book and mean nothing anywhere else); **Download .vcf** on a card and `hearth contacts export` do the
-  same. The memory stays on the stored cards.
+- **Export** (`/export/choose`, the menu's Export; a search's or a label's list offers "Export these"): the contacts
+  as one file in three formats -- **vCard** (the default), **CSV** and **Markdown**; "Exporting" below.
+  **Download .vcf** on a card and `hearth contacts export` give the vCard too.
 - **The trash:** **Delete** moves the card into a second address book of the account named **Trash** (made
   the first time), stamped `X-HEARTH-TRASHED` with when; `/trash` lists what is there with **Restore** (back
   into the first address book) and **Delete for good**, plus **Empty the trash**; what has sat there longer
@@ -229,6 +228,58 @@ new cards took 2 min 40 s on that node (the warm-up's wait), then 1.4 s.
 `features.contacts.import_writer: dav` keeps every import on CardDAV PUTs (slow for big files, as described);
 `features.contacts.import_budget` sets the seconds of a batch (45, 5 at least).
 
+## Exporting
+
+`GET /export` answers the account's contacts as one file -- every live address book, the trash never -- and stays
+**vCard by default** (a script that fetched `/export` before gets what it always got). `?format=` picks the file:
+
+| format | Content-Type | what it is |
+|---|---|---|
+| `vcf` (default; `vcard` too) | `text/vcard; charset=utf-8` | every card as it is stored, back to back -- photos and every property a phone wrote included -- except the `X-HEARTH-NOT-DUP` lines (Merge & fix's memory: they name cards of this address book and mean nothing anywhere else). What any address book imports. |
+| `csv` | `text/csv; charset=utf-8; header=present` | one row per contact under a header row, in **Google Contacts' own column names** (the 2023 shape: First Name, Middle Name, Last Name, Name Prefix/Suffix, Nickname, Organization Name/Title/Department, Birthday, Notes, Labels, `E-mail N - Label`/`Value`, `Phone N - Label`/`Value`, `Address N - Label`/`Formatted`/`Street`/`City`/`PO Box`/`Region`/`Postal Code`/`Country`/`Extended Address`, `Website N - Label`/`Value`), plus `Name` first (the name as shown: the old shape's column) and `UID` last. The numbered columns go as far as the contact with the most of each needs. Labels as Google writes them: `* myContacts ::: * starred ::: Friends`; the preferred email or phone's label with a `* ` in front (`* Home`); a birthday without a year `--MM-DD`. |
+| `md` (`markdown` too) | `text/markdown; charset=utf-8` | a heading, "N contacts, exported YYYY-MM-DD.", then a GitHub-flavoured table -- Name \| Email \| Phone \| Organisation \| Birthday \| Notes -- sorted by name, a favorite's name with a star; several emails or phones in one cell with `<br>`; a note cut at 200 characters; no photos. Meant to be pasted into a note. |
+
+**The CSV is RFC 4180**: CRLF line ends, a cell in double quotes where a comma, a quote or a line break needs it (a
+street or a note keeps its line breaks), UTF-8 **without** a byte-order mark; `bom=1` puts one in front, which Excel
+needs to show accents right (the page's "For Excel" link). **Every cell that starts with `=`, `+`, `-`, `@`, a tab or
+a carriage return gets a `'` in front**, so a spreadsheet never runs a contact's name as a formula (`Hearth::Util::
+csv_cell`, the same guard as the domains' CSV) -- a phone number like `+1 555 0100` arrives as text, not as a sum.
+Hearth's own import takes that `'` off again.
+
+**The CSV goes back in.** contacts.google.com and Outlook.com import it as Google's CSV; Hearth's own Import
+(`Hearth::Contacts::VCard::google_csv_card`) reads every column it writes, keeps a note's and a street's line breaks,
+reads the `* ` of the preferred email or phone, and takes the card's UID from the `UID` column -- so an export imported
+into an empty address book gives the same contacts (name and its parts, nickname, company, department, title,
+birthday, note, labels and the star, every email, phone, address and website with its kind), exported again it is the
+same file byte for byte, and importing your own export into the same account adds nothing. What CSV cannot carry stays
+in the vCard: photos, and the properties only a phone knows.
+
+**Which contacts.** The list's filters ride along: `?book=<slug>` one address book (404 for one that is not the
+account's, the trash included), `?label=` one label, `?q=` the list's search (name, nickname, company, title, emails,
+phones, labels, notes; three digits or more inside a phone number), `?starred=1` the favorites. The file's name says
+what is in it: `contacts-YYYY-MM-DD.<format>`, or `contacts-<book, label, favorites, search>-YYYY-MM-DD.<format>`
+(slashes and quotes as `-`); `Content-Disposition` carries it as ASCII in `filename` and as UTF-8 in `filename*`
+(RFC 6266) when it holds anything else. `X-Hearth-Contacts` is the number of contacts in the file, `Cache-Control:
+no-store`; `X-Content-Type-Options: nosniff` comes from the site's nginx (one set of safety headers).
+
+**The page** `/export/choose` has the three buttons -- vCard (.vcf, "for other address books"), CSV (.csv, "for
+spreadsheets", and "For Excel"), Markdown (.md, "a table you can paste into notes") -- the count of contacts they
+take, and a choice of address book when the account has more than one; opened from a search or a label it exports
+those, with a link to export everyone instead.
+
+**Large books.** The cards are read as the list reads them (one CardDAV REPORT per address book, every card parsed:
+what the page costs anyway), and the file is **streamed**: written in pieces of 250 cards with chunked transfer
+encoding, so the bytes of the whole file are never held at once and the first bytes leave at once. Measured under
+the tests with a fake CardDAV: 5,000 contacts in 0.5 s as vCard (1.2 MB), 0.6 s as CSV (0.8 MB), 0.5 s as Markdown
+(0.5 MB) -- the parse of the cards is most of it.
+
+**Over the API** the same file is `GET /api/v1/contacts/export?format=&book=&label=&q=&starred=&bom=` (contacts-export,
+`docs/api.md`; read scope; relayed to the app's `GET /api/export`, which answers its errors as JSON: 400 `{"error":
+"format is vcf, csv or md"}`, 404 `{"error": "No such address book."}`, 503 when Radicale did not answer). hearth-cli:
+`hearth-cli contacts export [--format vcf|csv|md] [--book <slug>] [--label <name>] [--q <words>] [--starred 1] [--bom
+1] [-o <file>]` -- to standard output unless `-o` names a file (or a folder: the server's name, in there). Not an
+MCP tool: a file of megabytes is no answer for an AI client (contacts-list pages the same contacts as JSON).
+
 ## The JSON routes
 
 Beside its pages the app answers a JSON family under `/api/` -- the same CardDAV reads and writes as the account,
@@ -245,7 +296,8 @@ with 409 and the stored card in `current`); `DELETE /api/contacts/<uid>` (to the
 /api/contacts/<uid>/labels/<name>`; `POST|DELETE /api/contacts/<uid>/star`; `POST /api/import` (a .vcf or a Google
 CSV as a multipart `file`, as JSON `{text, book, name}`, or as the raw body with `?name=&book=`: 200 done or 202 queued,
 "Importing" above), `GET /api/imports`, `GET /api/imports/<id>`, `POST /api/imports/<id>/cancel`, `GET
-/api/imports/<id>/failed`; Merge & fix: `GET
+/api/imports/<id>/failed`; `GET /api/export?format=vcf|csv|md&book=&label=&q=&starred=1&bom=1` (the file,
+"Exporting" above); Merge & fix: `GET
 /api/duplicates?tier=sure|likely|ai|all` (sure and likely when left out; `ai` asks the model: 409 with the notice and
 its `sha` before the account agreed, 503 without an AI), `POST /api/merge {keep, drop}`, `POST /api/merge/all {tier}`,
 `POST /api/not-duplicates {a, b}`, `POST /api/merge/suggest {a, b}`, `GET|POST|DELETE /api/ai/consent`; for good: `POST

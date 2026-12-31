@@ -102,6 +102,8 @@ NAMES = {
     "contacts-imports": ("contacts", "imports"), "contacts-import-status": ("contacts", "import-status"), "contacts-import-cancel": ("contacts", "import-cancel"),
     "contacts-import-failed": ("contacts", "import-failed"),
     # END contacts import
+    # the address book as one file: vCard, CSV or a Markdown table (to standard output unless -o)
+    "contacts-export": ("contacts", "export"),
     # ---- contacts-merge: Merge & fix (docs/contacts.md); merge-all and ai-consent are built-ins (cli.py: a confirm, the notice read first) ----
     "contacts-duplicates": ("contacts", "dups"), "contacts-merge": ("contacts", "merge"), "contacts-not-duplicates": ("contacts", "not-dups"),
     "contacts-merge-suggestion": ("contacts", "merge-suggest"),
@@ -263,7 +265,9 @@ LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
 TEXT_FIELDS = ("text", "body", "content")
 # abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
-BYTES = {"drive-download", "drive-zip", "mail-attachment", "mail-raw", "mail-part", "notes-export", "contacts-vcard", "contacts-photo", "contacts-import-failed"}
+BYTES = {"drive-download", "drive-zip", "mail-attachment", "mail-raw", "mail-part", "notes-export", "contacts-vcard", "contacts-photo", "contacts-import-failed", "contacts-export"}
+# file abilities whose answer goes to standard output when no -o is given (a text file one pipes on), not under the server's name
+STDOUT_BYTES = {"contacts-export"}
 # abilities that take files: the positionals are local paths, streamed as multipart; the other fields are form fields
 MULTIPART = {"drive-upload", "calendar-import", "contacts-set-photo", "contacts-import"}
 # BEGIN calendar import
@@ -446,6 +450,7 @@ class Command:
         self.file_fields = [] if self.multipart else [p for p in params if is_file(p)]
         self.extras = list(EXTRA_OPTIONS.get(ability_id, []))
         self.bytes = ability_id in BYTES
+        self.stdout_default = ability_id in STDOUT_BYTES
         self.columns = TABLE_COLUMNS.get(ability_id)
         # --body makes sense where a body can go: any POST, PUT or PATCH, and a DELETE whose record names body fields;
         # a field named body (the notes') takes the plain --body, and the raw JSON body is --body-file alone there

@@ -4,6 +4,7 @@ use Hearth;
 use Hearth::Contacts::DAV;
 use Hearth::Contacts::AI;
 use Hearth::Contacts::AI::Consent;
+use Hearth::Contacts::Export;
 
 # The contacts app: the signed-in account's address book on a page shaped like contacts.google.com --
 # Favorites first, then everyone alphabetically, a search box, labels down the side with counts,
@@ -46,7 +47,11 @@ use Hearth::Contacts::AI::Consent;
 #                              GET /import/<id>, its status card (N contacts found, so many written, repainted every few
 #                              seconds, Cancel); the form lists the account's imports. POST /import/<id>/cancel stops one;
 #                              GET /import/<id>/failed the cards that failed, as a .vcf
-#   GET  /export               every contact as one .vcf;  GET /p/<book>/<file>  a card's photo (for the list's avatars)
+#   GET  /export               every contact as one .vcf (docs/contacts.md "Exporting"); ?format=vcf|csv|md (a vCard file, a
+#                              Google-shaped CSV -- bom=1 for Excel -- or a Markdown table), ?book=<slug>&label=&q=&starred=1 the
+#                              list's filters; streamed a few hundred cards at a time (Hearth::Contacts::Export)
+#   GET  /export/choose        the Export page: the three buttons, for the whole list or the search/label it was opened from
+#   GET  /p/<book>/<file>      a card's photo (for the list's avatars)
 #   The JSON family, /api/... (docs/contacts.md "The JSON routes"): what the page does, as JSON -- for the API (Hearth::API::Contacts
 #   relays /api/v1/contacts/... here with the caller's token; nginx's auth_request names the account as for a page) and for a
 #   script of one's own. An error is {"error": "..."} with 400, 404, 409 (changed meanwhile; the stored card in `current`) or 503.
@@ -60,6 +65,7 @@ use Hearth::Contacts::AI::Consent;
 #   PATCH  /api/contacts/<uid> {..., etag}   a key left out is kept; a stale etag: 409 with the stored card
 #   DELETE /api/contacts/<uid>               to the trash;  GET /api/trash  what is there;  POST /api/contacts/<uid>/restore  back
 #   GET    /api/labels                       { items: [ { name, count } ], total }
+#   GET    /api/export?format=vcf|csv|md&book=&label=&q=&starred=1&bom=1   the file, as GET /export answers it (errors as JSON)
 #   POST   /api/contacts/<uid>/labels {labels}   the card gains them;  DELETE /api/contacts/<uid>/labels/<name>  loses one
 #   POST   /api/contacts/<uid>/star          a favorite;  DELETE .../star  not
 #   POST   /api/import                       a .vcf or a Google CSV: a multipart `file` (and `book`), JSON { text, book, name }, or the raw
@@ -155,6 +161,7 @@ sub startup ($self) {
     $me->get('/import/:id' => [ id => qr/\d+/ ])->to('main#import_status');
     $me->get('/import/:id/failed' => [ id => qr/\d+/ ])->to('main#import_failed');
     $me->get('/export')->to('main#export');
+    $me->get('/export/choose')->to('main#export_page');
     $me->get('/p/#book/#file')->to('main#photo');
     $me->get('/c/#uid/edit')->to('main#edit');
     $me->get('/c/#uid')->to('main#card');
@@ -179,6 +186,7 @@ sub startup ($self) {
     $me->get('/api/contacts')->to('main#api_list');
     $me->get('/api/trash')->to('main#api_trash');
     $me->get('/api/labels')->to('main#api_labels');
+    $me->get('/api/export')->to('main#api_export');
     $me->get('/api/contacts/#uid/vcard')->to('main#api_vcard');
     $me->get('/api/contacts/#uid/photo')->to('main#api_photo');
     $act->put('/api/contacts/#uid/photo')->to('main#api_photo_set');
@@ -915,13 +923,57 @@ sub _failed_vcf ($c) {
     return $c->render(data => $t, format => 'vcf');
 }
 sub import_failed ($c) { return $c->_failed_vcf // $c->render(text => "No failed cards kept for this import.\n", status => 404) }
+# ---- export (docs/contacts.md "Exporting"): the file the page's buttons and the API's contacts-export download ----------------
+sub _export_args ($c) {
+    my $f = lc($c->param('format') // '');
+    $f = 'vcf' if $f eq '' || $f eq 'vcard';
+    $f = 'md' if $f eq 'markdown';
+    return (error => [ 400, 'format is vcf, csv or md' ]) unless Hearth::Contacts::Export::valid_format($f);
+    my %o = (format => $f, map { $_ => _trim($c->param($_)) } qw(q label book));
+    $o{starred} = ($c->param('starred') // '') =~ /^(?:1|true|yes|on)$/i ? 1 : 0;
+    $o{bom} = ($c->param('bom') // '') =~ /^(?:1|true|yes|on)$/i ? 1 : 0;
+    return (error => [ 404, 'No such address book.' ]) if length $o{book} && !grep { $_->{slug} eq $o{book} } @{ $c->books->{live} };
+    return %o;
+}
+# the file streamed: the headers, then a few hundred cards at a time (write_chunk), so a big book never sits in memory twice
+sub _send_export ($c, %o) {
+    my $rows = Hearth::Contacts::Export::filter($c->rows, %o);
+    my $title = join ' ', grep { length } ($o{book} ? (map { $_->{name} } grep { $_->{slug} eq $o{book} } @{ $c->books->{live} }) : ()), $o{label}, ($o{starred} ? 'favorites' : ()), $o{q};
+    my $x = Hearth::Contacts::Export->new(%o, rows => $rows, title => $title);
+    my $h = $c->res->headers;
+    $h->content_type($x->content_type);
+    $h->content_disposition($x->disposition);
+    $h->cache_control('no-store');
+    $h->header('X-Hearth-Contacts' => $x->count);
+    my $next = $x->chunks(per => 250);
+    my $drain; $drain = sub ($c, @) {
+        my $b = $next->();
+        if (defined $b) { $c->write_chunk($b, $drain) } else { undef $drain; $c->write_chunk('') }
+    };
+    $c->on(finish => sub { undef $drain });
+    return $c->$drain;
+}
 sub export ($c) {
     return $c->_page(sub {
-        my $text = join '', map { $_->{card}->export_string } @{ $c->rows };
-        utf8::encode($text);
-        my @d = (localtime)[5, 4, 3];
-        $c->res->headers->content_disposition(sprintf('attachment; filename="contacts-%04d-%02d-%02d.vcf"', $d[0] + 1900, $d[1] + 1, $d[2]));
-        return $c->render(data => $text, format => 'vcf');
+        my %o = $c->_export_args;
+        return $c->render(text => "$o{error}[1]\n", status => $o{error}[0]) if $o{error};
+        return $c->_send_export(%o);
+    });
+}
+sub api_export ($c) {
+    return $c->_api_page(sub {
+        my %o = $c->_export_args;
+        return $c->_jerr(@{ $o{error} }) if $o{error};
+        return $c->_send_export(%o);
+    });
+}
+sub export_page ($c) {
+    return $c->_page(sub {
+        my %o = map { $_ => _trim($c->param($_)) } qw(q label book);
+        my $rows = Hearth::Contacts::Export::filter($c->rows, %o);
+        my $qs = join '&', map { "$_=" . Mojo::Util::url_escape($o{$_}) } grep { length $o{$_} } qw(book label q);
+        $c->stash(books => $c->books, ex => \%o, ex_count => scalar @$rows, ex_qs => $qs, q => (length $o{q} ? $o{q} : undef), label => (length $o{label} ? $o{label} : undef));
+        return $c->render('export');
     });
 }
 
@@ -1494,6 +1546,7 @@ pre.ai-notice{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size
 table.bdays td.dt{white-space:nowrap}table.bdays td.age,table.bdays td.in{color:var(--text-secondary);white-space:nowrap}table.bdays td.age{font-variant-numeric:tabular-nums}
 p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);overflow-wrap:anywhere}
 .empty a{color:var(--silver-medium);text-decoration:underline}
+.export-choices{display:grid;gap:var(--space-3);max-width:44rem;margin:var(--space-3) 0}.export-choice p.hint{margin-top:var(--space-1)}
 .import-card{max-width:44rem;margin-bottom:var(--space-3)}.import-card .progress{margin:var(--space-2) 0}ul.import-errors{margin:var(--space-2) 0 0 var(--space-4);overflow-wrap:anywhere}
 @media (max-width:860px){.card__head .av--big{width:72px;height:72px;font-size:1.8rem}}
 </style></head><body class="app">
@@ -1518,7 +1571,7 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
   <div class="sidenav__group">Fix &amp; manage</div>
   <a class="sidenav__item<%= $where eq 'merge' ? ' is-active' : '' %>" href="/merge">Merge &amp; fix<% if ($dups) { %> <span class="badge badge--hot" title="<%= $dups == 1 ? '1 pair' : "$dups pairs" %> that may be one person"><%= $dups %></span><% } %></a>
   <a class="sidenav__item<%= $where eq 'import' ? ' is-active' : '' %>" href="/import">Import</a>
-  <a class="sidenav__item" href="/export">Export</a>
+  <a class="sidenav__item<%= $where eq 'export' ? ' is-active' : '' %>" href="/export/choose">Export</a>
   <a class="sidenav__item<%= $where eq 'trash' ? ' is-active' : '' %>" href="/trash">Trash</a>
   <div class="sidenav__group lbl"><span><a href="/labels">Labels</a></span><details class="pop"><summary class="btn btn-ghost btn-sm" aria-label="New label" title="New label">+</summary>
     <form class="pop__panel" method="post" action="/labels"><input type="hidden" name="action" value="new"><input class="form-input" type="text" name="name" placeholder="Label name" aria-label="Label name" maxlength="100" required><button type="submit" class="btn btn-sm">Make the label</button><button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></form></details></div>
@@ -1565,6 +1618,9 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 <h2 class="hd"><%= $heading %> <small>(<%= $shown %>)</small></h2>
 % if (defined $q) {
 <p class="meta"><%= $shown == 1 ? '1 contact' : "$shown contacts" %> matching "<%= $q %>"<% if (defined $label) { %> in "<%= $label %>"<% } %> · <a href="<%= defined $label ? '/?label=' . Mojo::Util::url_escape($label) : '/' %>">clear the search</a></p>
+% }
+% if ((defined $q || defined $label) && $shown) {
+<p class="meta"><a class="export-these" href="/export/choose<%= substr($back, 1) %>">Export <%= $shown == 1 ? 'this contact' : "these $shown" %></a></p>
 % }
 % if (@$fav || @$rest) {
 <table class="table table--sticky contacts"><thead><tr><th>Name</th><th class="hide-sm">Email</th><th>Phone number</th><th class="hide-md">Job title &amp; company</th><th class="act"><span class="sr-only">Favorite</span></th></tr></thead><tbody>
@@ -2035,6 +2091,36 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 })();
 </script>
 % }
+
+@@ export.html.ep
+% layout 'contacts', title => 'Export', where => 'export';
+<main class="app__main">
+%= include '_toolbar'
+<h2 class="hd">Export</h2>
+% my @what = grep { length } (map { "the label \"$_\"" } grep { length } $ex->{label}), (map { "contacts matching \"$_\"" } grep { length } $ex->{q});
+<p class="hint"><%= $ex_count == 1 ? '1 contact' : "$ex_count contacts" %><%= @what ? ' -- ' . join(', ', @what) : '' %>, as a file. The trash is left out.<% if (@what) { %> <a href="/export/choose">Export every contact instead</a>.<% } %></p>
+% if (@{ $books->{live} } > 1) {
+<form class="ct" method="get" action="/export/choose"><div class="form-row"><label class="form-label" for="book">Address book</label><select class="form-select" id="book" name="book" onchange="this.form.submit()">
+<option value="">All of them</option>
+% for my $b (@{ $books->{live} }) {
+<option value="<%= $b->{slug} %>"<%= $b->{slug} eq ($ex->{book} // '') ? ' selected' : '' %>><%= $b->{name} %></option>
+% }
+</select></div>
+% for my $k (qw(label q)) {
+%   if (length $ex->{$k}) {
+<input type="hidden" name="<%= $k %>" value="<%= $ex->{$k} %>">
+%   }
+% }
+<noscript><button type="submit" class="btn btn-sm">Show</button></noscript></form>
+% }
+% my $with = sub { my ($f, @more) = @_; return '/export?' . join '&', "format=$f", grep { length } $ex_qs, @more };
+<div class="export-choices">
+<div class="export-choice"><a class="btn btn-primary" href="<%= $with->('vcf') %>" download>vCard (.vcf)</a><p class="hint">For other address books: a phone, Apple Contacts, Outlook, Thunderbird, Google. Every field and photo, as stored.</p></div>
+<div class="export-choice"><a class="btn" href="<%= $with->('csv') %>" download>CSV (.csv)</a><p class="hint">For spreadsheets. Google's own columns, which Google Contacts, Outlook.com and this page's Import read back; several emails or phones in numbered columns. <a href="<%= $with->('csv', 'bom=1') %>" download>For Excel</a> (UTF-8 marked, so accents show right).</p></div>
+<div class="export-choice"><a class="btn" href="<%= $with->('md') %>" download>Markdown (.md)</a><p class="hint">A table you can paste into notes: name, email, phone, organisation, birthday, notes. No photos.</p></div>
+</div>
+<p class="hint">The command line does the same: <code>hearth-cli contacts export --format csv -o contacts.csv</code>.</p>
+</main>
 
 @@ fail.html.ep
 % layout 'contacts', title => 'Contacts', no_nav => 1;
