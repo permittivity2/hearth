@@ -1,0 +1,7 @@
+# hearth-chat-core's browser build in this web client (written by import-core.sh; do not edit)
+core_commit 1cd05ead97426389635f1e068f2eb955a601de95
+core_repo https://github.com/permittivity2/hearth-chat-core
+core_version 0.1.0
+ci_run 52911092721
+sha256 4b533b260dfe5d805ec27ed87cbdae302fc8f79e7798f37430c4d00f9a870702 hearth_chat_wasm.js
+sha256 d99978c3fb2d7de55941ab1998fe766ee6d41788df8fe02148ad6e55d2a13e66 hearth_chat_wasm_bg.wasm
