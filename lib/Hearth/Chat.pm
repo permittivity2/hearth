@@ -47,6 +47,9 @@ sub site_auth    ($self) { return 1 }
 # the edges keep one client address on one chat node (docs/edge.md "Balance"): a client's long connections and its
 # relay reads land where its last ones did, and a node leaving the pool moves only its own clients
 sub default_balance ($self) { return 'hash' }
+# the live connection (docs/chat.md "The live connection") is a WebSocket: nginx carries the upgrade on /api/live, with a read
+# timeout well past the daemon's 25-second heartbeat
+sub http_sites ($self) { return map { { %$_, websocket => ['/api/live'] } } $self->SUPER::http_sites }
 
 sub dbh ($self) {
     return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load);

@@ -79,17 +79,23 @@ C ann ann sync
 log; log "== 3. the second chat daemon (another process, :8090): bob's phone holds a WebSocket and a long poll there; ann posts through :8089"
 CUR=$(curl -sS http://127.0.0.1:8090/api/changes -H "Authorization: Bearer $(cat "$W/token-bob")" -H "X-Hearth-Device: $BOB1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cursor"])')
 cat > "$W/ws.pl" <<'PERL'
-use v5.36; use Mojo::UserAgent; use Mojo::IOLoop; use Time::HiRes;
-my ($tokfile, $dev, $since, $out) = @ARGV;
+use v5.36; use Mojo::UserAgent; use Mojo::IOLoop; use Time::HiRes; use Socket qw(getaddrinfo SOCK_STREAM);
+my ($tokfile, $dev, $since, $out, $base, $ca) = @ARGV;
+$base //= 'ws://127.0.0.1:8090';
 open my $t, '<', $tokfile or die; chomp(my $tok = <$t>); close $t;
 my $ua = Mojo::UserAgent->new(inactivity_timeout => 60);
+if ($base =~ /^wss:/) {      # through nginx: TLS with the site's name, the connection to this node (curl --resolve)
+    $ua->ca($ca);
+    my ($err, @info) = getaddrinfo('127.0.0.1', 443, { socktype => SOCK_STREAM });
+    $ua->socket_options({ PeerAddrInfo => [ $info[0] ] });
+}
 open my $fh, '>', $out or die; select((select($fh), $| = 1)[0]);
-$ua->websocket("ws://127.0.0.1:8090/api/live?since=$since" => { Authorization => "Bearer $tok", 'X-Hearth-Device' => $dev } => sub ($u, $tx) {
+$ua->websocket("$base/api/live?since=$since" => { Authorization => "Bearer $tok", 'X-Hearth-Device' => $dev } => sub ($u, $tx) {
     print $fh "handshake " . ($tx->res->code // '?') . "\n";
     return Mojo::IOLoop->stop unless $tx->is_websocket;
     $tx->on(message => sub ($tx, $m) { my ($type) = $m =~ /"type":"(\w+)"/; my $n = () = $m =~ /"kind":"app"/g; printf $fh "%.3f frame %s app-items=%d bytes=%d\n", Time::HiRes::time, $type, $n, length $m; Mojo::IOLoop->stop if $type eq 'items' });
 });
-Mojo::IOLoop->timer(30 => sub { Mojo::IOLoop->stop });
+Mojo::IOLoop->timer(40 => sub { Mojo::IOLoop->stop });
 Mojo::IOLoop->start;
 PERL
 perl "$W/ws.pl" "$W/token-bob" "$BOB1" "$CUR" "$W/ws.out" &
@@ -103,6 +109,18 @@ C ann ann send "$G" "through the other daemon -- $CANARY-3"
 wait "$WS" "$LP"
 log "posted at $T0 through :8089; on :8090: $(tr '\n' ';' < "$W/ws.out") $(cat "$W/lp.out")"
 log "second daemon's health: $(curl -s http://127.0.0.1:8090/healthz)"
+C bob bob1 sync
+
+log; log "== 3b. a WebSocket THROUGH nginx (wss://chat.example.com/api/live: the upgrade on the chat site), held past a heartbeat (30 s), then ann posts"
+CUR=$(curl -sS http://127.0.0.1:8090/api/changes -H "Authorization: Bearer $(cat "$W/token-bob")" -H "X-Hearth-Device: $BOB1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cursor"])')
+perl "$W/ws.pl" "$W/token-bob" "$BOB1" "$CUR" "$W/wss.out" wss://chat.example.com "$CA" &
+WS=$!
+sleep 30
+T0=$(date +%s.%N)
+C ann ann send "$G" "through nginx -- $CANARY-6"
+wait "$WS"
+log "posted at $T0; through nginx: $(tr '\n' ';' < "$W/wss.out")"
+log "nginx's chat site carries the upgrade: $(sudo grep -l 'location = /api/live' /etc/nginx/sites-available/hearth-chat.conf) ($(sudo grep -c 'proxy_set_header Upgrade' /etc/nginx/sites-available/hearth-chat.conf) Upgrade line)"
 C bob bob1 sync
 
 log; log "== 4. bob's second device joins: init --join on it, approve on the first (it goes on the signed list and into the conversation)"

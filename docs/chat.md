@@ -141,6 +141,9 @@ report changes nobody's standing by itself; the reported account is not told.
   only while someone waits on it (`Hearth::Chat::Live`) -- and wakes its waiters whose device is a member of that
   conversation; they read their page from the database themselves. A post on one chat node wakes a waiter on another at
   once (`t/95-chat-m1-relays.t`: two daemons, two processes, one database, ~20 ms).
+- **Through nginx** the chat site has its own location for `/api/live` with the upgrade (HTTP/1.1, the client's `Upgrade`
+  and `Connection` headers, no buffering, read and send timeouts of 120 s against the 25-second heartbeat; the module's
+  site says `websocket: ['/api/live']`, `Hearth::Web` renders it), behind the same login check as the rest of the site.
 - **The fallback.** Every waiter is also looked for every `wake_fallback_seconds` (5) in case a notification was lost,
   and every second while the LISTEN connection is down (it reconnects by itself every 5 s; `/healthz` says `live:
   listening|idle|down`, the doctor and the alert ChatLiveConnectionDown say it too).
@@ -191,7 +194,7 @@ VERSION           optional, one line: the hearth-chat-core release the files wer
 ```
 
 - `chat.<bd>/` and `chat.<bd>/app` serve the **shell**: the realm's header and footer around `<div id="chat-app"
-  data-api="/api" data-live="/api/live" data-version="...">`, with `<script type="module" src="/app/app.js"
+  data-api="/api" data-live="/api/live" data-version="..." data-address="<the signed-in address>">`, with `<script type="module" src="/app/app.js"
   integrity="sha256-...">` (and `app.css` the same way) -- the integrity hashes taken from the manifest. Without a manifest
   and an `app.js`, the placeholder above.
 - `chat.<bd>/app/<file>`: **only a file the manifest names**, its bytes checked against the manifest before it goes out
@@ -203,8 +206,9 @@ VERSION           optional, one line: the hearth-chat-core release the files wer
 - **Content-Security-Policy on every answer of the chat site** (the shell, the placeholder, the files, the JSON):
   `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' wss://chat.<bd>;
   img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self'; font-src 'self'; manifest-src 'self';
-  frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://login.<bd>` (the header's invite box posts to the
-  login), plus `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`.
+  frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://login.<bd>; require-trusted-types-for 'script';
+  trusted-types hearth-chat` (the header's invite box posts to the login; Trusted Types: the client creates one policy,
+  `hearth-chat`, and every other HTML sink is refused), plus `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`.
   No inline script and no inline style anywhere on the chat site (the placeholder's few lines of style are `/chat.css`).
   Contract for the web client's builder: everything it loads is a file in the manifest under `/app/`, it talks only to
   `/api/...` and `wss://chat.<bd>/api/live`, and it puts nothing inline.
