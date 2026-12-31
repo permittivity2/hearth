@@ -42,7 +42,7 @@ $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";     # the fleet overview
     ok !(grep { !exists $_->{mcp} || $_->{mcp} } grep { $_->{id} =~ /^notification/ } Hearth::API::Abilities::devices()), 'no notification ability is an MCP tool (an AI client is not a device)';
     is scalar(Hearth::API::Abilities::chat()), 14, 'fourteen chat abilities (stage M0: devices, key packages, conversations, commits, send, changes, wait, ack)';
     ok !(grep { !exists $_->{mcp} || $_->{mcp} } Hearth::API::Abilities::chat()), 'no chat ability is an MCP tool (a server-side caller has no keys: nothing to read)';
-    is scalar(Hearth::API::Abilities::calendar()), 21, 'twenty-one calendar abilities (fifteen, and the six of guests, invitations and calendars changed)'; is scalar(Hearth::API::Abilities::contacts()), 28, 'twenty-eight contacts abilities (fifteen, Merge & fix\'s eight, the trash for good\'s two and the photo\'s three)';
+    is scalar(Hearth::API::Abilities::calendar()), 21, 'twenty-one calendar abilities (fifteen, and the six of guests, invitations and calendars changed)'; is scalar(Hearth::API::Abilities::contacts()), 32, 'thirty-two contacts abilities (fifteen, Merge & fix\'s eight, the trash for good\'s two, the photo\'s three and the imports\' four)';
     my %order; my $n = 0; $order{ $_->{id} } = $n++ for @all;
     ok $order{'mailboxes'} > $order{'set-block-link'} && $order{'drive-list'} > $order{'mail-usage'} && $order{'notes-list'} > $order{'drive-zip'} && $order{'search'} > $order{'notebooks'} && $order{'list-accounts'} > $order{'search'}, 'mail and the relayed groups sit between the account and the admin';
     ok $order{'notes-export'} < $order{'notes-get'}, 'notes-export is registered before notes-get: /notes/export is never read as an id';
@@ -318,7 +318,7 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
     like Hearth::API::CLI::command($by{'drive-upload-start'}, \@shipped)->{builtin}, qr/^hearth-cli drive put holiday\.mp4 --dir Videos/, 'drive-upload-start: the built-in is drive put';
     like Hearth::API::CLI::command($by{'drive-upload-part'}, \@shipped)->{builtin}, qr/^\(no command: hearth-cli drive put sends the parts by itself/, 'the parts: by itself';
     is Hearth::API::CLI::example($by{'mail-move'}, \@shipped), 'hearth-cli mail mv 4120 Archive --mailbox INBOX', 'a list written as JSON in the record would be the option repeated (the move: a plain example)';
-    like Hearth::API::CLI::example($by{'contacts-import'}, \@shipped), qr/^hearth-cli contacts import \@contacts\.vcf /, 'a text of several lines comes from a file';
+    like Hearth::API::CLI::example($by{'contacts-import'}, \@shipped), qr/^hearth-cli contacts import contacts\.vcf --wait /, 'the import takes the file itself (a multipart part), --wait follows a big one';
     is Hearth::API::CLI::example($by{'accept-invitation'}, \@shipped), 'hearth-cli invitation accept <token>   # the password is asked for at the prompt', 'a "..." example is a placeholder';
     is Hearth::API::CLI::example($by{'fleet'}, \@shipped), 'hearth-cli admin fleet show', 'an admin command';
     # the Python side over the same records: cli/abilities.json, which t/64 keeps equal to the registry

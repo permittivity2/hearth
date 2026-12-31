@@ -73,9 +73,11 @@ Laid out like Google Contacts, on the realm's shared look (`docs/theme.md`):
   shape with *Given Name* / *E-mail 1 - Type* and the 2023 one with *First Name* / *E-mail 1 - Label* are
   mapped: name parts, nickname, company and title, birthday, notes, emails, phones and addresses with their
   kinds, websites, and *Group Membership* / *Labels* as labels -- `myContacts` dropped, `starred` as Starred;
-  a photo URL is not fetched). A card whose UID is already in any of the account's address books is left
-  alone, so importing the same file twice adds nothing; a CSV row gets a UID made from the row for the same
-  reason. With several address books the form asks which.
+  a photo URL is not fetched). Up to 50 MB. A card whose UID is already in any of the account's address books
+  is left alone, so importing the same file twice adds nothing. With several address books the form asks which.
+  A small file is in the list when the page comes back; a big one is imported in the background ("Importing" below)
+  and the page says at once how many contacts it found. The form lists the account's imports.
+
 - **Export** (`/export`) hands over every contact (the trash left out) as one `contacts-YYYY-MM-DD.vcf`, each
   card as it is stored except for the `X-HEARTH-NOT-DUP` lines, which are left out (they name cards of this
   address book and mean nothing anywhere else); **Download .vcf** on a card and `hearth contacts export` do the
@@ -163,6 +165,70 @@ sure|likely|ai|all]` (a table: keep, drop, tier, why), `contacts merge <keep> <d
 sure|likely] [--yes]` (shows the pairs and asks first), `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
 `contacts ai-consent [--agree|--withdraw]` (prints the notice and asks before agreeing).
 
+## Importing
+
+A person's import -- the page's form, the API's `contacts-import` (`docs/api.md`, "Contacts"), hearth-cli `contacts
+import <file> [--wait]` -- answers within seconds, whatever the file's size:
+
+1. **The look.** The upload (50 MB at most: nginx's `client_max_body_size 50m` on the site; nginx keeps the body on
+   disk and the daemon reads it from its own temporary file) is scanned without parsing a card whole
+   (`Hearth::Contacts::Import::scan`): vCards or Google's CSV, how many cards, how many with an email, with a phone,
+   and the first problems ("line 12: BEGIN:VCARD without END:VCARD -- that card is left out", "row 8 has 3 fields, the
+   header 14"). A file that holds no card answers with the sentence and nothing is kept.
+2. **Small: at once.** A file of 200 cards or fewer that can be written in about ten seconds is imported in the
+   request over CardDAV as the account, as before (the page back on the list with the counts; the API 200 with
+   `cards, added, existed, failed, book` as always, plus `import_id`, `state: "done"`, `cards_found`, `status_path`).
+   "About ten seconds" is an estimate: a PUT costs Radicale ~10 ms and a look at every card of the collection (it
+   checks every PUT for a clash of UIDs, ~0.18 ms a card), so 150 cards into a book of 5,000 go to the background.
+3. **Big: in the background.** The file's bytes and the scan's counts go into a row of `contacts.imports` (schema
+   `contacts/002`), and a fleet request of kind **`contacts.import`** (`docs/fleet.md`) with `{import_id,
+   account_id}`. The page redirects to `/import/<id>`: "N contacts found ... importing in the background", a progress
+   bar repainted every three seconds from `/api/imports/<id>`, **Cancel the import**. The API answers **202** with the
+   row (contacts-import-status's shape). Three imports may wait or run per account (429 beyond).
+4. **The worker.** `hearth fleet requests run` (every minute, as root) on the contacts node that holds the calendar's
+   vip -- the node whose Radicale is live; a node of its own always -- claims the request and **takes** the import
+   under a lease (two minutes, renewed every 50 cards). It reads the cards one at a time from where the row's
+   `position` says (the text and one card in memory, never all of them as objects), skips every card whose UID is in
+   any of the account's books (the trash too), and **writes the new ones straight into the address book's
+   directory** (`Hearth::Contacts::Files`): a hundred files at a time under Radicale's own storage lock
+   (`<collections>/.Radicale.lock`, the flock Radicale takes for its writes), each written beside under a hidden name
+   and linked into place, never over a file that is there, as Radicale's user (root forks a child that drops to
+   radicale, so a share whose server squashes root works too), mode 0640. Every 50 cards the place and the counts are
+   saved. After `import_budget` seconds of writing (45) the batch ends: the lease is let go and the next batch is a
+   request of its own, which the same minute's run takes when it has room. When the cards end, the worker asks
+   Radicale to read the book once (`Hearth::Contacts::DAV::warm`: a PROPFIND of the ETags, up to ten minutes) --
+   Radicale parses and caches each new card at its first read, and that should be the worker's wait, not the
+   person's first look at the list -- then the row is done and its bytes are dropped.
+5. **Restarts and retries.** A worker that stops (a restart, a crash) lets its lease run out; the minute's
+   housekeeping on any contacts node (`Hearth::Contacts::minutely`) finds the import -- its lease out for two
+   minutes, or waiting with no queued request behind it (no node took the request within the hour) -- closes the
+   request the stopped worker held and queues it again, five times at most (then it fails, said why). The cards a
+   stopped batch wrote are found by UID and counted "already there": nothing is ever written twice.
+6. **Cancel** (the page's button, `contacts-import-cancel`): the row is cancelled and its bytes dropped; a running
+   worker stops at its next save. The cards written so far stay.
+
+**UIDs.** A card without a UID (Google's vCard export has none) gets one derived from what it says: `hearth-` and 32
+hex digits of a SHA-1 over its `VERSION` and its property lines as they came (unfolded, trailing blanks gone), without
+`REV` and `PRODID` (an exporter stamps those anew each time) and Hearth's own `X-HEARTH-` lines -- the same card in the
+same file, or in tomorrow's export, gets the same UID. The UID hearthd up to 0.138 derived (a hash of the card as
+Hearth wrote it) is looked for too, so a file imported before is not imported twice now. A CSV row's UID is made from
+the row, as before.
+
+**What is kept.** The row: the file's name and size, what the scan found, the book, the state, the place, `added`,
+`skipped` (there already), `updated` (0: an import never overwrites a card), `failed`, the first 20 failures as {card,
+name, why}, and the failed cards themselves as a .vcf (2 MB at most) for **Download the cards that failed** on the
+status card (`/import/<id>/failed`, the API's `contacts-import-failed`). An account sees its own imports only. The
+bytes go when the import ends; finished rows are purged after 30 days by `hearth contacts purge` (the daily timer).
+
+**Timings** on a sandbox (Radicale 3.6, one busy CT), the same Google-style vCard (photos on one card in twenty, names
+outside ASCII, no UIDs): one CardDAV PUT a card (hearthd 0.138) took 29.3 s for 500 cards into an empty book and had
+written 3,577 of 5,000 when it was stopped after ten minutes (each PUT slower than the last); into the files, 500 took
+0.5 s and 5,000 took 4.6 s, the same 5,000 again (all there already) 3.0 s. Radicale's first read of a book of 5,000
+new cards took 2 min 40 s on that node (the warm-up's wait), then 1.4 s.
+
+`features.contacts.import_writer: dav` keeps every import on CardDAV PUTs (slow for big files, as described);
+`features.contacts.import_budget` sets the seconds of a batch (45, 5 at least).
+
 ## The JSON routes
 
 Beside its pages the app answers a JSON family under `/api/` -- the same CardDAV reads and writes as the account,
@@ -177,7 +243,9 @@ replaces its list, everything else -- a phone's own properties too -- stays; `et
 with 409 and the stored card in `current`); `DELETE /api/contacts/<uid>` (to the Trash book), `GET /api/trash`, `POST
 /api/contacts/<uid>/restore`; `GET /api/labels`, `POST /api/contacts/<uid>/labels {labels}`, `DELETE
 /api/contacts/<uid>/labels/<name>`; `POST|DELETE /api/contacts/<uid>/star`; `POST /api/import` (a .vcf or a Google
-CSV as a multipart `file`, as JSON `{text, book, name}`, or as the raw body); Merge & fix: `GET
+CSV as a multipart `file`, as JSON `{text, book, name}`, or as the raw body with `?name=&book=`: 200 done or 202 queued,
+"Importing" above), `GET /api/imports`, `GET /api/imports/<id>`, `POST /api/imports/<id>/cancel`, `GET
+/api/imports/<id>/failed`; Merge & fix: `GET
 /api/duplicates?tier=sure|likely|ai|all` (sure and likely when left out; `ai` asks the model: 409 with the notice and
 its `sha` before the account agreed, 503 without an AI), `POST /api/merge {keep, drop}`, `POST /api/merge/all {tier}`,
 `POST /api/not-duplicates {a, b}`, `POST /api/merge/suggest {a, b}`, `GET|POST|DELETE /api/ai/consent`; for good: `POST
@@ -234,9 +302,9 @@ reports it, `hearth doctor` flags a daemon that answers while Radicale does not,
 hearth contacts status [--json]        is the daemon answering, is Radicale; how many accounts have an address book
 hearth contacts url                    where it is served
 hearth contacts accounts [--json]      per account: address books, contacts, in the trash -- never a name
-hearth contacts import <email> <file.vcf|file.csv> [--book <name>] [--dry-run]   a file already on the server, over CardDAV as the account (above)
+hearth contacts import <email> <file.vcf|file.csv> [--book <name>] [--dry-run]   a file already on the server: into the store's files on the node whose Radicale is live, else over CardDAV as the account
 hearth contacts export <email> [<file.vcf>]   every contact of the account as one .vcf (to stdout without a file)
-hearth contacts purge                  drop what has sat in the trash longer than trash_days (what the timer runs)
+hearth contacts purge                  drop what has sat in the trash longer than trash_days, and imports finished over 30 days ago (what the timer runs)
 ```
 
 ```
@@ -249,8 +317,9 @@ ann@example.com: Google CSV into address book "Contacts" (exists)
 ```
 
 `hearth calendar import <email> <file.vcf>` still works and writes Radicale's files directly (a collection of
-its own, named after the file); `hearth contacts import` goes through Radicale into the account's first address
-book, which is what the page and a phone show first.
+its own, named after the file); `hearth contacts import` goes into the account's first address book (or `--book`),
+which is what the page and a phone show first -- through the store's files on the node that holds the calendar's vip,
+as the background import does, over CardDAV elsewhere.
 
 ## Where the data is
 

@@ -1577,17 +1577,58 @@ my @CONTACTS = (
         description => 'A label lives on the contacts that carry it (the vCard\'s categories, which a phone shows as groups): there is no list of labels of its own, so a label with no contact is not here. Starred is the Favorites group and not a label.',
         response => '{"items": [{"name": "Friends", "count": 12}, {"name": "Work", "count": 30}], "total": 2}',
     },
+    # ---- BEGIN contacts import (docs/contacts.md "Importing"; the records relay to the app's /api/import and /api/imports family) ----
     {
         id => 'contacts-import', title => 'Import contacts', method => 'POST', path => '/contacts/import', who => 'signed-in', scope => 'write',
         mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
-        summary => 'Cards from a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export, into an address book.',
-        description => 'Send the file\'s text as `text` in a JSON body (hearth-cli: `contacts import @file.vcf`), or the file itself -- as the body with `Content-Type: text/vcard` or `text/csv`, or as a multipart part named `file` with an optional `book` field. A card that is there already (the same UID, in a live book or the trash) is left alone, so importing the same file twice adds nothing. 50 MB at most.',
-        params => [ { name => 'text', in => 'body', about => 'The contents of the .vcf or .csv.', example => "BEGIN:VCARD\nVERSION:3.0\nFN:Ann Other\nEMAIL:ann\@example.com\nEND:VCARD" },
+        summary => 'Cards from a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export, into an address book -- at once when small, in the background when big.',
+        description => 'Send the file as a multipart part named `file` with an optional `book` field (hearth-cli: `contacts import contacts.vcf --wait`), or the file itself as the body (`Content-Type: text/vcard` or `text/csv`, `?name=<its name>&book=`), or its text as `text` in a JSON body. The file is looked at first -- how many cards, with an email, with a phone -- and the answer comes at once. A file of 200 cards or fewer that can be written in about ten seconds is imported now: **200** with the counts (`cards`, `added`, `existed`, `failed`, `book`) as this ability has always answered, plus `import_id`, `state` "done", `cards_found` and `status_path`. A bigger file is queued: **202** with the import\'s row (as contacts-import-status answers it: `import_id`, `state` "queued", `cards_found`, `status_path`, ...) and the node whose Radicale is live imports it within the minute, thousands of cards in seconds; follow it with contacts-import-status. An app must take both answers. A card that is there already (the same UID, in a live book or the trash) is left alone, so importing the same file twice adds nothing; a card without a UID gets one made from what it says, the same every time. 50 MB at most.',
+        params => [ { name => 'file', in => 'body', type => 'file', about => 'The .vcf or .csv, as a multipart part (or send the file itself as the body).', example => '@contacts.vcf' },
+                    { name => 'text', in => 'body', about => 'The contents of the .vcf or .csv, in a JSON body instead of a file.', example => "BEGIN:VCARD\nVERSION:3.0\nFN:Ann Other\nEMAIL:ann\@example.com\nEND:VCARD" },
                     { name => 'book', in => 'body', about => 'The address book\'s slug; the first one when left out.', example => 'contacts' },
                     { name => 'name', in => 'body', about => 'The file\'s name, when the text could be either kind (a .csv is read as Google\'s export).', example => 'contacts.vcf' } ],
-        response => '{"ok": true, "cards": 3, "added": 2, "existed": 1, "failed": 0, "book": {"slug": "contacts", "name": "Contacts"}}',
-        notes => [ 'Text with no card in it (and not a Google CSV) answers 400; an address book that is not yours 404.' ],
+        body_type => 'multipart/form-data', body => "file=\@contacts.vcf",
+        curl => "curl -s -X POST '\$b/api/v1/contacts/import' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -F file=\@contacts.vcf",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->post('\$b/api/v1/contacts/import' => {Authorization => \"Bearer \$ENV{TOKEN}\"} => form => {file => {file => 'contacts.vcf'}})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;    # 200: imported; 202: queued, follow status_path",
+        response => '{"ok": true, "cards": 3, "added": 2, "existed": 1, "failed": 0, "book": {"slug": "contacts", "name": "Contacts"}, "import_id": 41, "state": "done", "cards_found": 3, "status_path": "/api/v1/contacts/imports/41"}',
+        notes => [ 'A big file answers 202: `{"ok": true, "cards": 3012, "import_id": 42, "state": "queued", "file": "contacts.vcf", "size": 1683122, "kind": "vcard", "cards_found": 3012, "with_email": 2410, "with_phone": 2259, "book": null, "progress": {"done": 0, "total": 3012}, "added": 0, "skipped": 0, "updated": 0, "failed": 0, "errors": [], "error": null, "asked_at": "2026-12-31T10:00:00Z", "started_at": null, "ended_at": null, "status_path": "/api/v1/contacts/imports/42", "failed_cards_path": null, "summary": "0 of 3012 cards so far"}`.',
+                   'Text with no card in it (and not a Google CSV) answers 400 with a sentence; an address book that is not yours 404; more than three imports waiting or running already 429.' ],
     },
+    {
+        id => 'contacts-imports', title => 'List my contact imports', method => 'GET', path => '/contacts/imports', who => 'signed-in', scope => 'read',
+        summary => 'Your contact imports, newest first: queued, running (how far), done with the counts, failed with why, or cancelled.',
+        description => 'Each row as contacts-import-status answers it. Only your own: the imports of other accounts do not exist to you. Finished rows are kept for 30 days.',
+        params => [ { name => 'limit', in => 'query', about => 'How many, 20 by default, 200 at most.', example => '20' } ],
+        response => '{"items": [{"import_id": 42, "state": "running", "file": "contacts.vcf", "size": 1683122, "kind": "vcard", "cards_found": 3012, "with_email": 2410, "with_phone": 2259, "book": {"slug": "contacts", "name": "Contacts"}, "progress": {"done": 1200, "total": 3012}, "added": 1190, "skipped": 10, "updated": 0, "failed": 0, "errors": [], "error": null, "asked_at": "2026-12-31T10:00:00Z", "started_at": "2026-12-31T10:00:20Z", "ended_at": null, "status_path": "/api/v1/contacts/imports/42", "failed_cards_path": null, "summary": "1200 of 3012 cards so far"}], "total": 1}',
+    },
+    {
+        id => 'contacts-import-status', title => 'Show a contact import', method => 'GET', path => '/contacts/imports/:import_id', who => 'signed-in', scope => 'read',
+        summary => 'One import of yours: what the file held, its state, how far it is, its counts and the first failures.',
+        description => '`state` is queued (the import starts within the minute), running (`progress` {done, total} says how far, the counts grow), done, failed (`error` says why; the counts say what was written before) or cancelled (the cards written so far stay). `added` new cards, `skipped` there already by UID, `updated` always 0 (an import never overwrites a card), `failed` cards the server would not take -- the first 20 in `errors` as {card, name, why}, all of them (2 MB at most) at `failed_cards_path` as a .vcf. hearth-cli `contacts import --wait` polls this.',
+        params => [ { name => 'import_id', in => 'path', required => 1, about => 'The import\'s id, from contacts-import or contacts-imports.', example => '42' } ],
+        response => '{"import_id": 42, "state": "done", "file": "contacts.vcf", "size": 1683122, "kind": "vcard", "cards_found": 3012, "with_email": 2410, "with_phone": 2259, "book": {"slug": "contacts", "name": "Contacts"}, "progress": {"done": 3012, "total": 3012}, "added": 3000, "skipped": 10, "updated": 0, "failed": 2, "errors": [{"card": 77, "name": "Jose Muller", "why": "cannot write hearth-3f2a.vcf: No space left on device"}], "error": null, "asked_at": "2026-12-31T10:00:00Z", "started_at": "2026-12-31T10:00:20Z", "ended_at": "2026-12-31T10:00:26Z", "status_path": "/api/v1/contacts/imports/42", "failed_cards_path": "/api/v1/contacts/imports/42/failed", "summary": "3000 added, 10 already there, 2 failed"}',
+        notes => [ 'An import that is not yours, or none by that id, answers 404.' ],
+    },
+    {
+        id => 'contacts-import-cancel', title => 'Cancel a contact import', method => 'POST', path => '/contacts/imports/:import_id/cancel', who => 'signed-in', scope => 'write',
+        summary => 'Stop an import that waits or runs; the cards written so far stay.',
+        description => 'The import\'s row comes back with `state` cancelled; a running import stops within a few dozen cards. One that ended already answers 409 with its `state`.',
+        params => [ { name => 'import_id', in => 'path', required => 1, about => 'The import\'s id.', example => '42' } ],
+        response => '{"import_id": 42, "state": "cancelled", "file": "contacts.vcf", "size": 1683122, "kind": "vcard", "cards_found": 3012, "with_email": 2410, "with_phone": 2259, "book": {"slug": "contacts", "name": "Contacts"}, "progress": {"done": 1200, "total": 3012}, "added": 1190, "skipped": 10, "updated": 0, "failed": 0, "errors": [], "error": null, "asked_at": "2026-12-31T10:00:00Z", "started_at": "2026-12-31T10:00:20Z", "ended_at": "2026-12-31T10:00:24Z", "status_path": "/api/v1/contacts/imports/42", "failed_cards_path": null, "summary": "1190 added, 10 already there, 0 failed"}',
+        notes => [ 'Not yours or no such import: 404; ended already: 409 `{"error": "The import is done already: nothing to cancel.", "state": "done"}`.' ],
+    },
+    {
+        id => 'contacts-import-failed', title => 'Download the cards an import could not write', method => 'GET', path => '/contacts/imports/:import_id/failed', who => 'signed-in', scope => 'read',
+        mcp => 0,                 # bytes out: not an MCP tool
+        summary => 'The cards that failed in an import, as a .vcf to fix and import again.',
+        description => 'Not JSON: the answer is a .vcf (text/vcard, a download named import-<id>-failed.vcf) of the cards as the file had them (a CSV row as the card Hearth made of it), 2 MB at most; `failed_cards_path` in the import\'s row says when there are any. Kept with the row for 30 days.',
+        params => [ { name => 'import_id', in => 'path', required => 1, about => 'The import\'s id.', example => '42' } ],
+        response => '"BEGIN:VCARD ... END:VCARD, every failed card, as text/vcard"',
+        curl => "curl -s -OJ '\$b/api/v1/contacts/imports/42/failed' \\\n  -H \"Authorization: Bearer \$TOKEN\"       # -OJ: saved as import-42-failed.vcf",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->get('\$b/api/v1/contacts/imports/42/failed' => {Authorization => \"Bearer \$ENV{TOKEN}\"})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\n\$res->save_to('import-42-failed.vcf');",
+        notes => [ 'No failed cards kept (none failed, or not yours): 404.' ],
+    },
+    # ---- END contacts import ----
     # ---- contacts-merge: Merge & fix through the API (docs/contacts.md "Merge & fix"); registered before contacts-get, so
     # /contacts/duplicates, /contacts/merge, /contacts/not-duplicates and /contacts/ai-consent are never read as a uid ----
     {

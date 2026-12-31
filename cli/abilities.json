@@ -3892,7 +3892,14 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The contents of the .vcf or .csv.",
+          "about" : "The .vcf or .csv, as a multipart part (or send the file itself as the body).",
+          "in" : "body",
+          "name" : "file",
+          "required" : false,
+          "type" : "file"
+        },
+        {
+          "about" : "The contents of the .vcf or .csv, in a JSON body instead of a file.",
           "in" : "body",
           "name" : "text",
           "required" : false
@@ -3912,8 +3919,76 @@
       ],
       "path" : "/api/v1/contacts/import",
       "scope" : "write",
-      "summary" : "Cards from a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export, into an address book.",
+      "summary" : "Cards from a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export, into an address book -- at once when small, in the background when big.",
       "title" : "Import contacts",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-imports",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "How many, 20 by default, 200 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/contacts/imports",
+      "scope" : "read",
+      "summary" : "Your contact imports, newest first: queued, running (how far), done with the counts, failed with why, or cancelled.",
+      "title" : "List my contact imports",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-import-status",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The import's id, from contacts-import or contacts-imports.",
+          "in" : "path",
+          "name" : "import_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/imports/{import_id}",
+      "scope" : "read",
+      "summary" : "One import of yours: what the file held, its state, how far it is, its counts and the first failures.",
+      "title" : "Show a contact import",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-import-cancel",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The import's id.",
+          "in" : "path",
+          "name" : "import_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/imports/{import_id}/cancel",
+      "scope" : "write",
+      "summary" : "Stop an import that waits or runs; the cards written so far stay.",
+      "title" : "Cancel a contact import",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-import-failed",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The import's id.",
+          "in" : "path",
+          "name" : "import_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/imports/{import_id}/failed",
+      "scope" : "read",
+      "summary" : "The cards that failed in an import, as a .vcf to fix and import again.",
+      "title" : "Download the cards an import could not write",
       "who" : "signed-in"
     },
     {

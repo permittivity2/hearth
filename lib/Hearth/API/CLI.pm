@@ -72,6 +72,10 @@ my %NAMES = (
     'contacts-update' => [qw(contacts edit)], 'contacts-delete' => [qw(contacts rm)], 'contacts-trash' => [qw(contacts trash)], 'contacts-restore' => [qw(contacts restore)],
     'contacts-labels' => [qw(contacts labels)], 'contacts-label' => [qw(contacts label)], 'contacts-unlabel' => [qw(contacts unlabel)],
     'contacts-star' => [qw(contacts star)], 'contacts-unstar' => [qw(contacts unstar)], 'contacts-vcard' => [qw(contacts vcard)], 'contacts-import' => [qw(contacts import)],
+    # BEGIN contacts import
+    'contacts-imports' => [qw(contacts imports)], 'contacts-import-status' => [qw(contacts import-status)], 'contacts-import-cancel' => [qw(contacts import-cancel)],
+    'contacts-import-failed' => [qw(contacts import-failed)],
+    # END contacts import
     # ---- contacts-merge: Merge & fix (docs/contacts.md); merge-all and ai-consent are built-ins of hearth-cli (a confirm, the notice read first) ----
     'contacts-duplicates' => [qw(contacts dups)], 'contacts-merge' => [qw(contacts merge)], 'contacts-not-duplicates' => [qw(contacts not-dups)],
     'contacts-merge-suggestion' => [qw(contacts merge-suggest)],
@@ -150,7 +154,7 @@ my %ARGUMENTS = (
     'mail-list' => [ [ mailbox => '?' ] ], 'mail-move' => [ [ to => '1' ] ], 'mail-send' => [],
     'calendar-add' => [ [ title => '1' ] ], 'calendar-update' => [], 'calendar-create' => [ [ name => '1' ] ],
     'calendar-import' => [ [ file => '1' ] ],      # BEGIN/END calendar import: the one local file, streamed as the multipart part `file`
-    'contacts-create' => [], 'contacts-update' => [], 'contacts-label' => [ [ labels => '+' ] ], 'contacts-import' => [ [ text => '1' ] ],
+    'contacts-create' => [], 'contacts-update' => [], 'contacts-label' => [ [ labels => '+' ] ], 'contacts-import' => [ [ file => '1' ] ],     # the one local file, streamed as the multipart part `file` (contacts import --wait)
     # ---- contacts-merge ----
     'contacts-merge' => [ [ keep => '1' ], [ drop => '1' ] ], 'contacts-not-duplicates' => [ [ a => '1' ], [ b => '1' ] ], 'contacts-merge-suggestion' => [ [ a => '1' ], [ b => '1' ] ],
     # ---- end contacts-merge ----
@@ -172,8 +176,8 @@ my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive
     'set-registrar-allow who', 'set-registrar-deny who',
     'domains-check tlds');
 my %TEXT_FIELDS = map { $_ => 1 } qw(text body content);
-my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment mail-raw mail-part notes-export contacts-vcard contacts-photo);
-my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-photo);
+my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment mail-raw mail-part notes-export contacts-vcard contacts-photo contacts-import-failed);
+my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-photo contacts-import);
 # BEGIN calendar import
 # FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)
 my %FLAGS = map { $_ => 1 } ('calendar-import replace', 'set-invite-allowance default', 'set-second-factor-lifetime default',
@@ -183,6 +187,7 @@ my %FLAGS = map { $_ => 1 } ('calendar-import replace', 'set-invite-allowance de
     'domains-offers all', 'domains-requests all');
 # EXTRA: options of hearth-cli's own on a command, no field of the record's (`--wait`: poll calendar-import-status until the import is done)
 my %EXTRA = ('calendar-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],
+             'contacts-import' => [ [ wait => 'wait for the import to finish and print the counts' ] ],
              'drive-upload' => [ [ chunked => 'send every file in parts of part_size (drive-upload-start, -part, -finish); a file over 60 MB goes that way by itself' ],
                                  [ resume => 'go on with an upload in parts that stopped midway: only the parts the server lacks, then the finish', 'upload_id' ] ]);
 my %OPTION_NAMES = ('mail-send draft_uid' => 'draft');
@@ -240,6 +245,7 @@ my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg'
                'mail-send' => "hearth-cli mail send --to ann\@example.com --subject 'Lunch on Friday?' --text 'The menu is attached.' --attach menu.pdf   # or --drive-id 57: a file already in your drive",
 
                'calendar-import' => 'hearth-cli cal import export.zip --wait   # or --calendar family, --replace',
+               'contacts-import' => 'hearth-cli contacts import contacts.vcf --wait   # or a Google CSV; --book work',
                'contacts-set-photo' => 'hearth-cli contacts set-photo 8d2e1f ann.jpg',
                'set-password' => 'hearth-cli admin accounts password 12 --reset-link true   # or --password: the new password is asked for at the prompt',
                'add-request' => 'hearth-cli admin requests add backup.run --node node-a');

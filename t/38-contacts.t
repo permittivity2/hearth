@@ -488,7 +488,7 @@ sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} 
 my $m = mod();
 is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts import export purge)], 'the verbs'; is_deeply [ map { $_->{name} } grep { $_->{read} } $m->verbs ], [qw(status url accounts export)], 'the read-only ones marked (status and url from the base)';
 is $m->unit, 'hearth-contacts.service'; is $m->service_user, 'hearth-contacts'; is $m->listen, 'http://127.0.0.1:8086', 'the default port'; is $m->url, 'http://contacts.home.test'; is $m->radicale, 'http://127.0.0.1:5232', 'Radicale where the calendar feature put it'; is $m->trash_days, 30;
-is_deeply [ $m->http_sites ], [ { name => 'contacts', host => 'contacts', proxy => 'http://127.0.0.1:8086', metrics => 'http://127.0.0.1:8086', auth => 1 } ], 'the site, behind the login (and where /metrics goes)';
+is_deeply [ $m->http_sites ], [ { name => 'contacts', host => 'contacts', proxy => 'http://127.0.0.1:8086', metrics => 'http://127.0.0.1:8086', auth => 1, extra => "    client_max_body_size 50m;\n" } ], 'the site, behind the login (and where /metrics goes), taking an import of 50 MB (nginx\'s default is 1 MB)';
 is_deeply [ $m->data ], [], 'no data of its own: the cards are the calendar feature\'s';
 ok !$m->can('account_objects'), 'deprovision is the calendar module\'s job';
 like join("\n", @{ mod(fcfg => { listen => 'nope', trash_days => 'soon' })->check->{problems} }), qr/listen must be http:\/\/host:port.*\ntrash_days must be a whole number/, 'config problems';

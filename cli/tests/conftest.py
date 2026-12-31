@@ -190,6 +190,7 @@ class FakeApi:
         self.merged = []
         self.not_dups = []
         self.imports = []     # the calendar imports: rows as the server answers them, with _email for whose they are
+        self.contact_imports = []     # the contact imports, the same way
         # devices and notifications (docs/notifications.md): uuid -> {email, name, kind, revoked}; the notifications per device uuid
         self.devices = {}
         self.app_passwords = {}      # id -> {email, name, scopes, revoked}
@@ -225,6 +226,31 @@ class FakeApi:
                        calendars=[{"slug": "sample-family-calendar", "name": "Sample Family Calendar", "made": True, "added": 648, "replaced": 0, "skipped": 0, "failed": 0, "events": 655}],
                        errors=[], skipped_members=[], summary="648 added, 0 replaced, 0 skipped, 0 failed (655 events in 1 calendar)")
     # END calendar import
+
+    # BEGIN contacts import
+    def contact_import_row(self, email, filename, size, cards):
+        """A row of contacts.imports as the server answers a queued one (202)."""
+        n = len(self.contact_imports) + 1
+        row = {"_email": email, "_polls": 0, "ok": True, "cards": cards, "import_id": n, "state": "queued", "file": filename, "size": size, "kind": "vcard", "cards_found": cards,
+               "with_email": cards - 2, "with_phone": cards - 5, "book": None, "progress": {"done": 0, "total": cards}, "added": 0, "skipped": 0, "updated": 0, "failed": 0,
+               "errors": [], "error": None, "asked_at": "2026-12-31T10:00:00Z", "started_at": None, "ended_at": None, "status_path": f"/api/v1/contacts/imports/{n}",
+               "failed_cards_path": None, "summary": f"0 of {cards} cards so far"}
+        self.contact_imports.append(row)
+        return {k: v for k, v in row.items() if not k.startswith("_")}
+
+    def contact_import_advance(self, row):
+        """Every status call moves a queued import on: queued -> running (1200 of N) -> done, two cards failed."""
+        if row["state"] not in ("queued", "running"):
+            return
+        row["_polls"] += 1
+        n = row["cards_found"]
+        if row["_polls"] == 1:
+            row.update(state="running", started_at="2026-12-31T10:00:20Z", progress={"done": 1200, "total": n}, added=1190, skipped=10, book={"slug": "contacts", "name": "Contacts"}, summary=f"1200 of {n} cards so far")
+        else:
+            row.update(state="done", ended_at="2026-12-31T10:00:26Z", progress={"done": n, "total": n}, added=n - 12, skipped=10, failed=2,
+                       errors=[{"card": 77, "name": "Jose Muller", "why": "cannot write hearth-3f2a.vcf: No space left on device"}, {"card": 90, "name": "card 90", "why": "the card cannot be read"}],
+                       failed_cards_path=f"/api/v1/contacts/imports/{row['import_id']}/failed", summary=f"{n - 12} added, 10 already there, 2 failed")
+    # END contacts import
 
     def index(self, roles):
         """The index as the account sees it: the admin abilities only for an account holding the admin role."""
@@ -521,6 +547,39 @@ class Handler(BaseHTTPRequestHandler):
                     return self.answer(200, {k: v for k, v in r.items() if not k.startswith("_")})
             return self.answer(404, {"error": "No such import."})
         # END calendar import
+        # BEGIN contacts import: a file of more than 200 cards is queued (202) and moves on with every status call, a small one is done at once
+        if method == "POST" and path == "/api/v1/contacts/import":
+            if not isinstance(body, dict) or not body.get("files"):
+                return self.answer(400, {"error": "Choose a .vcf or .csv file first."})
+            f = body["files"][0]
+            fields = dict(body.get("fields") or [])
+            cards = f["data"].count(b"BEGIN:VCARD")
+            if not cards:
+                return self.answer(400, {"error": "Nothing to import: the file holds no vCard (BEGIN:VCARD ... END:VCARD) and is not a Google Contacts CSV export."})
+            if fields.get("book") == "nope":
+                return self.answer(404, {"error": "No such address book."})
+            if cards > 200:
+                return self.answer(202, api.contact_import_row(email, f["filename"], len(f["data"]), cards))
+            return self.answer(200, {"ok": True, "cards": cards, "added": cards - 1, "existed": 1, "failed": 0, "book": {"slug": fields.get("book") or "contacts", "name": "Contacts"},
+                                     "import_id": 99, "state": "done", "cards_found": cards, "status_path": "/api/v1/contacts/imports/99"})
+        if method == "GET" and path == "/api/v1/contacts/imports":
+            rows = [r for r in reversed(api.contact_imports) if r["_email"] == email]
+            return self.answer(200, {"items": [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows], "total": len(rows)})
+        m = re.fullmatch(r"/api/v1/contacts/imports/(\d+)(/cancel|/failed)?", path)
+        if m:
+            for r in api.contact_imports:
+                if r["import_id"] == int(m.group(1)) and r["_email"] == email:
+                    if m.group(2) == "/failed":
+                        return self.answer_bytes(b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jose Muller\r\nEND:VCARD\r\n", f"import-{r['import_id']}-failed.vcf", "text/vcard; charset=utf-8")
+                    if m.group(2) == "/cancel":
+                        if r["state"] not in ("queued", "running"):
+                            return self.answer(409, {"error": f"The import is {r['state']} already: nothing to cancel.", "state": r["state"]})
+                        r.update(state="cancelled", ended_at="2026-12-31T10:00:24Z")
+                    else:
+                        api.contact_import_advance(r)
+                    return self.answer(200, {k: v for k, v in r.items() if not k.startswith("_")})
+            return self.answer(404, {"error": "No such import."})
+        # END contacts import
         if path.startswith("/api/v1/drive/"):
             return self.drive(method, path, query, body, email)
         if path.startswith("/api/v1/notes") or path == "/api/v1/notebooks":

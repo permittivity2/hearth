@@ -92,6 +92,10 @@ NAMES = {
     "contacts-update": ("contacts", "edit"), "contacts-delete": ("contacts", "rm"), "contacts-trash": ("contacts", "trash"), "contacts-restore": ("contacts", "restore"),
     "contacts-labels": ("contacts", "labels"), "contacts-label": ("contacts", "label"), "contacts-unlabel": ("contacts", "unlabel"),
     "contacts-star": ("contacts", "star"), "contacts-unstar": ("contacts", "unstar"), "contacts-vcard": ("contacts", "vcard"), "contacts-import": ("contacts", "import"),
+    # BEGIN contacts import: the imports so far, one import's status, a cancel, the cards that failed
+    "contacts-imports": ("contacts", "imports"), "contacts-import-status": ("contacts", "import-status"), "contacts-import-cancel": ("contacts", "import-cancel"),
+    "contacts-import-failed": ("contacts", "import-failed"),
+    # END contacts import
     # ---- contacts-merge: Merge & fix (docs/contacts.md); merge-all and ai-consent are built-ins (cli.py: a confirm, the notice read first) ----
     "contacts-duplicates": ("contacts", "dups"), "contacts-merge": ("contacts", "merge"), "contacts-not-duplicates": ("contacts", "not-dups"),
     "contacts-merge-suggestion": ("contacts", "merge-suggest"),
@@ -222,7 +226,7 @@ ARGUMENTS = {
     "mail-list": [("mailbox", "?")], "mail-move": [("to", "1")], "mail-send": [],
     "calendar-add": [("title", "1")], "calendar-update": [], "calendar-create": [("name", "1")],
     "calendar-import": [("file", "1")],      # BEGIN/END calendar import: the one local file, streamed as the multipart part `file`
-    "contacts-create": [], "contacts-update": [], "contacts-label": [("labels", "+")], "contacts-import": [("text", "1")],
+    "contacts-create": [], "contacts-update": [], "contacts-label": [("labels", "+")], "contacts-import": [("file", "1")],      # the one local file, streamed as the multipart part `file` (contacts import --wait)
     # ---- contacts-merge ----
     "contacts-merge": [("keep", "1"), ("drop", "1")], "contacts-not-duplicates": [("a", "1"), ("b", "1")], "contacts-merge-suggestion": [("a", "1"), ("b", "1")],
     # ---- end contacts-merge ----
@@ -247,9 +251,9 @@ LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
 TEXT_FIELDS = ("text", "body", "content")
 # abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
-BYTES = {"drive-download", "drive-zip", "mail-attachment", "mail-raw", "mail-part", "notes-export", "contacts-vcard", "contacts-photo"}
+BYTES = {"drive-download", "drive-zip", "mail-attachment", "mail-raw", "mail-part", "notes-export", "contacts-vcard", "contacts-photo", "contacts-import-failed"}
 # abilities that take files: the positionals are local paths, streamed as multipart; the other fields are form fields
-MULTIPART = {"drive-upload", "calendar-import", "contacts-set-photo"}
+MULTIPART = {"drive-upload", "calendar-import", "contacts-set-photo", "contacts-import"}
 # BEGIN calendar import
 # a body field that is a switch on the command line: `--replace` with no value sends true; left out, nothing is sent
 FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default"), ("set-second-factor-lifetime", "default"),
@@ -260,6 +264,7 @@ FLAGS = {("calendar-import", "replace"), ("set-invite-allowance", "default"), ("
 # options of hearth-cli's own on a command, no field of the record's: (name, help) for a switch, (name, help, metavar) for one that
 # takes a value; `--wait` polls calendar-import-status until done, `--resume <upload_id>` goes on with an upload in parts that stopped
 EXTRA_OPTIONS = {"calendar-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],
+                 "contacts-import": [("wait", "wait for the import to finish and print the counts (an import queued for the background is polled every two seconds)")],
                  "drive-upload": [("chunked", "send every file in parts of part_size through drive-upload-start, -part and -finish (a file over 60 MB goes that way by itself)"),
                                   ("resume", "go on with an upload in parts that stopped midway (its id was printed when it started): the one local file named, only the parts the server does not have yet, then the finish", "upload_id")]}
 # a field the record leaves optional because another stands in for it, which the command line still insists on: (field, instead)
@@ -267,7 +272,7 @@ REQUIRED_UNLESS = {"mail-send": [("to", "draft_uid")]}
 # an option whose name on the command line is not the field's: (ability, field) -> the option's word (mail send --draft <uid>)
 OPTION_NAMES = {("mail-send", "draft_uid"): "draft"}
 # a multipart command that takes ONE local file as the part `file` (drive-upload takes many, and folders): the abilities named here
-ONE_FILE = {"calendar-import", "contacts-set-photo"}
+ONE_FILE = {"calendar-import", "contacts-set-photo", "contacts-import"}
 # END calendar import
 # the columns of a list's table, where the whole record would be too wide for a terminal (-j has every field)
 TABLE_COLUMNS = {
@@ -278,6 +283,7 @@ TABLE_COLUMNS = {
     "calendar-invitations": ("invitation_id", "state", "start", "title", "address"),
     "calendar-suggestions": ("token", "when", "title", "where", "sender"),
     "calendar-imports": ("import_id", "state", "file", "added", "skipped", "failed", "asked_at"),
+    "contacts-imports": ("import_id", "state", "file", "cards_found", "added", "skipped", "failed", "asked_at"),
     "contacts-list": ("uid", "name", "email", "tel", "org", "starred", "labels"), "contacts-trash": ("uid", "name", "email", "tel", "trashed"),
     "contacts-labels": ("name", "count"),
     "mail-identity-list": ("id", "email", "name", "default", "made_by"), "ai-consents": ("use", "name", "agreed", "available"),

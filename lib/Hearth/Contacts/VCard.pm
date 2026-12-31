@@ -370,28 +370,37 @@ sub normal_name ($n) { return lc _trim($n) =~ s/[^\p{L}\p{N} ]//gr }
 # "* Friends" a label; a UID is made from the row, so the same export imported twice adds nothing.
 sub parse_csv ($text) {
     $text //= '';
-    $text =~ s/^\x{FEFF}//;
-    my (@rows, @row, $field, $quoted, $i);
-    $field = ''; $quoted = 0; $i = 0;
-    my $len = length $text;
-    while ($i < $len) {
-        my $c = substr($text, $i, 1);
-        if ($quoted) {
-            if ($c eq '"') { if (substr($text, $i + 1, 1) eq '"') { $field .= '"'; $i += 2; next } $quoted = 0; $i++; next }
-            $field .= $c; $i++; next;
-        }
-        if ($c eq '"') { $quoted = 1; $i++; next }
-        if ($c eq ',') { push @row, $field; $field = ''; $i++; next }
-        if ($c eq "\r" || $c eq "\n") { push @row, $field; push @rows, [@row]; @row = (); $field = ''; $i++; $i++ if $c eq "\r" && substr($text, $i, 1) eq "\n"; next }
-        $field .= $c; $i++;
-    }
-    if (length $field || @row) { push @row, $field; push @rows, [@row] }
-    @rows = grep { grep { length } @$_ } @rows;
+    my $rows = csv_rows(\$text);
+    my @rows;
+    while (my $r = $rows->()) { push @rows, $r }
     return () unless @rows;
     my $head = shift @rows;
     return ($head, @rows);
 }
-sub is_google_csv ($text) { my ($head) = parse_csv($text); return $head && (grep { /^(?:E-mail 1 - Value|Phone 1 - Value|Given Name|First Name|Group Membership|Labels)$/ } @$head) ? 1 : 0 }
+# the rows of a CSV text one at a time (a closure answering an array of fields, undef at the end), read the way the
+# exports write them: a field in double quotes may hold commas and line breaks, "" inside it is one quote; a row with no
+# field filled in is passed over; a BOM goes. Walks the text with anchored patterns, so 50 MB reads in about a second.
+sub csv_rows ($tref) {
+    pos($$tref) = 0;
+    pos($$tref) = 1 if substr($$tref, 0, 1) eq "\x{FEFF}";
+    return sub {
+        while (1) {
+            return undef if pos($$tref) >= length $$tref;
+            my (@row, $field);
+            $field = '';
+            while (1) {
+                if ($$tref =~ /\G([^",\r\n]+)/gc) { $field .= $1; next }
+                if ($$tref =~ /\G"((?:[^"]|"")*)("?)/gc) { $field .= $1 =~ s/""/"/gr; next }
+                if ($$tref =~ /\G,/gc) { push @row, $field; $field = ''; next }
+                $$tref =~ /\G(?:\r\n|\r|\n)/gc;
+                push @row, $field;
+                last;
+            }
+            return \@row if grep { length } @row;
+        }
+    };
+}
+sub is_google_csv ($text) { my $head = csv_rows(\$text)->(); return $head && (grep { /^(?:E-mail 1 - Value|Phone 1 - Value|Given Name|First Name|Group Membership|Labels)$/ } @$head) ? 1 : 0 }
 my %G_EMAIL = (home => 'home', work => 'work');
 my %G_TEL = (mobile => 'cell', home => 'home', work => 'work', main => 'main', 'home fax' => 'fax', 'work fax' => 'fax', fax => 'fax', pager => 'pager');
 sub _gtype ($label, $map) { my $l = lc _trim($label) =~ s/^\*\s*//r; return $map->{$l} // 'other' }
@@ -399,8 +408,12 @@ sub from_google_csv ($text) {
     my ($head, @rows) = parse_csv($text);
     return () unless $head;
     my @h = map { _trim($_) } @$head;
-    my @cards;
-    for my $r (@rows) {
+    return grep { defined } map { google_csv_card(\@h, $_) } @rows;
+}
+# one row of Google's CSV as a card, the header's names trimmed; undef for a row with no name, email or phone
+sub google_csv_card ($hdr, $r) {
+    my @h = @$hdr;
+    {
         my %f = map { $h[$_] => _trim($r->[$_] // '') } grep { length $h[$_] } 0 .. $#h;
         my $get = sub (@names) { for (@names) { return $f{$_} if defined $f{$_} && length $f{$_} } return '' };
         my %n = (given => $get->('Given Name', 'First Name'), additional => $get->('Additional Name', 'Middle Name'), family => $get->('Family Name', 'Last Name'), prefix => $get->('Name Prefix'), suffix => $get->('Name Suffix'));
@@ -428,11 +441,10 @@ sub from_google_csv ($text) {
         my @labels = map { s/^\*\s*//r } grep { length } map { _trim($_) } split /\s*:::\s*/, $get->('Group Membership', 'Labels');
         @labels = map { lc $_ eq 'starred' ? 'Starred' : $_ } grep { lc $_ ne 'mycontacts' } @labels;
         $card->set_categories(\@labels);
-        next unless length $card->display_name || @em || @tel;
+        return undef unless length $card->display_name || @em || @tel;
         $card->touch;
-        push @cards, $card;
+        return $card;
     }
-    return @cards;
 }
 
 1;
