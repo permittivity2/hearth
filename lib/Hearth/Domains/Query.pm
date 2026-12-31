@@ -1,6 +1,7 @@
 package Hearth::Domains::Query;
 use v5.36;
 use POSIX ();
+use Hearth::Util ();
 use Hearth::Domains::Check ();
 use Hearth::Domains::Store ();
 
@@ -121,13 +122,8 @@ sub run ($rows, $q, %o) {
 # ---- CSV -------------------------------------------------------------------------------------------------------------
 sub columns (%o) { return (CSV_COLUMNS_HEAD, (map { "glue_$_" } @{ $o{resolvers} // [ Hearth::Domains::Check::RESOLVERS ] }), CSV_COLUMNS_TAIL) }
 
-# a cell for a spreadsheet: a value that starts with = + - @ (or a tab or carriage return) could be taken for a formula,
-# so it gets a ' in front; then RFC 4180 quoting where a comma, a quote or a line break needs it
-sub cell ($v) {
-    $v = '' unless defined $v;
-    $v = "'$v" if $v =~ /^[=+\-@\t\r]/;
-    return $v =~ /[",\r\n]/ ? '"' . ($v =~ s/"/""/gr) . '"' : $v;
-}
+# a cell for a spreadsheet: guarded against a formula, quoted where needed (Hearth::Util::csv_cell, shared with the contacts' export)
+sub cell ($v) { return Hearth::Util::csv_cell($v) }
 sub _yn ($v) { return defined $v ? ($v ? 'yes' : 'no') : '' }
 
 sub csv_row ($r, %o) {

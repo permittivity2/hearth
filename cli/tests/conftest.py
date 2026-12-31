@@ -108,6 +108,12 @@ PHASE2_ABILITIES = [
 ]
 
 
+# what contacts-export answers in the fake (the file's bytes; the server makes them in Hearth::Contacts::Export)
+CONTACTS_VCF = b"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:a1\r\nFN:Ann Other\r\nEND:VCARD\r\n"
+CONTACTS_CSV = b"Name,First Name,E-mail 1 - Label,E-mail 1 - Value,UID\r\nAnn Other,Ann,* Home,ann@example.org,a1\r\n"
+CONTACTS_MD = "# Contacts\n\n1 contact, exported 2026-12-31.\n\n| Name | Email |\n| --- | --- |\n| Zoë | z@example.org |\n".encode()
+
+
 def phase2_index():
     """The shipped index with the second phase's records added where the shipped copy lacks them."""
     shipped = abilities.shipped_index()["abilities"]
@@ -564,6 +570,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer(202, api.contact_import_row(email, f["filename"], len(f["data"]), cards))
             return self.answer(200, {"ok": True, "cards": cards, "added": cards - 1, "existed": 1, "failed": 0, "book": {"slug": fields.get("book") or "contacts", "name": "Contacts"},
                                      "import_id": 99, "state": "done", "cards_found": cards, "status_path": "/api/v1/contacts/imports/99"})
+        if method == "GET" and path == "/api/v1/contacts/export":
+            fmt = query.get("format") or "vcf"
+            files = {"vcf": (CONTACTS_VCF, "text/vcard; charset=utf-8"), "csv": (CONTACTS_CSV, "text/csv; charset=utf-8; header=present"), "md": (CONTACTS_MD, "text/markdown; charset=utf-8")}
+            if fmt not in files:
+                return self.answer(400, {"error": "format is vcf, csv or md"})
+            data, ctype = files[fmt]
+            return self.answer_bytes(data, f"contacts-2026-12-31.{fmt}", ctype)
         if method == "GET" and path == "/api/v1/contacts/imports":
             rows = [r for r in reversed(api.contact_imports) if r["_email"] == email]
             return self.answer(200, {"items": [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows], "total": len(rows)})

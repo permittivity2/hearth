@@ -352,7 +352,7 @@ token for the administrator's tools.
   token sees none); an ability for anyone (the sign-in) is no tool; **the `auth` group is never a tool** (sessions,
   the password, personal tokens, the second factor, the connected apps: the person's own); an ability that
   carries bytes in or out (`drive-download`, `drive-upload`, `drive-zip`, `mail-attachment`, `notes-export`,
-  `contacts-import`, `contacts-vcard`: `mcp => 0` on its record) is left out -- the API itself carries those.
+  `contacts-import`, `contacts-vcard`, `contacts-export`: `mcp => 0` on its record) is left out -- the API itself carries those.
   The tool's `title` is the ability's, its `description` the summary, the description, the HTTP call it stands
   for and the notes; its `inputSchema` is made from the record's `params` (a path or query parameter and a body
   field alike as a property; the type from the example -- a number an `integer`, a list an `array`, else a
@@ -577,7 +577,13 @@ with_phone`, `book` ({slug, name} once known, else null), `progress {done, total
 (contacts-import-status, the same row; `state` queued | running | done | failed | cancelled); `GET
 /contacts/imports[?limit=]` (contacts-imports: the account's own, newest first, kept 30 days), `POST
 /contacts/imports/{import_id}/cancel` (contacts-import-cancel: the row, cancelled; 409 with `state` once it ended), `GET
-/contacts/imports/{import_id}/failed` (contacts-import-failed: the cards that failed as a .vcf; no MCP tool). **Merge & fix** (`docs/contacts.md`, "Merge & fix"): `GET
+/contacts/imports/{import_id}/failed` (contacts-import-failed: the cards that failed as a .vcf; no MCP tool). **Export**
+(`docs/contacts.md`, "Exporting"): `GET /contacts/export?format=vcf|csv|md&book=&label=&q=&starred=1&bom=1`
+(contacts-export, read: the contacts as one file, streamed -- vCard by default, Google-shaped CSV with every cell
+guarded against a formula and a `UID` column so contacts-import reads it back as the same cards, or a Markdown table;
+`Content-Disposition` names it `contacts[-<what>]-<date>.<format>`, `X-Hearth-Contacts` the count; 400 for another
+format, 404 for a book that is not yours; no MCP tool -- bytes, and contacts-list pages the same cards as JSON;
+hearth-cli `contacts export [--format csv] [-o <file>]`, to standard output without `-o`). **Merge & fix** (`docs/contacts.md`, "Merge & fix"): `GET
 /contacts/duplicates?tier=sure|likely|ai|all` (the pairs of cards that may be one person, each with the card to keep,
 the other, the tier, a confidence and why in sentences; sure and likely when `tier` is left out; `ai` sends the
 name, nickname, emails, phones, company and birthday of every card to the realm's AI and answers its pairs plus a
@@ -1257,10 +1263,10 @@ mails the two the invitation; `cal edit family 7f3a9c.ics --to-calendar work` mo
 invitation in your calendar; `cal invitations` and `cal answer 7 accepted` for the ones from this realm; `cal setcal family --color '#2E8B57'`,
 `cal rmcal old --confirm true`; <!-- BEGIN calendar import -->`cal import export.zip --wait` streams a
 calendar file up and, when the server queued it for the background, polls `cal import-status` every two seconds until the counts
-are in; `cal import family.ics --calendar family --replace`; `cal imports` is the table of the account's imports<!-- END calendar import -->), `contacts books|ls|show|new|edit|rm|trash|restore|labels|label|unlabel|star|unstar|vcard|import|imports|import-status|import-cancel|import-failed`
+are in; `cal import family.ics --calendar family --replace`; `cal imports` is the table of the account's imports<!-- END calendar import -->), `contacts books|ls|show|new|edit|rm|trash|restore|labels|label|unlabel|star|unstar|vcard|import|imports|import-status|import-cancel|import-failed|export`
 (`contacts new --given Ann --family Other --emails ann@example.com --labels Friends`; `contacts label <uid> Work Friends`; `contacts import contacts.vcf --wait` (the file streamed as a multipart part; a big one is followed with
 `contacts import-status` every two seconds; `@contacts.vcf` still works); `contacts imports`, `contacts import-cancel <id>`,
-`contacts import-failed <id> -o failed.vcf`;
+`contacts import-failed <id> -o failed.vcf`; `contacts export --format csv -o contacts.csv` (vcf by default, csv, md; to standard output without -o);
 `contacts vcard <uid> -o ann.vcf`), Merge & fix as `contacts dups [--tier sure|likely|ai|all]` (a table: keep, drop, tier, why), `contacts merge <keep> <drop>`,
 `contacts merge-all [--tier sure|likely] [--yes] [--wait]` (a built-in: shows the pairs and asks first; `--wait` follows a background run), `contacts merges`, `contacts merge-status <id>`, `contacts merge-cancel <id>`, `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
 `contacts ai-consent [--agree|--withdraw]` (a built-in: prints the notice and asks before agreeing); and for an administrator `admin accounts

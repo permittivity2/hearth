@@ -81,6 +81,7 @@ my %NAMES = (
     # BEGIN contacts import
     'contacts-imports' => [qw(contacts imports)], 'contacts-import-status' => [qw(contacts import-status)], 'contacts-import-cancel' => [qw(contacts import-cancel)],
     'contacts-import-failed' => [qw(contacts import-failed)],
+    'contacts-export' => [qw(contacts export)],
     # END contacts import
     # ---- contacts-merge: Merge & fix (docs/contacts.md); merge-all and ai-consent are built-ins of hearth-cli (a confirm, the notice read first) ----
     'contacts-duplicates' => [qw(contacts dups)], 'contacts-merge' => [qw(contacts merge)], 'contacts-not-duplicates' => [qw(contacts not-dups)],
@@ -185,7 +186,7 @@ my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive
     'chat-settings-set block', 'chat-settings-set unblock', 'chat-settings-set contacts_add', 'chat-settings-set contacts_remove',
     'domains-check tlds');
 my %TEXT_FIELDS = map { $_ => 1 } qw(text body content);
-my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment mail-raw mail-part notes-export contacts-vcard contacts-photo contacts-import-failed);
+my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment mail-raw mail-part notes-export contacts-vcard contacts-photo contacts-import-failed contacts-export);
 my %MULTIPART = map { $_ => 1 } qw(drive-upload calendar-import contacts-set-photo contacts-import);
 # BEGIN calendar import
 # FLAGS: a body field that is a switch on the command line (`--replace`, no value: true when given, left out otherwise)

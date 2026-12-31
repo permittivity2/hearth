@@ -8,7 +8,7 @@ use POSIX ();
 use Time::Local ();
 use Fcntl qw(:flock F_GETFD F_SETFD FD_CLOEXEC);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text bytes_text DEFAULT_QUOTA random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers one_line throttle_words close_listeners_on_exec);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text bytes_text DEFAULT_QUOTA random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers one_line throttle_words close_listeners_on_exec csv_cell);
 
 # Every account owns a domain: its address with the @ turned into a dot (ann@example.com owns
 # ann.example.com), and any address at it is the account's (docs/mail.md, "Every account's own
@@ -101,6 +101,14 @@ sub throttle_words ($email, $client, $client_hit) {
 }
 
 # equal strings, in time that does not depend on where they differ (secrets, token hashes)
+# a CSV cell for a spreadsheet (RFC 4180): a value that starts with = + - @ (or a tab or a carriage return) could be taken for a
+# formula, so it gets a ' in front; then quotes where a comma, a quote or a line break needs them. The domains' CSV and the
+# contacts' export both write with it; the contacts' import takes the ' off again (Hearth::Contacts::VCard::google_csv_card).
+sub csv_cell ($v) {
+    $v = '' unless defined $v;
+    $v = "'$v" if $v =~ /^[=+\-@\t\r]/;
+    return $v =~ /[",\r\n]/ ? '"' . ($v =~ s/"/""/gr) . '"' : $v;
+}
 sub same_string ($a, $b) {
     return 0 unless defined $a && defined $b && length $a == length $b;
     my $x = 0;

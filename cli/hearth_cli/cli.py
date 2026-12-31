@@ -727,6 +727,8 @@ def run_ability(cmd, args, ctx):
     if cmd.file_fields and getattr(args, "x_attach", None):
         return run_with_files(cmd, args, ctx, method, path, query, body)
     output = getattr(args, "output", None)
+    if cmd.bytes and not output and cmd.stdout_default:
+        output = "-"      # contacts export: a text file to pipe on, to standard output unless -o names a file
     # a file ability is asked for the bytes, JSON first so a refusal still comes in the server's words
     _, data, _ = ctx.session().call(method, path, who=cmd.ability.get("who") or "signed-in", json=body or None, params=query or None,
                                     accept="application/json, */*;q=0.5" if cmd.bytes or output else None)
@@ -1221,7 +1223,9 @@ def add_ability_parser(parent, cmd):
             p.add_argument("--body", dest="raw_body", type=_raw_body, metavar="<json>", help="a raw JSON body (@file reads one, - standard input); fields given as options are set over it")
         p.add_argument("--body-file", dest="raw_body", type=_raw_body_file, metavar="<path>", help="a raw JSON body from a file; fields given as options are set over it")
     if cmd.bytes:
-        p.add_argument("-o", "--output", dest="output", metavar="<file>", help="where to save the file (default: the name the server gives, here; - for standard output)")
+        p.add_argument("-o", "--output", dest="output", metavar="<file>",
+                       help="where to save the file (default: standard output; a folder: the name the server gives, in there)" if cmd.stdout_default
+                       else "where to save the file (default: the name the server gives, here; - for standard output)")
     p.set_defaults(func=functools.partial(run_ability, cmd))
     return p
 

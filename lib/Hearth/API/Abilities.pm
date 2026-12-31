@@ -1580,6 +1580,28 @@ my @CONTACTS = (
         description => 'A label lives on the contacts that carry it (the vCard\'s categories, which a phone shows as groups): there is no list of labels of its own, so a label with no contact is not here. Starred is the Favorites group and not a label.',
         response => '{"items": [{"name": "Friends", "count": 12}, {"name": "Work", "count": 30}], "total": 2}',
     },
+    # ---- BEGIN contacts export (docs/contacts.md "Exporting"; relayed to the app's /api/export, registered before contacts-get) ----
+    {
+        id => 'contacts-export', title => 'Export my contacts as a file', method => 'GET', path => '/contacts/export', who => 'signed-in', scope => 'read',
+        mcp => 0,                 # bytes out, possibly megabytes: not an MCP tool (docs/api.md "Apps and AI clients"); contacts-list pages the same cards as JSON
+        summary => 'Every contact (or the ones a search, a label or an address book picks) as one file: vCard (the default), CSV or a Markdown table.',
+        description => 'Not JSON: the answer is the file, as the contacts page\'s Export buttons download it, with a `Content-Disposition` naming it `contacts-<date>.<format>` (`contacts-<book, label or search>-<date>.<format>` when one was asked for; ASCII in `filename`, the real name in `filename*`) and `X-Hearth-Contacts` the number of contacts in it. '
+                     . '`format=vcf` (text/vcard): every card as the address book stores it, photos and every property a phone wrote included -- what any address book imports. '
+                     . '`format=csv` (text/csv): Google Contacts\' own column names (First Name, Last Name, E-mail 1 - Label, E-mail 1 - Value, Phone 1 - ..., Address 1 - ..., Website 1 - ..., Organization Name, Labels, Name), as many numbered columns as the contact with the most needs, one row per contact, UTF-8 (`bom=1` puts a byte-order mark in front, which Excel needs to show accents), every cell that starts with = + - or @ given a \' in front so a spreadsheet never runs it as a formula; contacts.google.com, Outlook.com and contacts-import read it back, the last with the same cards (a `UID` column ends the row, so importing your own export again adds nothing). '
+                     . '`format=md` (text/markdown): a table -- Name | Email | Phone | Organisation | Birthday | Notes -- under a line with the count and the date, sorted by name, ready to paste into a note; no photos. '
+                     . 'The trash is never in it. The file is streamed a few hundred contacts at a time, so ten thousand contacts start arriving at once.',
+        params => [ { name => 'format', in => 'query', required => 0, about => 'vcf (the default), csv or md.', example => 'csv' },
+                    { name => 'book', in => 'query', required => 0, about => 'One address book\'s slug (from address-books); every live book when left out.', example => 'contacts' },
+                    { name => 'label', in => 'query', required => 0, about => 'Only the contacts with this label.', example => 'Friends' },
+                    { name => 'q', in => 'query', required => 0, about => 'Only the contacts the list\'s search finds for these words (name, nickname, company, title, emails, phones, labels, notes; three digits or more inside a phone number).', example => 'acme' },
+                    { name => 'starred', in => 'query', required => 0, about => '1: only the favorites.', example => '1' },
+                    { name => 'bom', in => 'query', required => 0, about => 'csv only: 1 puts a UTF-8 byte-order mark first (for Excel).', example => '1' } ],
+        response => '"BEGIN:VCARD ... END:VCARD for every contact (text/vcard); or the CSV with its header row (text/csv); or the Markdown table (text/markdown)"',
+        notes => [ 'A format that is not vcf, csv or md answers 400 `{"error": "format is vcf, csv or md"}`; a book that is not yours or not there 404 `{"error": "No such address book."}`; a label or a search that finds nobody answers the file with no contact in it (the CSV\'s header row, the table\'s head).' ],
+        curl => "curl -s -OJ '\$b/api/v1/contacts/export?format=csv' \\\n  -H \"Authorization: Bearer \$TOKEN\"       # -OJ: saved as contacts-2026-12-31.csv",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->get('\$b/api/v1/contacts/export?format=csv' => {Authorization => \"Bearer \$ENV{TOKEN}\"})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\n\$res->save_to('contacts.csv');",
+    },
+    # ---- END contacts export ----
     # ---- BEGIN contacts import (docs/contacts.md "Importing"; the records relay to the app's /api/import and /api/imports family) ----
     {
         id => 'contacts-import', title => 'Import contacts', method => 'POST', path => '/contacts/import', who => 'signed-in', scope => 'write',

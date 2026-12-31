@@ -465,7 +465,7 @@ sub seen_count () { return scalar @FakeApps::SEEN }
 $t->get_ok('/api/v1' => \%read)->status_is(200);
 my %idx = map { $_->{id} => $_ } @{ $t->tx->res->json->{abilities} };
 is scalar(grep { /^(?:calendars|calendar-|set-calendar|save-suggestion|dismiss-suggestion)/ } keys %idx), 21, 'twenty-one calendar abilities in a plain account\'s index';
-is scalar(grep { /^(?:address-books|contacts-)/ } keys %idx), 35, 'thirty-five contacts abilities (Merge & fix\'s eleven with a background run\'s three, the trash for good, the photo and the imports among them)';
+is scalar(grep { /^(?:address-books|contacts-)/ } keys %idx), 36, 'thirty-six contacts abilities (Merge & fix\'s eleven with a background run\'s three, the trash for good, the photo, the imports and the export among them)';
 is $idx{'calendar-event'}{path}, '/api/v1/calendar/events/{calendar}/{file}', 'an event is named by its calendar and its file'; is $idx{'contacts-get'}{path}, '/api/v1/contacts/{uid}'; is $idx{'contacts-unlabel'}{path}, '/api/v1/contacts/{uid}/labels/{label}';
 is $idx{'calendar-update'}{method}, 'PATCH'; is $idx{'calendar-update'}{scope}, 'write'; is $idx{'contacts-vcard'}{scope}, 'read';
 ok !$idx{'list-domains'}, 'a plain account\'s index has no mail domains';

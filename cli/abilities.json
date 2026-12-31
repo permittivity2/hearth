@@ -3888,6 +3888,53 @@
       "who" : "signed-in"
     },
     {
+      "id" : "contacts-export",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "vcf (the default), csv or md.",
+          "in" : "query",
+          "name" : "format",
+          "required" : false
+        },
+        {
+          "about" : "One address book's slug (from address-books); every live book when left out.",
+          "in" : "query",
+          "name" : "book",
+          "required" : false
+        },
+        {
+          "about" : "Only the contacts with this label.",
+          "in" : "query",
+          "name" : "label",
+          "required" : false
+        },
+        {
+          "about" : "Only the contacts the list's search finds for these words (name, nickname, company, title, emails, phones, labels, notes; three digits or more inside a phone number).",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        },
+        {
+          "about" : "1: only the favorites.",
+          "in" : "query",
+          "name" : "starred",
+          "required" : false
+        },
+        {
+          "about" : "csv only: 1 puts a UTF-8 byte-order mark first (for Excel).",
+          "in" : "query",
+          "name" : "bom",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/contacts/export",
+      "scope" : "read",
+      "summary" : "Every contact (or the ones a search, a label or an address book picks) as one file: vCard (the default), CSV or a Markdown table.",
+      "title" : "Export my contacts as a file",
+      "who" : "signed-in"
+    },
+    {
       "id" : "contacts-import",
       "method" : "POST",
       "params" : [
