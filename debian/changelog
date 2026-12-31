@@ -1,3 +1,20 @@
+hearthd (0.139.0) unstable; urgency=medium
+
+  * mail: recipients may be written as people write them: `Jeff Gardner
+    <jeff@example.com>`, Outlook's `Gardner, Jeff <a@b>; Other <c@d>` (an
+    unquoted comma in a name, `;` or `,` or newline between recipients),
+    quoted names, `<addr>` alone, comments, encoded-word names. mail-send,
+    mail-draft-save and a draft's send accept them in to, cc, bcc (and a
+    name in from); the header is written as a proper mailbox list, the SMTP
+    envelope carries only the addresses, a bad piece is named in the 400.
+    Header injection (CR/LF, control characters) is refused.
+  * mail list, read, changes and drafts answers gain `from_parsed`,
+    `to_list`, `cc_list`, `reply_to_list`, `bcc_list` ([{name, address}]):
+    apps stop parsing headers. Every existing field is unchanged.
+  * fix: Android's suggestion insert `Name <address>` was refused as 'not an
+    address' by mail-send (reported 2026-12-31).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 31 Dec 2026 01:25:05 -0600
 hearthd (0.138.0) unstable; urgency=medium
 
   * mail-recipients (API, `hearth-cli mail recipients`, MCP): recipient
