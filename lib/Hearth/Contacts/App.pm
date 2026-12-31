@@ -971,7 +971,7 @@ sub export_page ($c) {
     return $c->_page(sub {
         my %o = map { $_ => _trim($c->param($_)) } qw(q label book);
         my $rows = Hearth::Contacts::Export::filter($c->rows, %o);
-        my $qs = join '&', map { "$_=" . Mojo::Util::url_escape($o{$_}) } grep { length $o{$_} } qw(book label q);
+        my $qs = join '&', map { "$_=" . Mojo::Util::url_escape(Mojo::Util::encode('UTF-8', $o{$_})) } grep { length $o{$_} } qw(book label q);
         $c->stash(books => $c->books, ex => \%o, ex_count => scalar @$rows, ex_qs => $qs, q => (length $o{q} ? $o{q} : undef), label => (length $o{label} ? $o{label} : undef));
         return $c->render('export');
     });
@@ -1620,7 +1620,8 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 <p class="meta"><%= $shown == 1 ? '1 contact' : "$shown contacts" %> matching "<%= $q %>"<% if (defined $label) { %> in "<%= $label %>"<% } %> · <a href="<%= defined $label ? '/?label=' . Mojo::Util::url_escape($label) : '/' %>">clear the search</a></p>
 % }
 % if ((defined $q || defined $label) && $shown) {
-<p class="meta"><a class="export-these" href="/export/choose<%= substr($back, 1) %>">Export <%= $shown == 1 ? 'this contact' : "these $shown" %></a></p>
+% my $exq = join '&', map { "$_->[0]=" . Mojo::Util::url_escape(Mojo::Util::encode('UTF-8', $_->[1])) } grep { defined $_->[1] } [ label => $label ], [ q => $q ];
+<p class="meta"><a class="export-these" href="/export/choose?<%= $exq %>">Export <%= $shown == 1 ? 'this contact' : "these $shown" %></a></p>
 % }
 % if (@$fav || @$rest) {
 <table class="table table--sticky contacts"><thead><tr><th>Name</th><th class="hide-sm">Email</th><th>Phone number</th><th class="hide-md">Job title &amp; company</th><th class="act"><span class="sr-only">Favorite</span></th></tr></thead><tbody>

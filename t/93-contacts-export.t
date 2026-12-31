@@ -233,6 +233,8 @@ $ann->get_ok('/export/choose?label=Work&q=bob')->status_is(200)->text_like('main
     ->element_exists('a[href="/export?format=md&label=Work&q=bob"]')->element_exists('input[type=hidden][name=label][value=Work]');
 $ann->get_ok('/?label=Work')->status_is(200)->element_exists('a.export-these[href="/export/choose?label=Work"]', 'the list of a label offers its export');
 $ann->get_ok('/')->status_is(200)->element_exists_not('a.export-these', 'the whole list: the menu does');
+$ann->get_ok('/?label=Fam%C3%ADlia')->status_is(200)->element_exists('a.export-these[href="/export/choose?label=Fam%C3%ADlia"]', 'a label outside ASCII: escaped as UTF-8');
+$ann->get_ok('/export/choose?label=Fam%C3%ADlia&q=z')->status_is(200)->element_exists('a[href="/export?format=csv&label=Fam%C3%ADlia&q=z"]', 'and so are the buttons');
 
 # the JSON family: the same file, errors as JSON
 $ann->get_ok('/api/export?format=csv&label=Work')->status_is(200)->header_is('Content-Type' => 'text/csv; charset=utf-8; header=present')->header_is('X-Hearth-Contacts' => 2);
