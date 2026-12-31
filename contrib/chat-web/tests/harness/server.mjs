@@ -136,7 +136,9 @@ ${man.has('app.css') ? `<link rel="stylesheet" href="/app/app.css" integrity="${
       let data = '';
       req.on('data', (d) => { data += d; });
       req.on('end', async () => {
-        if (req.method !== 'GET' && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(req.headers.origin || '')) return send(403, JSON.stringify({ error: 'this request did not come from a page of the realm' }));
+        if (req.method !== 'GET' && req.headers.origin !== `http://${req.headers.host}`) return send(403, JSON.stringify({ error: 'this request did not come from the chat page itself' }));
+        // the real relay's browser door (docs/chat.md): a cookie write carries X-Hearth-Chat: 1
+        if (req.method !== 'GET' && req.headers['x-hearth-chat'] !== '1') return send(403, JSON.stringify({ error: 'a write from the chat page carries the header X-Hearth-Chat: 1' }));
         const p = `/chat${u.pathname.slice(4)}${u.search}`;
         let body = {};
         try { body = data ? JSON.parse(data) : {}; } catch { return send(400, JSON.stringify({ error: 'the body is a JSON object' })); }

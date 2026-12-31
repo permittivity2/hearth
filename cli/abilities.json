@@ -4930,7 +4930,7 @@
           "required" : false
         },
         {
-          "about" : "Items per page, 1 to 500.",
+          "about" : "Items per page, 1 to 100 (more is read as 100).",
           "in" : "query",
           "name" : "limit",
           "required" : false
@@ -5003,6 +5003,12 @@
           "in" : "body",
           "name" : "device_list",
           "required" : true
+        },
+        {
+          "about" : "Only when the key REPLACES an earlier one and the account has a second factor: six digits from the authenticator app, a code mailed for this session, or a recovery code.",
+          "in" : "body",
+          "name" : "code",
+          "required" : false
         }
       ],
       "path" : "/api/v1/chat/identity",
@@ -5127,7 +5133,7 @@
       ],
       "path" : "/api/v1/chat/lookup",
       "scope" : "read",
-      "summary" : "An exact address: is it an account, may you start a chat with it, has it a chat identity.",
+      "summary" : "An exact address: is it on chat, may you start a chat with it.",
       "title" : "Look up an address for chat",
       "who" : "signed-in"
     },

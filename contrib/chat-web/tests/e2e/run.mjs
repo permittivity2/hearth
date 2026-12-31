@@ -155,7 +155,8 @@ try {
   await b.ev(ta, `(document.querySelector('.hc-animal').focus(), true)`);
   const firstAnimal = await b.ev(ta, `document.activeElement.dataset.animal`);
   await b.keys(ta, [KEY.Enter]);
-  check(await b.ev(ta, `document.querySelector('.hc-picks').innerText.includes(${JSON.stringify(firstAnimal.replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase()))})`), 'the keyboard picks an animal (Enter)');
+  // (the chips are masked: the picked tile is the proof, and the chips count one)
+  check(await b.ev(ta, `document.querySelector(${JSON.stringify(`.hc-animal[data-animal="${firstAnimal}"]`)}).classList.contains('is-picked') && document.querySelectorAll('.hc-picks .hc-chip:not(.hc-chip--empty)').length === 1`), 'the keyboard picks an animal (Enter)');
   await b.ev(ta, `([...document.querySelectorAll('.hc-animal:not([disabled])')][2].focus(), true)`);
   const before = await b.ev(ta, `document.activeElement.dataset.animal`);
   await b.keys(ta, [KEY.ArrowRight]);
@@ -174,6 +175,11 @@ try {
   await pick(ta, ANN);
   check(await b.ev(ta, `document.querySelectorAll('.hc-picks .hc-chip:not(.hc-chip--empty)').length`) === 9, 'nine animals picked, no repeats possible (picked tiles are disabled)');
   check(await b.ev(ta, `document.querySelector('.hc-strength').innerText.includes('bits')`), 'the strength line');
+  // masked by default, as a PIN is: no picked animal's name in the chips or on the grid's picked buttons
+  check(await b.ev(ta, `(() => { const t = document.querySelector('.hc-picks').innerText.toLowerCase(); return ${JSON.stringify(ANN)}.every((a) => !t.includes(a.toLowerCase())) && [...document.querySelectorAll('.hc-animal.is-picked')].every((x) => x.getAttribute('aria-label') === 'picked'); })()`), 'the picks are masked by default (count and positions only)');
+  await click(ta, '.hc-picks-show input');
+  check(await b.ev(ta, `(() => { const t = document.querySelector('.hc-picks').innerText.toLowerCase(); return t.includes(${JSON.stringify(ANN[0].toLowerCase())}); })()`), '"Show my picks" shows them');
+  await click(ta, '.hc-picks-show input');
   await shootAll(ta, '03-setup-animals-picked', null, { full: true });
   await clickText(ta, 'button', 'Next: confirm them');
   await b.waitFor(ta, `document.querySelector('.hc-animals__legend')?.textContent.includes('again')`, 'the confirm grid');

@@ -227,7 +227,7 @@ request on the cookie alone (no bearer):
 - a **bearer token** (the apps, hearth-cli, the API's relay) is no browser's: nothing of this is asked of it, and the
   API daemon itself never reads the cookie for the chat abilities.
 
-The other apps keep the suite-wide rule of `Hearth::App::Controller::same_origin` (any page under the base domain) for
+The other apps keep the realm-wide rule of `Hearth::App::Controller::same_origin` (any page under the base domain) for
 now; the stricter door is the chat site's own (`Hearth::Chat::App::Controller::Main::same_origin`, `from_this_site`).
 
 ### The live connection (WebSocket)
