@@ -190,7 +190,7 @@ SQL
     $self->_audit($id, 'password.set', { _via(%o) });
     # a mail program signed in with the old password keeps its open connection until Dovecot is told (docs/login.md "What a
     # new password ends"): the mail vip holder ends them within the minute
-    $self->kick_mail($id, 'password') unless $o{no_kick};
+    $self->kick_mail($id, 'password') unless $o{no_kick} || ($o{link} // '') eq 'invite';
     return 1;
 }
 # accounts.updated_at moves whenever the account's row OR its credentials change (a new password, a revocation, a lock, a
@@ -476,6 +476,7 @@ sub revoke_recent_credentials ($self, $id, %o) {
         $n{app_passwords} = $did->('UPDATE identity.app_passwords SET revoked_at = now(), revoked_why = ? WHERE account_id = ? AND revoked_at IS NULL AND created_at > now() - make_interval(hours => ?)',
                                    "made in the $hours hours before the password changed", $id, $hours);
     }
+    $self->touch_access($id) if $n{tokens} || $n{app_passwords};
     $self->_audit($id, 'access.revoked', { %n, reason => 'change-recent', hours => $hours, _via(%o) }) if $n{tokens} || $n{app_passwords};
     return \%n;
 }
@@ -934,6 +935,7 @@ sub revoke_personal_token ($self, $id, $tid) {
     return 0 unless defined $tid && $tid =~ /^[0-9a-f]{12}$/;
     my $row = $self->{dbh}->selectrow_hashref("SELECT token_hash, name FROM identity.oauth_tokens WHERE account_id = ? AND kind = 'personal' AND left(token_hash, 12) = ?", undef, $id, $tid) or return 0;
     $self->{dbh}->do('DELETE FROM identity.oauth_tokens WHERE token_hash = ?', undef, $row->{token_hash});
+    $self->touch_access($id);
     $self->_audit($id, 'token.revoked', { id => $tid, name => $row->{name} });
     return 1;
 }

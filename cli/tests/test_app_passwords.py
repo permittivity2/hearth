@@ -18,7 +18,7 @@ def test_the_commands_and_their_arguments():
     assert create.words == ("app-passwords", "create")
     assert [p["name"] for p in create.positionals] == ["name"], "the name is the positional: not asked at a prompt"
     assert {p["name"] for p in create.options} == {"scopes", "device"}
-    assert [p["name"] for p in create.secret_optional] == ["code"], "--code asks for a fresh code at the prompt"
+    assert [p["name"] for p in create.secret_optional] == ["code", "current_password"], "--code asks for a fresh code at the prompt, --current-password for the password"
     assert next(p for p in create.options if p["name"] == "scopes")["list"], "--scopes is repeated for several"
     assert cmds["app-password-rename"].words == ("app-passwords", "rename") and cmds["app-password-rename"].path_params == ["id"]
     assert cmds["app-password-revoke"].words == ("app-passwords", "revoke")
@@ -56,3 +56,23 @@ def test_ls_rename_revoke_require(signed_in, run, secrets):
     code, out, err = run("app-passwords", "require", "true")
     assert code == 0, err
     assert signed_in.log[-1][:2] == ("PUT", "/api/v1/app-passwords/required") and signed_in.log[-1][3] == {"required": True}
+
+
+def test_no_second_factor_the_current_password_is_asked_at_the_prompt(api, signed_in, run, secrets):
+    """An account without a second factor (the review of 2026-12-31, S1b): the server answers 400 naming current_password;
+    hearth-cli asks for it at the prompt (never an argument) and makes the call once more; --current-password asks first."""
+    cmds = _cmds()
+    assert "current_password" in [p["name"] for p in cmds["app-password-create"].secret_optional], "a secret: asked at the prompt"
+    assert "current_password" in [p["name"] for p in cmds["create-token"].secret_optional]
+    assert "current_password" in [p["name"] for p in cmds["set-account"].secret_optional]
+    assert "recovery_email" in [p["name"] for p in cmds["set-account"].options], "the recovery address stays a plain option"
+    api.need_current_password = True
+    secrets.append("open sesame")
+    code, out, err = run("-j", "app-passwords", "create", "Thunderbird")
+    assert code == 0, err
+    assert secrets.prompts and "current password" in secrets.prompts[-1]
+    assert signed_in.log[-1][3] == {"name": "Thunderbird", "current_password": "open sesame"}, "the second call carries it"
+    secrets.append("open sesame")
+    code, out, err = run("-j", "app-passwords", "create", "Phone", "--current-password")
+    assert code == 0, err
+    assert signed_in.log[-1][3] == {"name": "Phone", "current_password": "open sesame"}, "asked up front: one call"

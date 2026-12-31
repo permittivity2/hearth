@@ -143,7 +143,8 @@ features:
     public_ip: [203.0.113.5]        #   on a dns node, else the dns nodes' facts in the realm's database)
     vip: 198.51.100.243             # a pool of domains nodes: only the holder runs the once-per-pool work (below)
     buy:                            # hearth domains buy ("Buying a domain")
-      max_usd: 0                    #   the ceiling of one order in dollars; 0 (the default): buying is off
+      max_usd: 0                    #   the older guard (when WRITTEN): a ceiling in dollars for the default registrar; 0 written = off;
+                                    #   not written: the registrar's cap holds, $100 in any 7 days by default ("Buying a domain")
       per_day: 1                    #   at most this many orders in any 24 hours
 ```
 
@@ -281,7 +282,7 @@ confirm; its page (`/admin/domains/buy?request=N`) repaints until the holder ans
 the ceiling and the day's count). When nothing stands in the way (the dry run's last line `ready to buy: <d> for $X at
 <account> (quote <uuid>)`), a second step **Buy <domain> for $X** (the quote's first 8 characters shown, the whole in a
 hidden field) asks for the domain typed again and queues the order with that price and quote; the holder checks every
-guard again. The box says `Buying is off: set features.domains.buy.max_usd` while the ceiling is 0.
+guard again. The box says `Buying is off: set features.domains.buy.max_usd` where that older guard is written as 0.
 
 ```sh
 sudo hearth domains buy newname.example --registrar pb                     # a DRY RUN (the default): nothing bought; it gives a quote
@@ -294,8 +295,13 @@ hearth-cli admin domains buy newname.example --confirm newname.example --cost 9.
 - **The registrar account's cap** (identity 027, "Registrar accounts: caps and who may buy" below) is the ceiling since
   0.134.0: what may be spent at the account in any window of days; the numbers below are the DEFAULT registrar's cap
   where it has none of its own, and an account that is not the default buys nothing until it has a cap.
-- **Off by default.** `features.domains.buy.max_usd` (0) is the ceiling of one order in dollars on the domains nodes;
-  0 means buying is off. `per_day` (1) orders in any 24 hours at most. **The realm's settings come first**: an
+- **Not off by default (since 0.135).** The gate is **who may buy** (below: deny "all", allow "none" -- nobody but the
+  administrators) and the purchase's own steps (the dry run, the quote, the domain typed again); the money is bounded by
+  each registrar account's **cap**, **$100 in any 7 days** where none is set ("The cap" below). `features.domains.buy.max_usd`
+  is the older guard: WRITTEN (in the config file or the realm's setting) it is the default registrar's ceiling in dollars,
+  and a written 0 turns buying there off; NOT written, the default cap holds -- a config file without the key is "not set",
+  not "0". To keep buying off, write `max_usd: 0` (or `sudo hearth domains buy-settings --max-usd 0`), or give each
+  registrar account a cap. `per_day` (1) orders in any 24 hours at most. **The realm's settings come first**: an
   administrator sets either number for the whole realm on the admin page (Settings -> Buying domains), over the API
   (`set-domains-buy-settings`) or with `sudo hearth domains buy-settings --max-usd <usd> --per-day <N>` (identity.settings:
   `domains_buy_max_usd`, `domains_buy_per_day`; audited `settings.changed`); the node that buys reads them before its config

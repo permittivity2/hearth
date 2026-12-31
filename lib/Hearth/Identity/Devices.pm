@@ -156,6 +156,7 @@ sub remove ($s, $account_id, $uuid, %o) {
         $dbh->do('DELETE FROM identity.notifications WHERE device_id = ?', undef, $d->{device_id});      # nothing waits for a device that is gone
         require Hearth::Identity::AppPasswords;       # its hook: the device's app passwords are revoked with it (identity 031)
         $_->($dbh, $d) for @REMOVE_HOOKS;
+        $dbh->do('UPDATE identity.accounts SET updated_at = now() WHERE account_id = ?', undef, $account_id);     # the stamp a remembered answer is compared with (Store::touch_access)
         _audit($s, $account_id, 'device.removed', { uuid => $d->{uuid}, name => $d->{name}, sessions => $n{sessions}, tokens => $n{tokens}, ($o{via} ? (via => $o{via}) : ()), ($o{by} ? (by => $o{by}) : ()) });
         $dbh->commit if $own;
         1;

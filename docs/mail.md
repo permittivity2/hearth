@@ -269,6 +269,20 @@ leading dot is refused. From the page the request `mail.purge-account { email, a
 the one that takes it does the above and reports what went (the maildir is named by the address, so the account row may be
 gone already). Without `--purge` the mailbox stays on the store: the account is locked out, nothing is removed.
 
+### Ending an account's open connections: mail.kick-account
+Dovecot asks the database at every sign-in (no auth cache is rendered), but a connection that is already open -- an IMAP
+IDLE a mail program holds for hours -- is not asked again. So every path that ends an account's credentials (a new
+password, `revoke_access`: a reset, an administrator, "also disconnect", a lock; a suspension, an archive, a delete) queues
+the fleet request `mail.kick-account { email, account_id, reason }` once (a row still waiting for the same address is not
+doubled; an invitation's first password queues none). The node that holds the mail vip (a pool of one always does) serves
+it within the minute: `doveadm kick <user>` (no `-f`: it forces a shared process in 2.3 and names a passdb field in 2.4),
+then `doveadm auth cache flush <user>`. Nobody connected is no failure; an address with a wildcard is refused. Submission
+connections on the other pool members are short-lived and ask the database at their next AUTH.
+
+The doctor (`hearth doctor` on a mail node) calls it a **problem** when the lock or the app passwords are in the database
+but Dovecot's passdb does not enforce them: the mail role lacks the grant (`hearth apply` on a node that reaches the
+database as a superuser), or the configuration was rendered before the grant (`hearth apply` here).
+
 ## Every account's own domain
 
 **Every account owns a domain: its address with the `@` turned into a dot.** `ann@example.com` owns

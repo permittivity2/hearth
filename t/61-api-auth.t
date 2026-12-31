@@ -139,6 +139,7 @@ use Hearth::Identity::Password;
         if ($sql =~ /^UPDATE identity\.accounts SET recovery_email_confirmed_at = NULL WHERE account_id = \?/) { delete $self->{accounts}{ $b[0] }{recovery_email_confirmed_at}; return 1 }
         if ($sql =~ /^UPDATE identity\.tokens SET used_at = now\(\) WHERE account_id = \? AND kind = 'confirm' AND used_at IS NULL/) { return '0E0' }
         if ($sql =~ /^DELETE FROM identity\.second_factors WHERE account_id = \? AND kind = 'mail'/) { return '0E0' }
+        if ($sql =~ /^UPDATE identity\.accounts SET updated_at = now\(\) WHERE account_id = \?/) { return 1 }     # the account's stamp (Store::touch_access)
         die "unexpected do: $sql";
     }
 }
