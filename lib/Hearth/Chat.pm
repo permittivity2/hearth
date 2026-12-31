@@ -39,7 +39,8 @@ use Time::HiRes ();
 #
 # The minute's housekeeping (minutely, run by `hearth fleet requests run` on every node with the feature; one node of
 # the pool does it a minute, under an advisory lock): the clean-up of Hearth::Chat::Store::prune -- posts every member
-# device has acked, posts and Welcomes past retention_days, the rate counters' old windows, attachments past their day.
+# device has acked, posts and Welcomes past retention_days, the rate counters' old windows, attachments past their day,
+# and what deleted accounts leave behind (conversations nobody is in any more, used key packages, reports naming nobody).
 
 sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{migrate} = $o{migrate} }
 sub default_port ($self) { return 8089 }
@@ -49,7 +50,13 @@ sub site_auth    ($self) { return 1 }
 sub default_balance ($self) { return 'hash' }
 # the live connection (docs/chat.md "The live connection") is a WebSocket: nginx carries the upgrade on /api/live, with a read
 # timeout well past the daemon's 25-second heartbeat
-sub http_sites ($self) { return map { { %$_, websocket => ['/api/live'] } } $self->SUPER::http_sites }
+# the daemon sets the site's safety headers on every answer (Hearth::Chat::Web::safety_headers): nginx adds none of its own
+# there and says the same ones on the answers it makes itself (the sign-in redirect), so each answer carries one of each
+sub http_sites ($self) {
+    require Hearth::Chat::Web;
+    my $bd = $self->config->load->{base_domain} // 'localhost';
+    return map { { %$_, websocket => ['/api/live'], daemon_headers => Hearth::Chat::Web::safety_headers($bd) } } $self->SUPER::http_sites;
+}
 
 sub dbh ($self) {
     return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load);
@@ -133,10 +140,12 @@ sub minutely ($self) {
     my $e = $@;
     $dbh->selectrow_array(q{SELECT pg_advisory_unlock(hashtext('hearth.chat.prune'))});
     die $e if $e;
-    my $n = 0; $n += $_ // 0 for @{$p}{qw(acked old welcomes attachments)};
+    my $n = 0; $n += $_ // 0 for @{$p}{qw(acked old welcomes attachments groups key_packages reports)};
     return () unless $n;
-    return (sprintf('deleted %d chat post%s every device had, %d past retention, %d old Welcome%s, %d attachment%s past their day',
-                    $p->{acked}, ($p->{acked} == 1 ? '' : 's'), $p->{old}, $p->{welcomes}, ($p->{welcomes} == 1 ? '' : 's'), $p->{attachments} // 0, (($p->{attachments} // 0) == 1 ? '' : 's')));
+    my $pl = sub ($k, $one, $many = "${one}s") { my $v = $p->{$k} // 0; "$v " . ($v == 1 ? $one : $many) };
+    return (sprintf('deleted %s every device had, %d past retention, %s, %s, %s nobody is in any more, %s, %s that name%s no account any more',
+                    $pl->('acked', 'chat post'), $p->{old}, $pl->('welcomes', 'old Welcome'), $pl->('attachments', 'attachment'),
+                    $pl->('groups', 'conversation'), $pl->('key_packages', 'used key package'), $pl->('reports', 'report'), (($p->{reports} // 0) == 1 ? 's' : '')));
 }
 sub prune ($self) {
     require Hearth::Chat::Store;
@@ -149,7 +158,7 @@ sub prune ($self) {
 
 sub verbs ($self) {
     return ($self->SUPER::verbs,
-            { name => 'prune', summary => 'the clean-up of the chat schema now (the minute\'s job does it): acked posts, posts past retention, old Welcomes', code => 'cmd_prune', root => 1 });
+            { name => 'prune', summary => 'the clean-up of the chat schema now (the minute\'s job does it): acked posts, posts past retention, old Welcomes, conversations nobody is in any more', code => 'cmd_prune', root => 1 });
 }
 
 # hearth chat prune: the minute's clean-up by hand (counts only)
@@ -159,7 +168,8 @@ sub cmd_prune ($self, @args) {
     if ($self->dry_run) { $self->say('chat: would delete the posts every device has acked and the ones past retention'); return 0 }
     my $p = $self->prune;
     if ($self->opt('json')) { $self->json($p); return 0 }
-    $self->say(sprintf('chat: deleted %d acked post(s), %d past retention, %d Welcome(s), %d rate window(s), %d attachment(s)', map { $_ // 0 } @{$p}{qw(acked old welcomes rate attachments)}));
+    $self->say(sprintf('chat: deleted %d acked post(s), %d past retention, %d Welcome(s), %d rate window(s), %d attachment(s), %d conversation(s) nobody is in any more, %d used key package(s), %d report(s) that name no account any more',
+                       map { $_ // 0 } @{$p}{qw(acked old welcomes rate attachments groups key_packages reports)}));
     return 0;
 }
 

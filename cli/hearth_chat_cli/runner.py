@@ -152,28 +152,63 @@ class Chat:
         r, w = os.pipe()
         os.write(w, (tok + "\n").encode())
         os.close(w)
+        # what we said so far (the alpha notice) goes out before anything of the child's
+        for f in (sys.stdout, sys.stderr):
+            f.flush()
         try:
-            p = subprocess.run(self.argv(json_mode or capture, token_fd=r) + list(words), pass_fds=self._fds(r),
-                               input=(text.encode() if text is not None else None),
-                               stdin=(None if text is not None else subprocess.DEVNULL if capture else None),
-                               stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE, env=self.env())
+            p = subprocess.Popen(self.argv(json_mode or capture, token_fd=r) + list(words), pass_fds=self._fds(r),
+                                 stdin=(subprocess.PIPE if text is not None else subprocess.DEVNULL if capture else None),
+                                 stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE, env=self.env())
         finally:
             os.close(r)
-        err = p.stderr.decode(errors="replace")
+        # the child's standard error is said as it comes (setup's explanation before its result, when the two streams
+        # share a terminal or a file), but for the line of a refused token: that run is made again with a fresh one, and
+        # the line is said only if the second run is refused too
+        held = []
+
+        def relay():
+            for raw in iter(p.stderr.readline, b""):
+                line = raw.decode(errors="replace")
+                if "unauthorized: the API refused the token" in line and retry:
+                    held.append(line)
+                    continue
+                sys.stderr.write(line)
+                sys.stderr.flush()
+
+        t = threading.Thread(target=relay, daemon=True)
+        t.start()
+        fed = None
+        if text is not None:
+            def feed():
+                try:
+                    p.stdin.write(text.encode())
+                    p.stdin.close()
+                except (BrokenPipeError, OSError):
+                    pass
+            fed = threading.Thread(target=feed, daemon=True)
+            fed.start()
+        out = p.stdout.read() if capture else b""
+        p.wait()
+        t.join()
+        if fed:
+            fed.join()
+        p.stderr.close()
+        if capture:
+            p.stdout.close()
         objs = []
         if capture:
-            for line in p.stdout.decode(errors="replace").splitlines():
+            for line in out.decode(errors="replace").splitlines():
                 if line.startswith("{"):
                     try:
                         objs.append(json.loads(line))
                     except ValueError:
                         pass
-        unauthorized = "unauthorized: the API refused the token" in err or any(o.get("reason") == "unauthorized" for o in objs)
+        unauthorized = bool(held) or any(o.get("reason") == "unauthorized" for o in objs)
         if unauthorized and retry:
             self.token(fresh=True)
             return self.run(words, text=text, json_mode=json_mode, capture=capture, retry=False)
-        if err:
-            sys.stderr.write(err)
+        for line in held:
+            sys.stderr.write(line)
         return p.returncode, objs
 
     def query(self, words, text=None):

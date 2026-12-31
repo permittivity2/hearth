@@ -78,6 +78,12 @@ def command(words, token, text, rid, as_json):
     elif cmd == "verify":
         n = "".join(str(i % 10) for i in range(60))
         out({"type": "safety", "address": rest[0], "number": n, "display": " ".join(n[i:i + 5] for i in range(0, 60, 5)), "qr": "hcsn1:" + n, "verified": "--mark" in rest}, rid)
+    elif cmd == "setup" and not as_json:
+        # as the real one: what alpha means, on standard error, then the work (the realm's round trips), then the result
+        sys.stderr.write("What alpha means here: messages can be lost.\n")
+        sys.stderr.flush()
+        time.sleep(0.2)
+        print("setup done")
     elif cmd == "status":
         out({"type": "status", "set_up": True, "locked": s["locked"], "device": "dev1", "cursor": "c1.0"}, rid)
     else:

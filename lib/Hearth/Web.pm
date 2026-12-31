@@ -170,6 +170,10 @@ sub sites ($self) {
                            ($kind eq 'redirect' && exists $hs->{keep_path} && !$hs->{keep_path} ? (keep_path => 0) : ()),
                            (ref $hs->{proxy_headers} eq 'HASH' && $kind eq 'proxy' ? (proxy_headers => $hs->{proxy_headers}) : ()),
                            (ref $hs->{websocket} eq 'ARRAY' && $kind eq 'proxy' ? (websocket => [ grep { defined && m{^/[A-Za-z0-9/_.-]*$} } @{ $hs->{websocket} } ]) : ()),
+                           # daemon_headers: the safety headers the daemon sets on every answer itself (render: nginx adds none of its
+                           # own there, and these on the answers it makes itself); a name a header name, a value nothing nginx would read
+                           (ref $hs->{daemon_headers} eq 'HASH' && $kind eq 'proxy'
+                                ? (daemon_headers => { map { $_ => $hs->{daemon_headers}{$_} } grep { /^[A-Za-z][A-Za-z0-9-]*$/ && defined $hs->{daemon_headers}{$_} && $hs->{daemon_headers}{$_} =~ /^[^"\$\\\x00-\x1f]*\z/ } keys %{ $hs->{daemon_headers} } }) : ()),
                            (defined $hs->{metrics} && $kind eq 'proxy' ? (metrics => $hs->{metrics} =~ s{/+$}{}r) : ()),
                            (defined $hs->{limit} && !@lp && $kind eq 'proxy' ? (limit => $hs->{limit}) : ()),
                            (defined $hs->{balance} ? (balance => $hs->{balance}) : ()) };
@@ -436,6 +440,13 @@ sub render ($self, $site) {
     # and applies the account's app-password rule (docs/login.md "App passwords"); empty for every other site -- nginx then
     # sends no such header, so a client cannot claim one
     my $svc = $site->{service} // '';
+    # a daemon that sets the site's safety headers itself (daemon_headers: the chat): nginx adds none of its own to what the
+    # daemon answers -- two Referrer-Policy headers that disagree, nosniff twice, X-Frame-Options beside frame-ancestors --
+    # and says the daemon's own on the answers nginx makes itself (the sign-in redirect, the 429, a 502 while the daemon is
+    # away, the theme's files), so every answer of the site carries exactly one of each
+    my $dh = $site->{kind} eq 'proxy' && ref $site->{daemon_headers} eq 'HASH' && %{ $site->{daemon_headers} } ? $site->{daemon_headers} : undef;
+    my $hsts = $site->{tls} && $site->{https_redirect} ? qq(add_header Strict-Transport-Security "max-age=15552000" always;) : undef;
+    my $own_answer = !$dh ? '' : join '', map { "        $_\n" } (map { qq(add_header $_ "$dh->{$_}" always;) } sort keys %$dh), ($hsts // ());
     my $auth_pre = !$site->{auth} ? '' : $basic ? <<"EOT" : <<"EOT";
     location = /_hearth/auth {
         internal;
@@ -454,7 +465,7 @@ EOT
         proxy_set_header X-Original-URI \$request_uri;
     }
     location \@hearth_signin {
-        if (\$request_uri ~ ^/api/) { return 401; }
+$own_answer        if (\$request_uri ~ ^/api/) { return 401; }
         return 302 $site->{login_url}?next=\$scheme://\$host\$request_uri;
     }
 EOT
@@ -498,7 +509,7 @@ EOT
     my $tls = $site->{tls};
     # the same few safety headers on every site (proxied answers included); HSTS once plain HTTP only redirects
     my @safety = ('add_header X-Content-Type-Options nosniff always;', 'add_header X-Frame-Options SAMEORIGIN always;', 'add_header Referrer-Policy strict-origin-when-cross-origin always;');
-    push @safety, 'add_header Strict-Transport-Security "max-age=15552000" always;' if $tls && $site->{https_redirect};
+    push @safety, $hsts if $hsts;
     # a static site's paths (autoindex: [paths], headers: { path => {...} }) are locations nested in location /,
     # so they inherit its try_files and the login check. nginx's add_header rule: a location with headers of its
     # own gets none from above, so the safety headers are said again wherever a header of the site's is set.
@@ -522,7 +533,11 @@ EOT
     # module's own request headers for its daemon (proxy_headers: the drive tells its daemon the request came through nginx)
     my $own_hdr = join '', map { "        proxy_set_header $_ \"$site->{proxy_headers}{$_}\";\n" } sort keys %{ $site->{proxy_headers} // {} };
     my $proxy = $site->{kind} ne 'proxy' ? '' : "        proxy_pass $site->{proxy};\n$auth_hdr\n        proxy_http_version 1.1;\n        proxy_set_header Host \$host;\n        proxy_set_header X-Real-IP \$remote_addr;\n"
-              . "        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto \$scheme;\n        proxy_set_header X-Forwarded-Host \$host;\n$own_hdr";
+              . "        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto \$scheme;\n        proxy_set_header X-Forwarded-Host \$host;\n$own_hdr"
+              # the daemon away (nginx's own 502/504): an answer with the daemon's headers -- in every location that passes, as a
+              # location's own error_page (location /'s sign-in one) hides the server's
+              . ($dh ? "        error_page 502 504 = \@hearth_unavailable;\n" : '');
+    my $unavailable = !$dh ? '' : "    location \@hearth_unavailable {\n$own_answer        default_type text/plain;\n        return 502 \"not answering just now: try again in a minute\\n\";\n    }\n";
     # a request-rate limit (limit): the site's zone on every request, a client over it answered 429 as JSON by nginx itself (the
     # sites that ask are the daemons' APIs), and a location of its own for each path with a limit on top -- nginx takes a
     # location's own limit_req in place of the server's, so the site's is said again there; the location passes to the daemon
@@ -531,7 +546,7 @@ EOT
     if (my $l = $site->{limit}) {
         my $req = sub ($z) { return "limit_req zone=$z->{zone}" . ($z->{burst} ? " burst=$z->{burst} nodelay" : '') . ';' };
         my $wide = _site_wide($l);      # paths alone: no limit_req on the server, only the 429 handler the paths' locations share
-        $limit_pre = ($wide ? '    ' . $req->($l) . "\n" : '') . "    limit_req_status 429;\n    error_page 429 = \@hearth_too_many;\n    location \@hearth_too_many {\n        default_type application/json;\n        return 429 '{\"error\": \"too many requests\"}';\n    }\n";
+        $limit_pre = ($wide ? '    ' . $req->($l) . "\n" : '') . "    limit_req_status 429;\n    error_page 429 = \@hearth_too_many;\n    location \@hearth_too_many {\n$own_answer        default_type application/json;\n        return 429 '{\"error\": \"too many requests\"}';\n    }\n";
         $limit_paths .= "    location = $_ {\n" . ($wide ? '        ' . $req->($l) . "\n" : '') . '        ' . $req->($l->{paths}{$_}) . "\n" . (($l->{paths}{$_}{log} // q()) eq q(off) ? "        access_log off;\n" : q()) . "$auth_in$proxy    }\n" for sort keys %{ $l->{paths} // {} };
     }
     # a module's WebSocket paths (websocket: [paths], the chat's /api/live): a location each that passes like location / and
@@ -544,7 +559,7 @@ EOT
     my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
 $metrics$own$auth_pre$limit_pre    location / {
 $auth_in$proxy    }
-$ws_paths$limit_paths$extra
+$ws_paths$limit_paths$unavailable$extra
 EOT
 $metrics$auth_pre    root $site->{root};
     index $index;
@@ -555,10 +570,10 @@ $php$extra
 EOT
     my $listen = $self->listen_lines(80, $default);
     my ($ssl, $redirect) = ('', '');
-    my $headers = join '', map { "    $_\n" } @safety[0..2];
+    my $headers = $dh ? '' : join '', map { "    $_\n" } @safety[0..2];
     my $safety_lines = join '', map { "    $_\n" } @safety;   # for the landing's one-name redirect block: it answers on 443 too, so HSTS rides with it
     # the shared look (stylesheet, logo, shell script) on every site, open to all, from the merged theme
-    $headers .= "    location ^~ /_theme/ { alias " . Hearth::Theme::built_dir() . "/; expires 5m; access_log off; }\n";
+    $headers .= "    location ^~ /_theme/ { alias " . Hearth::Theme::built_dir() . "/; expires 5m; access_log off;" . ($dh ? "\n$own_answer    }\n" : " }\n");
     # a redirect to a path stays a path: behind an edge the request arrives on :8443, and an absolute
     # Location built from that listener would send the browser to a port only the edge may reach
     $headers .= "    absolute_redirect off;\n";

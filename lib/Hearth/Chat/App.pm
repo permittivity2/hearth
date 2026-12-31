@@ -82,16 +82,8 @@ sub web ($self) {
     return $self->{web} = Hearth::Chat::Web->new(dir => $dir) unless $self->{web} && $self->{web}->dir eq $dir;
     return $self->{web};
 }
-# the Content-Security-Policy of every chat page and file: no inline script, nothing from another site; the WebSocket and
-# the API on chat.<bd> itself; the invite box in the header posts to the login
-sub csp ($self) {
-    my $bd = $self->base_domain // 'localhost';
-    return join '; ', "default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "worker-src 'self'", "connect-src 'self' wss://chat.$bd",
-                      "img-src 'self' blob: data:", "media-src 'self' blob:", "style-src 'self'", "font-src 'self'", "manifest-src 'self'",
-                      "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self' https://login.$bd",
-                      # Trusted Types: every HTML sink refused but through the one policy the web client makes (hearth-chat)
-                      "require-trusted-types-for 'script'", "trusted-types hearth-chat";
-}
+# the Content-Security-Policy of every chat page and file (Hearth::Chat::Web::csp: nginx says the same one on its own answers)
+sub csp ($self) { return Hearth::Chat::Web::csp($self->base_domain // 'localhost') }
 
 sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
@@ -109,10 +101,9 @@ sub startup ($self) {
     $self->hook(after_dispatch => sub ($c) {
         my $h = $c->res->headers;
         return if $c->req->url->path->to_string eq '/metrics';
-        $h->header('Content-Security-Policy' => $self->csp) unless $h->header('Content-Security-Policy');
-        $h->header('X-Content-Type-Options' => 'nosniff');
-        $h->header('Referrer-Policy' => 'no-referrer');
-        $h->header('Cross-Origin-Opener-Policy' => 'same-origin');
+        my $safe = Hearth::Chat::Web::safety_headers($self->base_domain // 'localhost');
+        $h->header('Content-Security-Policy' => $safe->{'Content-Security-Policy'}) unless $h->header('Content-Security-Policy');
+        $h->header($_ => $safe->{$_}) for grep { $_ ne 'Content-Security-Policy' } sort keys %$safe;
     });
     my $r = $self->routes;
     my $gid = [ gid => qr/[A-Za-z0-9_-]{11,86}/ ];

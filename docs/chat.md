@@ -85,7 +85,17 @@ the order they were given and a device's cursor never skips one.
 - **Clean-up** (`Hearth::Chat::Store::prune`, once a minute: below): a post every member device has acked goes, and so
   does anything older than `retention_days` (30) -- the plan's DECIDE 8: ciphertext is kept until every device has it or
   30 days. Welcomes past the same days, the rate counters' old windows, and attachments past `attachment_days` (45; the
-  attachments themselves are stage M3, the clean-up's hook for their blobs is there).
+  attachments themselves are stage M3, the clean-up's hook for their blobs is there). And what deleted accounts leave
+  (`Hearth::Chat::Store::leftovers`): a conversation nobody is in any more -- no member device, left or not, and no kept
+  span -- with whatever of it is left (posts, Welcomes, requests, attachments through the hook), key packages claimed
+  more than `retention_days` ago or by a device that is gone (an MLS key package is used once), and reports that name no
+  account any more (reporter and reported both purged).
+- **A deleted account.** `hearth account deprovision --purge` (and the admin page's Delete) takes the account's chat rows
+  with it by cascade -- its identity key, devices, key packages, memberships, spans, Welcomes to its devices, cursors,
+  push tokens, settings, blocks, contacts, rate counters, requests -- and, at once, every conversation it was in that
+  nobody is left in. A conversation that still has other members stays (with the purged devices' posts until those
+  members have them, as any post). One with an attachment in the drive waits for the minute's clean-up, which deletes
+  the blob.
 
 ## Who may chat with whom (stage M1)
 
@@ -212,6 +222,10 @@ VERSION           optional, one line: the hearth-chat-core release the files wer
   frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://login.<bd>; require-trusted-types-for 'script';
   trusted-types hearth-chat` (the header's invite box posts to the login; Trusted Types: the client creates one policy,
   `hearth-chat`, and every other HTML sink is refused), plus `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`.
+  One of each on every answer, the daemon's (`Hearth::Chat::Web::safety_headers`): the site record carries them as
+  `daemon_headers`, so nginx adds none of its own there (no `X-Frame-Options` -- `frame-ancestors 'none'` says it -- and
+  no second `Referrer-Policy`) and says the same ones on the answers it makes itself: the sign-in redirect (302 to the
+  login, or the 401 of an `/api/` path), a 429, a 502 while the daemon is away, `/_theme/`. HSTS is nginx's, once.
   No inline script and no inline style anywhere on the chat site (the placeholder's few lines of style are `/chat.css`).
   Contract for the web client's builder: everything it loads is a file in the manifest under `/app/`, it talks only to
   `/api/...` and `wss://chat.<bd>/api/live`, and it puts nothing inline.

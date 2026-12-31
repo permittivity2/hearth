@@ -1680,7 +1680,25 @@ SQL
 
 sub purge ($self, $id) {
     $self->_audit($id, 'account.purged', {});
-    return $self->{dbh}->do('DELETE FROM identity.accounts WHERE account_id = ?', undef, $id) + 0;
+    # chat (schema chat, where the realm has it): the account's rows cascade with it, but a conversation is nobody's own
+    # -- the ones it was in are noted first, and those nobody is left in go right after (Hearth::Chat::Store::leftovers,
+    # which also takes the key packages its devices claimed and the reports that name no account any more)
+    my $dbh = $self->{dbh};
+    my $gids = eval {
+        return undef unless $dbh->selectrow_array(q{SELECT to_regclass('chat.groups') IS NOT NULL});
+        my $m1 = $dbh->selectrow_array(q{SELECT to_regclass('chat.member_spans') IS NOT NULL});
+        $dbh->selectcol_arrayref('SELECT DISTINCT x.group_id FROM (SELECT gm.group_id, gm.device_id FROM chat.group_members gm'
+                                 . ($m1 ? ' UNION ALL SELECT s.group_id, s.device_id FROM chat.member_spans s' : '')
+                                 . ') x JOIN chat.devices d ON d.device_id = x.device_id WHERE d.account_id = ?'
+                                 . ($m1 ? ' UNION SELECT group_id FROM chat.group_accounts WHERE account_id = ?' : ''), undef, $id, ($m1 ? $id : ()));
+    };
+    my $n = $dbh->do('DELETE FROM identity.accounts WHERE account_id = ?', undef, $id) + 0;
+    if ($gids) {
+        require Hearth::Chat::Store;
+        eval { Hearth::Chat::Store->new(dbh => $dbh)->leftovers(groups => $gids); 1 }
+            or warn 'chat: the conversations the account was in are left to the minute\'s clean-up (' . _clean($@) . ")\n";
+    }
+    return $n;
 }
 
 sub count ($self) {

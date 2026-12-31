@@ -18,7 +18,7 @@ use JSON::PP ();
 #   $s->conversations($device)  $s->conversation($device, $gid)
 #   $s->commit($device, $gid, epoch => N, body => ..., added => [...], removed => [...], welcomes => {...})
 #   $s->send_message($device, $gid, epoch => N, body => ..., client_id => '...')
-#   $s->changes($device, $since, $limit)  $s->ack($device, $seq)  $s->prune(retention_days => 30)  $s->counts
+#   $s->changes($device, $since, $limit)  $s->ack($device, $seq)  $s->prune(retention_days => 30)  $s->leftovers(groups => [...])  $s->counts
 #   (stage M1) $s->settings($account_id)  $s->settings_set($account_id, who_may_start => ..., message_requests => 0|1, block => [...], ...)
 #   $s->lookup($device, $address)  $s->requests($account_id)  $s->request_answer($account_id, $gid, 'accept'|'decline'|'block')
 #   $s->report($device, group_id => ..., reported_device => ..., reason => ..., comment => ..., proof => ...)
@@ -509,7 +509,7 @@ sub prune ($self, %o) {
                                   AND coalesce(c.acked_seq, 0) < m.seq)});
     my $old = $dbh->do("DELETE FROM chat.messages WHERE created_at < now() - make_interval(days => ?) OR expires_at <= now()", undef, $days);
     my $w = $dbh->do("DELETE FROM chat.welcomes WHERE created_at < now() - make_interval(days => ?)", undef, $days);
-    return { acked => $acked + 0, old => $old + 0, welcomes => $w + 0 } unless $self->m1;
+    return { acked => $acked + 0, old => $old + 0, welcomes => $w + 0, %{ $self->leftovers(retention_days => $days, attachment_gone => $o{attachment_gone}) } } unless $self->m1;
     # stage M1: the rate counters' old windows; attachments past their day (M3 stores them: the hook deletes the blob)
     my $rate = $dbh->do("DELETE FROM chat.rate WHERE window_start < now() - interval '2 days'");
     $dbh->do(q{DELETE FROM chat.member_spans s USING chat.cursors c WHERE c.device_id = s.device_id AND c.acked_seq >= s.left_seq});
@@ -519,7 +519,48 @@ sub prune ($self, %o) {
     my $gone = $dbh->selectall_arrayref(q{DELETE FROM chat.attachments WHERE expires_at <= now() OR (expires_at IS NULL AND created_at < now() - make_interval(days => ?))
                                           RETURNING attachment_id, drive_blob}, { Slice => {} }, $adays);
     $o{attachment_gone}->($_) for grep { $o{attachment_gone} } @$gone;
-    return { acked => $acked + 0, old => $old + 0, welcomes => $w + 0, rate => $rate + 0, attachments => scalar @$gone };
+    # after the spans: the last span of a conversation may just have gone
+    my $left = $self->leftovers(retention_days => $days, attachment_gone => $o{attachment_gone});
+    return { acked => $acked + 0, old => $old + 0, welcomes => $w + 0, rate => $rate + 0, attachments => scalar(@$gone) + $left->{attachments},
+             map { $_ => $left->{$_} } qw(groups key_packages reports) };
+}
+
+# what deleted accounts and left devices leave behind. An account's purge cascades its devices and with them its
+# memberships, spans, Welcomes, key packages, cursors and push rows; what is the conversation's, not the account's,
+# stays. So: a conversation nobody is in any more -- no member device (left or not) and no kept span -- goes with
+# whatever rows of it are left (posts, Welcomes, requests, attachments: the hook is told each attachment, as for one
+# past its day); a key package claimed more than retention_days ago or by a device that is gone (an MLS key package
+# is used once: the row helps nobody), and the claimer's device id on a last resort whose claimer is gone; a report
+# that names no account any more (its reporter and the reported account both purged: nobody to act on, nobody to
+# answer). With groups => [ids]: only those conversations (hearth account deprovision --purge, at once), leaving one
+# with an attachment in the drive to the minute's clean-up (that holds the hook that deletes the blob). Counts.
+sub leftovers ($self, %o) {
+    my $dbh = $self->{dbh};
+    my $days = $o{retention_days} // 30;
+    die "retention_days is a whole number\n" unless $days =~ /^\d+$/;
+    my $spans = $self->m1 ? ' AND NOT EXISTS (SELECT 1 FROM chat.member_spans s WHERE s.group_id = g.group_id)' : '';
+    my $empty = qq{SELECT g.group_id FROM chat.groups g WHERE NOT EXISTS (SELECT 1 FROM chat.group_members m WHERE m.group_id = g.group_id)$spans};
+    my ($groups, $att) = (0, 0);
+    if ($o{groups}) {
+        for my $gid (@{ $o{groups} }) {
+            next if $self->_row(q{SELECT 1 AS x FROM chat.attachments WHERE group_id = ? AND drive_blob IS NOT NULL LIMIT 1}, \$gid);
+            $groups += $self->_exec("DELETE FROM chat.groups WHERE group_id = ? AND group_id IN ($empty)", \$gid)->rows;
+        }
+    }
+    else {
+        # an empty conversation's attachments first, through the hook; then the conversation (the rest cascades)
+        my $gone = $dbh->selectall_arrayref(qq{DELETE FROM chat.attachments WHERE group_id IN ($empty) RETURNING attachment_id, drive_blob}, { Slice => {} });
+        $o{attachment_gone}->($_) for grep { $o{attachment_gone} } @$gone;
+        $att = scalar @$gone;
+        $groups = $dbh->do("DELETE FROM chat.groups WHERE group_id IN ($empty)") + 0;
+    }
+    my $kp = $dbh->do(q{DELETE FROM chat.key_packages k WHERE k.claimed_at IS NOT NULL AND NOT k.last_resort
+                           AND (k.claimed_at < now() - make_interval(days => ?)
+                                OR (k.claimed_by_device IS NOT NULL AND NOT EXISTS (SELECT 1 FROM chat.devices d WHERE d.device_id = k.claimed_by_device)))}, undef, $days) + 0;
+    $dbh->do(q{UPDATE chat.key_packages k SET claimed_by_device = NULL WHERE k.last_resort AND k.claimed_by_device IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM chat.devices d WHERE d.device_id = k.claimed_by_device)});
+    my $rep = $dbh->do(q{DELETE FROM chat.reports WHERE reporter_account IS NULL AND reported_account IS NULL}) + 0;
+    return { groups => $groups, key_packages => $kp, reports => $rep, attachments => $att };
 }
 
 # chat 002 there? (the M1 tables; a store keeps the answer)

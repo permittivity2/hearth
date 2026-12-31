@@ -45,7 +45,7 @@ const acceptIfAsked = (who, conv) => {
   if (json(r.out).some((x) => x.conversation === conv)) return cli(who, 'chat', 'accept', conv).code === 0 ? 'accepted' : 'accept failed';
   return 'no request (known)';
 };
-const readHas = (who, conv, text) => { cli(who, 'chat', 'sync'); return cli(who, 'chat', 'read', conv).out.includes(text); };
+const readHas = (who, conv, text) => cli(who, 'chat', 'read', conv).out.includes(text);   // read syncs first (there is no chat sync)
 
 const H = (b) => ({
   click: (ctx, sel) => b.ev(ctx, `(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) throw new Error('no ' + ${JSON.stringify(sel)}); e.click(); return true; })()`),
@@ -149,7 +149,7 @@ try {
   await a.hash(t, `#/c/${g2}/about`);
   await b.waitFor(t, `!!document.querySelector('.hc-people') && !document.querySelector('.hc-people').innerText.includes(${JSON.stringify(CAT)})`, 'cat gone at ann', 60000);
   check(true, 'web: ann\'s client committed the leave; cat is out of the group');
-  cli('bob', 'chat', 'sync');
+  cli('bob', 'chat', 'read', g2);   // read syncs first: bob's device applies the leave
   const outB = json(cli('bob', 'chat', 'members', g2).out).filter((x) => x.type === 'member').length;
   check(outB === 2, `cli: bob sees ${outB} people after the leave`);
   await a.fill(t, '.hc-page input[type=email]', CAT);

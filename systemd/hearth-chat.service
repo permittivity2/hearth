@@ -1,5 +1,5 @@
 [Unit]
-Description=Hearth chat (a placeholder page for now)
+Description=Hearth chat (the end-to-end encrypted chat relay and its web client)
 Documentation=man:hearth(8)
 After=network.target postgresql.service
 

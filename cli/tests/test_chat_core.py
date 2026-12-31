@@ -123,12 +123,12 @@ def test_send_hands_the_token_on_a_pipe_and_the_text_on_stdin(fake, capsys):
 
 def test_the_token_is_not_in_the_childs_environment(fake, monkeypatch):
     seen = {}
-    real = runner.subprocess.run
+    real = runner.subprocess.Popen
 
     def spy(argv, **kw):
         seen["env"] = kw.get("env")
         return real(argv, **kw)
-    monkeypatch.setattr(runner.subprocess, "run", spy)
+    monkeypatch.setattr(runner.subprocess, "Popen", spy)
     run(["ls"], ctx_for())
     assert "tok-1" not in json.dumps(seen["env"])
 
@@ -190,6 +190,30 @@ def test_the_alpha_notice_once_for_setup_new_send(fake, capsys, words):
     err = capsys.readouterr().err
     assert err.count(NOTICE) == 1
     assert calls(fake)[-1]["notice_env"] == "1", "the child is told not to say it again"
+
+
+def test_setup_explains_alpha_before_its_result_on_one_stream(fake, capsys, tmp_path):
+    """stdout and stderr into one file (2>&1): the notice, then the child's explanation, then the result -- the child's
+    standard error is said as it comes, not after it ended"""
+    merged = tmp_path / "merged"
+    with capsys.disabled():
+        sys.stdout.flush()
+        sys.stderr.flush()
+        saved = os.dup(1), os.dup(2)
+        fd = os.open(merged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.dup2(fd, 1)
+        os.dup2(fd, 2)
+        try:
+            run(["setup"], ctx_for())
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            for x in (fd, *saved):
+                os.close(x)
+    text = merged.read_text()
+    assert text.index(NOTICE) < text.index("What alpha means here") < text.index("setup done"), text
 
 
 def test_no_alpha_notice_with_json_or_the_env_var(fake, capsys, monkeypatch):

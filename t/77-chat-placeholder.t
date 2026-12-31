@@ -18,6 +18,7 @@ my $d = tempdir(CLEANUP => 1);
 $ENV{HEARTH_THEME_DIR} = "$d/no-built-theme";      # the stock skin, whatever this machine has built
 require Hearth::Chat::App;
 require Hearth::Chat;
+require Hearth::Chat::Web;
 require Hearth::Config;
 require Hearth::CLI;
 
@@ -37,7 +38,8 @@ spew_atomic("$d/hearth.conf", "base_domain: example.com\ndatabase: { host: 127.0
 my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI';
 my $mod = Hearth::Chat->new(cli => $cli, name => 'chat', config => $cfg, fcfg => { enabled => 1 }, runner => sub { (0, '', '') });
-is_deeply [ $mod->http_sites ], [ { name => 'chat', host => 'chat', proxy => 'http://127.0.0.1:8089', metrics => 'http://127.0.0.1:8089', auth => 1, balance => 'hash', websocket => ['/api/live'] } ], 'the site, behind the login, shared by the edges sticky per client address';
+is_deeply [ $mod->http_sites ], [ { name => 'chat', host => 'chat', proxy => 'http://127.0.0.1:8089', metrics => 'http://127.0.0.1:8089', auth => 1, balance => 'hash', websocket => ['/api/live'], daemon_headers => Hearth::Chat::Web::safety_headers('example.com') } ], 'the site, behind the login, shared by the edges sticky per client address; the daemon says its safety headers itself';
+is_deeply [ sort keys %{ Hearth::Chat::Web::safety_headers('example.com') } ], [qw(Content-Security-Policy Cross-Origin-Opener-Policy Referrer-Policy X-Content-Type-Options)], 'the four: the policy, the opener, the referrer, nosniff (no X-Frame-Options: frame-ancestors says it)';
 is_deeply [ map { $_->{balance} } Hearth::Chat->new(cli => $cli, name => 'chat', config => $cfg, fcfg => { enabled => 1, balance => 'least_conn' })->http_sites ], ['least_conn'], 'features.chat.balance moves it';
 like join("\n", @{ Hearth::Chat->new(cli => $cli, name => 'chat', config => $cfg, fcfg => { enabled => 1, balance => 'sticky' }, runner => sub { (0, '', '') })->check->{problems} }), qr/balance must be round_robin, hash or least_conn \(got 'sticky'\)/, 'a bad balance is a problem';
 is $mod->unit, 'hearth-chat.service'; is $mod->service_user, 'hearth-chat';

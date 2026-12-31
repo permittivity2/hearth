@@ -76,6 +76,22 @@ sub sri ($self, $path) {
     return 'sha256-' . MIME::Base64::encode_base64(pack('H*', $h), '');
 }
 
+# the safety headers of every answer of the chat site: the daemon sets them on its own answers (Hearth::Chat::App), and
+# the web feature's nginx site says the same on the few answers nginx makes itself -- the sign-in redirect, a 502 while
+# the daemon is away -- and adds none of its own (the site record's daemon_headers, docs/web.md), so each answer carries
+# exactly one of each. The Content-Security-Policy: no inline script, nothing from another site; the WebSocket and the
+# API on chat.<bd> itself; the invite box in the header posts to the login.
+sub csp ($bd) {
+    return join '; ', "default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "worker-src 'self'", "connect-src 'self' wss://chat.$bd",
+                      "img-src 'self' blob: data:", "media-src 'self' blob:", "style-src 'self'", "font-src 'self'", "manifest-src 'self'",
+                      "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self' https://login.$bd",
+                      # Trusted Types: every HTML sink refused but through the one policy the web client makes (hearth-chat)
+                      "require-trusted-types-for 'script'", "trusted-types hearth-chat";
+}
+sub safety_headers ($bd) {
+    return { 'Content-Security-Policy' => csp($bd), 'X-Content-Type-Options' => 'nosniff', 'Referrer-Policy' => 'no-referrer', 'Cross-Origin-Opener-Policy' => 'same-origin' };
+}
+
 sub version ($self) {
     my $m = $self->manifest;
     return { present => 0, version => undef, manifest_sha256 => undef, files => [] } unless $m && $self->present;

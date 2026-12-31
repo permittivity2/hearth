@@ -127,6 +127,30 @@ like $t, qr/root \/srv\/wiki;\n\s+index index\.html index\.htm;\n\s+location \/ 
     my $tw = $wa->render({ %{ $bya{app} }, websocket => ['/api/live'] });
     like $tw, qr{location = /api/live \{\n\s+auth_request /_hearth/auth;.*?proxy_pass http://127\.0\.0\.1:3000;.*?proxy_http_version 1\.1;.*?proxy_set_header Upgrade \$http_upgrade;\n\s+proxy_set_header Connection \$http_connection;\n\s+proxy_buffering off;\n\s+proxy_read_timeout 120s;}s, 'a WebSocket path: the login check, the upgrade, no buffering, a read timeout past the heartbeat';
     unlike $tp, qr/Upgrade/, 'a site without one: no upgrade lines';
+    # a daemon that sets the safety headers itself (daemon_headers: the chat): nginx adds none of its own to the daemon's
+    # answers and says the daemon's on its own (the sign-in redirect, the 429, a 502, the theme's files)
+    {
+        my $dh = { 'Content-Security-Policy' => "default-src 'none'; frame-ancestors 'none'", 'Referrer-Policy' => 'no-referrer', 'X-Content-Type-Options' => 'nosniff' };
+        my $td = $wa->render({ %{ $bya{app} }, websocket => ['/api/live'], daemon_headers => $dh, tls => { crt => '/c', key => '/k' }, https_redirect => 1,
+                               limit => { zone => 'app', rate => '5r/s', burst => 10 } });
+        unlike $td, qr/X-Frame-Options|strict-origin-when-cross-origin/, 'none of nginx\'s own safety headers';
+        my ($server) = $td =~ /(server \{\n(?:(?!server \{).)*?listen \S*443.*)\z/s;
+        ok $server, 'the TLS server block' or diag $td;
+        my ($loc) = ($server // '') =~ /(    location \/ \{\n.*?\n    \})\n/s;
+        unlike $loc // 'x add_header', qr/add_header/, 'location / (the daemon\'s answers) adds no header';
+        is_deeply [ ($server // '') =~ /^    add_header (\S+)/mg ], ['Strict-Transport-Security'], 'the server block adds HSTS alone (the daemon does not set it)';
+        for my $named (qw(hearth_signin hearth_too_many hearth_unavailable)) {
+            my ($b) = $td =~ /location \@$named \{\n(.*?)\n    \}/s;
+            ok $b, "\@$named is there" or next;
+            is_deeply [ sort $b =~ /add_header (\S+)/g ], [ sort keys(%$dh), 'Strict-Transport-Security' ], "\@$named answers with the daemon's headers, once each";
+        }
+        like $td, qr/add_header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'" always;/, 'the policy as the daemon says it';
+        like $td, qr/location \^~ \/_theme\/ \{[^}]*add_header Referrer-Policy "no-referrer" always;/s, 'the theme\'s files too';
+        like $loc // '', qr/error_page 502 504 = \@hearth_unavailable;/, 'the daemon away: nginx\'s 502 with the same headers';
+        like $td, qr!location = /api/live \{[^}]*error_page 502 504 = \@hearth_unavailable;!s, 'on the WebSocket path too';
+        unlike $wa->render($bya{app}), qr/hearth_unavailable/, 'a site without it: as before';
+        like $wa->render($bya{app}), qr/add_header X-Frame-Options SAMEORIGIN always;/, 'with nginx\'s own safety headers';
+    }
     unlink "$d/config.d/login.yml";
 }
 # the login feature itself (its real module) brings two sites on the one daemon: login.<bd> and account.<bd>, where

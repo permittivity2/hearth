@@ -216,6 +216,12 @@ Every site hearth writes sends `X-Content-Type-Options: nosniff`, `X-Frame-Optio
 `https_redirect` on, `Strict-Transport-Security: max-age=15552000` too -- browsers then refuse plain HTTP
 for the names for 180 days, so turn the redirect on only once every site is meant to be https.
 
+A module whose daemon sets the safety headers itself (its site record's `daemon_headers: {name: value}`; the chat's
+`chat.<bd>`, docs/chat.md) gets none of these three from nginx on what the daemon answers -- one of each, the daemon's,
+never two that disagree -- and nginx says the daemon's own on the answers it makes itself: the sign-in redirect (and
+the 401 of an `/api/` path), the 429 of a rate limit, a 502 while the daemon is away, the theme's files. HSTS stays
+nginx's (the daemon does not send it).
+
 ## Metrics it exposes
 Two things for the fleet's metrics node (`docs/metrics-exposed.md`), while metrics are wanted here. The **`nginx`**
 job on `:9113`: `prometheus-nginx-exporter`, installed and gated with the feature, reading nginx's `stub_status`
