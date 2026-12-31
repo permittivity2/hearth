@@ -1,0 +1,324 @@
+"""hearth_chat_cli (python3-hearth-chat): the chat core's commands in hearth-cli, against a fake hearth-chat
+(tests/fake_hearth_chat.py). How the token, the passcode and the text travel; the alpha notice; the 401 retry; the
+argument parsing of every command; the QR encoder; and `interactive` driven through a pty (start, receive, send, lock,
+unlock) with the standard library's pty module."""
+
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import struct
+import sys
+import termios
+import fcntl
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+import hearth_chat_cli
+from hearth_chat_cli import qr, runner
+from hearth_cli import cli
+
+HERE = Path(__file__).resolve().parent
+INDEX = json.loads((HERE.parent / "abilities.json").read_text())
+NOTICE = "Hearth Chat is alpha software. Use it at your own risk: messages can be lost, and it can change or break without notice."
+
+
+@pytest.fixture
+def fake(tmp_path, monkeypatch):
+    b = tmp_path / "hearth-chat"
+    b.write_text(f"#!{sys.executable}\nimport runpy, sys; sys.path.insert(0, {str(HERE)!r}); runpy.run_path({str(HERE / 'fake_hearth_chat.py')!r}, run_name='__main__')\n")
+    b.chmod(0o755)
+    monkeypatch.setenv("HEARTH_CHAT_BIN", str(b))
+    monkeypatch.setenv("FAKE_CHAT_DIR", str(tmp_path))
+    monkeypatch.delenv("HEARTH_CHAT_NO_ALPHA_NOTICE", raising=False)
+    monkeypatch.delenv("HEARTH_CHAT_EXTRA_ARGS", raising=False)
+    return tmp_path
+
+
+def calls(d):
+    p = d / "calls.jsonl"
+    return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+class Sess:
+    def __init__(self, token="tok-1"):
+        self.tokens = {"token": token, "refresh_token": "r", "email": "Ann@Example.com", "expires_at": "2999-01-01T00:00:00Z"}
+        self.refreshed = 0
+
+    def _refresh(self):
+        self.refreshed += 1
+        self.tokens["token"] = f"tok-new-{self.refreshed}"
+        return self.tokens["token"]
+
+
+def ctx_for(sess=None, as_json=False):
+    s = sess or Sess()
+    return types.SimpleNamespace(profile="example.com", entry={"api": "https://api.example.com", "email": "ann@example.com", "ca": None},
+                                 json=as_json, session=lambda: s)
+
+
+def parser():
+    return cli.build_parser({"hearthd": "test", "abilities": [a for a in INDEX["abilities"] if a.get("who") != "admin"]}, [])
+
+
+def run(words, ctx, capsys=None):
+    args = parser().parse_args(["chat"] + words)
+    args.json = ctx.json
+    return args.func(args, ctx)
+
+
+# ---- parsing --------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("words", [
+    ["setup", "--label", "laptop", "--window", "weekly", "--wipe-after", "10"], ["setup", "--join"], ["status"], ["unlock"], ["lock"],
+    ["lock-settings", "--window", "every-open"], ["passcode", "change", "--new-passcode-fd", "5"], ["ls"], ["ls", "--offline"],
+    ["requests"], ["requests", "ls"], ["requests", "accept", "G1"], ["accept", "G1"], ["decline", "G1"], ["block", "G1"],
+    ["new", "bob@example.com", "cat@example.com", "--name", "Lunch"], ["send", "G1", "hello", "there"], ["send", "bob@example.com", "-"],
+    ["read", "G1", "--since", "3", "--follow"], ["watch", "--quiet"], ["verify", "bob@example.com", "--mark"], ["members", "G1"],
+    ["add", "G1", "cat@example.com"], ["remove", "G1", "cat@example.com"], ["leave", "G1"], ["name", "G1", "New", "name"],
+    ["devices"], ["devices", "approve", "D2", "KEY=", "--label", "tablet"], ["devices", "remove", "D2"], ["interactive"],
+    ["send", "G1", "x", "--passcode-fd", "4"], ["ls", "--passcode-file", "/tmp/p"],
+    ["lookup", "bob@example.com"], ["settings", "show"],          # the generated server verbs stay
+])
+def test_every_command_parses(words):
+    assert callable(parser().parse_args(["chat"] + words).func)
+
+
+def test_the_core_takes_over_the_requests_group():
+    args = parser().parse_args(["chat", "requests", "block", "G1"])
+    assert args.func.__module__ == "hearth_chat_cli" and args.action == "block" and args.conversation == "G1"
+
+
+def test_no_passcode_argument_exists():
+    with pytest.raises(SystemExit):
+        parser().parse_args(["chat", "unlock", "--passcode", "123456"])
+
+
+# ---- how things travel -------------------------------------------------------------------------------------------------
+
+def test_send_hands_the_token_on_a_pipe_and_the_text_on_stdin(fake, capsys):
+    assert run(["send", "G1", "secret", "words"], ctx_for()) == 0
+    c = calls(fake)[-1]
+    assert c["token"] == "tok-1" and c["text"] == "secret words"
+    assert "secret" not in " ".join(c["argv"]) and "tok-1" not in " ".join(c["argv"])
+    assert "--token-fd" in c["argv"] and c["argv"][c["argv"].index("--realm") + 1] == "example.com"
+    assert c["argv"][c["argv"].index("--account") + 1] == "ann@example.com"
+    assert c["argv"][c["argv"].index("--api") + 1] == "https://api.example.com/api/v1"
+
+
+def test_the_token_is_not_in_the_childs_environment(fake, monkeypatch):
+    seen = {}
+    real = runner.subprocess.run
+
+    def spy(argv, **kw):
+        seen["env"] = kw.get("env")
+        return real(argv, **kw)
+    monkeypatch.setattr(runner.subprocess, "run", spy)
+    run(["ls"], ctx_for())
+    assert "tok-1" not in json.dumps(seen["env"])
+
+
+def test_a_passcode_descriptor_is_passed_through(fake):
+    r, w = os.pipe()
+    os.write(w, b"pin:123456\n")
+    os.close(w)
+    run(["unlock", "--passcode-fd", str(r)], ctx_for())
+    c = calls(fake)[-1]
+    assert c["argv"][c["argv"].index("--passcode-fd") + 1] == str(r)
+
+
+def test_a_refused_token_is_refreshed_once_and_the_run_repeated(fake, capsys):
+    s = Sess(token="expired")
+    assert run(["ls"], ctx_for(s)) == 0
+    assert s.refreshed == 1
+    assert [c["token"] for c in calls(fake)] == ["expired", "tok-new-1"]
+
+
+def test_text_from_stdin_with_a_dash(fake, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: False, read=lambda: "piped text\n"))
+    run(["send", "bob@example.com", "-"], ctx_for())
+    assert calls(fake)[-1]["text"] == "piped text"
+
+
+def test_missing_binary_names_the_package(monkeypatch, capsys):
+    monkeypatch.setenv("HEARTH_CHAT_BIN", "")
+    monkeypatch.setattr(runner.shutil, "which", lambda n: None)
+    monkeypatch.setattr(runner.os.path, "exists", lambda p: False)
+    assert run(["ls"], ctx_for()) == 2
+    assert "sudo apt install hearth-chat" in capsys.readouterr().err
+
+
+# ---- the alpha notice -----------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("words", [["send", "G1", "hi"], ["new", "bob@example.com"], ["setup"]])
+def test_the_alpha_notice_once_for_setup_new_send(fake, capsys, words):
+    run(words, ctx_for())
+    err = capsys.readouterr().err
+    assert err.count(NOTICE) == 1
+    assert calls(fake)[-1]["notice_env"] == "1", "the child is told not to say it again"
+
+
+def test_no_alpha_notice_with_json_or_the_env_var(fake, capsys, monkeypatch):
+    run(["send", "G1", "hi"], ctx_for(as_json=True))
+    assert "alpha" not in capsys.readouterr().err
+    monkeypatch.setenv("HEARTH_CHAT_NO_ALPHA_NOTICE", "1")
+    run(["send", "G1", "hi"], ctx_for())
+    assert "alpha" not in capsys.readouterr().err
+
+
+def test_no_alpha_notice_for_reading(fake, capsys):
+    run(["ls"], ctx_for())
+    assert "alpha" not in capsys.readouterr().err
+
+
+def test_one_constant():
+    assert hearth_chat_cli.ALPHA_NOTICE == runner.ALPHA_NOTICE == NOTICE
+
+
+# ---- verify and the QR code ---------------------------------------------------------------------------------------------
+
+def test_verify_prints_the_digits_and_a_qr_code(fake, capsys):
+    assert run(["verify", "bob@example.com"], ctx_for()) == 0
+    out = capsys.readouterr().out
+    assert "01234  56789" in out and "hcsn1:" in out and "▀" in out and "--mark" in out
+
+
+def test_qr_finder_patterns_and_version():
+    m = qr.matrix("hcsn1:" + "7" * 60)
+    assert len(m) == 37, "66 bytes at level M is version 5 (37 modules)"
+    for (x0, y0) in ((0, 0), (30, 0), (0, 30)):
+        assert all(m[y0][x0 + i] for i in range(7)) and all(m[y0 + 6][x0 + i] for i in range(7))
+        assert not m[y0 + 1][x0 + 1] and m[y0 + 3][x0 + 3]
+
+
+def test_qr_equals_the_reference_encoder_when_it_is_here():
+    qrcode = pytest.importorskip("qrcode")
+    for text in ("hcsn1:" + "0123456789" * 6, "hi", "x" * 120):
+        for mask in range(8):
+            q = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=0, mask_pattern=mask)
+            q.add_data(text.encode(), optimize=0)
+            q.make(fit=True)
+            assert qr.matrix(text, version=q.version, mask=mask) == q.get_matrix()
+
+
+# ---- serve ----------------------------------------------------------------------------------------------------------------
+
+def test_serve_requests_and_a_fresh_token(fake):
+    chat = runner.Chat(ctx_for())
+    s = runner.Serve(chat)
+    assert s.wait_ready()["version"] == "fake"
+    code, lines, err = s.cmd("send", "G1", text="via serve")
+    assert code == 0 and err is None and lines[0]["type"] == "sent"
+    s.close()
+    cs = calls(fake)
+    assert any(c.get("serve_token") == "tok-1" for c in cs)
+    assert any(c.get("serve_cmd") == ["send", "G1"] and c.get("text") == "via serve" for c in cs)
+    assert "via serve" not in json.dumps([c.get("argv") for c in cs])
+
+
+# ---- interactive through a pty -------------------------------------------------------------------------------------------
+
+DRIVER = r"""
+import sys, types, json
+sys.path.insert(0, {cli!r})
+from hearth_cli import cli
+import hearth_chat_cli
+s = types.SimpleNamespace(tokens={{"token": "tok-1", "email": "ann@example.com", "expires_at": "2999-01-01T00:00:00Z"}}, _refresh=lambda: "tok-1")
+ctx = types.SimpleNamespace(profile="example.com", entry={{"api": "https://api.example.com", "email": "ann@example.com"}}, json=False, session=lambda: s)
+args = types.SimpleNamespace(json=False, passcode_fd=None, passcode_file=None)
+sys.exit(hearth_chat_cli.cmd_interactive(args, ctx) or 0)
+"""
+
+
+class Pty:
+    def __init__(self, env):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.execve(sys.executable, [sys.executable, "-c", DRIVER.format(cli=str(HERE.parent))], env)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 110, 0, 0))
+        self.out = b""
+
+    def read(self, secs=0.5):
+        end = time.time() + secs
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], 0.05)
+            if r:
+                try:
+                    self.out += os.read(self.fd, 65536)
+                except OSError:
+                    break
+        return self.out
+
+    def expect(self, text, secs=15):
+        end = time.time() + secs
+        while time.time() < end:
+            if text.encode() in self.screen():
+                return True
+            self.read(0.2)
+        raise AssertionError(f"{text!r} not on the screen; last output: {self.screen()[-1500:]!r}")
+
+    def screen(self):
+        return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-B]|\x1b[=>]", b"", self.out)
+
+    def type(self, s):
+        os.write(self.fd, s.encode())
+
+    def mark(self):
+        self.out = b""
+
+    def close(self):
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        os.waitpid(self.pid, 0)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="pty")
+def test_interactive_start_receive_send_lock_unlock(fake):
+    env = dict(os.environ, TERM="xterm", HEARTH_CHAT_LIVE_CONNECT="127.0.0.1", HEARTH_CHAT_NO_ALPHA_NOTICE="1")
+    t = Pty(env)
+    try:
+        t.expect("Lunch")                                     # start: the list from ls
+        t.expect("alpha")                                     # the status line's entry
+        (fake / "incoming").write_text("a message from bob\n")
+        t.expect("a message from bob")                        # receive: the fallback's wait brought it
+        t.type("my answer\r")
+        t.expect("my answer")
+        assert any(c.get("serve_cmd") == ["send", "G1"] and c.get("text") == "my answer" for c in calls(fake))
+        t.mark()
+        t.type("\x0c")                                        # Ctrl-L
+        t.expect("Hearth Chat is locked")
+        assert b"\x1b[2J" in t.out, "a lock clears the whole terminal"
+        after = t.out.rsplit(b"\x1b[2J", 1)[-1]
+        assert b"my answer" not in after and b"message from bob" not in after, "locked: nothing of the chats drawn after the clear"
+        t.type("\r")
+        t.expect("Chat PIN:")                                 # the core asks at the terminal itself
+        t.type("123456\r")
+        t.expect("my answer")                                 # unlocked: the thread again
+        t.type("\x11")                                        # Ctrl-Q
+        end = time.time() + 10
+        while time.time() < end:
+            pid, status = os.waitpid(t.pid, os.WNOHANG)
+            if pid:
+                assert os.waitstatus_to_exitcode(status) == 0
+                t.pid = None
+                break
+            t.read(0.2)
+        assert t.pid is None, "Ctrl-Q quits"
+    finally:
+        if t.pid:
+            t.close()
+
+
+def test_the_man_page_has_the_chat_section():
+    import mkman
+    page = mkman.manpage("0.0.0")
+    assert ".SH CHAT" in page and "interactive" in page and "lock\\-settings" in page
+    assert "Hearth Chat is alpha software" in page

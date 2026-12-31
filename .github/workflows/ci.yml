@@ -21,13 +21,15 @@ jobs:
       - name: Build the package
         run: |
           dpkg-buildpackage -us -uc -b
-          mkdir -p dist && mv ../hearthd_*.deb ../hearth-cli_*.deb ../hearthd_*.buildinfo ../hearthd_*.changes dist/
+          mkdir -p dist && mv ../hearthd_*.deb ../hearth-cli_*.deb ../python3-hearth-chat_*.deb ../hearthd_*.buildinfo ../hearthd_*.changes dist/
           dpkg-deb -I dist/hearthd_*.deb
           dpkg-deb -c dist/hearthd_*.deb
           dpkg-deb -I dist/hearth-cli_*.deb
           dpkg-deb -c dist/hearth-cli_*.deb
+          dpkg-deb -I dist/python3-hearth-chat_*.deb
+          dpkg-deb -c dist/python3-hearth-chat_*.deb
       - name: Lintian
-        run: lintian --fail-on error,warning dist/hearthd_*.deb dist/hearth-cli_*.deb
+        run: lintian --fail-on error,warning dist/hearthd_*.deb dist/hearth-cli_*.deb dist/python3-hearth-chat_*.deb
       - name: Install and smoke-test
         run: |
           set -x   # each command as it runs: a failing curl is then named by the line before the error

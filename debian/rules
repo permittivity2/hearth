@@ -41,7 +41,7 @@ override_dh_auto_clean:
 	dh_auto_clean
 	rm -f debian/hearth.8 debian/hearth-login.8 debian/hearth-notes.8 debian/hearth-drive.8 debian/hearth-search.8 debian/hearth-mail-blocklink.8 debian/hearth-calendar-web.8 debian/hearth-contacts.8 debian/hearth-fleet.8 debian/hearth-ai.8 debian/hearth-api.8 debian/hearth-webdav.8 debian/hearth-chat.8
 	rm -f debian/hearth-cli.1
-	rm -rf cli/hearth_cli/__pycache__ cli/tests/__pycache__ cli/.pytest_cache
+	rm -rf cli/hearth_cli/__pycache__ cli/hearth_chat_cli/__pycache__ cli/tests/__pycache__ cli/.pytest_cache
 
 # hearth.target's lifecycle is in postinst/postrm by hand (see there): debhelper's
 # snippets would stop the target on `apt remove`, and every enabled daemon is
