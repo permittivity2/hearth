@@ -40,7 +40,12 @@ use Hearth::Contacts::AI::Consent;
 #                              pair is not proposed again, in every tier
 #   POST /ai/consent           sha=<the notice's sha256> records the agreement to the contacts' AI notice (action=withdraw takes
 #                              it back); Hearth::Contacts::AI::Consent, contacts.ai_consent
-#   GET  /import  POST /import a .vcf (vCard 3.0 or 4.0) or Google's CSV export, uploaded; cards there already (by UID) skipped
+#   GET  /import  POST /import a .vcf (vCard 3.0 or 4.0) or Google's CSV export, uploaded; cards there already (by UID) skipped.
+#                              The upload is scanned and answered at once: a small file is imported in the request (back to
+#                              the list with the counts), a big one is queued (docs/contacts.md "Importing") and the answer is
+#                              GET /import/<id>, its status card (N contacts found, so many written, repainted every few
+#                              seconds, Cancel); the form lists the account's imports. POST /import/<id>/cancel stops one;
+#                              GET /import/<id>/failed the cards that failed, as a .vcf
 #   GET  /export               every contact as one .vcf;  GET /p/<book>/<file>  a card's photo (for the list's avatars)
 #   The JSON family, /api/... (docs/contacts.md "The JSON routes"): what the page does, as JSON -- for the API (Hearth::API::Contacts
 #   relays /api/v1/contacts/... here with the caller's token; nginx's auth_request names the account as for a page) and for a
@@ -58,7 +63,14 @@ use Hearth::Contacts::AI::Consent;
 #   POST   /api/contacts/<uid>/labels {labels}   the card gains them;  DELETE /api/contacts/<uid>/labels/<name>  loses one
 #   POST   /api/contacts/<uid>/star          a favorite;  DELETE .../star  not
 #   POST   /api/import                       a .vcf or a Google CSV: a multipart `file` (and `book`), JSON { text, book, name }, or the raw
-#                                            body; { ok, cards, added, existed, failed, book }
+#                                            body (?name=&book=); a small file: 200 { ok, cards, added, existed, failed, book, import_id, state,
+#                                            cards_found, status_path }; a big one is queued: 202 with the row (below)
+#   GET    /api/imports[?limit=]             { items: [ row ], total }: the account's imports, newest first
+#   GET    /api/imports/<id>                 a row: { import_id, state, file, size, kind, cards_found, with_email, with_phone, book, book_name,
+#                                            progress: { done, total }, added, skipped, updated, failed, errors: [ { card, name, why } ], error,
+#                                            asked_at, started_at, ended_at, status_path, failed_cards_path, summary }
+#   POST   /api/imports/<id>/cancel          a queued or running import stops (409 once it ended): the row
+#   GET    /api/imports/<id>/failed          the cards that failed, as a .vcf (404 when none were kept)
 #   GET    /api/duplicates?tier=sure|likely|ai|all   { items: [ { keep, keep_name, drop, drop_name, a, b, tier, confidence, why: [...], ai_verdict } ],
 #                                            total, tiers: { sure, likely, ai }, ai: { asked, considered, truncated, batches } }; sure+likely when
 #                                            tier is left out (several: tier=sure,likely); `ai` asks the model -- 409 { error, consent_required,
@@ -112,9 +124,13 @@ sub ai ($self, @set) {
         (map { defined $c->{$_} && $c->{$_} =~ /^\d+$/ ? ($_ => $c->{$_}) : () } qw(batch max_cards max_tokens)));
 }
 sub consent ($self) { return $self->store_for('contacts_ai', 'Hearth::Contacts::AI::Consent') }
+# a person's imports (contacts.imports) and the fleet's requests, where a big import is queued (docs/contacts.md "Importing")
+sub imports ($self) { require Hearth::Contacts::Imports; return $self->store_for('contacts_imports', 'Hearth::Contacts::Imports') }
+sub requests ($self) { require Hearth::Fleet::Requests; return $self->store_for('requests', 'Hearth::Fleet::Requests') }
 
 sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
+    $self->max_request_size(0);      # an import's upload may be 50 MB: nginx's client_max_body_size on the site is the cap, not Mojolicious' 16 MB
     $self->types->type(vcf => "text/vcard; charset=utf-8");
     # who: nginx asked the login service and set this header from the answer (the client's own copy is overwritten)
     $self->helper(current => sub ($c) {
@@ -136,6 +152,8 @@ sub startup ($self) {
     $me->get('/labels')->to('main#labels_page');
     $me->get('/merge')->to('main#merge_page');
     $me->get('/import')->to('main#import_form');
+    $me->get('/import/:id' => [ id => qr/\d+/ ])->to('main#import_status');
+    $me->get('/import/:id/failed' => [ id => qr/\d+/ ])->to('main#import_failed');
     $me->get('/export')->to('main#export');
     $me->get('/p/#book/#file')->to('main#photo');
     $me->get('/c/#uid/edit')->to('main#edit');
@@ -155,6 +173,7 @@ sub startup ($self) {
     $act->post('/merge/not')->to('main#not_duplicates');
     $act->post('/ai/consent')->to('main#ai_consent');
     $act->post("/import")->to("main#do_import");
+    $act->post('/import/:id/cancel' => [ id => qr/\d+/ ])->to('main#import_cancel');
     # the JSON family under /api/ (the API's contacts abilities relay here; a script of one's own may call it with a token)
     $me->get('/api/books')->to('main#api_books');
     $me->get('/api/contacts')->to('main#api_list');
@@ -176,6 +195,10 @@ sub startup ($self) {
     $act->post('/api/contacts/#uid/star')->to('main#api_star');
     $act->delete('/api/contacts/#uid/star')->to('main#api_unstar');
     $act->post('/api/import')->to('main#api_import');
+    $me->get('/api/imports')->to('main#api_imports');
+    $me->get('/api/imports/:id' => [ id => qr/\d+/ ])->to('main#api_import_status');
+    $me->get('/api/imports/:id/failed' => [ id => qr/\d+/ ])->to('main#api_import_failed');
+    $act->post('/api/imports/:id/cancel' => [ id => qr/\d+/ ])->to('main#api_import_cancel');
     $me->get('/api/duplicates')->to('main#api_duplicates');
     $act->post('/api/merge')->to('main#api_merge');
     $act->post('/api/merge/all')->to('main#api_merge_all');
@@ -197,6 +220,7 @@ use Hearth::Calendar::ICal qw(days_from_ymd ymd_from_days days_in_month epoch_lo
 use Hearth::Contacts::Book;
 use Hearth::Contacts::VCard qw(parse_vcards from_google_csv normal_phone normal_email);
 use Hearth::Contacts::Duplicates ();
+use Hearth::Contacts::Import ();
 use Hearth::Util qw(random_token);
 
 my @COLORS = ('#2F6DB5', '#2E8B57', '#C0392B', '#8E44AD', '#D35400', '#16A085', '#7F8C8D', '#B7950B');
@@ -758,32 +782,139 @@ sub _pair_json ($p) {
              tier => $p->{tier}, confidence => $p->{confidence} + 0, why => $p->{why}, (exists $p->{ai_verdict} ? (ai_verdict => $p->{ai_verdict}) : ()) };
 }
 # ---- import and export ---------------------------------------------------------------------------------------
-sub import_form ($c) { return $c->_page(sub { $c->stash(books => $c->books); return $c->render('import') }) }
-sub do_import ($c) {
-    return $c->_page(sub {
-        my $up = $c->req->upload('file');
-        if (!$up || !$up->size) { $c->flash(error => 'Choose a .vcf or .csv file first.'); return $c->redirect_to('/import') }
-        if ($up->size > 50 * 1024 * 1024) { $c->flash(error => 'The file is too big (50 MB at most).'); return $c->redirect_to('/import') }
-        my $raw = $up->slurp;
-        utf8::decode($raw);
-        my ($cards) = Hearth::Contacts::Book::parse_import($raw, $up->filename // "");
-        if (!@$cards) { $c->flash(error => 'Nothing to import: the file holds no vCard and is not a Google Contacts CSV export.'); return $c->redirect_to('/import') }
-        my $books = $c->books;
-        my ($book) = grep { $_->{slug} eq ($c->param('book') // '') } @{ $books->{live} };
-        $book //= eval { $c->default_book } or return $c->_fail($@);
-        my %have = map { $_->{uid} => 1 } grep { length $_->{uid} } @{ $c->rows }, @{ (eval { $c->trash_rows }) // [] };
-        my ($added, $existed, $failed) = (0, 0, 0);
-        for my $card (@$cards) {
-            my $uid = $card->uid;
-            unless (defined $uid && length $uid) { $uid = 'hearth-' . substr(Digest::SHA::sha1_hex(do { my $t = $card->to_string; utf8::encode($t); $t }), 0, 32); $card->add('UID', $uid) }
-            if ($have{$uid}++) { $existed++; next }
-            my $res = eval { $c->app->dav->put($c->me, $book->{href} . Hearth::Contacts::Book::card_file($uid), $card->to_string, create => 1) };
-            $res && !$res->{stale} ? $added++ : $failed++;
+# Importing (docs/contacts.md "Importing"): the page's form and the API's contacts-import meet in _import_take. The upload
+# is looked at quickly (Hearth::Contacts::Import::scan: vCards or Google's CSV, how many cards, with an email, with a
+# phone, the first problems); a file of up to INLINE_MAX cards that can be written in about ten seconds is imported here
+# and now over CardDAV as the account, the row recorded done; anything bigger goes into contacts.imports with its bytes
+# and a fleet request of kind contacts.import brings the worker on the node whose Radicale is live to it within the
+# minute (Hearth::Contacts::request_import). The answer comes at once either way: the page's status card follows the
+# row, the API answers 202 with it. An account sees its own imports only.
+use constant IMPORTS_IN_FLIGHT => 3;     # queued or running imports an account may have at once
+use constant INLINE_MS => 8000;          # the time a small import may take inside the request (estimated, below)
+sub my_id ($c) { my $id = ($c->current // {})->{account_id}; return (defined $id && $id =~ /^\d+$/) ? $id + 0 : undef }
+sub imports ($c) { return $c->app->imports }
+# what a CardDAV PUT costs Radicale: ~10 ms, and a look at every card of the collection for a clash of UIDs (~0.18 ms a
+# card, measured on Radicale 3.6): 200 cards into an empty book ~2 s, into one of 3,000 cards ~110 s -- queued then
+sub _inline_ok ($cards, $existing) { return $cards <= Hearth::Contacts::Import::INLINE_MAX && $cards * (10 + 0.18 * $existing) <= INLINE_MS ? 1 : 0 }
+# the bytes, the file's name and the book's slug -> ({ row, inline, result }, undef) or (undef, $status, 'why')
+sub _import_take ($c, $bytes, $name, %o) {
+    my $id = $c->my_id // return (undef, 403, 'No account for this request.');
+    return (undef, 400, 'Choose a .vcf or .csv file first.') unless defined $bytes && length $bytes;
+    return (undef, 400, 'The file is too big (50 MB at most).') if length $bytes > Hearth::Contacts::Import::MAX_BYTES;
+    $name = ($name // '') =~ s{.*[\\/]}{}r; $name =~ s/^\s+|\s+$//g; $name = substr($name, 0, 200) if length $name > 200;
+    my $scan = eval { Hearth::Contacts::Import::scan(bytes => $bytes, name => $name) };
+    unless ($scan) { my $e = _clean(Hearth::Util::errmsg($@)); return (undef, 400, ucfirst($e) =~ s/\.?$/./r) }
+    $name = $scan->{kind} eq 'csv' ? 'contacts.csv' : 'contacts.vcf' unless length $name;
+    my $slug = defined $o{book} && length $o{book} ? $o{book} : undef;
+    my $books = eval { $c->books } or return (undef, 503, 'The contacts server did not answer: ' . _clean($@));
+    my ($book) = defined $slug ? (grep { $_->{slug} eq $slug } @{ $books->{live} }) : ();
+    return (undef, 404, 'No such address book.') if defined $slug && !$book;
+    my $store = eval { $c->imports };      # undef: no database -- a small file is still imported, a big one cannot be queued
+    my %row = (account_id => $id, email => $c->me, file_name => $name, size => length $bytes, kind => $scan->{kind}, cards_found => $scan->{cards},
+               with_email => $scan->{with_email}, with_phone => $scan->{with_phone}, book => $slug);
+    if ($scan->{cards} <= Hearth::Contacts::Import::INLINE_MAX) {
+        my $rows = eval { $c->rows } or return (undef, 503, 'The contacts server did not answer: ' . _clean($@));
+        if (_inline_ok($scan->{cards}, scalar @$rows)) {
+            # small: written now, as the account; the row says done
+            my $into = $book // eval { $c->default_book } or return (undef, 503, 'The contacts server did not answer: ' . _clean($@));
+            my $r = $c->_import_now($bytes, $name, $into, $scan);
+            return (undef, 503, $r->{error}) if $r->{error};
+            my $row = $store && eval {
+                my $iid = $store->add(%row, bytes => undef);
+                $store->take($iid, node => 'web', lease => 60);
+                $store->save($iid, (map { $_ => $r->{$_} } qw(added failed)), skipped => $r->{existed}, position => $r->{cards}, errors => $r->{errors}, failed_cards => $r->{failed_cards}, book => $r->{book}{slug}, book_name => $r->{book}{name});
+                $store->finish($iid, ok => 1);
+                $store->get($iid, $id);
+            };
+            $c->app->log->warn('contacts import: the row could not be recorded: ' . ($@ ? Hearth::Util::errmsg($@) : 'no database')) unless $row;
+            return ({ row => $row, inline => 1, result => $r, scan => $scan }, undef);
         }
-        $c->flash(notice => sprintf('Imported %d contact%s into %s%s%s.', $added, $added == 1 ? '' : 's', $book->{name}, $existed ? " ($existed already there)" : '', $failed ? ", $failed refused by the server" : ''));
-        return $c->redirect_to('/');
+    }
+    # big: the bytes go to the database, the worker on the node whose Radicale is live takes them within the minute
+    return (undef, 503, 'The import could not be queued (the database did not answer).') unless $store;
+    my $waiting = eval { $store->in_flight($id) } // 0;
+    return (undef, 429, sprintf('You have %d import%s waiting or running already; wait for %s to finish.', $waiting, $waiting == 1 ? '' : 's', $waiting == 1 ? 'it' : 'them')) if $waiting >= IMPORTS_IN_FLIGHT;
+    my $iid = eval { $store->add(%row, bytes => $bytes) } or return (undef, 503, 'The import could not be queued (the database did not answer): ' . _clean($@));
+    my $rid = eval { $c->app->requests->add(kind => 'contacts.import', args => { import_id => $iid + 0, account_id => $id + 0 }, asked_by => $c->me) };
+    unless ($rid) {
+        my $why = Hearth::Util::errmsg($@);
+        eval { $store->finish($iid, ok => 0, error => "could not queue the import: $why") };
+        return (undef, 503, 'The import could not be queued: ' . _clean($why));
+    }
+    eval { $store->set_request($iid, $rid) };
+    return ({ row => $store->get($iid, $id), inline => 0, scan => $scan }, undef);
+}
+# a small file's cards into the book now, over CardDAV as the account: { cards, added, existed, failed, book, errors, failed_cards } or { error }
+sub _import_now ($c, $bytes, $name, $book, $scan) {
+    my $text = Hearth::Contacts::Import::decode_text($bytes);
+    my %have = map { $_->{uid} => 1 } grep { length $_->{uid} } @{ $c->rows }, @{ (eval { $c->trash_rows }) // [] };
+    my $w = Hearth::Contacts::Import->new(dav => $c->app->dav, email => $c->me);
+    $w->{book} = $book; $w->{have} = \%have;
+    my $st = eval { $w->run(next => Hearth::Contacts::Import::cards(text => \$text, kind => $scan->{kind})) } or return { error => 'The contacts server refused the import: ' . _clean($@) };
+    return { cards => $st->{position}, added => $st->{added}, existed => $st->{skipped}, failed => $st->{failed}, book => { slug => $book->{slug}, name => $book->{name} }, errors => $st->{errors}, failed_cards => $st->{failed_cards} };
+}
+sub _iso ($t) { return undef unless defined $t && $t =~ /^\d+$/; my @g = gmtime $t; return sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ', $g[5] + 1900, $g[4] + 1, $g[3], $g[2], $g[1], $g[0]) }
+# a row as the API and the page's script see it (docs/api.md, contacts-import-status)
+sub _import_json ($c, $row) {
+    my $id = defined $row->{import_id} ? $row->{import_id} + 0 : undef;
+    my $open = ($row->{state} // '') =~ /^(?:queued|running)$/;
+    my %n = map { $_ => ($row->{$_} // 0) + 0 } qw(cards_found with_email with_phone position added skipped updated failed);
+    return { import_id => $id, state => $row->{state}, file => $row->{file_name}, size => ($row->{size} // 0) + 0, kind => $row->{kind} // 'vcard',
+             cards_found => $n{cards_found}, with_email => $n{with_email}, with_phone => $n{with_phone},
+             book => ((defined $row->{book} || defined $row->{book_name}) ? { slug => $row->{book}, name => $row->{book_name} } : undef),
+             progress => { done => $n{position}, total => $n{cards_found} },
+             added => $n{added}, skipped => $n{skipped}, updated => $n{updated}, failed => $n{failed},
+             errors => [ map { { card => ($_->{card} // 0) + 0, name => $_->{name}, why => $_->{why} } } @{ $row->{errors} // [] } ],
+             error => $row->{error}, asked_at => _iso($row->{asked_at}), started_at => _iso($row->{started_at}), ended_at => _iso($row->{ended_at}),
+             status_path => (defined $id ? "/api/v1/contacts/imports/$id" : undef),
+             failed_cards_path => ($row->{has_failed_cards} && defined $id ? "/api/v1/contacts/imports/$id/failed" : undef),
+             summary => ($open ? sprintf('%d of %d cards so far', $n{position}, $n{cards_found}) : Hearth::Contacts::Import::summary($row)) };
+}
+sub import_form ($c) {
+    return $c->_page(sub {
+        my $id = $c->my_id;
+        my $rows = defined $id ? eval { [ $c->imports->list($id, limit => 20) ] } : undef;
+        $c->stash(books => $c->books, imports => [ map { $c->_import_json($_) } @{ $rows // [] } ], unavailable => ($rows ? 0 : 1), one => undef);
+        return $c->render('import');
     });
 }
+sub import_status ($c) {
+    return $c->_page(sub {
+        my $row = defined $c->my_id ? eval { $c->imports->get($c->param('id'), $c->my_id) } : undef;
+        return $c->render(text => "No such import.\n", status => 404) unless $row;
+        $c->stash(books => $c->books, imports => [], unavailable => 0, one => $c->_import_json($row));
+        return $c->render('import');
+    });
+}
+sub do_import ($c) {
+    my $up = $c->req->upload('file');
+    my ($bytes, $name) = $up && $up->size ? ($up->slurp, $up->filename) : (undef, undef);
+    my ($t, $status, $err) = $c->_import_take($bytes, $name, book => $c->param('book'));
+    if ($err) { $c->flash(error => $err); return $c->redirect_to('/import') }
+    if ($t->{inline}) {
+        my $r = $t->{result};
+        $c->flash(notice => sprintf('Imported %d contact%s into %s%s%s.', $r->{added}, $r->{added} == 1 ? '' : 's', $r->{book}{name}, $r->{existed} ? " ($r->{existed} already there)" : '', $r->{failed} ? ", $r->{failed} refused by the server" : ''));
+        return $c->redirect_to($r->{failed} && $t->{row} ? '/import/' . $t->{row}{import_id} : '/');
+    }
+    my $row = $t->{row};
+    $c->flash(notice => sprintf('%d contact%s found in %s (%s): importing in the background. This page follows it; you can leave it.', $row->{cards_found}, $row->{cards_found} == 1 ? '' : 's', $row->{file_name}, Hearth::App::human_size($row->{size})));
+    return $c->redirect_to('/import/' . $row->{import_id});
+}
+sub import_cancel ($c) {
+    my $id = $c->my_id;
+    my $ok = defined $id ? eval { $c->imports->cancel($c->param('id'), $id) } : 0;
+    $c->flash($ok ? (notice => 'Import cancelled: the cards written so far stay.') : (error => 'That import is not running any more.'));
+    return $c->redirect_to('/import/' . $c->param('id'));
+}
+sub _failed_vcf ($c) {
+    my $id = $c->my_id // return undef;
+    my $t = eval { $c->imports->failed_cards($c->param('id'), $id) };
+    return undef unless defined $t && length $t;
+    $c->res->headers->content_disposition(sprintf('attachment; filename="import-%d-failed.vcf"', $c->param('id')));
+    $c->res->headers->cache_control('no-store');
+    return $c->render(data => $t, format => 'vcf');
+}
+sub import_failed ($c) { return $c->_failed_vcf // $c->render(text => "No failed cards kept for this import.\n", status => 404) }
 sub export ($c) {
     return $c->_page(sub {
         my $text = join '', map { $_->{card}->export_string } @{ $c->rows };
@@ -919,21 +1050,6 @@ sub _from_trash ($c, $r) {
     die "the address book would not take the card back\n" if $res->{stale};
     $c->app->dav->delete($c->me, $r->{href}, etag => $r->{etag});
     return { %$r, book => $book, file => $file, href => $book->{href} . Hearth::Calendar::DAV::esc($file), etag => $res->{etag} };
-}
-# cards from a file's text into an address book (the import's core): the counts
-sub _import_cards ($c, $raw, $name, $book) {
-    my ($cards) = Hearth::Contacts::Book::parse_import($raw, $name // '');
-    return { cards => 0, added => 0, existed => 0, failed => 0, book => undef } unless @$cards;
-    my %have = map { $_->{uid} => 1 } grep { length $_->{uid} } @{ $c->rows }, @{ (eval { $c->trash_rows }) // [] };
-    my ($added, $existed, $failed) = (0, 0, 0);
-    for my $card (@$cards) {
-        my $uid = $card->uid;
-        unless (defined $uid && length $uid) { $uid = 'hearth-' . substr(Digest::SHA::sha1_hex(do { my $t = $card->to_string; utf8::encode($t); $t }), 0, 32); $card->add('UID', $uid) }
-        if ($have{$uid}++) { $existed++; next }
-        my $res = eval { $c->app->dav->put($c->me, $book->{href} . Hearth::Contacts::Book::card_file($uid), $card->to_string, create => 1) };
-        $res && !$res->{stale} ? $added++ : $failed++;
-    }
-    return { cards => scalar @$cards, added => $added, existed => $existed, failed => $failed, book => { slug => $book->{slug}, name => $book->{name} } };
 }
 # one change to a stored card written with If-Match; answers the 503 or 409 itself and returns nothing then, else the row with its new etag
 sub _json_rewrite ($c, $r, $code) {
@@ -1085,32 +1201,66 @@ sub api_unlabel ($c) {
 }
 sub api_star ($c) { return $c->_api_page(sub { my $r = $c->_api_find // return; my $row = $c->_json_rewrite($r, sub ($card) { $card->set_starred(1) }) // return; return $c->render(json => { uid => $r->{uid}, starred => \1, etag => $row->{etag} }) }) }
 sub api_unstar ($c) { return $c->_api_page(sub { my $r = $c->_api_find // return; my $row = $c->_json_rewrite($r, sub ($card) { $card->set_starred(0) }) // return; return $c->render(json => { uid => $r->{uid}, starred => \0, etag => $row->{etag} }) }) }
-# an import: a .vcf or Google CSV as a multipart `file`, as JSON { text, book }, or as the raw body (text/vcard, text/csv, text/plain)
+# an import: a .vcf or Google CSV as a multipart `file` (and `book`), as JSON { text, book, name }, or as the raw body
+# (?name=&book=). A file the request can take is imported now: 200 with the counts, as always, and the row's id and state;
+# a bigger one is queued: 202 with the row (docs/api.md, contacts-import).
 sub api_import ($c) {
-    return $c->_api_page(sub {
-        my ($raw, $name, $slug);
-        if (my $up = $c->req->upload('file')) {
-            return $c->_jerr(400, 'The file is too big (50 MB at most).') if $up->size > 50 * 1024 * 1024;
-            $raw = $up->slurp; $name = $up->filename // ''; $slug = $c->param('book');
-        }
-        elsif (($c->req->headers->content_type // '') =~ m{^application/json}) {
-            my $b = $c->_jbody // return;
-            return $c->_jerr(400, 'text is required: the contents of a .vcf (or a Google CSV export)') unless defined $b->{text} && !ref $b->{text} && length $b->{text};
-            $raw = $b->{text}; $name = $b->{name} // ''; $slug = $b->{book};
-        }
-        else { $raw = $c->req->body // ''; $name = $c->param('name') // ''; $slug = $c->param('book') }
-        return $c->_jerr(400, 'The body is too big (50 MB at most).') if length $raw > 50 * 1024 * 1024;
-        utf8::decode($raw) unless utf8::is_utf8($raw);
-        return $c->_jerr(400, 'Nothing to import: send a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export.') unless $raw =~ /\S/;
-        my $books = $c->books;
-        my ($book) = grep { $_->{slug} eq ($slug // '') } @{ $books->{live} };
-        return $c->_jerr(404, 'No such address book.') if defined $slug && length $slug && !$book;
-        $book //= eval { $c->default_book } or return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($@));
-        my $r = $c->_import_cards($raw, $name, $book);
-        return $c->_jerr(400, 'Nothing to import: the text holds no vCard and is not a Google Contacts CSV export.') unless $r->{cards};
-        return $c->render(json => { %$r, ok => \1 });
-    });
+    $c->res->headers->cache_control('no-store');
+    my ($raw, $name, $slug);
+    if (my $up = $c->req->upload('file')) {
+        return $c->_jerr(400, 'The file is too big (50 MB at most).') if $up->size > Hearth::Contacts::Import::MAX_BYTES;
+        $raw = $up->slurp; $name = $up->filename // ''; $slug = $c->param('book');
+    }
+    elsif (($c->req->headers->content_type // '') =~ m{^application/json}) {
+        my $b = $c->_jbody // return;
+        return $c->_jerr(400, 'text is required: the contents of a .vcf (or a Google CSV export)') unless defined $b->{text} && !ref $b->{text} && length $b->{text};
+        $raw = $b->{text}; $name = $b->{name} // ''; $slug = $b->{book};
+        utf8::encode($raw) if utf8::is_utf8($raw);
+    }
+    else { $raw = $c->req->body // ''; $name = $c->param('name') // ''; $slug = $c->param('book') }
+    return $c->_jerr(400, 'The body is too big (50 MB at most).') if length $raw > Hearth::Contacts::Import::MAX_BYTES;
+    return $c->_jerr(400, 'Nothing to import: send a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export.') unless $raw =~ /\S/;
+    my ($t, $status, $err) = $c->_import_take($raw, $name, book => $slug);
+    if ($err) {
+        $err = 'Nothing to import: the text holds no vCard and is not a Google Contacts CSV export.' if $status == 400 && $err =~ /^Nothing to import: the file holds no vCard/;
+        return $c->_jerr($status, $err);
+    }
+    my $row = $t->{row};
+    if ($t->{inline}) {
+        my $r = $t->{result};
+        return $c->render(json => { ok => \1, cards => $r->{cards} + 0, added => $r->{added} + 0, existed => $r->{existed} + 0, failed => $r->{failed} + 0, book => $r->{book},
+                                    import_id => ($row ? $row->{import_id} + 0 : undef), state => 'done', cards_found => $t->{scan}{cards} + 0,
+                                    status_path => ($row ? "/api/v1/contacts/imports/$row->{import_id}" : undef) });
+    }
+    my $j = $c->_import_json($row);
+    return $c->render(json => { ok => \1, cards => $j->{cards_found}, %$j }, status => 202);
 }
+sub api_imports ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $id = $c->my_id // return $c->_jerr(403, 'No account for this request.');
+    my $limit = ($c->param('limit') // '') =~ /^\d+$/ ? $c->param('limit') : 20;
+    my $rows = eval { [ $c->imports->list($id, limit => $limit) ] } or return $c->_jerr(503, 'The imports are not available right now (the database did not answer).');
+    return $c->render(json => { items => [ map { $c->_import_json($_) } @$rows ], total => scalar @$rows });
+}
+sub api_import_status ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $id = $c->my_id // return $c->_jerr(403, 'No account for this request.');
+    my $row = eval { $c->imports->get($c->param('id'), $id) };
+    return $c->_jerr(503, 'The imports are not available right now (the database did not answer).') if $@;
+    return $c->_jerr(404, 'No such import.') unless $row;
+    return $c->render(json => $c->_import_json($row));
+}
+sub api_import_cancel ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $id = $c->my_id // return $c->_jerr(403, 'No account for this request.');
+    my $row = eval { $c->imports->get($c->param('id'), $id) };
+    return $c->_jerr(503, 'The imports are not available right now (the database did not answer).') if $@;
+    return $c->_jerr(404, 'No such import.') unless $row;
+    return $c->_jerr(409, "The import is $row->{state} already: nothing to cancel.", state => $row->{state}) unless $row->{state} =~ /^(?:queued|running)$/;
+    eval { $c->imports->cancel($row->{import_id}, $id) } or return $c->_jerr(409, 'The import ended meanwhile: nothing to cancel.');
+    return $c->render(json => $c->_import_json($c->imports->get($row->{import_id}, $id)));
+}
+sub api_import_failed ($c) { return $c->_failed_vcf // $c->_jerr(404, 'No failed cards kept for this import.') }
 
 # ---- Merge & fix as JSON: the tiers, a merge, every pair of a tier, not duplicates, the AI's suggestion, the consent -------------
 # tier=sure|likely|ai|all, several with commas or repeated; sure and likely when left out. The ai tier asks the model (after
@@ -1344,6 +1494,7 @@ pre.ai-notice{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size
 table.bdays td.dt{white-space:nowrap}table.bdays td.age,table.bdays td.in{color:var(--text-secondary);white-space:nowrap}table.bdays td.age{font-variant-numeric:tabular-nums}
 p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);overflow-wrap:anywhere}
 .empty a{color:var(--silver-medium);text-decoration:underline}
+.import-card{max-width:44rem;margin-bottom:var(--space-3)}.import-card .progress{margin:var(--space-2) 0}ul.import-errors{margin:var(--space-2) 0 0 var(--space-4);overflow-wrap:anywhere}
 @media (max-width:860px){.card__head .av--big{width:72px;height:72px;font-size:1.8rem}}
 </style></head><body class="app">
 % my $me = current();
@@ -1794,11 +1945,16 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 </main>
 
 @@ import.html.ep
-% layout 'contacts', title => 'Import', where => 'import';
+% layout 'contacts', title => ($one ? 'Import ' . $one->{file} : 'Import'), where => 'import';
 <main class="app__main">
 %= include '_toolbar'
+% if ($one) {
 <h2 class="hd">Import</h2>
-<p class="hint">A <strong>.vcf</strong> file (vCard 3.0 or 4.0: what a phone, Outlook, Thunderbird or Apple Contacts exports, any number of cards in one file) or <strong>Google's CSV</strong> (contacts.google.com: Export, "Google CSV"). A contact that is here already -- the same card imported before -- is left alone, so importing the same file twice adds nothing.</p>
+%= include '_import_card', r => $one, live => 1
+<div class="bar"><a class="btn btn-ghost" href="/import">Import another</a><a class="btn btn-ghost" href="/">Back to the contacts</a></div>
+% } else {
+<h2 class="hd">Import</h2>
+<p class="hint">A <strong>.vcf</strong> file (vCard 3.0 or 4.0: what a phone, Outlook, Thunderbird or Apple Contacts exports, any number of cards in one file) or <strong>Google's CSV</strong> (contacts.google.com: Export, "Google CSV"). A contact that is here already -- the same card imported before -- is left alone, so importing the same file twice adds nothing. Up to 50 MB.</p>
 <form class="ct" method="post" action="/import" enctype="multipart/form-data">
 <div class="form-row"><label class="form-label" for="file">File</label><input class="form-input" type="file" id="file" name="file" accept=".vcf,.csv,text/vcard,text/csv" required></div>
 % if (@{ $books->{live} } > 1) {
@@ -1810,8 +1966,75 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 % }
 <div class="bar"><button type="submit" class="btn btn-primary">Import</button><a class="btn btn-ghost" href="/">Cancel</a></div>
 </form>
+<p class="hint">A small file is in your contacts when this page comes back; a big one (hundreds or thousands of contacts, an export from Google) is imported in the background -- the page says how many contacts it found and follows the import, and you may leave it meanwhile. Your phone sees the contacts at its next sync.</p>
 <p class="hint">The command line does the same for a file already on the server: <code>sudo hearth contacts import you@<%= app->base_domain %> contacts.csv</code>.</p>
+%   if ($unavailable) {
+<p class="hint">Your earlier imports cannot be listed right now (the database did not answer).</p>
+%   } elsif (@$imports) {
+<h3>Your imports</h3>
+%     for my $r (@$imports) {
+%= include '_import_card', r => $r, live => 0
+%     }
+%   }
+% }
 </main>
+
+@@ _import_card.html.ep
+%# one import as a card: the file, what the scan found, the state, the progress or the counts, the first failures; `live` repaints it while it runs
+% my $open = $r->{state} eq 'queued' || $r->{state} eq 'running';
+% my $pill = $r->{state} eq 'done' ? ($r->{failed} ? 'pill--warn' : 'pill--ok') : $r->{state} eq 'failed' ? 'pill--error' : $r->{state} eq 'cancelled' ? 'pill--warn' : 'pill--info';
+% my %word = (done => ($r->{failed} ? 'done, with failures' : 'done'), running => 'importing', queued => 'waiting to start', failed => 'failed', cancelled => 'cancelled');
+<div class="panel import-card" id="import-<%= $r->{import_id} // 'x' %>" data-import="<%= $r->{import_id} // '' %>" data-state="<%= $r->{state} %>">
+<div class="panel__body">
+<p><% if (!$live && defined $r->{import_id}) { %><a href="/import/<%= $r->{import_id} %>"><strong><%= $r->{file} %></strong></a><% } else { %><strong><%= $r->{file} %></strong><% } %> <small class="meta">(<%= human_size($r->{size}) %><%= $r->{asked_at} ? ', ' . $r->{asked_at} =~ s/T/ /r =~ s/:\d\dZ$//r : '' %>)</small> <span class="pill <%= $pill %> import-state"><%= $word{ $r->{state} } // $r->{state} %></span></p>
+<p class="meta import-found"><%= $r->{cards_found} %> contact<%= $r->{cards_found} == 1 ? '' : 's' %> found<%= $r->{kind} eq 'csv' ? ' (Google CSV)' : '' %>: <%= $r->{with_email} %> with an email, <%= $r->{with_phone} %> with a phone<%= $r->{book} && $r->{book}{name} ? ", into $r->{book}{name}" : '' %>.</p>
+% if ($open) {
+%   my $p = $r->{progress};
+<div class="progress" aria-hidden="true"><div class="progress__bar import-bar" style="width:<%= $p->{total} ? int(100 * $p->{done} / $p->{total}) : 0 %>%"></div></div>
+<p class="hint import-progress"><%= $r->{state} eq 'queued' ? 'Importing in the background: it starts within the minute.' : "Importing in the background: $p->{done} of $p->{total} done ($r->{added} added, $r->{skipped} already there, $r->{failed} failed)." %></p>
+%   if ($live) {
+<form method="post" action="/import/<%= $r->{import_id} %>/cancel"><button type="submit" class="btn btn-ghost btn-sm">Cancel the import</button></form>
+%   }
+% } elsif ($r->{state} eq 'failed') {
+<p class="banner banner--error"><%= $r->{error} // 'The import failed.' %></p>
+<p class="meta"><%= $r->{summary} %> before it stopped.</p>
+% } else {
+<p class="import-summary"><%= $r->{summary} %><%= $r->{state} eq 'cancelled' ? ' -- cancelled after ' . $r->{progress}{done} . ' of ' . $r->{progress}{total} : '' %>.</p>
+% }
+% if (@{ $r->{errors} // [] }) {
+<details<%= $live ? ' open' : '' %>><summary class="hint">What failed (<%= scalar @{ $r->{errors} } %><%= $r->{failed} > @{ $r->{errors} } ? ' of ' . $r->{failed} : '' %>)</summary><ul class="import-errors">
+%   for my $e (@{ $r->{errors} }) {
+<li><strong><%= $e->{name} %></strong> <span class="meta">(card <%= $e->{card} %>)</span>: <%= $e->{why} %></li>
+%   }
+</ul></details>
+% }
+% if ($r->{failed_cards_path}) {
+<p><a class="btn btn-ghost btn-sm" href="/import/<%= $r->{import_id} %>/failed">Download the cards that failed (.vcf)</a></p>
+% }
+</div></div>
+% if ($live && $open && defined $r->{import_id}) {
+<noscript><meta http-equiv="refresh" content="5"></noscript>
+<script>
+(function () {
+  var card = document.getElementById('import-<%= $r->{import_id} %>'); if (!card) return;
+  function tick() {
+    fetch('/api/imports/<%= $r->{import_id} %>', { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.state) return setTimeout(tick, 5000);
+        if (j.state !== 'queued' && j.state !== 'running') { location.reload(); return; }
+        var p = j.progress, bar = card.querySelector('.import-bar'), text = card.querySelector('.import-progress'), pill = card.querySelector('.import-state');
+        if (pill) pill.textContent = j.state === 'running' ? 'importing' : 'waiting to start';
+        if (bar && p && p.total) bar.style.width = Math.floor(100 * p.done / p.total) + '%';
+        if (text) text.textContent = j.state === 'queued' ? 'Importing in the background: it starts within the minute.'
+          : 'Importing in the background: ' + p.done + ' of ' + p.total + ' done (' + j.added + ' added, ' + j.skipped + ' already there, ' + j.failed + ' failed).';
+        setTimeout(tick, 3000);
+      }, function () { setTimeout(tick, 5000); });
+  }
+  setTimeout(tick, 3000);
+})();
+</script>
+% }
 
 @@ fail.html.ep
 % layout 'contacts', title => 'Contacts', no_nav => 1;

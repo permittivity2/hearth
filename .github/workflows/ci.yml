@@ -827,6 +827,17 @@ jobs:
           denied=$(sudo hearth fleet ask "$ip" status 2>&1) && exit 1 || true                                              # denied: the command must fail (pipefail: no pipe here)...
           echo "$denied" | grep "refused: unknown key" >/dev/null                                                         # ...with the listener's reason
           sudo hearth fleet allow "$line" --from "$ip" >/dev/null
+          # a contacts import too big for its request (docs/contacts.md "Importing"): 300 cards without UIDs answered at once with
+          # 202 and queued as contacts.import; the requests worker writes them into Radicale's files; the same file again adds nothing
+          for i in $(seq 1 300); do printf 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bulk Person %d\r\nEMAIL:bulk%d@example.org\r\nEND:VCARD\r\n' $i $i; done > /tmp/bulk.vcf
+          curl -sS -b /tmp/jar -o /tmp/bulk.json -w "%{http_code}\n" -H "Host: contacts.example.com" -H "Origin: http://contacts.example.com" -F "file=@/tmp/bulk.vcf;type=text/vcard" http://127.0.0.1/api/import | grep -x 202 >/dev/null
+          BULK=$(python3 -c "import json; d = json.load(open('/tmp/bulk.json')); assert d['state'] == 'queued' and d['cards_found'] == 300, d; print(d['import_id'])")
+          sudo hearth fleet requests run --quiet
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/api/imports/$BULK | python3 -c "import json, sys; d = json.load(sys.stdin); assert d['state'] == 'done' and d['added'] == 300 and d['failed'] == 0, d"
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" "http://127.0.0.1/?q=Bulk+Person+150" | grep "Bulk Person 150" >/dev/null
+          curl -sS -b /tmp/jar -o /tmp/bulk.json -w "%{http_code}\n" -H "Host: contacts.example.com" -H "Origin: http://contacts.example.com" -F "file=@/tmp/bulk.vcf;type=text/vcard" http://127.0.0.1/api/import | grep -x 202 >/dev/null
+          sudo hearth fleet requests run --quiet
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" "http://127.0.0.1/api/imports/$(python3 -c "import json; print(json.load(open('/tmp/bulk.json'))['import_id'])")" | python3 -c "import json, sys; d = json.load(sys.stdin); assert d['state'] == 'done' and d['added'] == 0 and d['skipped'] == 300, d"
           # DNS-01 through the listener (docs/fleet.md): the box asks its own listener to publish a proof -- what the certbot
           # hook's `hearth dns challenge` does on a node without the dns feature (fleet.dns) -- the TXT record answers, clear
           # removes it, a name outside the realm is refused with 400 before anything runs

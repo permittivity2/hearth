@@ -9,6 +9,8 @@ use Hearth::Contacts::DAV;
 use Hearth::Contacts::Book;
 use Hearth::VIP;
 use Hearth::Util qw(slurp spew_atomic table errmsg);
+use Hearth::Contacts::Import ();
+use Sys::Hostname ();
 
 # Feature module `contacts`: an address book app at contacts.<base_domain> -- a list like the one
 # at contacts.google.com (Favorites first, then everyone, with a search box, labels, a Merge & fix
@@ -19,8 +21,16 @@ use Hearth::Util qw(slurp spew_atomic table errmsg);
 # is Hearth::Contacts::App behind /usr/bin/hearth-contacts (hearth-contacts.service, user
 # hearth-contacts); its daemon half -- the service account, /healthz, the restart after an upgrade,
 # the site behind the login -- is Hearth::Daemon's. It has no files of its own; of the database it
-# has one table, contacts.ai_consent (schema/contacts/001: who agreed to the AI notice of Merge & fix,
-# Hearth::Contacts::AI::Consent), migrated on every apply as the calendar's is.
+# has two tables, contacts.ai_consent (schema/contacts/001: who agreed to the AI notice of Merge & fix,
+# Hearth::Contacts::AI::Consent) and contacts.imports (schema/contacts/002: a person's imports, Hearth::Contacts::
+# Imports), migrated on every apply as the calendar's are.
+#
+# A person's import (docs/contacts.md "Importing"): the page, the API (contacts-import) and hearth-cli scan the upload and
+# answer at once; a file of a few cards is imported inside the request, a bigger one is kept in contacts.imports and done
+# by the requests worker on the node that holds the calendar's vip (request_import, the kind contacts.import) -- in
+# batches of import_budget seconds, its place saved as it goes, taken up again by the minute's housekeeping (minutely)
+# when a worker stopped. The worker writes the cards into Radicale's store itself (Hearth::Contacts::Files), as the
+# root verb does: thousands of CardDAV PUTs would take Radicale minutes.
 #
 # The data is the calendar feature's: /var/lib/radicale/collections/..., which the backup feature
 # archives through Hearth::Calendar::backup_paths and `hearth account deprovision --purge` removes
@@ -46,10 +56,22 @@ use Hearth::Util qw(slurp spew_atomic table errmsg);
 
 use Hearth::DB::Schema;
 
+# a person's import in the background (request_import below)
+use constant IMPORT_LEASE  => 120;      # seconds a worker holds an import before another may take it (renewed every 50 cards)
+use constant IMPORT_BUDGET => 45;       # seconds of writing a batch (features.contacts.import_budget); then the next batch is a request of its own
+use constant IMPORT_KEEP_DAYS => 30;    # finished imports stay this long (hearth contacts purge)
+use constant IMPORT_WARM   => 600;      # seconds Radicale may take to read a book of thousands of new cards (Hearth::Contacts::DAV::warm)
+
 sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{dav} = $o{dav}; $self->{migrate} = $o{migrate} }
 sub default_port ($self) { return 8086 }
 sub site_auth    ($self) { return 1 }
 sub trash_days   ($self) { return $self->fcfg->{trash_days} // 30 }
+# the site takes an import's upload of 50 MB (Hearth::Contacts::Import::MAX_BYTES; nginx's default is 1 MB) and a photo
+sub http_sites ($self) {
+    my @s = $self->SUPER::http_sites;
+    $_->{extra} = ($_->{extra} // '') . sprintf("    client_max_body_size %dm;\n", Hearth::Contacts::Import::MAX_BYTES() / Hearth::Contacts::Import::MB()) for @s;
+    return @s;
+}
 
 sub verbs ($self) {
     return (
@@ -168,10 +190,12 @@ sub cmd_accounts ($self, @args) {
     return 0;
 }
 
-# ---- import: a .vcf or Google's CSV, over CardDAV as the account --------------------------------
-# Cards go into --book, else the account's first address book, else a new "Contacts"; one whose UID is
-# in any of the account's books already (the trash too) is left alone, so the import can be run again
-# (Google's CSV has no UIDs: one is made from the row). Nothing of a card is printed -- counts only.
+# ---- import: a .vcf or Google's CSV into the account's address book ------------------------------------------------------
+# Cards go into --book, else the account's first address book, else a new "Contacts"; one whose UID is in any of the
+# account's books already (the trash too) is left alone, so the import can be run again (a card without a UID gets one
+# derived from it, Hearth::Contacts::Import::uid_of; Google's CSV makes one from the row). On the node whose Radicale is
+# live the cards are written into the store's files (Hearth::Contacts::Files); elsewhere over CardDAV as the account.
+# Nothing of a card is printed -- counts only.
 sub cmd_import ($self, @args) {
     my $o = $self->getopts(\@args, 'book=s');
     my ($email, $file) = @args;
@@ -181,33 +205,125 @@ sub cmd_import ($self, @args) {
     my $a = $self->identity->find($email) or die "no account $email\n";
     die "$email is deleted; only an active or disabled account takes contacts\n" if $a->{status} eq 'deleted';
     my $raw = slurp($file);
-    utf8::decode($raw);
-    my ($cards, $kind) = Hearth::Contacts::Book::parse_import($raw, $file);
-    die "nothing to import in $file: no VCARD and not a Google CSV\n" unless @$cards;
-    my $r = $self->import_cards(lc $email, $cards, book => $o->{book}, dry_run => $self->dry_run);
+    my $scan = eval { Hearth::Contacts::Import::scan(bytes => $raw, name => $file, max_bytes => length($raw) + 1) };
+    die "nothing to import in $file: no VCARD and not a Google CSV\n" unless $scan;
+    my $kind = $scan->{kind} eq 'csv' ? 'Google CSV into address book' : 'address book';
+    my $r = $self->import_cards(lc $email, $raw, name => $file, book => $o->{book}, dry_run => $self->dry_run);
     $self->say(sprintf('%s: %s "%s" (%s)', $email, $kind, $r->{book}{name}, $r->{book_new} ? ($self->dry_run ? 'would be created' : 'new') : 'exists'));
     $self->say(sprintf('  %s %d contact%s, %d already there%s', $self->dry_run ? 'would add' : 'added', $r->{added}, $r->{added} == 1 ? '' : 's', $r->{existed}, $r->{failed} ? "; $r->{failed} refused by the server" : ''));
     return $r->{failed} ? 1 : 0;
 }
-# { added, existed, failed, book, book_new }: the page's import and the verb share this
-sub import_cards ($self, $email, $cards, %o) {
+# { added, existed, failed, book, book_new } for a file's bytes: the verb's
+sub import_cards ($self, $email, $raw, %o) {
     my $dav = $self->dav;
+    my $text = Hearth::Contacts::Import::decode_text($raw);
+    my $kind = Hearth::Contacts::Import::kind_of($text, $o{name});
     my $books = Hearth::Contacts::Book::books($dav, $email);
     my ($book) = defined $o{book} ? (grep { lc $_->{name} eq lc $o{book} } @{ $books->{live} }) : @{ $books->{live} };
     my $new = !$book;
-    $book //= $o{dry_run} ? { name => ($o{book} // 'Contacts'), href => undef } : Hearth::Contacts::Book::make_book($dav, $email, $o{book} // 'Contacts', $books);
-    my %have;
-    for my $b (@{ $books->{live} }, ($books->{trash} // ())) { $have{ $_->{uid} } = 1 for grep { length $_->{uid} } @{ Hearth::Contacts::Book::entries($dav, $email, [$b]) } }
-    my %n = (added => 0, existed => 0, failed => 0);
-    for my $card (@$cards) {
-        my $uid = $card->uid;
-        unless (defined $uid && length $uid) { $uid = 'hearth-' . substr(Digest::SHA::sha1_hex(do { my $t = $card->to_string; utf8::encode($t); $t }), 0, 32); $card->add('UID', $uid) }
-        if ($have{$uid}++) { $n{existed}++; next }
-        if ($o{dry_run}) { $n{added}++; next }
-        my $r = eval { $dav->put($email, $book->{href} . Hearth::Contacts::Book::card_file($uid), $card->to_string, create => 1) };
-        if ($r && !$r->{stale}) { $n{added}++ } else { $n{failed}++ }
+    if ($o{dry_run}) {
+        $book //= { name => ($o{book} // 'Contacts'), href => undef };
+        my %have;
+        for my $b (@{ $books->{live} }, ($books->{trash} // ())) { $have{ $_->{uid} } = 1 for grep { length $_->{uid} } @{ Hearth::Contacts::Book::entries($dav, $email, [$b]) } }
+        my %n = (added => 0, existed => 0, failed => 0);
+        my $next = Hearth::Contacts::Import::cards(text => \$text, kind => $kind);
+        while (my (undef, $card) = $next->()) {
+            next unless $card;
+            my ($uid, undef, $legacy) = Hearth::Contacts::Import::uid_of($card);
+            if ($have{$uid}++ || (defined $legacy && $have{$legacy})) { $n{existed}++ } else { $n{added}++ }
+        }
+        return { %n, book => $book, book_new => $new };
     }
-    return { %n, book => $book, book_new => $new };
+    $book //= Hearth::Contacts::Book::make_book($dav, $email, $o{book} // 'Contacts', $books);
+    my $w = Hearth::Contacts::Import->new(dav => $dav, email => $email, book => $book->{slug}, files => ($self->calendar_held ? $self->import_files : undef));
+    $w->prepare;
+    my $st = $w->run(next => Hearth::Contacts::Import::cards(text => \$text, kind => $kind));
+    $w->warm(timeout => IMPORT_WARM);       # Radicale reads the new cards once now, not at the page's next look
+    return { added => $st->{added}, existed => $st->{skipped}, failed => $st->{failed}, book => $w->book, book_new => $new };
+}
+# the store's files as the import's way in (Hearth::Contacts::Files), where this process may become Radicale's user;
+# features.contacts.import_writer: dav keeps every import on CardDAV PUTs; not root: undef (CardDAV)
+sub import_files ($self) {
+    return undef if lc($self->fcfg->{import_writer} // '') eq 'dav';
+    return $self->{files} if exists $self->{files};          # a test's
+    return undef unless $> == 0;                              # only root may become Radicale's user (the worker, the verb)
+    require Hearth::Contacts::Files;
+    return Hearth::Contacts::Files->new(dir => collections_dir(), user => 'radicale');
+}
+
+# ---- a person's import, in the background: the kind contacts.import (docs/fleet.md "Admin requests and facts") ---------
+# The page (Hearth::Contacts::App) queues an import too big for its request as a row of contacts.imports (the upload's
+# bytes with it) and a fleet.requests row of this kind with { import_id, account_id }. The node that holds the calendar's
+# vip (the one whose Radicale is live; a node of its own: always) takes it: the row under a lease, the cards from where the
+# row's position says, written for import_budget seconds (45) with the place and the counts saved every 50 cards; then
+# done -- or the next batch queued as a request of its own, taken in the same minute's run. A worker that stops (a
+# restart, a crash) lets its lease run out and minutely() queues the import again: the cards it wrote are there by UID,
+# so nothing is written twice. A cancel from the page stops it at the next save.
+sub imports ($self) { return $self->{imports} //= do { require Hearth::Contacts::Imports; Hearth::Contacts::Imports->new(dbh => $self->dbh) } }
+sub requests ($self) { return $self->{requests} //= do { require Hearth::Fleet::Requests; Hearth::Fleet::Requests->new(dbh => $self->dbh) } }
+sub import_budget ($self) { my $b = $self->fcfg->{import_budget}; return (defined $b && $b =~ /^\d+$/ && $b >= 5) ? $b + 0 : IMPORT_BUDGET }
+sub admin_requests ($self) {
+    return ('contacts.import' => { summary => "a person's contact import (.vcf or Google CSV) queued from the contacts page, the API or hearth-cli: written into the account's address book on the node whose Radicale is live", code => 'request_import', serves => 'serves_import' });
+}
+sub serves_import ($self) { return $self->calendar_held ? 1 : 0 }
+sub _hostname ($self) { return eval { $self->cli->node->hostname } // Sys::Hostname::hostname() }
+sub request_import ($self, $args = {}) {
+    my $id = ref $args eq 'HASH' ? $args->{import_id} : undef;
+    die "contacts.import: import_id is required (a row of contacts.imports)\n" unless defined $id && $id =~ /^\d+$/;
+    my $store = $self->imports;
+    my $row = $store->get_any($id) or die "contacts.import: no import #$id (purged, or never made)\n";
+    return ("import #$id for $row->{email} is $row->{state} already") if $row->{state} =~ /^(?:done|failed|cancelled)$/;
+    $row = $store->take($id, node => $self->_hostname, lease => IMPORT_LEASE) or return ("import #$id for $row->{email}: another worker holds it");
+    my $t0 = time;
+    my $r = eval {
+        my $bytes = $store->bytes($id) // die "the file of import #$id is gone\n";
+        my $text = Hearth::Contacts::Import::decode_text($bytes);
+        undef $bytes;
+        my $w = Hearth::Contacts::Import->new(dav => $self->dav, email => $row->{email}, book => $row->{book}, files => $self->import_files, ($self->{import_clock} ? (clock => $self->{import_clock}) : ()));
+        $w->prepare;
+        $store->save($id, book => $w->book->{slug}, book_name => $w->book->{name}, lease => IMPORT_LEASE);
+        my $state = { (map { $_ => $row->{$_} } qw(position added skipped failed)), errors => $row->{errors}, failed_cards => $store->failed_cards($id, $row->{account_id}) };
+        my $save = sub ($st) { return $store->save($id, (map { $_ => $st->{$_} } qw(position added skipped failed)), errors => $st->{errors}, failed_cards => $st->{failed_cards}, lease => IMPORT_LEASE) };
+        my $r = $w->run(next => Hearth::Contacts::Import::cards(text => \$text, kind => $row->{kind}, skip => $row->{position}), state => $state, budget => $self->import_budget, save => $save);
+        # the cards written into the files: Radicale reads the book once now, in the background, not at the person's next look
+        if (!$r->{stopped} && $w->writes_files) { $store->save($id, lease => IMPORT_WARM + 60); $r->{warm} = $w->warm(timeout => IMPORT_WARM) }
+        $r;
+    };
+    if (my $e = $@) {
+        my $why = errmsg($e);
+        $store->finish($id, ok => 0, error => $why);
+        die "import #$id for $row->{email} ($row->{file_name}): $why\n";
+    }
+    my $line = sprintf('import #%d for %s (%s): ', $id, $row->{email}, $row->{file_name});
+    return ($line . "cancelled at card $r->{position} of $row->{cards_found}: " . Hearth::Contacts::Import::summary($r)) if $r->{stopped};
+    my $warm = defined $r->{warm} ? sprintf('; Radicale read the book in %.1f s', $r->{warm}) : '';
+    if ($r->{finished}) { $store->finish($id, ok => 1); return ($line . Hearth::Contacts::Import::summary($r) . sprintf(' (%d cards in %d s%s)', $row->{cards_found}, time - $t0, $warm), map { "  card $_->{card}: $_->{why}" } @{ $r->{errors} }) }
+    # the budget is spent: the next batch is a request of its own (this minute's run takes it when it has room)
+    $store->release($id);
+    my $rid = $self->requests->add(kind => 'contacts.import', args => { import_id => $id + 0, account_id => $row->{account_id} + 0 }, asked_by => $row->{email});
+    $store->set_request($id, $rid);
+    return ($line . sprintf('%d of %d cards so far (%s); goes on as request #%d', $r->{position}, $row->{cards_found}, Hearth::Contacts::Import::summary($r), $rid));
+}
+# the minute's housekeeping (Hearth::Fleet's requests run): an import whose worker stopped is queued again -- one node
+# takes each (FOR UPDATE SKIP LOCKED), the request the stopped worker left running is closed as failed
+sub minutely ($self) {
+    my $store = eval { $self->imports } or return ();
+    return () unless $store->tables_ok;
+    my $dbh = $self->dbh;
+    my @l;
+    $dbh->begin_work;
+    my $ok = eval {
+        for my $id ($store->stalled(minutes => 2)) {
+            my $row = $store->get_any($id) or next;
+            $self->requests->finish($row->{request_id}, ok => 0, result => "contacts.import: the worker stopped during import #$id; queued again") if $row->{request_id};
+            my $rid = $self->requests->add(kind => 'contacts.import', args => { import_id => $id + 0, account_id => $row->{account_id} + 0 }, asked_by => $row->{email});
+            $store->requeued($id, $rid);
+            push @l, sprintf('import #%d for %s stopped at card %d of %d: queued again as request #%d', $id, $row->{email}, $row->{position}, $row->{cards_found}, $rid);
+        }
+        1;
+    };
+    if ($ok) { $dbh->commit } else { my $e = errmsg($@); eval { $dbh->rollback }; push @l, "the stalled imports could not be queued again: $e" }
+    return @l;
 }
 
 # ---- export: every live contact as one .vcf ---------------------------------------------------------
@@ -251,6 +367,9 @@ sub cmd_purge ($self, @args) {
     }
     $self->say(sprintf('%s %d contact%s from the trash (older than %d day%s)%s%s', $self->dry_run ? 'would drop' : 'dropped', $n, $n == 1 ? '' : 's', $days, $days == 1 ? '' : 's',
                        $kept ? ", $kept newer kept" : '', $stamped ? ", $stamped without a date stamped today" : ''));
+    # the imports that ended more than IMPORT_KEEP_DAYS ago, with the cards that failed in them
+    my $gone = $self->dry_run ? 0 : eval { $self->imports->tables_ok ? $self->imports->purge(days => IMPORT_KEEP_DAYS) : 0 } // 0;
+    $self->say(sprintf('dropped %d finished import%s (older than %d days)', $gone, $gone == 1 ? '' : 's', IMPORT_KEEP_DAYS)) if $gone;
     return 0;
 }
 sub now_stamp () { my @t = gmtime; return sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1], $t[0]) }

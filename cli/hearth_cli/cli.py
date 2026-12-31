@@ -1052,6 +1052,8 @@ def run_one_file(cmd, args, ctx):
     fields = _form_fields(cmd, args)
     given = [getattr(args, abilities.dest(p, "a"), None) for p in cmd.positionals]
     local = given[0] if given else None
+    if local and local.startswith("@") and not os.path.isfile(local) and os.path.isfile(local[1:]):
+        local = local[1:]      # `contacts import @file.vcf`, as the command took the file's text before it took the file
     if not local or not os.path.isfile(local):
         raise ApiError(1, f"{local or '<file>'}: no such file")
     body = MultipartBody(fields, [("file", local, os.path.basename(local))])
@@ -1075,12 +1077,14 @@ def run_one_file(cmd, args, ctx):
                 break
             p = data.get("progress") or {}
             if not ctx.json and p.get("total"):
-                print(f"  {p.get('done', 0)} of {p['total']} events written", file=sys.stderr)
-    return _say_import(data, ctx)
+                print(f"  {p.get('done', 0)} of {p['total']} " + ("cards done" if "cards_found" in data else "events written"), file=sys.stderr)
+    return _say_import(data, ctx, os.path.basename(local))
 
 
-def _say_import(data, ctx):
+def _say_import(data, ctx, local=None):
     """One line about an import's row: done with its counts, queued with its id, failed with why; -j prints the row."""
+    if "cards_found" in data:
+        return _say_contacts_import(data, ctx, local)
     state = data.get("state")
     if state == "done":
         cals = ", ".join(f"\"{c.get('name')}\"" + (" (new)" if c.get("made") else "") for c in data.get("calendars") or [])
@@ -1091,6 +1095,32 @@ def _say_import(data, ctx):
         return 1
     ctx.say(f"queued {data.get('file')} as import {data.get('import_id')} ({state}): a calendar node imports it within the minute; "
             f"{PROG} cal import-status {data.get('import_id')} follows it (or --wait next time)", data)
+    return 0
+
+
+def _say_contacts_import(data, ctx, local=None):
+    """contacts import: the counts of one done at once (200: cards, added, existed) or of a row (202, --wait: added, skipped)."""
+    state = data.get("state")
+    book = data.get("book") or {}
+    into = f" into {book.get('name')}" if isinstance(book, dict) and book.get("name") else ""
+    if state == "done":
+        added = data.get("added", 0)
+        there = data.get("existed", data.get("skipped", 0))
+        failed = data.get("failed", 0)
+        line = f"imported {data.get('file') or local or 'the file'}{into}: {added} added, {there} already there, {failed} failed"
+        errs = [e for e in (data.get("errors") or []) if isinstance(e, dict)]
+        if errs:
+            line += "; " + "; ".join(f"card {e.get('card')} ({e.get('name')}): {e.get('why')}" for e in errs[:5])
+        if data.get("failed_cards_path"):
+            line += f"; the failed cards: {PROG} contacts import-failed {data.get('import_id')}"
+        ctx.say(line, data)
+        return 1 if failed else 0
+    if state in ("failed", "cancelled"):
+        ctx.say(f"the import of {data.get('file')} {'failed: ' + (data.get('error') or 'no reason given') if state == 'failed' else 'was cancelled'} "
+                f"({data.get('added', 0)} added, {data.get('skipped', 0)} already there before it stopped)", data)
+        return 1
+    ctx.say(f"{data.get('cards_found')} contacts found in {data.get('file')}: importing in the background as import {data.get('import_id')} ({state}); "
+            f"{PROG} contacts import-status {data.get('import_id')} follows it (or --wait next time)", data)
     return 0
 # END calendar import
 
@@ -1149,7 +1179,7 @@ def add_ability_parser(parent, cmd):
         p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", help=rec.get("about") or f"the {rec['name']}")
     for rec in cmd.positionals:
         nargs = {"1": None, "?": "?", "+": "+", "*": "*"}[rec["nargs"]]
-        help_text = ("the local image (JPEG, PNG, GIF or WebP, 2 MB at most)" if cmd.ability["id"] == "contacts-set-photo" else "the local file (.ics, .ical or .zip), streamed up") if cmd.one_file else "local files and folders (a folder goes up whole, with its path)" if cmd.multipart else _field_help(rec)
+        help_text = ("the local image (JPEG, PNG, GIF or WebP, 2 MB at most)" if cmd.ability["id"] == "contacts-set-photo" else "the local file (.vcf or a Google CSV, 50 MB at most), streamed up" if cmd.ability["id"] == "contacts-import" else "the local file (.ics, .ical or .zip), streamed up") if cmd.one_file else "local files and folders (a folder goes up whole, with its path)" if cmd.multipart else _field_help(rec)
         p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", nargs=nargs, help=help_text)
     for rec in cmd.options:
         # a required field is checked after parsing (run_ability), since --body or --body-file may carry it

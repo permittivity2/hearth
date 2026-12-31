@@ -14,7 +14,11 @@ use Hearth::API::Abilities ();
 #   POST   /api/v1/contacts {...}                    contacts-create  -> POST   /api/contacts
 #   GET    /api/v1/contacts/trash                    contacts-trash   -> GET    /api/trash
 #   GET    /api/v1/contacts/labels                   contacts-labels  -> GET    /api/labels
-#   POST   /api/v1/contacts/import                   contacts-import  -> POST   /api/import   (the body as it came: JSON {text}, a .vcf, multipart)
+#   POST   /api/v1/contacts/import                   contacts-import  -> POST   /api/import   (the body as it came: JSON {text}, a .vcf, multipart; 200 done or 202 queued)
+#   GET    /api/v1/contacts/imports?limit=           contacts-imports        -> GET  /api/imports
+#   GET    /api/v1/contacts/imports/<id>             contacts-import-status  -> GET  /api/imports/<id>
+#   POST   /api/v1/contacts/imports/<id>/cancel      contacts-import-cancel  -> POST /api/imports/<id>/cancel
+#   GET    /api/v1/contacts/imports/<id>/failed      contacts-import-failed  -> GET  /api/imports/<id>/failed   (text/vcard)
 #   GET    /api/v1/contacts/duplicates?tier=         contacts-duplicates      -> GET  /api/duplicates   (tier=ai: the AI's answer may take a while -- the long timeout)
 #   POST   /api/v1/contacts/merge {keep, drop}       contacts-merge           -> POST /api/merge
 #   POST   /api/v1/contacts/merge/all {tier}         contacts-merge-all       -> POST /api/merge/all
@@ -36,7 +40,7 @@ use Hearth::API::Abilities ();
 #   PUT    /api/v1/contacts/<uid>/photo              contacts-set-photo    -> PUT    /api/contacts/<uid>/photo   (the body as it came: an image, multipart, JSON)
 #   DELETE /api/v1/contacts/<uid>/photo              contacts-remove-photo -> DELETE /api/contacts/<uid>/photo
 #
-# books, trash, labels, import, duplicates, merge, not-duplicates and ai-consent are registered before contacts-get, so
+# books, trash, labels, import, imports, duplicates, merge, not-duplicates and ai-consent are registered before contacts-get, so
 # /contacts/trash is never read as a uid (a card whose uid is one of those words is reached through the page).
 
 sub register ($class, $app) {
@@ -62,7 +66,14 @@ sub contacts_list ($c) { return relay($c, path => '/api/contacts', query => quer
 sub contacts_create ($c) { return relay($c, path => '/api/contacts', method => 'POST', body => 1) }
 sub contacts_trash ($c) { return relay($c, path => '/api/trash') }
 sub contacts_labels ($c) { return relay($c, path => '/api/labels') }
-sub contacts_import ($c) { return relay($c, path => '/api/import', method => 'POST', body => 1) }
+sub contacts_import ($c) { return relay($c, path => '/api/import', method => 'POST', body => 1, query => query($c)) }
+# ---- BEGIN contacts import: a queued import's row, the list, the cancel, the failed cards (docs/contacts.md "Importing") ----
+sub import_id ($c) { my $id = $c->param('import_id') // ''; return $id if $id =~ /^\d{1,18}$/; $c->api_error(404, 'No such import.'); return undef }
+sub contacts_imports ($c) { return relay($c, path => '/api/imports', query => query($c)) }
+sub contacts_import_status ($c) { my $id = import_id($c) // return; return relay($c, path => "/api/imports/$id") }
+sub contacts_import_cancel ($c) { my $id = import_id($c) // return; return relay($c, path => "/api/imports/$id/cancel", method => 'POST') }
+sub contacts_import_failed ($c) { my $id = import_id($c) // return; return relay($c, path => "/api/imports/$id/failed", stream => 1) }
+# ---- END contacts import ----
 # Merge & fix (docs/contacts.md "Merge & fix"): the tiers, a merge, a tier merged whole, not duplicates, the AI's merged card, the consent.
 # An AI call waits on the model: stream => 1 gives the relay its long timeout (the app's own is 240 s)
 sub contacts_duplicates ($c) { my $q = query($c); return relay($c, path => '/api/duplicates', query => $q, ($q =~ /\b(?:ai|all)\b/ ? (stream => 1) : ())) }

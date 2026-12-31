@@ -15,6 +15,7 @@ use parent 'Hearth::Calendar::DAV';
 #   $dav->put($email, $href, $vcf, create => 1 | etag => $e)   { status, etag, stale }
 #   $dav->delete($email, $href, etag => $e)         { status, stale, gone }
 #   $dav->mkaddressbook($email, $href, $name)       { status } or { exists => 1 }   (an extended MKCOL, RFC 5689)
+#   $dav->warm($email, $href, timeout => 600)       Radicale reads (and caches) every card of the book: the seconds it took
 
 my %NS = (D => 'DAV:', CR => 'urn:ietf:params:xml:ns:carddav');
 
@@ -61,6 +62,21 @@ sub put ($self, $email, $href, $vcf, %o) {
     return { status => $r->{status}, stale => 1 } if $r->{status} == 412;
     Hearth::Calendar::DAV::_fail('PUT', $r) unless $r->{status} =~ /^20[014]$/;
     return { status => $r->{status}, etag => Hearth::Calendar::DAV::_etag($r) };
+}
+
+# Radicale reads every card of a collection once to cache it (a parse each, ~30 ms a card on a busy node): cards written
+# into its files by an import (Hearth::Contacts::Files) are read at the next request that lists the book. warm() is that
+# request, made by the import's worker with a timeout of its own (the page's 10 s would not do for thousands), so the
+# person's first look at the list after an import finds the cache ready. Returns the seconds it took; dies on a refusal.
+sub warm ($self, $email, $href, %o) {
+    require Time::HiRes;
+    my $t0 = Time::HiRes::time();
+    my $body = qq{<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>};
+    my %h = ('X-Remote-User' => lc $email, Depth => 1, 'Content-Type' => 'application/xml; charset=utf-8');
+    my $r = $self->{warm_http} ? $self->{warm_http}->('PROPFIND', $self->{base} . $href, \%h, $body)
+          : do { my $x = HTTP::Tiny->new(timeout => $o{timeout} // 600, max_redirect => 0)->request('PROPFIND', $self->{base} . $href, { headers => \%h, content => $body }); { status => $x->{status} } };
+    die "the calendar server answered $r->{status} to PROPFIND\n" unless $r->{status} == 207;
+    return Time::HiRes::time() - $t0;
 }
 
 # the first address book: an extended MKCOL naming the resource type, as DAVx5 and iOS send it

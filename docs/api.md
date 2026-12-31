@@ -565,8 +565,19 @@ over a phone's with 409 and the stored card in `current`), `DELETE /contacts/{ui
 /contacts/trash`, `POST /contacts/{uid}/restore`, `GET /contacts/labels` (in use, with counts), `POST
 /contacts/{uid}/labels {labels}`, `DELETE /contacts/{uid}/labels/{label}`, `POST|DELETE /contacts/{uid}/star` (the
 Favorites: the category Starred, a group on a phone), `GET /contacts/{uid}/vcard` (text/vcard, a download), `POST
-/contacts/import` (a .vcf or a Google CSV: `{text, book, name}` as JSON, the file as the body with its type, or a
-multipart `file`; a card there already is left alone). **Merge & fix** (`docs/contacts.md`, "Merge & fix"): `GET
+/contacts/import` (a .vcf or a Google CSV: `{text, book, name}` as JSON, the file as the body with its type and
+`?name=&book=`, or a multipart `file`; a card there already is left alone). **The import answers two ways -- an app must
+take both** (`docs/contacts.md`, "Importing"): a file of 200 cards or fewer that can be written in about ten seconds is
+imported in the request, **200** with the answer it always had (`ok, cards, added, existed, failed, book`) and, added beside
+it, `import_id`, `state` "done", `cards_found`, `status_path`; a bigger one is queued and answered at once, **202** with the
+import's row: `ok, cards, import_id, state` ("queued"), `file, size, kind` (vcard | csv), `cards_found, with_email,
+with_phone`, `book` ({slug, name} once known, else null), `progress {done, total}`, `added, skipped, updated` (always 0),
+`failed`, `errors` ([{card, name, why}], the first 20), `error`, `asked_at, started_at, ended_at`, `status_path`,
+`failed_cards_path` (null until a card failed), `summary`. Follow it with `GET /contacts/imports/{import_id}`
+(contacts-import-status, the same row; `state` queued | running | done | failed | cancelled); `GET
+/contacts/imports[?limit=]` (contacts-imports: the account's own, newest first, kept 30 days), `POST
+/contacts/imports/{import_id}/cancel` (contacts-import-cancel: the row, cancelled; 409 with `state` once it ended), `GET
+/contacts/imports/{import_id}/failed` (contacts-import-failed: the cards that failed as a .vcf; no MCP tool). **Merge & fix** (`docs/contacts.md`, "Merge & fix"): `GET
 /contacts/duplicates?tier=sure|likely|ai|all` (the pairs of cards that may be one person, each with the card to keep,
 the other, the tier, a confidence and why in sentences; sure and likely when `tier` is left out; `ai` sends the
 name, nickname, emails, phones, company and birthday of every card to the realm's AI and answers its pairs plus a
@@ -1243,8 +1254,10 @@ mails the two the invitation; `cal edit family 7f3a9c.ics --to-calendar work` mo
 invitation in your calendar; `cal invitations` and `cal answer 7 accepted` for the ones from this realm; `cal setcal family --color '#2E8B57'`,
 `cal rmcal old --confirm true`; <!-- BEGIN calendar import -->`cal import export.zip --wait` streams a
 calendar file up and, when the server queued it for the background, polls `cal import-status` every two seconds until the counts
-are in; `cal import family.ics --calendar family --replace`; `cal imports` is the table of the account's imports<!-- END calendar import -->), `contacts books|ls|show|new|edit|rm|trash|restore|labels|label|unlabel|star|unstar|vcard|import`
-(`contacts new --given Ann --family Other --emails ann@example.com --labels Friends`; `contacts label <uid> Work Friends`; `contacts import @contacts.vcf`;
+are in; `cal import family.ics --calendar family --replace`; `cal imports` is the table of the account's imports<!-- END calendar import -->), `contacts books|ls|show|new|edit|rm|trash|restore|labels|label|unlabel|star|unstar|vcard|import|imports|import-status|import-cancel|import-failed`
+(`contacts new --given Ann --family Other --emails ann@example.com --labels Friends`; `contacts label <uid> Work Friends`; `contacts import contacts.vcf --wait` (the file streamed as a multipart part; a big one is followed with
+`contacts import-status` every two seconds; `@contacts.vcf` still works); `contacts imports`, `contacts import-cancel <id>`,
+`contacts import-failed <id> -o failed.vcf`;
 `contacts vcard <uid> -o ann.vcf`), Merge & fix as `contacts dups [--tier sure|likely|ai|all]` (a table: keep, drop, tier, why), `contacts merge <keep> <drop>`,
 `contacts merge-all [--tier sure|likely] [--yes]` (a built-in: shows the pairs and asks first), `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
 `contacts ai-consent [--agree|--withdraw]` (a built-in: prints the notice and asks before agreeing); and for an administrator `admin accounts
