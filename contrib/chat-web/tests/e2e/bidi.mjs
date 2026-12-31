@@ -8,7 +8,7 @@ import path from 'node:path';
 
 export const KEY = { Tab: '', Enter: '', Space: ' ', ArrowRight: '', ArrowLeft: '', ArrowDown: '', ArrowUp: '', Shift: '', Backspace: '' };
 
-export async function launch({ firefox = process.env.FIREFOX || 'firefox' } = {}) {
+export async function launch({ firefox = process.env.FIREFOX || 'firefox', prefs = {} } = {}) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-ff-'));
   fs.writeFileSync(path.join(profile, 'user.js'), [
     'user_pref("browser.shell.checkDefaultBrowser", false);',
@@ -16,6 +16,7 @@ export async function launch({ firefox = process.env.FIREFOX || 'firefox' } = {}
     'user_pref("browser.startup.homepage_override.mstone", "ignore");',
     'user_pref("dom.security.https_only_mode", false);',
     'user_pref("permissions.default.desktop-notification", 2);',
+    ...Object.entries(prefs).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`),
   ].join('\n'));
   const port = 30000 + Math.floor(Math.random() * 20000);
   const proc = spawn(firefox, ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', String(port)], { stdio: 'ignore' });

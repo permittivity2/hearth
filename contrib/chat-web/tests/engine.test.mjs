@@ -67,6 +67,7 @@ test('a first chat lands in Requests; accepting it; messages both ways, a reply,
   let list = bob.conversations();
   assert.equal(list.length, 1);
   assert.equal(list[0].request, true, 'a stranger\'s first chat is a request');
+  assert.ok(!bob.thread(gid).messages.some((m) => /Warning/.test(m.text || '')), 'no warning: every member is on its signed device list');
   assert.ok(bob.events.some(([t, d]) => t === 'arrived' && d.count >= 1));
   await bob.answerRequest(gid, 'accept');
   assert.equal(bob.conversations()[0].request, false);

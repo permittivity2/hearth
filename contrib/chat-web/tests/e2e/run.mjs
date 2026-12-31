@@ -238,6 +238,7 @@ try {
   await click(tb, '.hc-conv');
   await b.waitFor(tb, `!!document.querySelector('.hc-request')`, 'the request banner');
   check((await text(tb, '.hc-msgs')).includes(CANARY), 'bob reads ann\'s message (the canary reaches the client: the checks below are not vacuous)');
+  check(!(await text(tb, '.hc-msgs')).includes('Warning'), 'no warning in a normal conversation (every member on its signed device list)');
   await shootAll(tb, '06-request-thread');
   await clickText(tb, '.hc-request button', 'Accept');
   await b.waitFor(tb, `!document.querySelector('.hc-request') && !!document.querySelector('.hc-composer')`, 'accepted');

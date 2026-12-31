@@ -302,7 +302,8 @@ export class Engine {
         const m = M(gid);
         m.request = !!e.request; m.inviter = e.inviter || null; m.last_ts = this.now(); m.active = true;
         this.addSystem(gid, e.inviter && e.inviter !== this.address ? `${e.inviter} started this conversation with you.` : 'You joined.');
-        for (const p of e.problems || []) this.addSystem(gid, `Warning: ${p}`);
+        // the core's problems at the join are about lists this device had not fetched yet: the check below, once
+        // every member's list is here, says what is still wrong
         if (e.inviter !== this.address) arrived++;
       } else if (e.type === 'message') {
         const m = M(gid);
