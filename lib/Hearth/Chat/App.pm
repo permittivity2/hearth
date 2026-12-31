@@ -88,7 +88,9 @@ sub csp ($self) {
     my $bd = $self->base_domain // 'localhost';
     return join '; ', "default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "worker-src 'self'", "connect-src 'self' wss://chat.$bd",
                       "img-src 'self' blob: data:", "media-src 'self' blob:", "style-src 'self'", "font-src 'self'", "manifest-src 'self'",
-                      "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self' https://login.$bd";
+                      "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self' https://login.$bd",
+                      # Trusted Types: every HTML sink refused but through the one policy the web client makes (hearth-chat)
+                      "require-trusted-types-for 'script'", "trusted-types hearth-chat";
 }
 
 sub startup ($self) {
@@ -684,7 +686,7 @@ __DATA__
 % my $me = current();
 <%= theme_header app => 'Chat', email => ($me ? $me->{email} // '' : ''), home => '/' %>
 <div class="app__body"><main class="app__main">
-<div id="chat-app" data-api="/api" data-live="/api/live" data-version="<%= $version %>"></div>
+<div id="chat-app" data-api="/api" data-live="/api/live" data-version="<%= $version %>" data-address="<%= $me ? lc($me->{email} // '') : '' %>"></div>
 <noscript><p class="chat-noscript">Chat runs in the browser and needs JavaScript. For the strongest privacy use the app.</p></noscript>
 </main></div>
 <%= theme_footer %>

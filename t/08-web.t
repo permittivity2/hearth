@@ -123,6 +123,10 @@ like $t, qr/root \/srv\/wiki;\n\s+index index\.html index\.htm;\n\s+location \/ 
     my $tp = $wa->render($bya{app});
     like $tp, qr/auth_request \/_hearth\/auth;.*?proxy_pass http:\/\/127\.0\.0\.1:3000;\n\s+proxy_set_header X-Hearth-Account \$hearth_account;\n\s+proxy_set_header X-Hearth-Email \$hearth_email;\n\s+proxy_set_header X-Hearth-Roles \$hearth_roles;\n\s+proxy_set_header X-Remote-User \$hearth_email;/s, 'proxied app learns who it is from X-Hearth-* headers (and X-Remote-User)';
     unlike $w->render($by{wiki}), qr/auth_request/, 'a plain site has none of it';
+    # a module's WebSocket path (the chat's /api/live): its own location with the login check, the upgrade, no buffering
+    my $tw = $wa->render({ %{ $bya{app} }, websocket => ['/api/live'] });
+    like $tw, qr{location = /api/live \{\n\s+auth_request /_hearth/auth;.*?proxy_pass http://127\.0\.0\.1:3000;.*?proxy_http_version 1\.1;.*?proxy_set_header Upgrade \$http_upgrade;\n\s+proxy_set_header Connection \$http_connection;\n\s+proxy_buffering off;\n\s+proxy_read_timeout 120s;}s, 'a WebSocket path: the login check, the upgrade, no buffering, a read timeout past the heartbeat';
+    unlike $tp, qr/Upgrade/, 'a site without one: no upgrade lines';
     unlink "$d/config.d/login.yml";
 }
 # the login feature itself (its real module) brings two sites on the one daemon: login.<bd> and account.<bd>, where

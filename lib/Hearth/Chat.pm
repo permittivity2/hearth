@@ -44,16 +44,12 @@ use Time::HiRes ();
 sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{migrate} = $o{migrate} }
 sub default_port ($self) { return 8089 }
 sub site_auth    ($self) { return 1 }
-# the live connection (wss://chat.<bd>/api/live) is a WebSocket: nginx passes the client's Upgrade and Connection on (without
-# them the daemon saw a plain GET and answered 404 through the site; the M1 proof had held its socket on the daemon's port)
-sub http_sites ($self) {
-    my ($site) = $self->SUPER::http_sites;
-    $site->{proxy_headers} = { Upgrade => '$http_upgrade', Connection => '$http_connection' };
-    return ($site);
-}
 # the edges keep one client address on one chat node (docs/edge.md "Balance"): a client's long connections and its
 # relay reads land where its last ones did, and a node leaving the pool moves only its own clients
 sub default_balance ($self) { return 'hash' }
+# the live connection (docs/chat.md "The live connection") is a WebSocket: nginx carries the upgrade on /api/live, with a read
+# timeout well past the daemon's 25-second heartbeat
+sub http_sites ($self) { return map { { %$_, websocket => ['/api/live'] } } $self->SUPER::http_sites }
 
 sub dbh ($self) {
     return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load);

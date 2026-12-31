@@ -169,6 +169,7 @@ sub sites ($self) {
                            (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), (defined $hs->{role} ? (role => $hs->{role}) : ()), ($hs->{yield} ? (yield => 1) : ()), (defined $hs->{service} && $hs->{service} =~ /^[a-z]+$/ ? (service => $hs->{service}) : ()),
                            ($kind eq 'redirect' && exists $hs->{keep_path} && !$hs->{keep_path} ? (keep_path => 0) : ()),
                            (ref $hs->{proxy_headers} eq 'HASH' && $kind eq 'proxy' ? (proxy_headers => $hs->{proxy_headers}) : ()),
+                           (ref $hs->{websocket} eq 'ARRAY' && $kind eq 'proxy' ? (websocket => [ grep { defined && m{^/[A-Za-z0-9/_.-]*$} } @{ $hs->{websocket} } ]) : ()),
                            (defined $hs->{metrics} && $kind eq 'proxy' ? (metrics => $hs->{metrics} =~ s{/+$}{}r) : ()),
                            (defined $hs->{limit} && !@lp && $kind eq 'proxy' ? (limit => $hs->{limit}) : ()),
                            (defined $hs->{balance} ? (balance => $hs->{balance}) : ()) };
@@ -532,10 +533,17 @@ EOT
         $limit_pre = ($wide ? '    ' . $req->($l) . "\n" : '') . "    limit_req_status 429;\n    error_page 429 = \@hearth_too_many;\n    location \@hearth_too_many {\n        default_type application/json;\n        return 429 '{\"error\": \"too many requests\"}';\n    }\n";
         $limit_paths .= "    location = $_ {\n" . ($wide ? '        ' . $req->($l) . "\n" : '') . '        ' . $req->($l->{paths}{$_}) . "\n$auth_in$proxy    }\n" for sort keys %{ $l->{paths} // {} };
     }
+    # a module's WebSocket paths (websocket: [paths], the chat's /api/live): a location each that passes like location / and
+    # carries the upgrade -- HTTP/1.1 with the client's Upgrade and Connection headers, no buffering, a read timeout well
+    # past the daemon's heartbeat (a socket quiet longer than proxy_read_timeout is closed by nginx)
+    my $ws_paths = $site->{kind} ne 'proxy' ? '' : join '', map {
+        "    location = $_ {\n$auth_in$proxy        proxy_set_header Upgrade \$http_upgrade;\n        proxy_set_header Connection \$http_connection;\n"
+      . "        proxy_buffering off;\n        proxy_read_timeout " . ($site->{websocket_timeout} // 120) . "s;\n        proxy_send_timeout " . ($site->{websocket_timeout} // 120) . "s;\n    }\n"
+    } @{ $site->{websocket} // [] };
     my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
 $metrics$own$auth_pre$limit_pre    location / {
 $auth_in$proxy    }
-$limit_paths$extra
+$ws_paths$limit_paths$extra
 EOT
 $metrics$auth_pre    root $site->{root};
     index $index;

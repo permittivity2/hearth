@@ -226,6 +226,7 @@ unlike join("\n", grep { /^hearth_chat_/ } split /\n/, $metrics), qr/\{(?!app="c
 my $p = Test::Mojo->new($chat);
 $p->get_ok('/' => H('bob'))->status_is(200)->text_is('main p.soon' => 'Coming end of Q1 2027 or before')
   ->header_like('Content-Security-Policy' => qr/^default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; /)->header_like('Content-Security-Policy' => qr/frame-ancestors 'none'/)
+  ->header_like('Content-Security-Policy' => qr/; require-trusted-types-for 'script'; trusted-types hearth-chat$/, 'Trusted Types: only the client\'s one policy')
   ->header_unlike('Content-Security-Policy' => qr/unsafe-inline|https?:\/\/(?!login\.example\.com)/, 'nothing inline, nothing from another site')
   ->header_like('Content-Security-Policy' => qr/connect-src 'self' wss:\/\/chat\.example\.com/)->header_is('X-Content-Type-Options' => 'nosniff');
 my $html = $p->tx->res->body;
@@ -242,7 +243,8 @@ open my $mf, '>', "$webdir/chat-web.sha256" or die; print $mf map { sha256_hex($
 my $sri = 'sha256-' . encode_base64(Digest::SHA::sha256($files{'app.js'}), '');
 $p->get_ok('/' => H('bob'))->status_is(200)->element_exists('#chat-app', 'the shell')->element_exists_not('p.soon')
   ->element_exists(qq{script[type="module"][src="/app/app.js"][integrity="$sri"]}, 'the entry with its integrity hash from the manifest')
-  ->element_exists('link[href="/app/app.css"][integrity]', 'the client\'s stylesheet with its hash')->element_exists('header.topbar', 'the realm\'s header');
+  ->element_exists('link[href="/app/app.css"][integrity]', 'the client\'s stylesheet with its hash')
+  ->element_exists('#chat-app[data-address="bob@example.com"]', 'the signed-in address for the client')->element_exists('header.topbar', 'the realm\'s header');
 $html = $p->tx->res->body;
 unlike $html, qr/<script(?![^>]*\bsrc=)/i, 'the shell: no inline script either';
 $p->get_ok('/app/app.js' => H('bob'))->status_is(200)->content_is($files{'app.js'})->content_type_like(qr{javascript})->header_like('Content-Security-Policy' => qr/default-src 'none'/);
