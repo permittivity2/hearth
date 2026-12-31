@@ -131,7 +131,9 @@ sub _csv_row ($self, $r) {
     my $c = $r->{card};
     my $nm = $c->n;
     my @em = @{ $r->{emails} }; my @tel = @{ $r->{tels} }; my @adr = $c->adrs; my @url = $c->urls;
-    my @labels = ('* myContacts', ($r->{starred} ? '* starred' : ()), @{ $r->{labels} });
+    # every contact is in Google's myContacts (written once, as Google does); a card from a Google vCard export carries it as
+    # CATEGORIES:myContacts too, which the import drops again: written twice it would not come back the same
+    my @labels = ('* myContacts', ($r->{starred} ? '* starred' : ()), grep { lc $_ ne 'mycontacts' } @{ $r->{labels} });
     return _csv_line(
         $c->fn, (map { $nm->{$_} // '' } qw(given additional family prefix suffix)), $c->nickname,
         $c->org, $c->title, join(', ', $c->org_units), $c->bday, $c->note, join(' ::: ', @labels),

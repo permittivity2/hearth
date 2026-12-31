@@ -450,6 +450,22 @@ sub google_csv_card ($hdr, $r) {
             push @adr, { %a, type => _gtype($get->("Address $i - Type", "Address $i - Label"), \%G_EMAIL) } if grep { length } values %a;
         }
         $card->set_emails(\@em); $card->set_tels(\@tel); $card->set_adrs(\@adr); $card->set_urls(\@url);
+        # a label that names no kind ("Büro": a custom label in Google's CSV, or a phone's item1.X-ABLabel as Hearth's export
+        # writes it) stays the entry's label: an itemN group with its X-ABLabel, the way a phone writes one
+        my $item = 0;
+        for my $set ([ 'EMAIL', 'E-mail', \%G_EMAIL ], [ 'TEL', 'Phone', \%G_TEL ]) {
+            my ($name, $col, $map) = @$set;
+            my @p = grep { $_->{name} eq $name } @{ $card->{props} };
+            my $k = 0;
+            for my $i (1 .. 20) {
+                next unless length $get->("$col $i - Value");
+                my $p = $p[ $k++ ] or last;
+                my $l = _trim($get->("$col $i - Type", "$col $i - Label")) =~ s/^\*\s*//r;
+                next if !length $l || exists $map->{ lc $l } || lc $l eq 'other';
+                $p->{group} = 'item' . ++$item;
+                push @{ $card->{props} }, { group => $p->{group}, name => 'X-ABLABEL', params => {}, value => escape($l) };
+            }
+        }
         my @labels = map { s/^\*\s*//r } grep { length } map { _trim($_) } split /\s*:::\s*/, $get->('Group Membership', 'Labels');
         @labels = map { lc $_ eq 'starred' ? 'Starred' : $_ } grep { lc $_ ne 'mycontacts' } @labels;
         $card->set_categories(\@labels);

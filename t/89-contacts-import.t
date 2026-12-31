@@ -184,13 +184,19 @@ my $files = Hearth::Contacts::Files->new(dir => $coll, user => 'radicale', as_ro
     eval { $files->write('nobody@home.test', 'contacts', [ [ 'a.vcf', 'x' ] ]) }; like $@, qr/^the address book's directory is not there/;
     ok !$files->usable('nobody@home.test'), 'not usable without the account\'s directory';
 }
-# the warm-up's request: a PROPFIND of the book's ETags as the account
+# the warm-up's request: a sync-collection of the book's ETags as the account -- the page's own request, so Radicale's first
+# sync (a history entry per card: 48 s for 3,000 on hearth-sb53) is paid here, not by the page; a server that will not sync: a PROPFIND
 {
     require Hearth::Contacts::DAV;
     my $real = Hearth::Contacts::DAV->new(base => 'http://127.0.0.1:5232');
     my @seen; $real->{warm_http} = sub (@r) { push @seen, \@r; return { status => 207 } };
     ok defined $real->warm('Ann@Home.test', '/ann%40home.test/contacts/', timeout => 5), 'warmed';
-    is_deeply [ @{ $seen[0] }[0, 1] ], [ 'PROPFIND', 'http://127.0.0.1:5232/ann%40home.test/contacts/' ]; is_deeply [ @{ $seen[0][2] }{qw(X-Remote-User Depth)} ], [ 'ann@home.test', 1 ]; like $seen[0][3], qr/<D:getetag\/>/;
+    is scalar @seen, 1, 'one request';
+    is_deeply [ @{ $seen[0] }[0, 1] ], [ 'REPORT', 'http://127.0.0.1:5232/ann%40home.test/contacts/' ]; is_deeply [ @{ $seen[0][2] }{qw(X-Remote-User Depth)} ], [ 'ann@home.test', 0 ];
+    like $seen[0][3], qr/<D:sync-collection .*<D:sync-token\/>.*<D:getetag\/>/s, 'a sync-collection from no token, the ETags only'; unlike $seen[0][3], qr/address-data/, 'not the cards';
+    @seen = (); $real->{warm_http} = sub (@r) { push @seen, \@r; return { status => $r[0] eq 'REPORT' ? 403 : 207 } };
+    ok defined $real->warm('ann@home.test', '/x/', timeout => 5), 'no sync-collection: warmed by the PROPFIND';
+    is_deeply [ map { $_->[0] } @seen ], [qw(REPORT PROPFIND)]; is $seen[1][2]{Depth}, 1; like $seen[1][3], qr/<D:propfind.*<D:getetag\/>/s;
     $real->{warm_http} = sub (@r) { return { status => 500 } }; eval { $real->warm('ann@home.test', '/x/', timeout => 5) }; like $@, qr/answered 500 to PROPFIND/;
 }
 # the cards imported by hearthd 0.138 (its UID): not imported again

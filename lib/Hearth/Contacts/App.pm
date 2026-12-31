@@ -374,10 +374,13 @@ sub birthdays_page ($c) {
 }
 # every page starts with the address books, brought up to date without blocking (_load_p): a Radicale that will not answer is
 # an error page. The page's own code runs once the rows are there; what it returns may be a promise (Merge all's small run).
+# A person who left meanwhile (nginx gives up after its proxy timeout) is answered nothing: the books are up to date in the
+# cache for the next look, and nothing dies on a transaction that is gone (_gone).
+sub _gone ($c) { return !$c->tx }
 sub _page ($c, $code, %o) {
     $c->render_later;
-    $c->_load_p(%o)->then(sub (@) { $c->_common; return $code->() }, sub ($e) { return $c->_fail($e) })
-      ->catch(sub ($e) { $c->app->log->error('contacts: ' . _clean($e)); $c->reply->exception($e) unless $c->res->code });
+    $c->_load_p(%o)->then(sub (@) { return if $c->_gone; $c->_common; return $code->() }, sub ($e) { return if $c->_gone; return $c->_fail($e) })
+      ->catch(sub ($e) { return $c->app->log->info('contacts: the client left before its answer: ' . _clean($e)) if $c->_gone; $c->app->log->error('contacts: ' . _clean($e)); $c->reply->exception($e) unless $c->res->code });
     return undef;
 }
 sub _fail ($c, $e) {
@@ -1108,8 +1111,8 @@ sub _jbody ($c) {
 # the cards first, as the page has it: a Radicale that will not answer is a 503 in words
 sub _api_page ($c, $code, %o) {
     $c->render_later;
-    $c->_load_p(%o)->then(sub (@) { $c->res->headers->cache_control('no-store'); return $code->() }, sub ($e) { return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($e)) })
-      ->catch(sub ($e) { $c->app->log->error('contacts: ' . _clean($e)); $c->_jerr(500, 'Something went wrong: ' . _clean($e)) unless $c->res->code });
+    $c->_load_p(%o)->then(sub (@) { return if $c->_gone; $c->res->headers->cache_control('no-store'); return $code->() }, sub ($e) { return if $c->_gone; return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($e)) })
+      ->catch(sub ($e) { return $c->app->log->info('contacts: the client left before its answer: ' . _clean($e)) if $c->_gone; $c->app->log->error('contacts: ' . _clean($e)); $c->_jerr(500, 'Something went wrong: ' . _clean($e)) unless $c->res->code });
     return undef;
 }
 sub _typed_json ($e) { return { value => $e->{value}, type => $e->{type}, pref => _b($e->{pref}), (length($e->{label} // '') ? (label => $e->{label}) : ()) } }

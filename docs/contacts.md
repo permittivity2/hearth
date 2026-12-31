@@ -261,9 +261,11 @@ import <file> [--wait]` -- answers within seconds, whatever the file's size:
    radicale, so a share whose server squashes root works too), mode 0640. Every 50 cards the place and the counts are
    saved. After `import_budget` seconds of writing (45) the batch ends: the lease is let go and the next batch is a
    request of its own, which the same minute's run takes when it has room. When the cards end, the worker asks
-   Radicale to read the book once (`Hearth::Contacts::DAV::warm`: a PROPFIND of the ETags, up to ten minutes) --
-   Radicale parses and caches each new card at its first read, and that should be the worker's wait, not the
-   person's first look at the list -- then the row is done and its bytes are dropped.
+   Radicale to read the book once (`Hearth::Contacts::DAV::warm`: a sync-collection REPORT of the ETags from no token,
+   up to ten minutes; a PROPFIND where the server will not sync) -- Radicale parses and caches each new card at its
+   first read and, at a book's first sync, writes a history entry for each (3,000 cards: ~50 s on hearth-sb53, then
+   ~1 s), and that should be the worker's wait, not the person's first look at the list, which syncs the same way
+   ("Thousands of contacts") -- then the row is done and its bytes are dropped.
 5. **Restarts and retries.** A worker that stops (a restart, a crash) lets its lease run out; the minute's
    housekeeping on any contacts node (`Hearth::Contacts::minutely`) finds the import -- its lease out for two
    minutes, or waiting with no queued request behind it (no node took the request within the hour) -- closes the
@@ -336,7 +338,9 @@ Hearth's own import takes that `'` off again.
 (`Hearth::Contacts::VCard::google_csv_card`) reads every column it writes, keeps a note's and a street's line breaks,
 reads the `* ` of the preferred email or phone, and takes the card's UID from the `UID` column -- so an export imported
 into an empty address book gives the same contacts (name and its parts, nickname, company, department, title,
-birthday, note, labels and the star, every email, phone, address and website with its kind), exported again it is the
+birthday, note, labels and the star, every email, phone, address and website with its kind -- a custom label
+such as "Büro" on a phone too, kept as the phone writes one (`item1.X-ABLabel`); `myContacts`, which Google's vCards carry
+as a category, is written once), exported again it is the
 same file byte for byte, and importing your own export into the same account adds nothing. What CSV cannot carry stays
 in the vCard: photos, and the properties only a phone knows.
 

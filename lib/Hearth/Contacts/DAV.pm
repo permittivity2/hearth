@@ -15,7 +15,7 @@ use parent 'Hearth::Calendar::DAV';
 #   $dav->put($email, $href, $vcf, create => 1 | etag => $e)   { status, etag, stale }
 #   $dav->delete($email, $href, etag => $e)         { status, stale, gone }
 #   $dav->mkaddressbook($email, $href, $name)       { status } or { exists => 1 }   (an extended MKCOL, RFC 5689)
-#   $dav->warm($email, $href, timeout => 600)       Radicale reads (and caches) every card of the book: the seconds it took
+#   $dav->warm($email, $href, timeout => 600)       Radicale reads (and caches) every card of the book and its sync history: the seconds it took
 #   $dav->sync($email, $href, $token)               what changed in the book since $token (RFC 6578 sync-collection):
 #                                                   { token, full => 0|1, changed => [ { href, etag, vcf } ], removed => [ href ] };
 #                                                   no token, or one Radicale no longer knows: every card, full => 1
@@ -145,14 +145,23 @@ sub put ($self, $email, $href, $vcf, %o) {
 # Radicale reads every card of a collection once to cache it (a parse each, ~30 ms a card on a busy node): cards written
 # into its files by an import (Hearth::Contacts::Files) are read at the next request that lists the book. warm() is that
 # request, made by the import's worker with a timeout of its own (the page's 10 s would not do for thousands), so the
-# person's first look at the list after an import finds the cache ready. Returns the seconds it took; dies on a refusal.
+# person's first look at the list after an import finds the cache ready. It is a sync-collection REPORT asking for the
+# ETags only, the request the page makes (Hearth::Contacts::Cache): Radicale's first sync of a book also writes a history
+# entry for every card, which a PROPFIND does not -- with only a PROPFIND made, the page's first sync after 3,000 imported
+# cards took 48 s more on hearth-sb53 (and nginx answered 502 at 30). A server that will not sync is asked the PROPFIND.
+# Returns the seconds it took; dies on a refusal.
 sub warm ($self, $email, $href, %o) {
     require Time::HiRes;
     my $t0 = Time::HiRes::time();
-    my $body = qq{<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>};
-    my %h = ('X-Remote-User' => lc $email, Depth => 1, 'Content-Type' => 'application/xml; charset=utf-8');
-    my $r = $self->{warm_http} ? $self->{warm_http}->('PROPFIND', $self->{base} . $href, \%h, $body)
-          : do { my $x = HTTP::Tiny->new(timeout => $o{timeout} // 600, max_redirect => 0)->request('PROPFIND', $self->{base} . $href, { headers => \%h, content => $body }); { status => $x->{status} } };
+    my $ask = sub ($method, $depth, $body) {
+        my %h = ('X-Remote-User' => lc $email, Depth => $depth, 'Content-Type' => 'application/xml; charset=utf-8');
+        return $self->{warm_http}->($method, $self->{base} . $href, \%h, $body) if $self->{warm_http};
+        my $x = HTTP::Tiny->new(timeout => $o{timeout} // 600, max_redirect => 0)->request($method, $self->{base} . $href, { headers => \%h, content => $body });
+        return { status => $x->{status} };
+    };
+    my $r = $ask->('REPORT', 0, qq{<?xml version="1.0"?><D:sync-collection xmlns:D="DAV:"><D:sync-token/><D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop></D:sync-collection>});
+    return Time::HiRes::time() - $t0 if $r->{status} == 207;
+    $r = $ask->('PROPFIND', 1, qq{<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>});
     die "the calendar server answered $r->{status} to PROPFIND\n" unless $r->{status} == 207;
     return Time::HiRes::time() - $t0;
 }

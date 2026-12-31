@@ -403,5 +403,48 @@ $dee->get_ok('/api/export?format=md&q=neu')->status_is(200)->header_is('X-Hearth
     is $eve->tx->res->body, $csv, 'the CSV imported into a fresh account exports as the same bytes (through the cache)';
     $eve->get_ok('/export?format=csv')->status_is(200); is $eve->tx->res->body, $csv, 'and again from the warm cache';
 }
+# cards as Google's vCard export writes them (found on hearth-sb53 with 3,000 of them): CATEGORIES:myContacts on every card and
+# a phone's custom label as item1.X-ABLabel -- exported as CSV, imported, exported again: the same file, the label kept
+{
+    my @g = (vcf('VERSION:3.0', 'UID:g-1', 'FN:Anna Brontë', 'N:Brontë;Anna;;;', 'EMAIL;TYPE=INTERNET;TYPE=HOME:anna@example.org', 'TEL;TYPE=CELL:+1 555 110 0110',
+                 'item1.TEL:+44 20 7946 0110', 'item1.X-ABLabel:Büro', 'item2.EMAIL;TYPE=INTERNET:a@verein.example', 'item2.X-ABLabel:Verein', 'CATEGORIES:myContacts,Friends,starred'),
+             vcf('VERSION:3.0', 'UID:g-2', 'FN:Bob Plain', 'TEL;TYPE=CELL,pref:+1 555 000 0002', 'item1.TEL:+1 555 000 0003', 'item1.X-ABLabel:_$!<Other>!$_', 'CATEGORIES:myContacts'));
+    my $csv = $ref->('csv', @g);
+    my ($anna) = grep { /^Anna/ } split /\r\n/, Mojo::Util::decode('UTF-8', $csv);
+    like $anna, qr/,\* myContacts ::: \* starred ::: Friends,/, 'myContacts written once, as Google does (the card\'s own CATEGORIES:myContacts not again)';
+    like $anna, qr/,Büro,'\+44 20 7946 0110,/, 'the custom label as the phone\'s label';
+    my $txt = Hearth::Contacts::Import::decode_text($csv);
+    my $it = Hearth::Contacts::Import::cards(text => \$txt, kind => 'csv');
+    my %back; while (my ($n, $card) = $it->()) { $back{ $card->uid } = $card }
+    my ($bt) = grep { $_->{value} eq '+44 20 7946 0110' } $back{'g-1'}->tels; is $bt->{label}, 'Büro', 'imported: the label kept (itemN.X-ABLabel)';
+    my ($be) = grep { $_->{value} eq 'a@verein.example' } $back{'g-1'}->emails; is $be->{label}, 'Verein', 'an email\'s too';
+    unlike $back{'g-2'}->to_string, qr/X-ABLABEL/i, 'Other is no label';
+    is Hearth::Contacts::Export->new(format => 'csv', rows => sorted(map { row($_->to_string) } values %back), now => time)->bytes, $csv, 'exported again: byte for byte the same file';
+}
+# a person who leaves while Radicale is still answering (nginx gives up after 30 s; found on hearth-sb53 after a big import):
+# the sync finishes into the cache, nothing is answered, nothing dies unhandled, and the next look is served from the cache
+{
+    package SlowDAV; our @ISA = ('SyncDAV');
+    sub sync_p ($self, @a) { my $s = $self->sync(@a); my $p = Mojo::Promise->new; Mojo::IOLoop->timer(0.6 => sub { $p->resolve($s) }); return $p }
+}
+{
+    require Mojo::Promise;
+    my $sl = SlowDAV->new; $sl->add_book('fay@home.test', 'contacts', name => 'Contacts');
+    my $k = 0; $sl->add('fay@home.test', 'contacts', 'f' . ++$k . '.vcf', $_) for @cards;
+    my $fay = app_as('fay@home.test', $sl);
+    my @logged; $fay->app->log->level('info'); $fay->app->log->unsubscribe('message'); $fay->app->log->on(message => sub ($l, $level, @m) { push @logged, [ $level, "@m" ] });
+    my @warned; local $SIG{__WARN__} = sub { push @warned, "@_" };
+    for my $path ('/export?format=csv', '/api/export?format=csv', '/') {
+        $fay->ua->request_timeout(0.2);
+        my $tx = $fay->ua->get($path);
+        like $tx->error && $tx->error->{message}, qr/timeout/i, "$path: the client gave up first";
+        $fay->ua->request_timeout(0);
+        Mojo::Promise->timer(0.8)->wait;     # the sync comes back to a request that is gone
+    }
+    is_deeply [ grep { $_->[0] eq 'error' || $_->[0] eq 'fatal' } @logged ], [], 'nothing logged as an error';
+    is_deeply [ grep { /Unhandled rejected promise|already destroyed/ } @warned ], [], 'no unhandled rejection';
+    $fay->get_ok('/export?format=csv')->status_is(200)->header_is('X-Hearth-Contacts' => 5);
+    is $fay->tx->res->body, $ref->('csv', @cards), 'the next look: the file, from what the cache kept';
+}
 
 done_testing;
