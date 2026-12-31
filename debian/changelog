@@ -1,3 +1,21 @@
+hearthd (0.143.0) unstable; urgency=medium
+
+  * chat, setting chat up again: when an account sets chat up again (a
+    reinstall, a forgotten phone, a cleared browser) the old chat devices no
+    longer block new chats with it. The web client and `hearth-chat` remove
+    their own stale devices right after publishing the new identity; a new
+    chat or an added member skips devices that are not on the person's
+    current signed list ("<address> has an old device that was left out") and
+    says plainly when a person has no current device ("has not set chat up
+    again on any current device", or "accept the new safety number first").
+    The web client shows old devices apart with a "Remove old devices"
+    button; `hearth-cli chat remove-stale <conversation>`; `chat members`
+    and `ls` show the member view.
+  * the chat core is 0.1.1 (`hearth-chat` 0.1.1, the web client's
+    WebAssembly rebuilt from it); python3-hearth-chat depends on
+    hearth-chat (>= 0.1.1).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 31 Dec 2026 13:31:10 -0600
 hearthd (0.142.1) unstable; urgency=medium
 
   * metrics doctor: a target that was down at its last scrape but up at the
