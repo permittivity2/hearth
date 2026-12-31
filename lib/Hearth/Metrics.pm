@@ -255,7 +255,14 @@ sub check ($self) {
         }
         if ($h->{prometheus}{up}) {
             # a target Prometheus has not scraped yet (health unknown: new in the list) is not down, it is new
-            push @problems, "target down: $_->{job} $_->{instance}" . ($_->{app} ? " $_->{app}" : '') . ($_->{host} ? " ($_->{host})" : '') . ($_->{error} ? ": $_->{error}" : '') for grep { $_->{health} eq 'down' } $self->targets_live;
+            # a target down at its last scrape but up at the one before is a note: a daemon `hearth apply` restarted
+            # answers 502 to the one scrape that met the restart and is up at the next (CI run 53003126039 met it on
+            # search's daemon seconds after an apply); down at two scrapes in a row, or never seen up, it is a problem
+            for my $t (grep { $_->{health} eq 'down' } $self->targets_live) {
+                my $blip = $self->up_recently->{ join '|', map { $_ // '' } @$t{qw(job instance app)} };
+                push @{ $blip ? \@notes : \@problems }, ($blip ? 'target down at its last scrape only (up at the one before; a restart?): ' : 'target down: ')
+                    . "$t->{job} $t->{instance}" . ($t->{app} ? " $t->{app}" : '') . ($t->{host} ? " ($t->{host})" : '') . ($t->{error} ? ": $t->{error}" : '');
+            }
             my $new = grep { $_->{health} ne 'up' && $_->{health} ne 'down' } $self->targets_live;
             push @notes, "$new target" . ($new == 1 ? '' : 's') . ' waiting for the first scrape' if $new;
             push @problems, 'no alert rules are loaded (hearth metrics reload)' unless $h->{rules};
@@ -370,6 +377,20 @@ sub targets_live ($self) {
     return map { { job => $_->{labels}{job} // $_->{scrapePool} // '?', instance => $_->{labels}{instance} // '?', app => $_->{labels}{app}, host => $_->{labels}{host}, feature => $_->{labels}{feature},
                    health => $_->{health} // 'unknown', error => ($_->{lastError} // '') =~ s/\s+$//r, last => $_->{lastScrape} } }
            sort { ($a->{labels}{job} // '') cmp ($b->{labels}{job} // '') || ($a->{labels}{instance} // '') cmp ($b->{labels}{instance} // '') } @{ $d->{activeTargets} // [] };
+}
+# the targets that answered at least one scrape within the last two scrape intervals (scrape_interval 15s, plus a margin),
+# keyed job|instance|app; empty when Prometheus cannot be asked (every down target is then a problem, as before)
+sub up_recently ($self) {
+    return $self->{_up_recently} //= do {
+        my $q = 'max_over_time(up[35s])' =~ s/([^A-Za-z0-9_.~-])/sprintf('%%%02X', ord $1)/ger;
+        my $d = $self->prom_api("query?query=$q");
+        my %up;
+        for my $r (ref $d eq 'HASH' && ref $d->{result} eq 'ARRAY' ? @{ $d->{result} } : ()) {
+            my $l = ref $r->{metric} eq 'HASH' ? $r->{metric} : {};
+            $up{ join '|', map { $_ // '' } @$l{qw(job instance app)} } = 1 if ref $r->{value} eq 'ARRAY' && ($r->{value}[1] // 0) >= 1;
+        }
+        \%up;
+    };
 }
 # the alerts firing now, the Watchdog left out (it fires forever on purpose: its presence means the pipeline lives)
 # (not `my $a`: a lexical of that name hides sort's own $a, and the sort block -- run only with two or more alerts to

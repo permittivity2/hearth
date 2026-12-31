@@ -47,7 +47,7 @@ is_deeply $m->{units}, ['prometheus-node-exporter.service'], 'and runs it';
 is_deeply $m->{metrics}, [ { job => 'node', port => 9100, path => '/metrics' } ], 'the node exporter is declared the way every exporter is';
 
 # ---- fakes: systemctl, apt, promtool, du; HTTP; the fleet
-our (@cmds, %active, %age, %missing, $promtool_bad, %down, @targets, $rule_groups, $am_config, @alerts, @posted, %answers, $no_grafana, $fs_used, $tsdb_bytes);
+our (@cmds, %active, %age, %missing, $promtool_bad, %down, @targets, $rule_groups, $am_config, @alerts, @posted, %answers, $no_grafana, $fs_used, $tsdb_bytes, @up_recently);
 $rule_groups = 3; $am_config = "receivers:\n  - name: mail\n    email_configs:\n      - to: x\n";
 my $mono = sub { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) };
 my $runner = sub (@cmd) {
@@ -83,6 +83,8 @@ my $http = sub ($method, $url, $body = undef) {
     return $ok->({ status => 'success', data => { version => '2.53.5' } }) if $url =~ m{/prometheus/api/v1/status/buildinfo};
     return $ok->({ status => 'success', data => { activeTargets => [ map { { labels => { job => $_->[0], instance => $_->[1], host => $_->[2], ($_->[5] ? (app => $_->[5]) : ()) }, health => $_->[3], lastError => $_->[4] // '', scrapePool => $_->[0] } } @targets ] } }) if $url =~ m{/api/v1/targets};
     return $ok->({ status => 'success', data => { groups => [ map { { name => "g$_" } } 1 .. $rule_groups ] } }) if $url =~ m{/api/v1/rules};
+    # max_over_time(up[35s]): the targets up at one of the last two scrapes (@up_recently: [job, instance, app]); unset = Prometheus cannot answer
+    return $ok->({ status => 'success', data => { resultType => 'vector', result => [ map { { metric => { job => $_->[0], instance => $_->[1], ($_->[2] ? (app => $_->[2]) : ()) }, value => [ 1767225600, '1' ] } } @up_recently ] } }) if $url =~ m{/api/v1/query\?query=max_over_time%28up%5B35s%5D%29$} && @up_recently;
     return $ok->({ cluster => { status => 'ready' }, versionInfo => { version => '0.28.1' }, config => { original => $am_config } }) if $url =~ m{/alertmanager/api/v2/status};
     if ($url =~ m{/alertmanager/api/v2/alerts} && $method eq 'POST') { push @posted, $J->decode($body); return $ok->([]) }
     return $ok->([ map { { labels => { alertname => $_->[0], severity => $_->[1], host => $_->[2] }, annotations => { summary => $_->[3] }, startsAt => '2026-12-12T10:00:00.000Z' } } @alerts ]) if $url =~ m{/alertmanager/api/v2/alerts};
@@ -469,6 +471,15 @@ like $out, qr/^JOB\s+TARGET\s+HOST\s+FEATURE\s+STATE\n/, 'the targets table';
 like $out, qr/^hearth\s+10\.0\.0\.11:80\/_hearth\/metrics\/login\/\s+node-a\s+login\s+up\n/m, 'a daemon\'s row: the address and the path fetched there';
 like $out, qr/^hearth\s+10\.0\.0\.11:80\/_hearth\/metrics\/notes\/\s+node-a\s+notes\s+DOWN: server returned HTTP status 403 Forbidden\n/m, 'another daemon of the same node, same instance: its own state (the app tells them apart)';
 like join("\n", @{ metrics()->check->{problems} }), qr/^target down: hearth 10\.0\.0\.11:80 notes \(node-a\): server returned HTTP status 403 Forbidden$/m, 'the doctor names the app';
+# a restart met by one scrape (CI run 53003126039: search's daemon, seconds after an apply): up at the scrape before, a note
+@up_recently = (['hearth', '10.0.0.11:80', 'notes']);
+$ck = metrics()->check;
+unlike join("\n", @{ $ck->{problems} }), qr/notes/, 'down at the last scrape only (up the scrape before): no problem';
+like join("\n", @{ $ck->{notes} }), qr/^target down at its last scrape only \(up at the one before; a restart\?\): hearth 10\.0\.0\.11:80 notes \(node-a\): server returned HTTP status 403 Forbidden$/m, 'but a note naming it';
+like join("\n", @{ $ck->{problems} }), qr/^target down: postfix 10\.0\.0\.12:9154 \(node-b\): connection refused$/m, 'another target down at both scrapes stays a problem';
+@up_recently = (['hearth', '10.0.0.11:80', 'login']);
+like join("\n", @{ metrics()->check->{problems} }), qr/^target down: hearth 10\.0\.0\.11:80 notes \(node-a\)/m, 'the same instance up for another app does not excuse this one';
+@up_recently = ();
 my $jm = metrics(); $jm->{cli}{opt}{json} = 1; my ($jrc, $jout) = run_verb($jm, 'targets');
 my ($jrow) = grep { $_->{job} eq 'hearth' && ($_->{app} // '') eq 'notes' } @{ JSON::PP->new->decode($jout)->{targets} };
 is_deeply $jrow, { job => 'hearth', target => '10.0.0.11:80/_hearth/metrics/notes/', instance => '10.0.0.11:80', app => 'notes', path => '/_hearth/metrics/notes/', host => 'node-a', feature => 'notes', state => 'DOWN: server returned HTTP status 403 Forbidden' }, '--json: instance, app and path apart';

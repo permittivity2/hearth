@@ -352,8 +352,12 @@ def test_interactive_start_receive_send_lock_unlock(fake):
         assert b"my answer" not in after and b"message from bob" not in after, "locked: nothing of the chats drawn after the clear"
         t.type("\r")
         t.expect("Chat PIN:")                                 # the core asks at the terminal itself
+        # mark first: the thread's redraw after the send can land after the mark above and before the lock's clear, and
+        # "my answer" found there would let Ctrl-Q go while the core still reads the PIN in the cooked terminal, where
+        # the line discipline takes Ctrl-Q as XON (flow control) and the program never sees it (CI 53003126039)
+        t.mark()
         t.type("123456\r")
-        t.expect("my answer")                                 # unlocked: the thread again
+        t.expect("my answer")                                 # unlocked: the thread again, drawn after curses is back in raw mode
         t.type("\x11")                                        # Ctrl-Q
         end = time.time() + 10
         while time.time() < end:

@@ -190,7 +190,8 @@ hearth metrics url                 where the dashboards are
 ```
 
 `hearth doctor` on the server: Prometheus, Alertmanager, the prober and Grafana answering, every target up (a
-down one is a problem naming job and instance), rules loaded, a mail receiver configured, and a note "N alerts
+down one is a problem naming job and instance; down at its last scrape only, up at the one before -- a daemon
+`hearth apply` restarted meets one scrape -- it is a note), rules loaded, a mail receiver configured, and a note "N alerts
 firing". On every node: the node exporter answering, and a note when `fleet.metrics` is not set. The verbs marked
 read-only are MCP tools too (`hearth mcp`).
 
