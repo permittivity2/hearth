@@ -140,9 +140,17 @@ sub _initial ($given) { return $given =~ /^(\p{L})$/ ? $1 : undef }     # one le
 # starts ("A." / "Aaron"), a shorter spelling that begins the longer ("Chris" / "Christopher"), a short form of the table
 # ("Bill" / "William"). Different last names, or two first names under one last name ("Dad Example" / "Mom Example"), say
 # two people -- whatever else the cards share.
+# a card's own name, folded: its FN, else its N's parts -- never the email address or the number a nameless card is shown by
+sub _own_name ($r) {
+    my $c = $r->{card} or return fold($r->{named} ? $r->{name} : '') // '';
+    my $fn = fold(eval { $c->fn } // '') // '';
+    return $fn if length $fn;
+    my $n = eval { $c->n } // {};
+    return fold(join ' ', grep { defined && length } @$n{qw(given additional family)}) // '';
+}
 sub names_agree ($x, $y) {
-    return 1 unless $x->{named} && $y->{named};
-    my ($fx, $fy) = map { fold($_->{name}) // '' } $x, $y;
+    my ($fx, $fy) = map { _own_name($_) } $x, $y;
+    return 1 unless length $fx && length $fy;      # a card without a name of its own
     return 1 if $fx eq $fy || join(' ', sort split ' ', $fx) eq join(' ', sort split ' ', $fy);
     # one name is the other with a middle name or an initial more ("José Bronté" / "José Q. Bronté"): the first and the last
     # words the same, every word of the shorter in the longer in order -- two words at least

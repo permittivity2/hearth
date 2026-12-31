@@ -401,13 +401,15 @@ sub absorb ($self, $other) {
     # a PHOTO line of ours that reads as no picture gives way to the other's
     $self->remove('PHOTO') if $self->has('PHOTO') && !$self->photo && grep { $_->{name} eq 'PHOTO' } @carry;
     # in the other card's order, each a copy of its own; a group that collides with one of ours is renamed on every line
-    my %at = map { $carry[$_] => $_ } 0 .. $#carry;
+    my %at = map { $other->{props}[$_] => $_ } 0 .. $#{ $other->{props} };     # the other card's order: a label right after its line
     my %adopted;
     for my $p (sort { $at{$a} <=> $at{$b} } @carry) {
         my %c = (%$p, params => { map { $_ => [ @{ $p->{params}{$_} // [] } ] } keys %{ $p->{params} // {} } });
         if (my $g = $c{group}) {
-            if ($renamed{$g}) { $c{group} = $renamed{$g}; delete $c{raw} }                       # the line as it came, under the group's new name
-            elsif (!$adopted{$g} && $groups{$g}) { $c{group} = $renamed{$g} = $free->(); delete $c{raw} }
+            # the line as it came, under the group's new name (only the name in front changes)
+            my $rename = sub ($to) { $c{group} = $to; $c{raw} =~ s/^\Q$g\E\./$to./i if defined $c{raw} };
+            if ($renamed{$g}) { $rename->($renamed{$g}) }
+            elsif (!$adopted{$g} && $groups{$g}) { $rename->($renamed{$g} = $free->()) }
             else { $groups{$g} = 1; $adopted{$g} = 1 }                                            # a free name: the line byte for byte
         }
         push @{ $self->{props} }, \%c;

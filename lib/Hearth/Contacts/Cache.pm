@@ -37,6 +37,11 @@ use constant MAX_BYTES => 256 * 1024 * 1024;
 sub new ($class, %o) {
     return bless { acct => {}, max_cards => $o{max_cards} // 30000, max_bytes => $o{max_bytes} // MAX_BYTES, idle => $o{idle} // 1800, slice => $o{slice} // SLICE, clock => $o{clock} // sub { time } }, $class;
 }
+# features.contacts.cache_bytes as written: a number of bytes, or with K, M or G after it (256M); undef when it is neither
+sub bytes_of ($v) {
+    return undef unless defined $v && $v =~ /^\s*(\d+)\s*([KMG])?i?B?\s*$/i;
+    return $1 * { '' => 1, K => 1024, M => 1024**2, G => 1024**3 }->{ uc($2 // '') };
+}
 sub now ($self) { return $self->{clock}->() }
 sub forget ($self, $email) { delete $self->{acct}{ lc $email }; return 1 }
 sub accounts ($self) { return scalar keys %{ $self->{acct} } }

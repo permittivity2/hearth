@@ -141,15 +141,15 @@ sub consent ($self) { return $self->store_for('contacts_ai', 'Hearth::Contacts::
 sub imports ($self) { require Hearth::Contacts::Imports; return $self->store_for('contacts_imports', 'Hearth::Contacts::Imports') }
 sub merges ($self) { require Hearth::Contacts::Merges; return $self->store_for('contacts_merges', 'Hearth::Contacts::Merges') }
 # what the daemon keeps of the books it showed (Hearth::Contacts::Cache): every view asks Radicale what changed and parses only
-# that; features.contacts.cache_cards bounds it (30,000 cards over every account, the least recently used leave first)
+# that; features.contacts.cache_cards bounds it (30,000 cards over every account) and cache_bytes the text they hold (256M), the least recently used leave first
 sub cache ($self, @set) {
     if (@set) { $self->{contacts_cache} = $set[0]; return $self }
     return $self->{contacts_cache} //= do {
         require Hearth::Contacts::Cache;
         my $n = $self->fcfg->{cache_cards};
-        my $mb = $self->fcfg->{cache_mb};      # features.contacts.cache_mb: the card text held, in MB (256; 16 at least)
+        my $b = Hearth::Contacts::Cache::bytes_of($self->fcfg->{cache_bytes});     # features.contacts.cache_bytes: the card text held (256M; 16M at least)
         Hearth::Contacts::Cache->new(max_cards => (defined $n && $n =~ /^\d+$/ && $n >= 100 ? $n + 0 : 30000),
-                                     max_bytes => (defined $mb && $mb =~ /^\d+$/ && $mb >= 16 ? $mb * 1024 * 1024 : Hearth::Contacts::Cache::MAX_BYTES()));
+                                     max_bytes => (defined $b && $b >= 16 * 1024 * 1024 ? $b : Hearth::Contacts::Cache::MAX_BYTES()));
     };
 }
 sub requests ($self) { require Hearth::Fleet::Requests; return $self->store_for('requests', 'Hearth::Fleet::Requests') }

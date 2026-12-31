@@ -27,6 +27,7 @@ use Hearth::Util qw(errmsg);
 #   my $l = $f->listing($email, $slug);                            { files => [ every file Radicale would list ], broken => [ the hidden .hearth-broken-* ] }
 #   $f->sweep($email, max_age => 3600)                             temporary files an import left behind (.hearth-import-<pid>-<n>) older than that, and
 #                                                                  manifests older than a day, removed from every book; how many
+#   $f->sweep_all(max_age => 3600)                                 the same over every account (the minute's housekeeping), in one pass
 #   $f->manifest_add($email, $slug, $id, \@files); ->manifest_read(...) -> [ files ]; ->manifest_remove(...)
 #                                                                  the files an import wrote across its batches, in .hearth-import-<id>.list of the book
 
@@ -206,23 +207,35 @@ sub listing ($self, $email, $slug) {
 # moment) older than max_age seconds, and manifests older than a day, out of every book of the account; how many went
 sub sweep ($self, $email, %o) {
     my $udir = $self->user_dir($email);
-    my ($temp_age, $man_age) = ($o{max_age} // TEMP_AGE, $o{manifest_age} // MANIFEST_AGE);
+    return $self->as_owner(sub { return _sweep_dir($udir, %o) });
+}
+# the same over every account of the store, in one pass as the store's owner (the minute's housekeeping: root may not read an
+# NFS store that squashes it, so the store is never listed as root)
+sub sweep_all ($self, %o) {
+    my $root = "$self->{dir}/collection-root";
     return $self->as_owner(sub {
+        opendir my $dh, $root or return 0;
         my $n = 0;
-        my $now = time;
-        for my $b (_books($udir)) {
-            my $cdir = "$udir/$b->[0]";
-            opendir my $dh, $cdir or next;
-            for my $f (grep { /^\.hearth-import-/ } readdir $dh) {
-                my @st = stat "$cdir/$f" or next;
-                next unless -f _;
-                my $age = $now - $st[9];
-                next unless $f =~ /\.list$/ ? $age > $man_age : $age > $temp_age;
-                $n++ if unlink "$cdir/$f";
-            }
-        }
+        $n += _sweep_dir("$root/$_", %o) for grep { !/^\./ && -d "$root/$_" } readdir $dh;
         return $n;
     });
+}
+sub _sweep_dir ($udir, %o) {
+    my ($temp_age, $man_age) = ($o{max_age} // TEMP_AGE, $o{manifest_age} // MANIFEST_AGE);
+    my $n = 0;
+    my $now = time;
+    for my $b (_books($udir)) {
+        my $cdir = "$udir/$b->[0]";
+        opendir my $dh, $cdir or next;
+        for my $f (grep { /^\.hearth-import-/ } readdir $dh) {
+            my @st = lstat "$cdir/$f" or next;
+            next unless -f _;
+            my $age = $now - $st[9];
+            next unless $f =~ /\.list$/ ? $age > $man_age : $age > $temp_age;
+            $n++ if unlink "$cdir/$f";
+        }
+    }
+    return $n;
 }
 
 # the manifest of an import: the files it wrote, one per line, appended batch by batch (hidden to Radicale by its name)

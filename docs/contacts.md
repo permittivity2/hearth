@@ -73,8 +73,9 @@ Laid out like Google Contacts, on the realm's shared look (`docs/theme.md`):
   shape with *Given Name* / *E-mail 1 - Type* and the 2023 one with *First Name* / *E-mail 1 - Label* are
   mapped: name parts, nickname, company and title, birthday, notes, emails, phones and addresses with their
   kinds, websites, and *Group Membership* / *Labels* as labels -- `myContacts` dropped, `starred` as Starred;
-  a photo URL is not fetched). Up to 50 MB. A card whose UID is already in any of the account's address books
-  is left alone, so importing the same file twice adds nothing. With several address books the form asks which.
+  a photo URL is not fetched). Up to 50 MB. A vCard 2.1 file (Android's, Outlook's and Windows' older exports:
+  quoted-printable names, `TEL;CELL:`, `PHOTO;ENCODING=BASE64;JPEG:`) is read and stored as 3.0. A card whose UID is
+  already in any of the account's address books is left alone, so importing the same file twice adds nothing. With several address books the form asks which.
   A small file is in the list when the page comes back; a big one is imported in the background ("Importing" below)
   and the page says at once how many contacts it found. The form lists the account's imports.
 
@@ -83,7 +84,9 @@ Laid out like Google Contacts, on the realm's shared look (`docs/theme.md`):
   **Download .vcf** on a card and `hearth contacts export` give the vCard too.
 - **The trash:** **Delete** moves the card into a second address book of the account named **Trash** (made
   the first time), stamped `X-HEARTH-TRASHED` with when; `/trash` lists what is there with **Restore** (back
-  into the first address book) and **Delete for good**, plus **Empty the trash**; what has sat there longer
+  into the first address book; pressed twice, or after a restore whose clean-up failed, it never makes a second copy:
+  a card of the same UID already in a book is the restored card, and only the copy in the trash goes) and **Delete for
+  good**, plus **Empty the trash**; what has sat there longer
   than `trash_days` (30) is dropped by `hearth-contacts-purge.timer`, daily. A second address book rather
   than a marker on the card because a deleted contact must leave the phone: a card left in place with a
   marker would stay on every phone for thirty days. A phone that syncs every address book of the account
@@ -92,9 +95,16 @@ Laid out like Google Contacts, on the realm's shared look (`docs/theme.md`):
 ## Merge & fix
 
 The page `/merge` lists the pairs of cards that may be one person in **three tiers**, each pair with the card to
-keep (the older one: the earlier `REV`; a card without one counts as older), the other, and **why** in a sentence a
-person understands. **Merge** keeps the older card and adds the other's emails, phones, addresses, websites, labels
-and notes to it, filling in a missing name, company, title, birthday or photo; the other card goes to the trash.
+keep (the one **updated most recently**: the later `REV`; a card without one counts as the older; with the same `REV`
+the card with more lines), the other, and **why** in a sentence a person understands. **Merge** keeps that card
+**exactly as it is** -- every line it has, with its custom labels (`item1.X-ABLabel`), `TYPE=iPhone`, `TYPE=INTERNET`,
+`PREF` and an address's `LABEL=` -- and adds what the other card has and it lacks, as new lines with their own
+parameters: emails, phones, websites and addresses it does not have (compared by their normal form), and every other
+property -- anniversaries (`X-ANDROID-CUSTOM`, `X-ABDATE`), related names (`X-ABRELATEDNAMES`), `IMPP`,
+`X-SOCIALPROFILE`, `GEO`, `KEY`, `ROLE`, ... -- with its group renamed when the kept card uses the same `itemN`.
+A single field (name, nickname, company, title, birthday, photo) keeps the kept card's value and takes the other's only
+when the kept card has none; labels are joined; the notes are joined with a line break. The other card goes to the
+trash, whole, for `trash_days`.
 **Not duplicates**, next to Merge, says the pair is two people: each card gets a line `X-HEARTH-NOT-DUP:<the other
 card's UID>` (a card may hold several), and the pair is not proposed again in any tier while either card names the
 other -- so the memory survives an edit from a phone that strips `X-` lines from one of them. It lives on the cards
@@ -102,10 +112,17 @@ because the page keeps nothing of its own; the UID of a card since trashed or de
 write carries `If-Match` like every other change here. A third card sharing the same address is still proposed with
 each of the two.
 
-**Sure** -- the rule the page has always had: the same email address, the same phone number (its last ten digits,
-so a country code or a trunk prefix in front is tolerated and `(816) 204-5705` is `+1 816 204 5705`), or the same
-name once case and punctuation are set aside. **Merge all sure pairs** (behind a confirm) does every pair of the
-tier in order: a card that is in two pairs is merged into whichever card survives (a card folded away points at the
+**Sure** -- only what cannot be two people: **the same email address under names that agree** -- the same name once
+case, accents, punctuation and the order of the words are set aside, one card without a name, one name the other with
+a middle name or an initial more, or the same last name with a first name written two ways (an initial, a shorter
+spelling, a short form: Bill / William). A shared phone number alone is **likely**, never sure (a household's
+landline, an office's number), so is the same name alone (two John Smiths), and so is an email address under two
+different names (Mom and Dad at the family's address: "the same email address, family@..., though the names
+differ"). Two cards with the same vCard UID are one contact copied into two address books and are not paired.
+(hearthd up to 0.143 also called a shared phone number or the same name sure; that put two people into one card with
+one click of Merge all.) **Merge all sure pairs** (behind a confirm) does every pair of the tier in order, and checks
+each pair again by this rule just before it merges it (a run queued before an upgrade, or a card changed since, is
+skipped with "not merged: the two cards no longer share an email address under names that agree"): a card that is in two pairs is merged into whichever card survives (a card folded away points at the
 one it went into), a pair whose two cards became one card already is skipped, so is one a card of which is gone or
 was changed meanwhile -- the banner counts and explains every one.
 
@@ -146,9 +163,11 @@ contacts" below).
 | the same last name and the same birthday (the year may be missing on one) | the same last name and the same birthday |
 | the same first name at the same company | the same first name at the same company, Example Ltd |
 
-A pair several rules match is listed once with every reason; a pair a sure rule matches is sure. Each rule carries a
-confidence (sure 1, the exact name 0.9, the folded name 0.8, a swapped name, a short form or a last name with a
-birthday 0.7, an initial or a local number 0.6, an email name or a first name at a company 0.5) and the strongest
+Also likely, with the sentences above: the same email address under names that differ, the same phone number, the same
+name. A pair several rules match is listed once with every reason; a pair the sure rule matches is sure. Each rule
+carries a confidence (sure 1, the same phone number 0.9 (0.6 under names that differ), the exact name 0.9, the folded
+name 0.8, an email address under names that differ 0.8, a swapped name, a short form or a last name with a birthday
+0.7, an initial or a local number 0.6, an email name or a first name at a company 0.5) and the strongest
 is the pair's. Merge all merges the likely tier only when asked for by name (the API and hearth-cli; the page has
 the button for the sure tier alone).
 
@@ -200,7 +219,8 @@ false. Reaching it takes two things on the node that serves the page -- every co
 share the page among them: **the service's address** (`fleet.ai`: the fleet addresses of the nodes that run the `ai`
 feature; a node that runs `ai` itself needs none) and **the realm's token** `/etc/hearth/secrets/ai.token`, 0640
 root:hearth (the daemon runs as `hearth-contacts` in group `hearth`), which `hearth export | hearth import` carries from
-a node with the `ai` feature. When either is missing the page says "The AI is not set up on this server" -- to an
+a node with the `ai` feature. A token readable by more than root and the `hearth` group (0644, or another group) is a
+doctor **problem** (the realm's key to a paid service), and `hearth contacts ai` says how to tighten it. When either is missing the page says "The AI is not set up on this server" -- to an
 administrator with why and what to do -- `GET /api/v1/contacts/ai-consent` answers `mode: unconfigured` (with `why` and
 `fix` for an administrator), and the doctor notes it on a realm that has an AI (fleet.ai, the ai feature, the calendar's
 AI or the token on the node). `sudo hearth contacts ai` says it all on one node:
@@ -254,7 +274,8 @@ import <file> [--wait]` -- answers within seconds, whatever the file's size:
    vip -- the node whose Radicale is live; a node of its own always -- claims the request and **takes** the import
    under a lease (two minutes, renewed every 50 cards). It reads the cards one at a time from where the row's
    `position` says (the text and one card in memory, never all of them as objects), skips every card whose UID is in
-   any of the account's books (the trash too), and **writes the new ones straight into the address book's
+   any of the account's books (the trash too) or whose content is that of a card an earlier import gave a `hearth-` UID
+   ("UIDs" below), and **writes the new ones straight into the address book's
    directory** (`Hearth::Contacts::Files`): a hundred files at a time under Radicale's own storage lock
    (`<collections>/.Radicale.lock`, the flock Radicale takes for its writes), each written beside under a hidden name
    and linked into place, never over a file that is there, as Radicale's user (root forks a child that drops to
@@ -265,7 +286,17 @@ import <file> [--wait]` -- answers within seconds, whatever the file's size:
    up to ten minutes; a PROPFIND where the server will not sync) -- Radicale parses and caches each new card at its
    first read and, at a book's first sync, writes a history entry for each (3,000 cards: ~50 s on hearth-sb53, then
    ~1 s), and that should be the worker's wait, not the person's first look at the list, which syncs the same way
-   ("Thousands of contacts") -- then the row is done and its bytes are dropped.
+   ("Thousands of contacts"). It does so after the first batch (so a look at the list meanwhile is quick) and after the
+   last, not after every batch. Then it **checks what Radicale shows** (`Hearth::Contacts::Import::verify`): Radicale
+   reads a file only when it next reads the book, and a card its parser (vobject) rejects is skipped with one line in
+   its journal (`Skip broken item ...`) and shown nowhere -- on the page, on a phone, in a sync -- while the file is
+   there. So every file this import wrote (the batches' list is kept beside the cards as a hidden
+   `.hearth-import-<id>.list`) is compared with Radicale's listing of the book (a PROPFIND of the ETags); a file it does
+   not list is renamed to a hidden `.hearth-broken-<file>` (Radicale ignores names that begin with a dot, so its UID is
+   free again for a corrected card), taken out of `added`, counted `failed` with "Radicale could not read this card",
+   and kept with the failed cards for the download. Then the row is done and its bytes are dropped. (hearthd 0.140-0.143
+   had no such check: an Android vCard 2.1 export's cards with a photo were counted added and never shown, and a
+   second import said "already there". `sudo hearth contacts verify <email>` finds them; below.)
 5. **Restarts and retries.** A worker that stops (a restart, a crash) lets its lease run out; the minute's
    housekeeping on any contacts node (`Hearth::Contacts::minutely`) finds the import -- its lease out for two
    minutes, or waiting with no queued request behind it (no node took the request within the hour) -- closes the
@@ -275,10 +306,13 @@ import <file> [--wait]` -- answers within seconds, whatever the file's size:
    worker stops at its next save. The cards written so far stay.
 
 **UIDs.** A card without a UID (Google's vCard export has none) gets one derived from what it says: `hearth-` and 32
-hex digits of a SHA-1 over its `VERSION` and its property lines as they came (unfolded, trailing blanks gone), without
-`REV` and `PRODID` (an exporter stamps those anew each time) and Hearth's own `X-HEARTH-` lines -- the same card in the
-same file, or in tomorrow's export, gets the same UID. The UID hearthd up to 0.138 derived (a hash of the card as
-Hearth wrote it) is looked for too, so a file imported before is not imported twice now. A CSV row's UID is made from
+hex digits of a SHA-1 over its `VERSION` and its property lines as they came (unfolded, trailing blanks gone; a 2.1 line
+as it was before it was smoothed to 3.0), without `REV` and `PRODID` (an exporter stamps those anew each time) and
+Hearth's own `X-HEARTH-` lines -- the same card in the same file, or in tomorrow's export, gets the same UID. The UID
+hearthd up to 0.138 derived (a hash of the card as Hearth wrote it) is looked for too, and so is the derived UID of the
+**content** of every card already stored under a `hearth-` UID: a fresh export of unchanged contacts that stamps a new
+`REV` or `PRODID` (Outlook, Apple, Thunderbird) is "already there" even when 0.138 imported it. A changed line, or the
+lines in another order, is a new card. A CSV row's UID is made from
 the row, as before.
 
 **What is kept.** The row: the file's name and size, what the scan found, the book, the state, the place, `added`,
@@ -296,6 +330,27 @@ new cards took 2 min 40 s on that node (the warm-up's wait), then 1.4 s.
 `features.contacts.import_writer: dav` keeps every import on CardDAV PUTs (slow for big files, as described);
 `features.contacts.import_budget` sets the seconds of a batch (45, 5 at least).
 
+**The scan never holds the daemon.** The page's and the API's look at an upload runs on the daemon's event loop a slice
+of 40 ms at a time, reading the bytes as they came (no decoded copy), and finds a line number only for the 20 problems
+it keeps: a 50 MB file of nothing but broken `BEGIN:VCARD` blocks is scanned in seconds while every other request is
+answered (hearthd up to 0.143 counted the lines from the start of the file for every broken block: hours of one CPU).
+The upload stays at 50 MB: the request holds the bytes once and the database row's copy while it is written (about
+twice the file per import in the daemon's memory); a busier node would want fewer imports at a time rather than a
+smaller file. The worker keeps the bytes of an import in its batches in `/var/lib/hearth/contacts-imports/<id>.bin`
+(0600, root's) instead of fetching 50 MB from the database per batch; the copy goes when the import ends, and one
+older than two days is removed by the minute's housekeeping.
+
+**Leftovers.** A write killed between its hidden temporary file and the link leaves a `.hearth-import-<pid>-<n>` in the
+book's directory (Radicale ignores it); an import's start and the minute's housekeeping on the node whose Radicale is
+live remove such files older than an hour, and a batch list older than a day.
+
+**Cards on disk Radicale does not show.** `sudo hearth contacts verify <email> [--json]` (on the node whose Radicale is
+live) lists, per address book, the files Radicale does not list (its parser refused them; `journalctl -u radicale`
+says why) and the ones an import hid as `.hearth-broken-*` -- file names only, never a contact's name -- and exits 1
+when there are any. The doctor notes it on that node when Radicale's journal of the last 24 h has `Skip broken item`
+lines (it counts items: an event of the calendar can be among them). A hidden card is in its import's "Download the
+cards that failed"; for one hidden by hand, the file itself is the card.
+
 ## Thousands of contacts
 
 An export from Google brings thousands of cards; the page stays quick with them:
@@ -310,8 +365,10 @@ An export from Google brings thousands of cards; the page stays quick with them:
   parsed 250 at a time with a turn of the loop between, so `/healthz`, the metrics (`/_hearth/metrics/contacts/`) and
   everyone else's pages are answered while a big book is read; a Merge all of more than a few pairs runs on the worker
   (above), a small one a pair per turn of the loop.
-- **Bounded**: 30,000 cards over every account in a daemon (`features.contacts.cache_cards`), the account used longest
-  ago leaving first; an account not looked at for half an hour leaves.
+- **Bounded**: 30,000 cards over every account in a daemon (`features.contacts.cache_cards`) and 256 MB of their text
+  (`features.contacts.cache_bytes`: bytes, or `256M`, `1G`; 16 MB at least -- a card weighs what its photo weighs, so
+  thousands of cards with photos cannot grow a daemon by the gigabyte), the account used longest ago leaving first;
+  an account not looked at for half an hour leaves.
 - The pairs are near-linear (a crowded key pairs nothing, above): 500 / 3,000 / 10,000 cards in 0.02 / 0.15 / 0.6 s,
   where the old rules took 0.04 / 1.4 / 20 s and, on a book with a few big companies, ran a daemon out of memory.
 - Merge & fix lists the first 200 pairs of a tier; Merge all takes them all.
@@ -325,7 +382,7 @@ An export from Google brings thousands of cards; the page stays quick with them:
 |---|---|---|
 | `vcf` (default; `vcard` too) | `text/vcard; charset=utf-8` | every card as it is stored, back to back -- photos and every property a phone wrote included -- except the `X-HEARTH-NOT-DUP` lines (Merge & fix's memory: they name cards of this address book and mean nothing anywhere else). What any address book imports. |
 | `csv` | `text/csv; charset=utf-8; header=present` | one row per contact under a header row, in **Google Contacts' own column names** (the 2023 shape: First Name, Middle Name, Last Name, Name Prefix/Suffix, Nickname, Organization Name/Title/Department, Birthday, Notes, Labels, `E-mail N - Label`/`Value`, `Phone N - Label`/`Value`, `Address N - Label`/`Formatted`/`Street`/`City`/`PO Box`/`Region`/`Postal Code`/`Country`/`Extended Address`, `Website N - Label`/`Value`), plus `Name` first (the name as shown: the old shape's column) and `UID` last. The numbered columns go as far as the contact with the most of each needs. Labels as Google writes them: `* myContacts ::: * starred ::: Friends`; the preferred email or phone's label with a `* ` in front (`* Home`); a birthday without a year `--MM-DD`. |
-| `md` (`markdown` too) | `text/markdown; charset=utf-8` | a heading, "N contacts, exported YYYY-MM-DD.", then a GitHub-flavoured table -- Name \| Email \| Phone \| Organisation \| Birthday \| Notes -- sorted by name, a favorite's name with a star; several emails or phones in one cell with `<br>`; a note cut at 200 characters; no photos. Meant to be pasted into a note. |
+| `md` (`markdown` too) | `text/markdown; charset=utf-8` | a heading, "N contacts, exported YYYY-MM-DD.", then a GitHub-flavoured table -- Name \| Email \| Phone \| Organisation \| Birthday \| Notes -- sorted by name, a favorite's name with a star; several emails or phones in one cell with `<br>`; a note cut at 200 characters; no photos. Nothing in a cell becomes markup when it is rendered: `\|`, `<` `>` as entities, `[` and `]` escaped (no link, no image -- `[click](javascript:...)` and `![x](https://tracker)` read as text) and a `javascript:`, `data:` or `vbscript:` loses its colon to `&#58;`. Meant to be pasted into a note. |
 
 **The CSV is RFC 4180**: CRLF line ends, a cell in double quotes where a comma, a quote or a line break needs it (a
 street or a note keeps its line breaks), UTF-8 **without** a byte-order mark; `bom=1` puts one in front, which Excel
@@ -451,6 +508,7 @@ hearth contacts accounts [--json]      per account: address books, contacts, in 
 hearth contacts import <email> <file.vcf|file.csv> [--book <name>] [--dry-run]   a file already on the server: into the store's files on the node whose Radicale is live, else over CardDAV as the account
 hearth contacts export <email> [<file.vcf>]   every contact of the account as one .vcf (to stdout without a file)
 hearth contacts purge                  drop what has sat in the trash longer than trash_days, and imports and merge runs finished over 30 days ago (what the timer runs)
+hearth contacts verify <email> [--json]   the cards that are files on disk but not shown by Radicale (its parser refused them), and the ones an import hid as .hearth-broken-*
 hearth contacts ai [--json]            is Merge & fix's AI tier set up on this node: the service it would ask, the token, and if not, why and what to do
 ```
 
