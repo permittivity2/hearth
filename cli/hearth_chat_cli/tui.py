@@ -299,7 +299,7 @@ class UI:
             w = self.wakes.get_nowait()
         except queue.Empty:
             return
-        if w in ("live", "polling"):
+        if w in ("live", "polling", "reconnecting", "connecting"):
             self.mode = w
             return
         if self.locked:

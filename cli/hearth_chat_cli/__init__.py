@@ -266,14 +266,65 @@ def cmd_read(args, ctx):
         words += ["--since", str(args.since)]
     if args.limit is not None:
         words += ["--limit", str(args.limit)]
-    if args.follow:
-        words.append("--follow")
     if args.offline:
         words.append("--offline")
-    try:
+    if not args.follow:
         return _run(args, ctx, words)
+    return follow(args, ctx, words)
+
+
+def _print_record(r, as_json):
+    from .tui import UI
+    if as_json:
+        print(json.dumps(r), flush=True)
+    else:
+        print(UI._line(r), flush=True)
+
+
+def follow(args, ctx, words):
+    """read --follow: the history once, then the new records as the live connection (or a long poll) brings them --
+    the same connection rule as watch and interactive."""
+    chat = Chat(ctx, args)
+    recs = [o for o in chat.query(words) if o.get("type") == "record"]
+    for r in recs:
+        _print_record(r, args.json)
+    if not recs:
+        conv = None
+    else:
+        conv = recs[-1].get("conversation")
+    last = max([r.get("n") or 0 for r in recs] + [args.since or 0])
+    s = start_serve(chat)
+    stop, wakes = threading.Event(), queue.Queue()
+    try:
+        if conv is None:        # an empty conversation: its id from the list
+            _, lines, _ = s.cmd("ls", "--offline")
+            conv = next((o["conversation"] for o in lines if o.get("type") == "conversation" and (o["conversation"] == args.conversation
+                         or o["conversation"].startswith(args.conversation) or o.get("name") == args.conversation)), args.conversation)
+        wake_thread(chat, s, wakes, stop)
+        while True:
+            try:
+                w = wakes.get(timeout=1)
+            except queue.Empty:
+                continue
+            if w in ("live", "reconnecting", "polling", "connecting"):
+                if not args.json:
+                    sys.stderr.write(f"({w})\n")
+                continue
+            _, lines, err = s.cmd("read", conv, "--since", str(last), *([] if w == "wake" else ["--offline"]))
+            if err and err.get("reason") == "locked":
+                code, _, err2 = s.request("unlock")
+                if err2:
+                    raise ChatError(err2.get("error") or "locked", 3)
+                continue
+            for r in lines:
+                if r.get("type") == "record":
+                    _print_record(r, args.json)
+                    last = max(last, r.get("n") or 0)
     except KeyboardInterrupt:
         return 0
+    finally:
+        stop.set()
+        s.close(timeout=2)
 
 
 @guarded
@@ -342,47 +393,47 @@ def _status(s):
 
 
 def wake_thread(chat, s, wakes, stop, poll_timeout=25):
-    """Puts "wake" into `wakes` whenever something may be new: the live connection's frames, else long polls."""
-    from .live import Live, LiveError
-    from .runner import wait_backoff
+    """Keeps the live connection (live.Supervisor: the 60 s watchdog, back-off, SIGCONT) and puts into `wakes`:
+    "wake" when something may be new, ("events", lines) when a long poll brought and took them, and the state
+    "live" | "reconnecting" | "polling" when it changes."""
+    import signal
+    from .live import Live, Supervisor
 
-    def run():
-        attempt = 0
-        while not stop.is_set():
-            st = _status(s)
-            if st.get("locked") or not st.get("device"):
-                stop.wait(2)
-                continue
-            try:
-                live = Live(chat.realm, chat.token(), st["device"], st.get("cursor"), ca=chat.ca, connect=os.environ.get("HEARTH_CHAT_LIVE_CONNECT")).open()
-                wakes.put("live")
-                attempt = 0
-                while not stop.is_set():
-                    f = live.frame()
-                    if f is None:
-                        break
-                    if f.get("type") == "items" and f.get("items"):
-                        wakes.put("wake")
-                live.close()
-            except (LiveError, OSError, ValueError) as e:
-                if getattr(e, "status", None) == 401:
-                    try:
-                        chat.token(fresh=True)
-                    except ChatError:
-                        stop.set()
-                        return
-                wakes.put("polling")
-                # the long-poll fallback until the live connection can be tried again
-                until = wait_backoff(attempt)
-                attempt += 1
-                code, lines, err = s.cmd("wait", "--timeout", str(min(poll_timeout, max(1, int(until)))))
-                if lines:
-                    wakes.put(("events", lines))     # the wait synced: what it brought is shown by the caller
-                if err and err.get("reason") != "locked":
-                    stop.wait(min(until, 5))
-    t = threading.Thread(target=run, daemon=True)
+    def connect():
+        st = _status(s)
+        if st.get("locked") or not st.get("device"):
+            raise ValueError("locked")
+        return Live(chat.realm, chat.token(), st["device"], st.get("cursor"), ca=chat.ca, connect=os.environ.get("HEARTH_CHAT_LIVE_CONNECT")).open()
+
+    def poll(seconds):
+        code, lines, err = s.cmd("wait", "--timeout", str(min(poll_timeout, seconds)))
+        if lines:
+            wakes.put(("events", lines))
+        if err:
+            stop.wait(min(seconds, 5))
+
+    def refused():
+        try:
+            chat.token(fresh=True)
+        except ChatError:
+            stop.set()
+
+    state = {"v": None}
+
+    def on_state(v):
+        if v != state["v"]:
+            state["v"] = v
+            wakes.put(v)
+
+    sup = Supervisor(connect, lambda: wakes.put("wake"), on_state, poll, stop, on_refused=refused)
+    try:
+        # a resume from suspend (Ctrl-Z then fg, a laptop waking): the old connection is likely dead, reconnect now
+        signal.signal(signal.SIGCONT, lambda *_: sup.kick())
+    except ValueError:
+        pass        # not the main thread (tests)
+    t = threading.Thread(target=sup.run, daemon=True)
     t.start()
-    return t
+    return sup
 
 
 @guarded
@@ -436,7 +487,10 @@ def cmd_watch(args, ctx):
                 code, _, err = s.request("unlock")
                 if err:
                     raise ChatError(err.get("error") or "locked", 3)
-            if w == "wake":
+            if w in ("live", "reconnecting", "polling", "connecting"):
+                if not args.json:
+                    sys.stderr.write(f"({w})\n")
+            elif w == "wake":
                 s.cmd("sync", on_event=show)
             elif isinstance(w, tuple):
                 for o in w[1]:
@@ -445,7 +499,7 @@ def cmd_watch(args, ctx):
         return 0
     finally:
         stop.set()
-        s.close()
+        s.close(timeout=2)
 
 
 def _names(s):

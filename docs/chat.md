@@ -313,9 +313,14 @@ passcode, 4 refused (the other side's settings, a trust check).
   terminal) lets later commands open the store without the passcode **until the computer restarts** (the cached unlock
   is bound to `/proc/sys/kernel/random/boot_id`) or `hearth-cli chat lock`; wrong passcodes are delayed from the fifth
   on; `--wipe-after N` (off by default) erases the store.
-- **Live delivery**: `watch` and `interactive` hold the live connection (`wss://chat.<realm>/api/live`, a WebSocket
-  client in the standard library) as a wake-up only and have `hearth-chat` fetch from its cursor; when the connection
-  cannot be had they fall back to long polls (`chat-wait`), and reconnect with back-off (1, 2, 4 ... 60 s).
+- **Live delivery**: `watch`, `read --follow` and `interactive` hold the live connection (`wss://chat.<realm>/api/live`,
+  a WebSocket client in the standard library, `hearth_chat_cli/live.py`) as a wake-up only and have `hearth-chat` fetch
+  from its saved cursor. The web client's rule: the server sends a frame at least every 25 s; **no frame for 60 s** and
+  the socket is closed and opened again at once (the back-off reset), so a half-open connection is not waited out; a
+  failed connect backs off 1, 2, 4 ... 60 s with jitter (reset by one that works) while long polls (`chat-wait`) carry
+  the messages; TCP keepalive is on; a resume (SIGCONT, after Ctrl-Z/fg or a laptop's sleep) reconnects at once.
+  `interactive`'s status line says `live`, `reconnecting` or `polling`; `watch` and `read --follow` say the change on
+  standard error (not with `-j`).
 
 **`interactive`**: curses, works over ssh, no mouse: the conversations left (unread counts, `R` for a request), the
 thread right, the composer below, a status line (realm, account, live/polling/locked, alpha). Enter sends (or runs a

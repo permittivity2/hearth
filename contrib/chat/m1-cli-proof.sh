@@ -162,6 +162,7 @@ started = expect("chat-cli-ann@example.com") and expect("alpha")
 if b"Chat PIN" in scr():
     os.write(fd, (pin + "\r").encode()); started = expect("alpha")
 say(started, "interactive starts (the status line: realm, account, alpha)")
+say(expect("· live ·", 30), "interactive's status line says live (the WebSocket through nginx)")
 os.write(fd, b"\x0e")   # Ctrl-N: select the next conversation until the thread shows the first one
 for _ in range(3):
     pump(1)
