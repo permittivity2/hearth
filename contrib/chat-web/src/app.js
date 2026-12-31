@@ -114,7 +114,16 @@ async function main() {
         return new Promise(() => {});
       }).catch(() => resolve(false));
     });
-    if (!got) { S.phase = 'other-tab'; S.lockName = lockName; render(); return; }
+    if (!got) {
+      S.phase = 'other-tab'; S.lockName = lockName; render();
+      // the other tab may just be closing (or close later): take over by ourselves as soon as it lets go
+      S.waitAbort = new AbortController();
+      navigator.locks.request(lockName, { signal: S.waitAbort.signal }, () => {
+        if (S.phase === 'other-tab') { S.phase = 'loading'; render(); boot(); }
+        return new Promise(() => {});
+      }).catch(() => {});
+      return;
+    }
   }
   await boot();
 }
@@ -130,6 +139,7 @@ async function boot() {
 }
 
 async function takeOver() {
+  S.waitAbort?.abort();
   navigator.locks.request(S.lockName, { steal: true }, () => new Promise(() => {})).catch(() => {});
   S.phase = 'loading';
   render();

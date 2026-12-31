@@ -7,7 +7,7 @@
 // nginx logs) are the caller's: the canary is written to <secrets>/canary.
 //
 //   REALM=example.com REALM_IP=10.20.3.52 SECRETS=<dir with pw-ann, pw-bob (0600)> node tests/e2e/real.mjs [<shots>]
-// Accounts: chat-web-ann@<realm>, chat-web-bob@<realm>. Passwords are read from the files and typed into the login
+// Accounts: chat-web-ann@<realm>, chat-web-bob@<realm>, chat-web-cat@<realm> (pw-cat). Passwords are read from the files and typed into the login
 // page; never printed.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,6 +24,7 @@ const CANARY = `HEARTH-PLAINTEXT-CANARY-real-${Date.now()}`;
 fs.writeFileSync(path.join(SECRETS, 'canary'), CANARY);
 const ANN = ['owl', 'frog', 'lion', 'ant', 'cat', 'penguin', 'turkey', 'octopus', 'giraffe'];
 const BOB_PIN = '50826174';
+const CAT_PIN = '73920461';
 let failures = 0;
 const results = [];
 const check = (ok, what) => { results.push(`${ok ? 'ok' : 'NOT OK'} - ${what}`); console.log(results.at(-1)); if (!ok) failures++; };
@@ -56,6 +57,7 @@ async function signIn(b, ctx, who) {
 const [ba, ta] = await browser();
 const [bb, tb] = await browser();
 const a = H(ba), bh = H(bb);
+let bc = null, tc = null;
 try {
   await signIn(ba, ta, 'ann');
   check(true, 'ann signed in through the realm\'s login and came back to chat.' + REALM);
@@ -127,6 +129,50 @@ try {
   await bb.waitFor(tb, `[...document.querySelectorAll('.hc-conv__title')].some((t) => t.textContent.includes('Real relay club'))`, 'the group at bob', 30000);
   check(true, 'a named group reached bob with its name');
 
+  // a third person, removed and added back while away (her browser closed for both): she rejoins on her next open
+  const gidG = await ba.ev(ta, `location.hash.split('/')[2]`);
+  [bc, tc] = await browser();
+  const ch = H(bc);
+  await signIn(bc, tc, 'cat');
+  await ch.click(tc, '.hc-kind input[value=pin]');
+  await ch.fill(tc, '.hc-entry input[type=password]', CAT_PIN);
+  await ch.click(tc, '.hc-warn input[type=checkbox]');
+  await ch.click(tc, '.hc-setup button[type=submit]');
+  await bc.waitFor(tc, `!!document.querySelector('.hc-layout')`, 'cat ready', 90000);
+  const addCat = async () => {
+    await a.hash(ta, `#/c/${gidG}/about`);
+    await ba.waitFor(ta, `!!document.querySelector('.hc-page input[type=email]')`, 'about');
+    await a.fill(ta, '.hc-page input[type=email]', `chat-web-cat@${REALM}`);
+    await a.clickText(ta, '.hc-page button', 'Add');
+    await ba.waitFor(ta, `document.querySelector('.hc-people')?.innerText.includes('chat-web-cat@${REALM}')`, 'cat added', 30000);
+  };
+  await addCat();
+  await bc.waitFor(tc, `!!document.querySelector('.hc-tab[href="#/requests"] .badge')`, 'cat\'s request', 30000);
+  await ch.hash(tc, `#/c/${gidG}`);
+  await bc.waitFor(tc, `!!document.querySelector('.hc-request')`, 'cat request banner', 30000);
+  await ch.clickText(tc, '.hc-request button', 'Accept');
+  await bc.waitFor(tc, `!!document.querySelector('.hc-composer')`, 'cat in', 30000);
+  await bc.nav(tc, `https://login.${REALM}/`);   // away: chat closed in cat's browser (its only tab left the page)
+  await ba.ev(ta, '(window.confirm = () => true, true)');
+  await ba.ev(ta, `[...document.querySelectorAll('.hc-person')].find((li) => li.innerText.includes('chat-web-cat@${REALM}')).querySelector('button').click()`);
+  await ba.waitFor(ta, `!document.querySelector('.hc-people').innerText.includes('chat-web-cat@${REALM}')`, 'cat removed', 30000);
+  await addCat();
+  await bc.nav(tc, CHAT);
+  // (the closed tab may hold the one-tab lock a moment longer: the page takes over by itself once it is let go)
+  const catScreen = await bc.waitFor(tc, `(document.querySelector('.hc-lock') && 'hc-lock') || false`, 'cat\'s lock screen', 30000).catch(() => bc.ev(tc, `document.querySelector('.hc-lock, .hc-notice, .hc-setup, .hc-layout')?.className || 'nothing'`));
+  if (!/hc-lock/.test(catScreen)) await bc.shot(tc, path.join(shots, 'real-failure-cat.png'));
+  check(/hc-lock/.test(catScreen), `cat reopens to the lock screen (${catScreen})`);
+  await ch.fill(tc, '.hc-lock input[type=password]', CAT_PIN);
+  await ch.click(tc, '.hc-lock button[type=submit]');
+  await bc.waitFor(tc, `!!document.querySelector('.hc-layout')`, 'cat back', 60000);
+  await ch.hash(tc, `#/c/${gidG}`);
+  await bc.waitFor(tc, `!!document.querySelector('.hc-composer')`, 'cat active in the group', 30000);
+  await ch.fill(tc, '.hc-composer textarea', 'cat is back after being away');
+  await ch.click(tc, '.hc-send');
+  await a.hash(ta, `#/c/${gidG}`);
+  await ba.waitFor(ta, `document.querySelector('.hc-msgs')?.innerText.includes('cat is back after being away')`, 'cat\'s message', 30000);
+  check(true, 'a member removed and added back while away (the relay keeps her earlier span) rejoins and is read');
+
   // safety numbers
   await a.hash(ta, `#/c/${gid}/verify/${encodeURIComponent(`chat-web-bob@${REALM}`)}`);
   await bh.hash(tb, `#/c/${gid}/verify/${encodeURIComponent(`chat-web-ann@${REALM}`)}`);
@@ -196,6 +242,7 @@ try {
 } finally {
   await ba.quit();
   await bb.quit();
+  if (bc) await bc.quit();
 }
 fs.writeFileSync(path.join(shots, 'real-results.txt'), results.join('\n') + `\n# ${failures ? failures + ' failure(s)' : 'all ok'}\n`);
 console.log(failures ? `# ${failures} failure(s)` : '# all ok');

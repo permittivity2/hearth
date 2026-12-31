@@ -132,6 +132,17 @@ test('a group: add, leave (another member commits it), remove; at most 50 people
   await bob.sync(); await cat.sync();
   assert.deepEqual(bob.thread(gid).people.sort(), ['ann@example.com', 'bob@example.com']);
   assert.ok(bob.thread(gid).messages.some((m) => m.kind === 'system' && /cat@example.com left/.test(m.text)));
+  // removed and added back while away: one sync, back in
+  await ann.add(gid, ['cat@example.com']);
+  await bob.sync(); await cat.sync();
+  assert.equal(cat.conversations().find((c) => c.gid === gid).active, true);
+  await ann.remove(gid, 'cat@example.com');
+  await ann.add(gid, ['cat@example.com']);
+  await bob.sync(); await cat.sync();
+  assert.equal(cat.conversations().find((c) => c.gid === gid).active, true, 'removed and re-added while away: rejoined');
+  await cat.send(gid, 'back again');
+  await bob.sync();
+  assert.ok(bob.thread(gid).messages.some((m) => m.text === 'back again'));
   const many = Array.from({ length: 50 }, (_, i) => `p${i}@example.com`);
   await assert.rejects(() => ann.newConversation(many), /50 people/);
 });

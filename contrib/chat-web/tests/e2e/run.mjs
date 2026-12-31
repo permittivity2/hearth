@@ -277,15 +277,15 @@ try {
   await noConfirm(ta);
   await b.ev(ta, `[...document.querySelectorAll('.hc-person')].find((li) => li.innerText.includes('cat@example.com')).querySelector('button').click()`);
   await b.waitFor(ta, `!document.querySelector('.hc-people').innerText.includes('cat@example.com')`, 'cat removed');
-  // cat (online) sees its removal before it is added back. (The relay stub forgets a removed device's first
-  // membership when it is added again, so a device away for both would get only the Welcome, which core 0.1.0
-  // refuses while it still holds the conversation: reported.)
-  await cat.sync();
-  check(cat.conversations().find((c) => c.gid === gidG)?.active === false, 'cat learned it was removed');
   await fill(ta, '.hc-page input[type=email]', 'cat@example.com');
   await clickText(ta, '.hc-page button', 'Add');
   await b.waitFor(ta, `document.querySelector('.hc-people').innerText.includes('cat@example.com')`, 'cat added back');
   check(true, 'remove and add a member (commits through the relay)');
+  // cat was away for both the removal and the re-add: it syncs now and is back in the conversation
+  await cat.sync();
+  const catG = cat.conversations().find((c) => c.gid === gidG);
+  check(catG?.active === true, 'a member removed and added back while away rejoins on its next sync');
+  await cat.send(gidG, 'cat is back');
   await a11y(ta, 'about');
   await shootAll(ta, '10-about-group', null, { full: true });
 
