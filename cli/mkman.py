@@ -177,6 +177,22 @@ def manpage(version, index=None):
     out += item(bold("hearth-cli devices register") + " [" + bold("--name") + " " + italic("<name>") + "]", "Make this box (this profile) a device of the account and tie the token in use to it; hearth-cli login does it by itself. The device's uuid is HMAC-SHA256 of a random seed kept in ~/.config/hearth-cli/device-seed (mode 0600) with the realm's base domain, kept in the profile: two realms see unrelated uuids.")
     out += item(bold("hearth-cli notifications check") + " [" + italic("<device-uuid>") + "] [" + bold("--after") + " " + italic("<cursor>") + "] [" + bold("--wait") + " " + italic("<seconds>") + "]", "The notifications waiting for a device (this profile's own when none is named), one line each, and the new cursor to give back with --after next time; --wait (up to 50) holds the call until something comes.")
     out += item(bold("hearth-cli notifications ack") + " [" + italic("<device-uuid>") + "] " + italic("<uuid>"), "Acknowledge a notification for a device (this profile's own when none is named).")
+    # the chat core's commands (python3-hearth-chat), when its module is beside this one
+    try:
+        import hearth_chat_cli
+        chat = hearth_chat_cli.man_entries()
+    except ImportError:
+        chat = []
+    if chat:
+        out += section("CHAT")
+        out += para(hearth_chat_cli.ALPHA_NOTICE + " The chat commands come with the package python3-hearth-chat and drive hearth-chat(1) (package "
+                    "hearth-chat), where all of the crypto is: messages are end-to-end encrypted, the realm's server only ever holds ciphertext, and this "
+                    "device keeps them in a store encrypted under the chat passcode and a device secret, under "
+                    "${XDG_DATA_HOME:-~/.local/share}/hearth-chat/<realm>/<account>/. The API token reaches hearth-chat over a pipe; the passcode is asked "
+                    "at the terminal by hearth-chat itself, or read from --passcode-fd or a 0600 --passcode-file; message text is an argument of send only "
+                    "when you type it so, and goes to hearth-chat on standard input. HEARTH_CHAT_NO_ALPHA_NOTICE=1 silences the one-line notice.")
+        for usage, about in chat:
+            out += item(bold(usage), about)
     # the abilities that are a command of their own at the top of the tree (search)
     for c in cmds:
         if c.group == ():

@@ -1246,6 +1246,9 @@ def build_parser(index=None, profile_names=None):
 
     # the generated tree, from the cached index of this account; an administrator's has the admin group, a plain account's not
     cmds = abilities.commands(index) if index else []
+    # the chat core's module may take over a generated chat group (its `requests` answers on the device and the server)
+    owned = getattr(chat_core(), "OWNS", ()) or ()
+    cmds = [c for c in cmds if not (len(c.group) >= 2 and c.group[0] == "chat" and c.group[1] in owned)]
     parsers = {(): sub}
     for g in abilities.groups(cmds):
         parent = parsers[g[:-1]]
@@ -1349,7 +1352,7 @@ def pre_scan_profile(argv):
 #
 # each command it adds sets func(args, ctx) like every command here: ctx.session() is the signed-in API session (its
 # call() refreshes the token), ctx.profile the realm's base domain; the core keeps its device state under
-# ~/.local/share/hearth-cli/chat/<realm>/. hearth-cli's own commands in the group (settings, lookup, requests, report,
+# ${XDG_DATA_HOME:-~/.local/share}/hearth-chat/<realm>/<account>/ (hearth-chat's). hearth-cli's own commands in the group (settings, lookup, requests, report,
 # web-version) are generated from the index as every other. Without the module, the core's commands below are listed
 # and each says which package to install.
 CHAT_CORE_COMMANDS = (("setup", "make this terminal a chat device (or link it to one of yours)"), ("ls", "your conversations, unread counts"),
@@ -1358,16 +1361,22 @@ CHAT_CORE_COMMANDS = (("setup", "make this terminal a chat device (or link it to
 CHAT_CORE_PACKAGE = "python3-hearth-chat"
 
 
+def chat_core():
+    """The chat core's module (python3-hearth-chat), or None."""
+    try:
+        import hearth_chat_cli  # noqa: the chat core's binding, from python3-hearth-chat
+    except ImportError:
+        return None
+    return hearth_chat_cli if hasattr(hearth_chat_cli, "register") else None
+
+
 def chat_extension(sub, parsers, ids):
     if not any(i.startswith("chat-") for i in ids):
         return None
     if ("chat",) not in parsers:
         p = sub.add_parser("chat", help=abilities.group_help(("chat",)))
         parsers[("chat",)] = p.add_subparsers(dest="chat_command", metavar="<command>", required=True)
-    try:
-        import hearth_chat_cli  # noqa: the chat core's binding, from python3-hearth-chat
-    except ImportError:
-        hearth_chat_cli = None
+    hearth_chat_cli = chat_core()
     if hearth_chat_cli is not None and hasattr(hearth_chat_cli, "register"):
         hearth_chat_cli.register(parsers[("chat",)], ids=set(ids), prog=PROG)
         return hearth_chat_cli

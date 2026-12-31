@@ -248,19 +248,101 @@ hearth-cli chat web-version
 hearth-cli admin chat status | reports [--state all] | resolve <id> <state>
 ```
 
-**The messages themselves** are end-to-end encrypted, so sending and reading need the chat core on the box: its own
-package **`python3-hearth-chat`** (the plan's 3.3) with a module `hearth_chat_cli`. That is hearth-cli's **extension
-point**: when the module is importable, hearth-cli calls
+**The messages themselves** are end-to-end encrypted, so sending and reading need the chat core on the box: two
+packages, **`python3-hearth-chat`** (the module `hearth_chat_cli`, from this repository's `cli/`, `Architecture: all`,
+standard library only) and **`hearth-chat`** (the core's Rust program `hearth-chat`, `hearth-chat(1)`, built in
+hearth-chat-core's CI; below). hearth-cli `Recommends: python3-hearth-chat`, which `Depends: hearth-chat`.
+
+> Hearth Chat is alpha software. Use it at your own risk: messages can be lost, and it can change or break without notice.
+
+(One constant, `ALPHA_NOTICE`, in `hearth_chat_cli/runner.py`, the same sentence as the web client's and `hearth-chat`'s
+own: one line on standard error at the start of `setup`, `new`, `send`, `watch` and `interactive` -- never with `-j`,
+silenced by `HEARTH_CHAT_NO_ALPHA_NOTICE=1`; `interactive` says it once before the screen and keeps "alpha" in its
+status line; `setup` also explains, always: a forgotten passcode loses the messages on this device, the server cannot
+recover them, no external security review yet; and what is true already: end-to-end encrypted, ciphertext only on the
+server.)
+
+That is hearth-cli's **extension point**: when the module is importable, hearth-cli calls
 
 ```python
 hearth_chat_cli.register(chat_subparsers, ids=<the ability ids of this account>, prog="hearth-cli")
 ```
 
-and the module adds its commands to the `chat` group (`setup`, `ls`, `new`, `send`, `read`, `watch`, `verify`,
-`interactive`, ... the plan's section 5), each with `func(args, ctx)` like every hearth-cli command (`ctx.session()` the
-signed-in API session that refreshes its token, `ctx.profile` the realm; the core's state under
-`~/.local/share/hearth-cli/chat/<realm>/`). Without the module those commands are listed and each says `sudo apt install
-python3-hearth-chat`.
+and the module adds its commands to the `chat` group, each with `func(args, ctx)` like every hearth-cli command; a
+module may name generated `chat` groups it replaces in `OWNS` (this one: `requests`, answered on the device and on the
+server). Without the module those commands are listed and each says `sudo apt install python3-hearth-chat`.
+
+```
+hearth-cli chat setup [--label L] [--join] [--window every-open|daily|weekly] [--wipe-after N|off]
+hearth-cli chat status | unlock | lock | lock-settings [--window W] [--wipe-after N|off] | passcode change
+hearth-cli chat ls [--offline] | requests [ls|accept|decline|block C] | accept C | decline C | block C
+hearth-cli chat new ADDRESS... [--name N]
+hearth-cli chat send C|ADDRESS [TEXT... | -] [--reply ID]
+hearth-cli chat read C [--since N] [--limit N] [--follow] [--offline]
+hearth-cli chat watch [--quiet]
+hearth-cli chat verify ADDRESS [--mark] [--accept-new-identity] [--no-qr]
+hearth-cli chat members|leave C | add|remove C ADDRESS... | name C NAME...
+hearth-cli chat devices [ls | approve ID KEY [--label L] | remove ID]
+hearth-cli chat interactive
+  every one: [--passcode-fd N | --passcode-file FILE]
+```
+
+`C` is a conversation's id, a unique prefix of it (4 characters or more) or its name; an address in `send` is the
+one-to-one conversation with it (started when there is none). Exit codes: 0, 1 failed, 2 usage, 3 locked or a wrong
+passcode, 4 refused (the other side's settings, a trust check).
+
+**How the pieces travel** (the security design of M1):
+
+- **All the crypto is in `hearth-chat`** (Rust, hearth-chat-core). The Python side runs it once per command
+  (`--json`, JSON lines back), or keeps one `hearth-chat serve` open for `watch` and `interactive` (JSON lines both
+  ways).
+- **The API token**: hearth-cli owns the profile's tokens (`~/.config/hearth-cli/tokens/<realm>.json`, 0600, refreshed
+  by it). For each run it writes the current access token into a new pipe and hands the child the read end
+  (`--token-fd N`, inherited by that child alone); `serve` gets a refreshed token as a `token` line when it answers
+  `unauthorized`. Never a command line (ps), never the environment (inherited by every grandchild, readable in
+  `/proc/<pid>/environ` for the process's life), never a second file; and `hearth-chat` never reads hearth-cli's token
+  file itself, so one program alone spends refresh tokens.
+- **The passcode** never passes through Python: `hearth-chat` asks at the terminal itself (`/dev/tty`, echo off; under
+  `interactive` the screen is suspended while it asks) or reads `--passcode-fd N` / a `--passcode-file` of mode 0600
+  (refused otherwise), one line `pin:DIGITS`, `passphrase:TEXT` or `animals:NAME,...`. The **animal grid** on a
+  terminal is a numbered list of the 24 animals whose numbering is shuffled every time it is shown; 7 to 10 picks, in
+  order, no repeats, typed as numbers without echo.
+- **Message text** reaches `hearth-chat` on standard input (or inside a serve request), is printed on the terminal as
+  the answer to the person's command, and is in no log, no error line, no window title.
+- **The device's state** is `${XDG_DATA_HOME:-~/.local/share}/hearth-chat/<realm>/<account>/` (0700): `store`
+  (hearth-chat-store: every record encrypted under a data key wrapped by Argon2id(passcode) mixed with the device
+  secret), `device.secret` (32 random bytes, 0600), `lock` (one hearth-chat at a time changes the store; a running
+  `serve` reads it again when another one wrote it). The unlock window (`lock-settings --window`, daily by default on a
+  terminal) lets later commands open the store without the passcode **until the computer restarts** (the cached unlock
+  is bound to `/proc/sys/kernel/random/boot_id`) or `hearth-cli chat lock`; wrong passcodes are delayed from the fifth
+  on; `--wipe-after N` (off by default) erases the store.
+- **Live delivery**: `watch`, `read --follow` and `interactive` hold the live connection (`wss://chat.<realm>/api/live`,
+  a WebSocket client in the standard library, `hearth_chat_cli/live.py`) as a wake-up only and have `hearth-chat` fetch
+  from its saved cursor. The web client's rule: the server sends a frame at least every 25 s; **no frame for 60 s** and
+  the socket is closed and opened again at once (the back-off reset), so a half-open connection is not waited out; a
+  failed connect backs off 1, 2, 4 ... 60 s with jitter (reset by one that works) while long polls (`chat-wait`) carry
+  the messages; TCP keepalive is on; a resume (SIGCONT, after Ctrl-Z/fg or a laptop's sleep) reconnects at once.
+  `interactive`'s status line says `live`, `reconnecting` or `polling`; `watch` and `read --follow` say the change on
+  standard error (not with `-j`).
+
+**`interactive`**: curses, works over ssh, no mouse: the conversations left (unread counts, `R` for a request), the
+thread right, the composer below, a status line (realm, account, live/polling/locked, alpha). Enter sends (or runs a
+`/command`: `/new ADDRESS...`, `/add`, `/accept`, `/decline`, `/block`, `/members`, `/verify`, `/leave`, `/name`,
+`/help`, `/quit`), Up/Down or Ctrl-P/Ctrl-N another conversation, PgUp/PgDn the history, Tab between list and composer,
+Ctrl-L locks now (the screen is cleared and the process drops what it held; Enter unlocks), Ctrl-Q quits. Resizes
+redraw. (The plan named Textual; curses was chosen for no dependency at all.)
+
+**Packages and releases.** `python3-hearth-chat` is built with hearthd and hearth-cli (`debian/control`, its files in
+`debian/python3-hearth-chat.install`). `hearth-chat` is built by hearth-chat-core's CI (the private repository): the
+`build`/`compare` jobs build it twice with the pinned toolchain and compare the hashes, the `deb` job packs
+`hearth-chat_<ver>_amd64.deb` (`packaging/deb/build-deb.sh`: reproducible, lintian-clean, the man page and bash
+completion) and, on a tag `hearth-chat-v<ver>`, attaches it and its SHA256SUMS to that GitHub release. The hearth
+release script then runs `contrib/chat/fetch-hearth-chat-deb.sh`: the release downloaded by tag, its sha256 checked
+against the release's SHA256SUMS **and** the value pinned in `contrib/chat/hearth-chat.pin`, the .deb left beside
+hearthd's for `reprepro includedeb`. arm64 is not built yet (a second runner when a node needs it).
+
+The sandbox proof: `contrib/chat/m1-cli-proof.sh` (two real `hearth-chat`s through hearth-cli against the relay, every
+command above, `interactive` through a pty, the canary technique of the M1 proof).
 
 ## Configuration
 
