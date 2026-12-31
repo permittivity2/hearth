@@ -120,7 +120,7 @@ SKIP: {
         my (undef, $st2, $v2) = $import->($E, $fixed);
         is_deeply [ @$st2{qw(added skipped failed)}, $v2->{broken} ], [ 3, 2, 0, 0 ], 'the corrected file: the three added now, the two good ones already there';
         is scalar(keys %{ $listed->($E) }), 5, 'Radicale lists five';
-        # the verb: nothing wrong now but the hidden ones; a file Radicale does not show (written before 0.144) is named
+        # the verb: nothing wrong now but the hidden ones; a file Radicale does not show (written by hearthd 0.140-0.143) is named
         spew_atomic($files->user_dir($E) . "/$book->{slug}/old-broken.vcf", "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:old-broken\r\nFN:Old\r\nTEL;=x:1\r\nEND:VCARD\r\n", 0640);
         my $cfgdir = tempdir(CLEANUP => 1);
         spew_atomic("$cfgdir/hearth.conf", "base_domain: home.test\nfeatures:\n  contacts:\n    enabled: true\n  calendar:\n    enabled: true\n");

@@ -158,7 +158,7 @@ sub ai_token_problem ($self) {
     return "the AI token $d->{token_file} is $d->{token_loose}: sudo chown root:hearth $d->{token_file} && sudo chmod 0640 $d->{token_file}";
 }
 # Radicale skipped a card it could not read in the last day (its journal: "Skip broken item"): a file is in an address
-# book's directory and shown nowhere -- an import written into the files before 0.144 may have left such cards; the node
+# book's directory and shown nowhere -- an import into the files by hearthd 0.140-0.143 may have left such cards; the node
 # whose Radicale is live notes it (hearth contacts verify <email> names the files per account)
 sub broken_cards_note ($self) {
     return undef unless $self->calendar_held;
