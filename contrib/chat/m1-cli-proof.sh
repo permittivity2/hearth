@@ -162,7 +162,7 @@ started = expect("chat-cli-ann@example.com") and expect("alpha")
 if b"Chat PIN" in scr():
     os.write(fd, (pin + "\r").encode()); started = expect("alpha")
 say(started, "interactive starts (the status line: realm, account, alpha)")
-say(expect("· live ·", 30), "interactive's status line says live (the WebSocket through nginx)")
+say(expect("live", 30), "interactive's status line says live (curses redraws only what changed: the word is matched)")
 os.write(fd, b"\x0e")   # Ctrl-N: select the next conversation until the thread shows the first one
 for _ in range(3):
     pump(1)
@@ -192,7 +192,10 @@ say(code == 0, f"Ctrl-Q quits (exit {code}, {time.time() - t0:.1f} s)")
 if code is None: os.kill(pid, 9)
 open(f"{W}/interactive.screen", "wb").write(scr())
 PY
+NI0=$(sudo grep -h 'GET /api/live' /var/log/nginx/*.log 2>/dev/null | grep -c ' 101 ')
 python3 "$W/drive.py" "$W" "$G" "$CANARY" > "$W/o" 2>&1
+NI1=$(sudo grep -h 'GET /api/live' /var/log/nginx/*.log 2>/dev/null | grep -c ' 101 ')
+[ "$NI1" -gt "$NI0" ] && ok "interactive held the live connection through nginx ($((NI1-NI0)) WebSocket upgrade(s))" || bad "interactive: no WebSocket upgrade"
 while read -r line; do case "$line" in "ok - "*) ok "${line#ok - }";; "NOT OK - "*) bad "${line#NOT OK - }";; *) log "$line";; esac; done < "$W/o"
 o H bob bob chat read "$G"; has "$CANARY-9" && ok "bob reads what ann typed in interactive" || bad "bob read interactive: $(tail -3 "$W/o")"
 
