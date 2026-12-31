@@ -1,3 +1,11 @@
+hearthd (0.137.1) unstable; urgency=medium
+
+  * no change to the program: the CI smoke test's app-password step signs
+    ann in again (she has a second factor) before it makes her app password.
+    0.137.0 (app passwords off by default) went to mailmasker.dev only;
+    production gets it with this release.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 30 Dec 2026 18:33:46 -0600
 hearthd (0.137.0) unstable; urgency=medium
 
   * app passwords are optional: the realm setting `app_passwords_enforce`
