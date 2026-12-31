@@ -255,13 +255,21 @@ sub check ($self) {
         }
         if ($h->{prometheus}{up}) {
             # a target Prometheus has not scraped yet (health unknown: new in the list) is not down, it is new
-            # a target down at its last scrape but up at the one before is a note: a daemon `hearth apply` restarted
-            # answers 502 to the one scrape that met the restart and is up at the next (CI run 53003126039 met it on
-            # search's daemon seconds after an apply); down at two scrapes in a row, or never seen up, it is a problem
+            # a target down at its last scrape ONLY is a note: a daemon `hearth apply` restarted answers 502 to the one
+            # scrape that met the restart and is up at the next (CI run 53003126039 met it on search's daemon seconds
+            # after an apply) -- a blip, when it was up at the two scrapes before and down at no more than one of the last
+            # six (blips_live); down at two scrapes in a row, flapping, or never seen up, it is a problem (the review of
+            # 2026-12-31, S6); and a target up now that went up and down FLAP_CHANGES times in 15 minutes is a problem too
+            my $blips = $self->blips_live;
             for my $t (grep { $_->{health} eq 'down' } $self->targets_live) {
-                my $blip = $self->up_recently->{ join '|', map { $_ // '' } @$t{qw(job instance app)} };
+                my $blip = $blips->{ join '|', map { $_ // '' } @$t{qw(job instance app)} };
                 push @{ $blip ? \@notes : \@problems }, ($blip ? 'target down at its last scrape only (up at the one before; a restart?): ' : 'target down: ')
                     . "$t->{job} $t->{instance}" . ($t->{app} ? " $t->{app}" : '') . ($t->{host} ? " ($t->{host})" : '') . ($t->{error} ? ": $t->{error}" : '');
+            }
+            my $flapping = $self->flapping_live;
+            for my $t (grep { $_->{health} eq 'up' } $self->targets_live) {
+                my $n = $flapping->{ join '|', map { $_ // '' } @$t{qw(job instance app)} } or next;
+                push @problems, "target flapping: up and down $n times in 15 minutes: $t->{job} $t->{instance}" . ($t->{app} ? " $t->{app}" : '') . ($t->{host} ? " ($t->{host})" : '') . ' (a crash loop, or a port that answers every other scrape: hearth logs there)';
             }
             my $new = grep { $_->{health} ne 'up' && $_->{health} ne 'down' } $self->targets_live;
             push @notes, "$new target" . ($new == 1 ? '' : 's') . ' waiting for the first scrape' if $new;
@@ -378,20 +386,30 @@ sub targets_live ($self) {
                    health => $_->{health} // 'unknown', error => ($_->{lastError} // '') =~ s/\s+$//r, last => $_->{lastScrape} } }
            sort { ($a->{labels}{job} // '') cmp ($b->{labels}{job} // '') || ($a->{labels}{instance} // '') cmp ($b->{labels}{instance} // '') } @{ $d->{activeTargets} // [] };
 }
-# the targets that answered at least one scrape within the last two scrape intervals (scrape_interval 15s, plus a margin),
-# keyed job|instance|app; empty when Prometheus cannot be asked (every down target is then a problem, as before)
-sub up_recently ($self) {
-    return $self->{_up_recently} //= do {
-        my $q = 'max_over_time(up[35s])' =~ s/([^A-Za-z0-9_.~-])/sprintf('%%%02X', ord $1)/ger;
-        my $d = $self->prom_api("query?query=$q");
-        my %up;
-        for my $r (ref $d eq 'HASH' && ref $d->{result} eq 'ARRAY' ? @{ $d->{result} } : ()) {
-            my $l = ref $r->{metric} eq 'HASH' ? $r->{metric} : {};
-            $up{ join '|', map { $_ // '' } @$l{qw(job instance app)} } = 1 if ref $r->{value} eq 'ARRAY' && ($r->{value}[1] // 0) >= 1;
-        }
-        \%up;
-    };
+# The targets whose last scrape is the only miss: up at the two scrapes before it (every sample in the 35 s that ended 15 s
+# ago is 1: scrape_interval 15s with a margin) AND down at no more than one of the last six (95 s: the misses are the
+# samples less the ups). Keyed job|instance|app; empty when Prometheus cannot be asked -- every down target is then a
+# problem, the safe direction. A crash loop or a port that answers every other scrape never fits: two misses in six, or a
+# miss among the two before, and it is a problem (the review of 2026-12-31, S6).
+use constant BLIP_QUERY => '(min_over_time(up[35s] offset 15s) == 1) and ((count_over_time(up[95s]) - sum_over_time(up[95s])) <= 1)';
+# a target that went up and down this many times in 15 minutes while up now: a problem (two restarts by `hearth apply` are
+# four changes and pass; a daemon crash-looping does not)
+use constant FLAP_CHANGES => 6;
+use constant FLAP_QUERY => 'changes(up[15m]) >= ' . FLAP_CHANGES;
+sub _vector ($self, $query) {
+    my $q = $query =~ s/([^A-Za-z0-9_.~-])/sprintf('%%%02X', ord $1)/ger;
+    my $d = $self->prom_api("query?query=$q");
+    my %v;
+    for my $r (ref $d eq 'HASH' && ref $d->{result} eq 'ARRAY' ? @{ $d->{result} } : ()) {
+        my $l = ref $r->{metric} eq 'HASH' ? $r->{metric} : {};
+        $v{ join '|', map { $_ // '' } @$l{qw(job instance app)} } = $r->{value}[1] + 0 if ref $r->{value} eq 'ARRAY' && defined $r->{value}[1] && $r->{value}[1] =~ /^-?\d+(?:\.\d+)?$/;
+    }
+    return \%v;
 }
+sub blips_live ($self) { return $self->{_blips} //= do { my $v = $self->_vector(BLIP_QUERY); +{ map { $_ => 1 } grep { $v->{$_} >= 1 } keys %$v } } }
+sub flapping_live ($self) { return $self->{_flapping} //= do { my $v = $self->_vector(FLAP_QUERY); +{ map { $_ => $v->{$_} } grep { $v->{$_} >= FLAP_CHANGES } keys %$v } } }
+# (the name the 0.142.1 doctor used: the same answer -- the blips)
+sub up_recently ($self) { return $self->blips_live }
 # the alerts firing now, the Watchdog left out (it fires forever on purpose: its presence means the pipeline lives)
 # (not `my $a`: a lexical of that name hides sort's own $a, and the sort block -- run only with two or more alerts to
 # order -- then dereferenced the whole list and died, so the doctor and status broke the moment a second alert fired)

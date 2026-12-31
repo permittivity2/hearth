@@ -4,12 +4,14 @@
 groups:
   - name: hearth-fleet
     rules:
-      # A node's node exporter has not answered for 10 minutes: 40 missed scrapes, a down host or a dead
-      # network path, not a blip. A node stopped on purpose: silence it (hearth metrics alerts shows it;
+      # A node's node exporter has been down for most of the last 10 minutes, for 5 minutes running: a down host
+      # or a dead network path, not a blip -- and a host that answers one scrape in ten does not escape (a plain
+      # `up == 0 for 10m` starts its clock over at every lucky sample). A hard outage fires after ~10 minutes, as
+      # before. A node stopped on purpose: silence it (hearth metrics alerts shows it;
       # amtool --alertmanager.url=http://127.0.0.1:9093/alertmanager silence add alertname=HostDown host=... -d 24h -c parked).
       - alert: HostDown
-        expr: up{job="node"} == 0
-        for: 10m
+        expr: avg_over_time(up{job="node"}[10m]) < 0.5
+        for: 5m
         labels:
           severity: critical
         annotations:
@@ -56,22 +58,36 @@ groups:
           summary: "{{ $labels.host }}: at this pace the root filesystem is full within three days"
           description: "Free space has fallen steadily for six hours. On the node: df -h /; du -xsh /var/log /var/lib/prometheus /var/cache/apt /srv; hearth metrics status (retention) on a metrics server."
 
-      # An exporter the node declares (its feature is enabled there) has not answered for 10 minutes while the node
-      # itself has: the daemon behind it, or the exporter, is down. HostDown covers the node job. A Hearth daemon's
-      # instance is its node's :80 (several share it): the app label says which daemon.
+      # An exporter the node declares (its feature is enabled there) has been down for most of the last 10 minutes
+      # while the node itself has answered: the daemon behind it, or the exporter, is down. The same window as
+      # HostDown (which covers the node job), so an exporter answering every other scrape fires too. A Hearth
+      # daemon's instance is its node's :80 (several share it): the app label says which daemon.
       - alert: ExporterDown
-        expr: up{job!~"node|blackbox-http"} == 0 and on (host) up{job="node"} == 1
-        for: 10m
+        expr: avg_over_time(up{job!~"node|blackbox-http"}[10m]) < 0.5 and on (host) avg_over_time(up{job="node"}[10m]) >= 0.5
+        for: 5m
         labels:
           severity: warning
         annotations:
           summary: "{{ $labels.host }}: the {{ $labels.job }} exporter ({{ $labels.instance }}{{ with $labels.app }} {{ . }}{{ end }}) is not answering"
           description: "hearth doctor on {{ $labels.host }}; hearth logs {{ $labels.feature }} there."
 
+      # A target up now that went up and down six or more times in a quarter of an hour: a daemon crash-looping with
+      # a short RestartSec, or a port that answers every other scrape -- never down long enough for ExporterDown.
+      # Two restarts by `hearth apply` are four changes and pass.
+      - alert: ExporterFlapping
+        expr: changes(up{job!="blackbox-http"}[15m]) >= 6
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the {{ $labels.job }} target ({{ $labels.instance }}{{ with $labels.app }} {{ . }}{{ end }}) went up and down {{ $value }} times in 15 minutes"
+          description: "A crash loop or an exporter that answers every other scrape. On {{ $labels.host }}: hearth doctor; hearth logs {{ $labels.feature }}; systemctl status of the unit."
+
       # The PostgreSQL exporter dies with the database: the earliest cheap signal for the tier everything else uses.
+      # Down for most of the last 6 minutes, for 2 minutes running: fires after ~5 minutes of a hard outage, as before.
       - alert: DatabaseDown
-        expr: up{job="postgres"} == 0
-        for: 5m
+        expr: avg_over_time(up{job="postgres"}[6m]) < 0.5
+        for: 2m
         labels:
           severity: critical
         annotations:

@@ -102,29 +102,54 @@ like $mailtext->($by{'ann@example.com'}), qr{To unlock it, ask the administrator
 like $mailtext->($by{'ann.home@example.net'}), qr/was the recovery address of ann\@example\.com until this change/, 'the old address is told why it hears of it';
 unlike $mailtext->($by{'ann.home@example.net'}), qr/was set to/, 'and only of the change that concerns it';
 is $n->('SELECT count(*) FROM identity.security_events WHERE account_id = ? AND mailed_at IS NULL', $ann), 0, 'nothing of hers is waiting';
-is $n->("SELECT count(*) FROM identity.security_mails WHERE account_id = ? AND kind = 'first'", $ann), 1, 'one mail recorded, a first';
-like "@l", qr/ann\@example\.com: first mail with 2 event/, 'the journal line';
+is $n->("SELECT count(*) FROM identity.security_mails WHERE account_id = ? AND kind = 'at_once'", $ann), 1, 'one mail recorded, at once (the recovery address changed: the account itself; the review of 2026-12-31, S3)';
+like "@l", qr/ann\@example\.com: at_once mail with 2 event/, 'the journal line';
 
-# ---- the window: what follows waits, then one follow-up with the repeats counted ---------------------------------------------
+# ---- reset links asked for (passive): anyone who knows the address causes them -- no window, nothing of the cap, one a day ------
 $store->confirm_recovery_email($ann);
 $store->create_token($ann, 'reset', 2) for 1 .. 3;
 $run->();
+is scalar(@sent), 2, 'reset links asked for, nothing else pending, no window open: one mail of their own';
+%by = map { $to->($_) => $_ } @sent;
+like $mailtext->($by{'ann@example.com'}), qr/A password reset link was asked for -- 3 times, the last at /, 'three of the same: one line with a count';
+like $mailtext->($by{'ann.other@example.net'}), qr/this address is the recovery address of ann\@example\.com/, 'the recovery address is told why';
+is $n->("SELECT count(*) FROM identity.security_mails WHERE account_id = ? AND kind = 'passive'", $ann), 1, 'recorded as passive';
+is $n->("SELECT count(*) FROM identity.security_mails WHERE account_id = ? AND kind IN ('first', 'digest')", $ann), 0, 'no window opened, nothing of the cap spent';
+$store->create_token($ann, 'reset', 2);
+$run->();
+is scalar(@sent), 0, 'another ask the same day: it waits (one such mail a day)';
+# ...and what changes the account is not held up by it: at once, the waiting ask riding along
+$store->create_personal_token($ann, name => 'phone', scope => 'write');
+$run->();
+is scalar(@sent), 2, 'a personal token made: at once, whatever the reset asks did';
+like $mailtext->($by{'ann@example.com'} = (grep { $to->($_) eq 'ann@example.com' } @sent)[0]), qr/A personal API token was made/, 'the token';
+like $mailtext->($by{'ann@example.com'}), qr/A password reset link was asked for/, 'and the waiting ask rides along';
+
+# ---- the window: folded kinds (a new place, the main password used by a program) -- the first goes, the rest wait for one digest --
+my $fold = sub ($id, $client) { Hearth::Security::Notice::event($store, $id, 'app_password_needed', service => 'mail', client => $client) };
+$fold->($ann, '192.0.2.70');
+$run->();
+is scalar(@sent), 2, 'a folded kind, no window open: the first mail';
+is $n->("SELECT count(*) FROM identity.security_mails WHERE account_id = ? AND kind = 'first'", $ann), 1, 'recorded as a first';
+$fold->($ann, '192.0.2.70') for 1 .. 3;
+$run->();
 is scalar(@sent), 0, 'within the window: nothing is sent';
-# seven hours on: the first mail and the three asks that followed it within the window are that much older
 $dbh->do("UPDATE identity.security_mails SET sent_at = sent_at - interval '7 hours' WHERE account_id = ?", undef, $ann);
 $dbh->do("UPDATE identity.security_events SET at = at - interval '7 hours' WHERE account_id = ?", undef, $ann);
 $run->();
-is scalar(@sent), 2, 'the window is over: the follow-up, to the account and its (now confirmed) recovery address';
+is scalar(@sent), 2, 'the window is over: the follow-up, to the account and its recovery address';
 %by = map { $to->($_) => $_ } @sent;
 like $mailtext->($by{'ann@example.com'}), qr/1 more thing happened on ann\@example\.com/, 'the follow-up\'s subject';
-like $mailtext->($by{'ann@example.com'}), qr/A password reset link was asked for -- 3 times, the last at /, 'three of the same: one line with a count';
-like $mailtext->($by{'ann.other@example.net'}), qr/this address is the recovery address of ann\@example\.com/, 'the recovery address is told why';
+like $mailtext->($by{'ann@example.com'}), qr/-- 3 times, the last at /, 'three of the same: one line with a count';
 is $n->("SELECT count(*) FROM identity.security_mails WHERE account_id = ? AND kind = 'digest'", $ann), 1, 'recorded as the digest';
-# after the digest the next event is a first again (the window ran from the last first mail)
-$store->create_personal_token($ann, name => 'phone', scope => 'write');
+# a password change inside a window that a folded kind opened: at once (S3's test)
+$fold->($ann, '192.0.2.71');
 $run->();
-is scalar(@sent), 2, 'the next one goes at once';
-like $mailtext->($sent[0]), qr/Security notice for ann\@example\.com: a personal API token was made/, 'a first mail of one event';
+is $n->("SELECT count(*) FROM identity.security_mails WHERE account_id = ? AND kind = 'first' AND sent_at > now() - interval '1 hour'", $ann), 1, 'a new first opens a window';
+$store->set_password($ann, Hearth::Identity::Password::hash('another long password'), via => 'page');
+$run->();
+is scalar(@sent), 2, 'the password changed within the window: a mail at once';
+like $mailtext->($sent[0]), qr/The password was changed/, 'saying so';
 
 # ---- new place: recorded, told once there is a history, off by the realm's switch ---------------------------------------------
 {
@@ -160,9 +185,15 @@ is_deeply [ sort map { $to->($_) } @sent ], ['bob@example.com'], 'a new place: t
 # ---- the cap, and urgent ones past it -------------------------------------------------------------------------------------
 $clear->();
 $dbh->do("INSERT INTO identity.security_mails (account_id, kind, sent_at) VALUES (?, 'first', now() - interval '23 hours'), (?, 'digest', now() - interval '17 hours'), (?, 'first', now() - interval '9 hours'), (?, 'digest', now() - interval '3 hours')", undef, ($bob) x 4);
+$fold->($bob, '192.0.2.80');
+$run->();
+is scalar(@sent), 0, 'four mails in 24 hours: the next folded one waits';
 $store->create_personal_token($bob, name => 'x', scope => 'read');
 $run->();
-is scalar(@sent), 0, 'four mails in 24 hours: the next waits';
+ok scalar(@sent), 'what changes the account goes past the cap (at_once; the review of 2026-12-31, S3)';
+like $mailtext->((grep { $to->($_) eq 'bob@example.com' } @sent)[0]), qr/(?=.*personal API token was made)(?=.*main password was used)/s, 'the waiting one rides along';
+is $n->("SELECT count(*) FROM identity.security_mails WHERE account_id = ? AND kind IN ('first', 'digest')", $bob), 4, 'and the cap\'s count is what it was';
+$fold->($bob, '192.0.2.81');
 Hearth::Identity::Lock::lock($store, $bob, how => 'admin', by => 'root@example.com');
 $run->();
 ok scalar(@sent), 'a lock is urgent: it goes past the cap';
@@ -173,7 +204,7 @@ like $mailtext->($bm), qr{/unlock/request/([A-Za-z0-9]{48})}, 'the link that ask
 unlike $mailtext->($bm), qr{/lock/}, 'no Lock link for a locked account';
 my ($rq) = $mailtext->($bm) =~ m{/unlock/request/([A-Za-z0-9]{48})};
 ok Hearth::Identity::Lock::token($store, $rq, 'unlockreq'), 'a live request token';
-like $mailtext->($bm), qr/personal API token was made/, 'what waited goes with it';
+like $mailtext->($bm), qr/main password was used/, 'what waited goes with it';
 Hearth::Identity::Lock::unlock($store, $bob, how => 'admin', by => 'root@example.com');
 $run->();
 my ($um) = grep { $to->($_) eq 'bob@example.com' } @sent;

@@ -146,7 +146,7 @@ require Hearth::Identity::TOTP;
     sub find_by_id ($self, $id) { my $a = $self->{accounts}{$id // ''} or return undef; return { %$a } }
     sub session_proved ($self, $sid) { $self->{sessions}{$sid}{second_factor_epoch} = time; 1 }
     sub recovery_address ($self, $id) { my $a = $self->{accounts}{$id}; return undef unless defined $a->{recovery_email} && length $a->{recovery_email};
-                                        return { address => $a->{recovery_email}, confirmed_at => $a->{recovery_confirmed_at}, confirmed => defined $a->{recovery_confirmed_at} ? 1 : 0 } }
+                                        return { address => $a->{recovery_email}, confirmed_at => $a->{recovery_confirmed_at}, confirmed => defined $a->{recovery_confirmed_at} ? 1 : 0, settled => $a->{recovery_settled} ? 1 : 0 } }
     sub recovery_confirm_token ($self, $id) { $self->recovery_address($id) or die "no recovery address is set\n"; return $self->create_token($id, 'confirm', 24) }
     sub confirm_recovery_email ($self, $id, %o) { my $a = $self->{accounts}{$id}; return 0 unless defined $a->{recovery_email}; $a->{recovery_confirmed_at} = '2026-12-25 10:00:00+00'; $self->_event($id, 'recovery.confirmed', {}); push @{ $self->{audit} }, "recovery.confirmed:$id"; 1 }
     sub factors_of ($self, $id) { my @f; if (my $t = $self->{factors}{$id}) { push @f, { kind => 'totp', confirmed => defined $t->{confirmed_at} ? 1 : 0, enrolled_at => $t->{enrolled_at}, last_used_at => $t->{last_used_at} } }
@@ -1237,10 +1237,17 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => ' Ann.Backup@elsewhere.test ', current => 'open sesame' })->status_is(302)->header_is(Location => '/account#recovery');
     is $store->{accounts}{1}{recovery_email}, 'ann.backup@elsewhere.test', 'saved, lowercased and trimmed';
     $tk->get_ok('/account')->content_like(qr/Recovery address saved/)->element_exists('input[name=recovery_email][value="ann.backup@elsewhere.test"]', 'shown in the box');
-    # the forgot flow mails the recovery address now, and says why
+    # the forgot flow: an address set but not confirmed takes no link -- the mailbox here does (the review of 2026-12-31, S1:
+    # a stolen session must not point the link elsewhere); confirmed but not 7 days old, the same; settled, the recovery address
     $store->{resets} = []; @mails = ();
     $tk->post_ok('/forgot' => { Host => 'login.home.test', 'X-Forwarded-Proto' => 'https' } => form => { email => 'ann@home.test' })->status_is(200)->text_like('.notice' => qr/If ann\@home\.test has an account here/, 'the answer gives nothing away');
-    is scalar @mails, 1, 'one mail'; is $mails[0]{to}, 'ann.backup@elsewhere.test', 'to the recovery address';
+    is scalar @mails, 1, 'one mail'; is $mails[0]{to}, 'ann@home.test', 'not confirmed: to the mailbox here';
+    $store->{accounts}{1}{recovery_confirmed_at} = '2026-12-31 10:00:00+00'; @mails = ();
+    $tk->post_ok('/forgot' => { Host => 'login.home.test', 'X-Forwarded-Proto' => 'https' } => form => { email => 'ann@home.test' })->status_is(200)->text_like('.notice' => qr/If ann\@home\.test has an account here/, 'the same answer');
+    is $mails[0]{to}, 'ann@home.test', 'confirmed just now (no second factor): still the mailbox here';
+    $store->{accounts}{1}{recovery_settled} = 1; @mails = ();
+    $tk->post_ok('/forgot' => { Host => 'login.home.test', 'X-Forwarded-Proto' => 'https' } => form => { email => 'ann@home.test' })->status_is(200)->text_like('.notice' => qr/If ann\@home\.test has an account here/, 'the same answer');
+    is scalar @mails, 1, 'one mail'; is $mails[0]{to}, 'ann.backup@elsewhere.test', 'confirmed 7 days ago: to the recovery address';
     like $mails[0]{msg}, qr/reset the password of ann\@home\.test/, 'names the account'; like $mails[0]{msg}, qr/because this address is the recovery address of ann\@home\.test/, 'and says why it came there';
     # cleared: back to the mailbox
     $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => '' })->status_is(302);

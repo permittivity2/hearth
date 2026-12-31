@@ -135,6 +135,30 @@ SQL
     return $self->{app_pw_ready} = $ok ? 1 : 0;
 }
 sub _main_allowed ($self, $p = '') { return $self->app_pw_ready ? " AND identity.main_password_allowed(${p}account_id)" : '' }
+# The lock and the app-password rule reach Dovecot only when the mail role holds the grants AND the configuration was rendered
+# after them. Either missing, the lock is silently not enforced on IMAP and submission (and an app password silently refused,
+# the main password never refused) -- so the doctor says so (the review of 2026-12-31, L22). Nothing to say before identity
+# 030/031 are in the database, or where the database cannot be asked.
+sub passdb_enforcement_problems ($self) {
+    return () unless eval { $self->dbh };
+    my @p;
+    my $how = 'sudo hearth apply on a mail node that reaches the database as a superuser grants it (then hearth apply here renders the passdb again)';
+    push @p, "the account lock is not enforced for IMAP and submission: the mail role may not read identity.accounts.locked_at -- $how" if $self->lock_table_ok && !$self->lock_ready;
+    push @p, "app passwords are not enforced for IMAP and submission (the main password is never refused there, an app password never taken): the mail role may not run identity.app_password_lookup -- $how" if $self->app_pw_table_ok && !$self->app_pw_ready;
+    # the rendered configuration must carry the clause and the passdb Dovecot reads (as root; a run that cannot read the files says nothing of them)
+    if (defined(my $text = $self->rendered_passdb_text)) {
+        push @p, "Dovecot's configuration was rendered before the lock's grant: its password query does not ask identity.accounts.locked_at -- sudo hearth apply" if $self->lock_ready && $text !~ /locked_at IS NULL/;
+        push @p, "Dovecot's configuration was rendered before the app passwords' grants: no app-password passdb -- sudo hearth apply" if $self->app_pw_ready && $text !~ /app_password_lookup/;
+    }
+    return @p;
+}
+# what Dovecot reads of the passdb here: 2.4 has the queries inline in conf.d/90-hearth.conf, 2.3 in hearth-sql*.conf.ext;
+# undef when none is there (before the first apply) or they cannot be read
+sub rendered_passdb_text ($self) {
+    my @have = grep { -f $_ && -r _ } ($self->dovecot_dir . '/conf.d/90-hearth.conf', $self->dovecot_dir . '/hearth-sql.conf.ext', $self->dovecot_app_ext_path);
+    return undef unless @have;
+    return join "\n", map { eval { slurp($_) } // '' } @have;
+}
 # the two queries beside the main one, in each Dovecot's variables: the app password's (the first four characters of what
 # was typed find the one row; Dovecot checks the hash) and the grace's note (run only after the main password checked: one
 # security notice a day while the grace runs; it opens nothing by itself -- skip = unauthenticated, nopassword)
@@ -413,6 +437,7 @@ sub _size_text ($mb) { return Hearth::Util::size_text($mb) }
 sub check ($self) {
     my (@problems, @notes);
     push @problems, grep { defined } map { relay_from_problem($_) } $self->relay_from;
+    push @problems, $self->passdb_enforcement_problems;
     my $q = $self->fcfg->{quota} // DEFAULT_QUOTA;
     push @problems, "quota must be like 500M, 2G, 1T or 0 (got '$q')" unless $q =~ /^(0|unlimited|none)$/i || defined _parse_size($q);
     push @problems, "hostname '" . $self->mail_host . "' is not a host name" unless valid_hostname($self->mail_host);
@@ -2093,7 +2118,27 @@ sub admin_facts ($self) {
     return \%f;
 }
 sub admin_requests ($self) {
-    return ('mail.purge-account' => { summary => "remove a deleted account's mailbox and its index from the mail store", code => 'request_purge_account' });
+    return ('mail.purge-account' => { summary => "remove a deleted account's mailbox and its index from the mail store", code => 'request_purge_account' },
+            # the open IMAP and submission connections of an account end: served where Dovecot holds them -- the node that
+            # holds the mail vip (a pool of one always does); queued by every path that ends credentials
+            # (Hearth::Identity::Store::kick_mail: a new password, a revocation, a lock, a suspension)
+            'mail.kick-account' => { summary => "end an account's open mail connections (doveadm kick) and flush Dovecot's auth cache for it", code => 'request_kick_account', serves => 'vip_held' });
+}
+# `doveadm kick <user>` ends every IMAP, POP3 and submission connection the account holds here, then `doveadm auth cache
+# flush <user>` forgets any cached answer about its password (Hearth renders no auth cache, so this is for a Dovecot that
+# has one anyway). The kick is the request; a flush that fails is noted, not a failure. No `-f`: in 2.3 it forces a
+# shared process, in 2.4 it names a passdb field -- the plain form means the same on both. The address is the user mask
+# doveadm takes: a wildcard in it (* ?) would kick others, so it is refused.
+sub request_kick_account ($self, $args = {}) {
+    my $email = lc($args->{email} // die "mail.kick-account: no email given\n");
+    die "mail.kick-account: '$email' is not an email address\n" unless $email !~ /[*?\s]/ && $self->mailbox_dir($email);
+    my ($rc, $out, $err) = $self->runner->('doveadm', 'kick', $email);
+    # nobody connected is no failure: 2.4 says "0 connections kicked" (exit 0), 2.3 "no users found" (exit 68, EX_NOUSER)
+    die 'mail.kick-account: doveadm kick failed: ' . errmsg($err || $out || "exit $rc") . "\n" if $rc != 0 && $rc != 68 && (($out // '') . ($err // '')) !~ /no (?:such )?users?\b|not found|0 connections/i;
+    my @l = ("kicked the open mail connections of $email" . (length($out // '') ? ': ' . ($out =~ s/\s+/ /gr =~ s/\s+$//r) : ''));
+    my ($frc, $fout, $ferr) = $self->runner->('doveadm', 'auth', 'cache', 'flush', $email);
+    push @l, $frc == 0 ? "flushed Dovecot's auth cache for $email" : "Dovecot's auth cache was not flushed (no cache, or: " . errmsg($ferr || $fout || "exit $frc") . ')';
+    return @l;
 }
 sub request_purge_account ($self, $args = {}) {
     my $email = $args->{email} // die "mail.purge-account: no email given\n";

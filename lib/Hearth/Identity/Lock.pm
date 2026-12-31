@@ -66,16 +66,26 @@ sub lock ($store, $id, %o) {
     die "the lock is not in the database yet (identity 030): sudo hearth apply on an identity node\n" unless ready($store);
     my $dbh = $store->dbh;
     my $how = $o{how} // 'cli';
-    my $n = $dbh->do('UPDATE identity.accounts SET locked_at = now(), locked_why = ?, updated_at = now() WHERE account_id = ? AND locked_at IS NULL', undef, (defined $o{why} && length $o{why} ? substr($o{why}, 0, 500) : undef), $id);
-    my $already = (!$n || $n eq '0E0') ? 1 : 0;
-    # the credentials that are about to go, remembered by their hash: a call that still carries one hears why it stopped
-    $dbh->do(<<'SQL', undef, TOMBSTONE_DAYS, $id);
+    # one transaction: the flag, the tombstones, the revocations and the audit row hold or fall together -- a lock that
+    # revoked nothing (and an unlock that would bring everything back) cannot happen (the review of 2026-12-31, L23)
+    $dbh->begin_work;
+    my ($already, $r) = eval {
+        my ($locked) = $dbh->selectrow_array('UPDATE identity.accounts SET locked_at = now(), locked_why = ?, updated_at = now() WHERE account_id = ? AND locked_at IS NULL RETURNING account_id', undef, (defined $o{why} && length $o{why} ? substr($o{why}, 0, 500) : undef), $id);
+        my $already = defined $locked ? 0 : 1;
+        # the credentials that are about to go, remembered by their hash: a call that still carries one hears why it stopped
+        $dbh->do(<<'SQL', undef, TOMBSTONE_DAYS, $id);
 INSERT INTO identity.lock_tombstones (token_hash, account_id, expires_at)
 SELECT token_hash, account_id, least(expires_at, now() + make_interval(days => ?)) FROM identity.oauth_tokens WHERE account_id = ? AND expires_at > now()
 ON CONFLICT (token_hash) DO NOTHING
 SQL
-    my $r = $store->revoke_access($id, keep => '', reason => 'lock', (defined $o{via} ? (via => $o{via}) : ()), (defined $o{by} ? (by => $o{by}) : ()));
-    $store->audit($id, 'account.locked', { how => $how, (defined $o{by} ? (by => $o{by}) : ()), (defined $o{why} && length $o{why} ? (why => $o{why}) : ()), (defined $o{client} ? (client => $o{client}) : ()) }) unless $already;
+        my $r = $store->revoke_access($id, keep => '', reason => 'lock', (defined $o{via} ? (via => $o{via}) : ()), (defined $o{by} ? (by => $o{by}) : ()));
+        $store->audit($id, 'account.locked', { how => $how, (defined $o{by} ? (by => $o{by}) : ()), (defined $o{why} && length $o{why} ? (why => $o{why}) : ()), (defined $o{client} ? (client => $o{client}) : ()) }) unless $already;
+        $dbh->commit;
+        ($already, $r);
+    };
+    unless (defined $r) { my $e = $@; eval { $dbh->rollback }; die(($e =~ s/\s+$//r) . "\n") }
+    # the open mail connections end with the rest (the mail vip holder: within the minute)
+    $store->kick_mail($id, 'lock') if $store->can('kick_mail');
     device_hint($store, $id, 'lock', 'locked') unless $already;
     return { locked => 1, already => $already, revoked => $r };
 }
@@ -127,8 +137,8 @@ sub unlock_how ($store, $cfg, $a, %o) {
         return 'To unlock it: ' . (defined $c ? "ssh to $c" : 'ssh to an operator node of this realm') . " and run: sudo hearth account unlock $a->{email} (or another administrator unlocks it).";
     }
     my $rec = eval { _store($store)->recovery_address($a->{account_id}) };
-    return "To unlock it: $base/unlock -- a code goes to your recovery address " . Hearth::Identity::Store::mask_address($rec->{address}) . ', or ask the administrators there.' if $rec && $rec->{confirmed};
-    return "To unlock it, ask the administrators: $base/unlock";
+    return "To unlock it: $base/unlock -- a code goes to your recovery address " . Hearth::Identity::Store::mask_address($rec->{address}) . ', or ask the administrators there.' if $rec && $rec->{confirmed} && $rec->{settled};
+    return "To unlock it, ask the administrators: $base/unlock" . ($rec && $rec->{confirmed} ? ' (a code to the recovery address only once it has been confirmed for ' . Hearth::Identity::Store::RECOVERY_SETTLE_DAYS . ' days)' : '');
 }
 # What a door says to a locked account that proved who it is (the password, or a credential the lock revoked): an
 # administrator's account hears the one line of admin_words and nothing else; an ordinary one what happened and how back.
@@ -192,8 +202,11 @@ sub send_code ($store, $cfg, $email, %o) {
     asked($store, $o{client}, 'code', $a ? $a->{account_id} : undef);
     return 0 unless $a && $a->{status} eq 'active' && defined $a->{locked_at};
     return 0 if is_admin_account($store, $a->{account_id});
+    # a confirmed recovery address, and one confirmed RECOVERY_SETTLE_DAYS ago or more: an address pointed elsewhere and
+    # confirmed from there just before the lock must not be the way back in (the review of 2026-12-31, S1); the
+    # administrators are the way back meanwhile
     my $rec = $store->recovery_address($a->{account_id});
-    return 0 unless $rec && $rec->{confirmed};
+    return 0 unless $rec && $rec->{confirmed} && $rec->{settled};
     my $dbh = $store->dbh;
     my ($n) = $dbh->selectrow_array(q{SELECT count(*) FROM identity.audit WHERE event = 'unlock.code_sent' AND account_id = ? AND at > now() - interval '1 hour'}, undef, $a->{account_id});
     return 0 if $n >= CODES_PER_HOUR;

@@ -539,24 +539,27 @@ SKIP: {
 
     # ---- personal tokens: made, listed, used, the scope rule, revoked
     $t->get_ok('/api/v1/auth/tokens' => $auth->($A2))->status_is(200)->json_is('/items', [])->json_is('/total', 0);
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { scope => 'read' })->status_is(400)->json_is('/error', 'a token needs a name');
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'x', scope => 'root' })->status_is(400)->json_is('/error', 'a token\'s scope is read or write');
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'x', expires_days => 0 })->status_is(400)->json_is('/error', 'a token lives between 1 and 3650 days');
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'x' x 65 })->status_is(400)->json_is('/error', 'a token\'s name is at most 64 characters', 'the store\'s own checks come through');
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { current_password => 'open sesame', scope => 'read' })->status_is(400)->json_is('/error', 'a token needs a name');
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { current_password => 'open sesame', name => 'x', scope => 'root' })->status_is(400)->json_is('/error', 'a token\'s scope is read or write');
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { current_password => 'open sesame', name => 'x', expires_days => 0 })->status_is(400)->json_is('/error', 'a token lives between 1 and 3650 days');
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { current_password => 'open sesame', name => 'x' x 65 })->status_is(400)->json_is('/error', 'a token\'s name is at most 64 characters', 'the store\'s own checks come through');
+    # no second factor: a personal token outlives sign-ins, so the current password is asked (the review of 2026-12-31, S1b)
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'nopw' })->status_is(400)->json_like('/error', qr/needs your current password \(current_password\)/, 'no password: 400');
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'nopw', current_password => 'wrong' })->status_is(403)->json_is('/error', 'the current password is not right', 'a wrong one: 403');
     my $not_personal = 'admin abilities run on a one-hour admin token from /auth/admin-token, never on a personal token';
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($BA) => json => { name => 'ops', scope => 'admin' })->status_is(400)->json_is('/error', $not_personal, 'no personal token of scope admin, for anyone');
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'ops', scope => 'admin' })->status_is(400)->json_is('/error', $not_personal, '... an administrator included');
-    my $ops = $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'ops', scope => 'write', expires_days => 30 })->status_is(201)->json_is('/name', 'ops')->json_is('/scope', 'write')->tx->res->json;
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($BA) => json => { current_password => 'open sesame', name => 'ops', scope => 'admin' })->status_is(400)->json_is('/error', $not_personal, 'no personal token of scope admin, for anyone');
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { current_password => 'open sesame', name => 'ops', scope => 'admin' })->status_is(400)->json_is('/error', $not_personal, '... an administrator included');
+    my $ops = $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { current_password => 'open sesame', name => 'ops', scope => 'write', expires_days => 30 })->status_is(201)->json_is('/name', 'ops')->json_is('/scope', 'write')->tx->res->json;
     is_deeply [ sort keys %$ops ], [qw(expires_at id name scope token)], 'the answer: the token once, its id, name, scope, expiry';
     like $ops->{token}, qr/^[A-Za-z0-9]{48}$/; like $ops->{id}, qr/^[0-9a-f]{12}$/; like $ops->{expires_at}, qr/^\d{4}-\d\d-\d\dT/, 'ISO';
     is_deeply $fs->{audit}[-1], { account_id => 1, event => 'token.created', details => { id => $ops->{id}, name => 'ops', scope => 'write', days => 30 } }, 'the store\'s row, and no second one';
-    my $phone = $t->post_ok('/api/v1/auth/tokens' => $auth->($BA) => json => { name => ' phone ', scope => 'read' })->status_is(201)->json_is('/name', 'phone')->json_is('/scope', 'read', 'bob makes a read token')->tx->res->json;
-    my $script = $t->post_ok('/api/v1/auth/tokens' => $auth->($BA) => json => { name => 'script' })->status_is(201)->json_is('/scope', 'write', 'write by default')->tx->res->json;
+    my $phone = $t->post_ok('/api/v1/auth/tokens' => $auth->($BA) => json => { current_password => 'open sesame', name => ' phone ', scope => 'read' })->status_is(201)->json_is('/name', 'phone')->json_is('/scope', 'read', 'bob makes a read token')->tx->res->json;
+    my $script = $t->post_ok('/api/v1/auth/tokens' => $auth->($BA) => json => { current_password => 'open sesame', name => 'script' })->status_is(201)->json_is('/scope', 'write', 'write by default')->tx->res->json;
     # the tokens work, and say what they are
     $t->get_ok('/api/v1/auth/introspect' => $auth->($phone->{token}))->status_is(200)->json_is('/kind', 'personal')->json_is('/name', 'phone')->json_is('/scope', 'read')->json_is('/email', 'bob@example.com');
     $t->get_ok('/api/v1/auth/tokens' => $auth->($phone->{token}))->status_is(200)->json_is('/total', 2)->json_is('/items/0/name', 'script')->json_is('/items/0/current', $F)->json_is('/items/1/name', 'phone')->json_is('/items/1/current', $T, 'newest first, the current one marked');
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($phone->{token}) => json => { name => 'more' })->status_is(403)->json_is('/error', 'this token may only read', 'a read token on a write ability');
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($script->{token}) => json => { name => 'up', scope => 'admin' })->status_is(400)->json_is('/error', $not_personal);
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($phone->{token}) => json => { current_password => 'open sesame', name => 'more' })->status_is(403)->json_is('/error', 'this token may only read', 'a read token on a write ability');
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($script->{token}) => json => { current_password => 'open sesame', name => 'up', scope => 'admin' })->status_is(400)->json_is('/error', $not_personal);
     $t->post_ok('/api/v1/auth/logout' => $auth->($phone->{token}))->status_is(400)->json_is('/error', 'a personal token is revoked, not signed out');
     $t->get_ok('/api/v1/auth/tokens' => $auth->($A2))->json_is('/total', 1)->json_is('/items/0/id', $ops->{id}, 'ann sees only hers');
     $t->delete_ok("/api/v1/auth/tokens/$phone->{id}" => $auth->($A2))->status_is(404)->json_is('/error', 'no such token of yours', 'ann cannot revoke bob\'s');

@@ -67,7 +67,7 @@ my $last_audit = sub ($id, $event) {
     ok $store->api_token_resolve($a->{personal}) && $store->api_token_resolve($a->{app}{token}), 'her personal and app tokens answer';
     my $keep = $store->session($a->{sessions}[2])->{session_id};
     my $r = $store->revoke_access($ann, keep => $keep, reason => 'change', via => 'page');
-    is_deeply $r, { sessions => 3, tokens => 1, app_passwords => 0, apps => 1, browsers => 1 }, 'the counts: the other three sessions, the token, the app, the browser';
+    is_deeply $r, { sessions => 3, tokens => 1, app_passwords => 0, apps => 1, browsers => 1, reset_links => 0 }, 'the counts: the other three sessions, the token, the app, the browser';
     is_deeply $alive->($ann), { sessions => 1, tokens => 0, apps => 0, app_tokens => 0, codes => 0, browsers => 0, challenges => 0 }, 'all gone but the kept session';
     ok $store->session($a->{sessions}[2]), 'the kept session still answers';
     ok !$store->session($a->{sessions}[0]), 'another does not';
@@ -77,10 +77,10 @@ my $last_audit = sub ($id, $event) {
     ok !$store->api_token_resolve($a->{api}{token}), 'the API sign-in\'s token went with its session';
     ok !$store->trusted_browser($a->{browser}, $ann), 'the trusted browser is forgotten';
     is $n->("SELECT count(*) FROM identity.oauth_tokens WHERE account_id = ? AND client_id = 'hearth-webmail'", $ann), 0, 'webmail\'s token went with its session';
-    is_deeply $last_audit->($ann, 'access.revoked'), { sessions => 3, tokens => 1, app_passwords => 0, apps => 1, browsers => 1, reason => 'change', via => 'page' }, 'audited with the counts';
+    is_deeply $last_audit->($ann, 'access.revoked'), { sessions => 3, tokens => 1, app_passwords => 0, apps => 1, browsers => 1, reset_links => 0, reason => 'change', via => 'page' }, 'audited with the counts';
     is_deeply $alive->($bob), { sessions => 4, tokens => 1, apps => 1, app_tokens => 2, codes => 1, browsers => 1, challenges => 1 }, 'bob\'s are untouched';
     ok $store->api_token_resolve($b->{personal}), 'bob\'s token still answers';
-    is_deeply $store->revoke_access($ann, keep => $keep), { sessions => 0, tokens => 0, app_passwords => 0, apps => 0, browsers => 0 }, 'a second run: nothing to do';
+    is_deeply $store->revoke_access($ann, keep => $keep), { sessions => 0, tokens => 0, app_passwords => 0, apps => 0, browsers => 0, reset_links => 0 }, 'a second run: nothing to do';
     is Hearth::Identity::Store::revoked_words({ sessions => 2, tokens => 1, apps => 1, browsers => 0 }), '2 other sessions signed out, 1 personal API token revoked, 1 connected app disconnected', 'in words';
     is Hearth::Identity::Store::revoked_words({ sessions => 1, tokens => 0, apps => 2, browsers => 3 }, all => 1), '1 session signed out, 2 connected apps disconnected, 3 trusted browsers forgotten', 'in words, every session';
     is Hearth::Identity::Store::revoked_words({}), 'nothing else was signed in', 'and when nothing went';
@@ -117,11 +117,17 @@ my $set_pw = sub ($id, $p) { $store->set_password($id, Hearth::Identity::Passwor
     $t->post_ok('/login' => form => { email => 'ann@example.com', password => $pw, next => '/account' })->status_is(302);
     $t->get_ok('/account')->status_is(200)->element_exists('form[action="/account/password"] input[type=checkbox][name=revoke_all]', 'the box is on the form')
       ->element_exists_not('form[action="/account/password"] input[name=revoke_all][checked]', 'off by default');
+    # the personal token is two days old: a long-standing one stays; one made in the last 24 hours goes with the change
+    # (the review of 2026-12-31, S1b -- docs/login.md "What a new password ends")
+    $dbh->do("UPDATE identity.oauth_tokens SET created_at = now() - interval '2 days' WHERE kind = 'personal' AND account_id = ?", undef, $ann);
+    my $fresh = $store->create_personal_token($ann, name => 'made an hour ago', scope => 'write');
     $t->post_ok('/account/password' => \%origin => form => { current => $pw, password => 'Quiet harbour lantern 7', password2 => 'Quiet harbour lantern 7' })->status_is(302);
-    $t->get_ok('/account')->status_is(200)->content_like(qr/Password changed\. Every other session was signed out\./);
+    $t->get_ok('/account')->status_is(200)->content_like(qr/Password changed\. Every other session was signed out, and 1 personal API token made in the last 24 hours was revoked \(tick the box to revoke every one\)\./);
     my $live = $alive->($ann);
-    is $live->{sessions}, 1, 'only this session is left'; is $live->{tokens}, 1, 'the personal token stays'; is $live->{apps}, 1, 'the app stays'; is $live->{browsers}, 1, 'the browser stays';
+    is $live->{sessions}, 1, 'only this session is left'; is $live->{tokens}, 1, 'the two-day-old personal token stays'; is $live->{apps}, 1, 'the app stays'; is $live->{browsers}, 1, 'the browser stays';
     ok $store->api_token_resolve($a->{personal}), 'the personal token still answers';
+    ok !$store->api_token_resolve($fresh), 'the one made in the last 24 hours is out';
+    is $last_audit->($ann, 'access.revoked')->{reason}, 'change-recent', 'audited as the recent ones';
     $t->post_ok('/account/password' => \%origin => form => { current => 'Quiet harbour lantern 7', password => 'Copper meadow violin 42', password2 => 'Copper meadow violin 42', revoke_all => 1 })->status_is(302);
     $t->get_ok('/account')->status_is(200)->content_like(qr/Password changed\. Nothing else was signed in|Password changed\. 1 personal API token revoked, 1 connected app disconnected, 1 trusted browser forgotten\./, 'the notice says what went');
     is_deeply $alive->($ann), { sessions => 1, tokens => 0, apps => 0, app_tokens => 0, codes => 0, browsers => 0, challenges => 0 }, 'with the box: everything but this session';
@@ -157,10 +163,12 @@ my $set_pw = sub ($id, $p) { $store->set_password($id, Hearth::Identity::Passwor
     $set_pw->($ann, $pw);
     # the change: without revoke_all the answer is what it was; with it, `revoked` beside other_sessions_ended
     my $a = $equip->($ann);
+    $dbh->do("UPDATE identity.oauth_tokens SET created_at = now() - interval '2 days' WHERE kind = 'personal' AND account_id = ?", undef, $ann);     # long-standing: it stays
     my $in = $store->api_session({ account_id => $ann }, ip => '192.0.2.3', ua => 'test');
     my %auth = (Authorization => "Bearer $in->{token}");
-    $api->post_ok('/api/v1/auth/password' => \%auth => json => { current => $pw, new => 'Quiet harbour lantern 7' })->status_is(200)->json_is('/other_sessions_ended' => 4)->json_hasnt('/revoked');
-    ok $store->api_token_resolve($a->{personal}), 'without revoke_all the personal token stays';
+    $api->post_ok('/api/v1/auth/password' => \%auth => json => { current => $pw, new => 'Quiet harbour lantern 7' })->status_is(200)->json_is('/other_sessions_ended' => 4)->json_hasnt('/revoked')
+        ->json_is('/revoked_recent' => { hours => 24, tokens => 0, app_passwords => 0 }, 'the recent ones counted (none here)');
+    ok $store->api_token_resolve($a->{personal}), 'without revoke_all the (two-day-old) personal token stays';
     $api->post_ok('/api/v1/auth/password' => \%auth => json => { current => 'Quiet harbour lantern 7', new => 'Copper meadow violin 42', revoke_all => JSON::PP::true })->status_is(200)
         ->json_is('/other_sessions_ended' => 0)->json_is('/revoked' => { sessions => 0, tokens => 1, apps => 1, browsers => 1 });
     ok !$store->api_token_resolve($a->{personal}), 'with it the personal token is out';

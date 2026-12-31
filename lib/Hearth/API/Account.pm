@@ -199,12 +199,17 @@ sub set_account ($c) {
         return $c->api_error(400, 'the recovery address cannot be the account\'s own address') if length $r && $r eq lc $me->{email};
         # with a second factor enrolled the change needs a current code (the recovery address is where the mail factor's codes go):
         # the admin token, or `code` / `recovery_code` in the body -- Hearth::API::Auth checks them
-        if (($me->{kind} // '') ne 'admin' && Hearth::API::Auth::has_factor($c, $me)) {
+        if (($me->{kind} // '') eq 'admin') { }
+        elsif (Hearth::API::Auth::has_factor($c, $me)) {
             return if Hearth::API::Auth::code_throttled($c, $me);
             my ($how, $why) = Hearth::API::Auth::check_code($c, $me, $b);
             return $c->api_error(400, 'changing the recovery address needs a current code: ' . $why) if defined $why;
             return Hearth::API::Auth::code_wrong($c, $me) unless $how;
         }
+        # without a factor a NEW address needs the current password (`current_password`), as the account page asks it: a reset
+        # link goes there, so a stolen session or write token must not point it elsewhere (the review of 2026-12-31, S1);
+        # clearing it (the links go to the mailbox here again) needs nothing
+        elsif (length $r) { Hearth::API::Auth::current_password_ok($c, $me, $b, 'changing the recovery address') or return }
         eval { $store->set_recovery_email($me->{account_id}, length $r ? $r : undef); 1 } or return $c->api_error(400, ucfirst Hearth::Util::errmsg($@));     # the store audits (recovery.set | recovery.cleared)
         push @changed, 'recovery_email';
         # the mailbox here hears of it, and the new address gets its confirmation link

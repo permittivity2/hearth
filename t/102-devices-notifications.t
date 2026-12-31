@@ -226,7 +226,10 @@ is Hearth::API::Devices::waiters(), 0, 'no waiter left behind';
     $t->get_ok('/api/v1/notifications?after=2&wait=5' => $H->($tok))->status_is(503)->header_is('Retry-After' => 5, 'too many waiting: 503');
 }
 # device-register: a personal token tied to a device, then the device removed: the token is gone
-$t->post_ok('/api/v1/auth/tokens' => $H->($tok) => json => { name => 'script', scope => 'write' })->status_is(201);
+# (no second factor: the current password -- the review of 2026-12-31, S1b; made with the token of no device, so it belongs to none yet)
+$t->post_ok('/api/v1/auth/tokens' => $H->($plain) => json => { name => 'script', scope => 'write' })->status_is(400)->json_like('/error' => qr/current_password/, 'a session token alone mints no personal token');
+$t->post_ok('/api/v1/auth/tokens' => $H->($plain) => json => { name => 'script', scope => 'write', current_password => 'not it' })->status_is(403);
+$t->post_ok('/api/v1/auth/tokens' => $H->($plain) => json => { name => 'script', scope => 'write', current_password => $pw })->status_is(201);
 my $pt = $t->tx->res->json->{token};
 my $PDEV = 'feedface-0000-4000-8000-00000000beef';
 $t->post_ok('/api/v1/devices' => $H->($pt) => json => { uuid => $PDEV, name => 'cron box', kind => 'other' })->status_is(201)->json_is('/linked' => JSON::PP::true)->json_is('/new' => JSON::PP::true);

@@ -775,8 +775,14 @@ such program (`Hearth::Identity::AppPasswords`, identity 031):
   Revoked rows are kept 90 days, then deleted. **A lock revokes every one** ("Locking an account"), and so does whatever
   revokes the personal API tokens -- a forgot-password reset while `reset_revokes_tokens` is on, a password change with
   "Also disconnect apps ...", an administrator's sign-out-everywhere -- so an app password an intruder made does not
-  outlive the cleanup. A plain password change leaves them working.
-- **last used** (when, from which address, which service) is noted at most once a minute and listed beside it.
+  outlive the cleanup. A plain password change leaves the older ones working, and revokes the ones made in the last 24
+  hours (the time someone else holding the password could have made one; the review of 2026-12-31, S1b).
+- Without a second factor, making one (and turning the rule on for yourself) asks for the account's **current password**
+  (`current_password` over the API, at a prompt in hearth-cli); with a factor, a fresh code. A session or a token alone
+  makes none.
+- **last seen** (when, from which address, which service) is noted at most once a minute and listed beside it. For
+  mail it is noted when Dovecot looks the app password up -- before it checks the rest of the password -- so it says
+  "someone tried this one" rather than "it signed in" (the API's field keeps its name `last_used_at`).
 - 50 live ones per account. Making one, revoking one and an administrator revoking one are audited
   (`app_password.created|renamed|revoked`) and are **security notices** ("Security notices" above): the mail says which.
 

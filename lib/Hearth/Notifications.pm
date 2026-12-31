@@ -118,6 +118,14 @@ sub pending ($s, $device_id, $after) {
     my ($x) = _dbh($s)->selectrow_array('SELECT 1 FROM identity.notifications WHERE device_id = ? AND seq > ? AND expires_at > now() LIMIT 1', undef, $device_id, $after // 0);
     return $x ? 1 : 0;
 }
+# the newest seq of each of several devices in one query -- the long poll's shared look (Hearth::API::Devices): { device_id
+# => seq } for those that have a live row; {} for none
+sub newest ($s, $ids) {
+    my @ids = grep { defined && /^\d+$/ } @{ $ids // [] };
+    return {} unless @ids;
+    my $rows = _dbh($s)->selectall_arrayref('SELECT device_id, max(seq) AS seq FROM identity.notifications WHERE device_id = ANY (?) AND expires_at > now() GROUP BY device_id', undef, [ map { $_ + 0 } @ids ]);
+    return { map { $_->[0] => $_->[1] + 0 } @$rows };
+}
 sub valid_uuid ($u) { return Hearth::Identity::Devices::valid_uuid($u) }
 sub get ($s, $device_id, $uuid) {
     return undef unless valid_uuid($uuid);

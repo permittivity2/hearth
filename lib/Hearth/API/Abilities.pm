@@ -91,7 +91,8 @@ my @AUTH = (
         response => '{"ok": true, "other_sessions_ended": 2}',
         notes => [ 'A wrong current password answers 403 `{"error": "the current password is not right"}`.',
                    'With a personal token there is no session of its own to keep: every session ends (and with revoke_all the token itself is revoked).',
-                   'With revoke_all the answer carries `"revoked": {"sessions": 2, "tokens": 1, "apps": 1, "browsers": 0}` beside other_sessions_ended.' ],
+                   'With revoke_all the answer carries `"revoked": {"sessions": 2, "tokens": 1, "apps": 1, "browsers": 0}` beside other_sessions_ended.',
+                   'Without revoke_all the personal tokens and app passwords made in the last 24 hours go too (the time someone else with the password could have made one); the answer says how many in `"revoked_recent": {"hours": 24, "tokens": 0, "app_passwords": 0}`. Mail programs signed in with the old password are disconnected within a minute.' ],
     },
     {
         id => 'list-sessions', title => 'List the sessions', method => 'GET', path => '/auth/sessions', who => 'signed-in', scope => 'read',
@@ -127,10 +128,12 @@ my @AUTH = (
                      . 'minted with a code from the authenticator app each time, never on a token that outlives sign-ins. A token cannot make one of a scope above its own.',
         params => [ { name => 'name', in => 'body', required => 1, about => 'What holds it, in a few words (up to 64 characters).', example => 'laptop script' },
                     { name => 'scope', in => 'body', required => 0, about => 'read or write; write when left out.', example => 'write' },
-                    { name => 'expires_days', in => 'body', required => 0, about => 'Its life in days, 1 to 3650; 365 when left out.', example => 90 } ],
+                    { name => 'expires_days', in => 'body', required => 0, about => 'Its life in days, 1 to 3650; 365 when left out.', example => 90 },
+                    { name => 'current_password', in => 'body', required => 0, about => 'The account\'s current password, when it has no second factor: a token that outlives sign-ins is not minted on a session alone (400 without it, 403 when wrong). Asked for at the prompt by hearth-cli (--current-password).', example => '...' } ],
         response => '{"token": "...", "id": "9c1d2e3f4a5b", "name": "laptop script", "scope": "write", "expires_at": "2027-03-24T10:00:00Z"}',
         notes => [ 'Keep the token in a file of its own, mode 0600: it is not shown again.',
-                   'Asking for scope `admin` answers 400 `{"error": "admin abilities run on a one-hour admin token from /auth/admin-token, never on a personal token"}`.' ],
+                   'Asking for scope `admin` answers 400 `{"error": "admin abilities run on a one-hour admin token from /auth/admin-token, never on a personal token"}`.',
+                   'The token belongs to the device the calling token belongs to (the sign-in\'s `device`, or device-register): removing that device revokes it too.' ],
     },
     {
         id => 'revoke-token', title => 'Revoke a personal token', method => 'DELETE', path => '/auth/tokens/:id', who => 'signed-in', scope => 'write',
@@ -359,9 +362,10 @@ my @ACCOUNT = (
         summary => 'Set the display name or the recovery address.',
         description => 'A key given is set, one left out is kept; null or an empty string clears it. The recovery address is another address of yours that a forgotten-password link may go to instead of the mailbox you may be locked out of; it cannot be the account\'s own address.',
         params => [ { name => 'display_name', in => 'body', about => 'The name shown beside the address, up to 100 characters.', example => 'You' },
-                    { name => 'recovery_email', in => 'body', about => 'Another address of yours, or null to clear it. A new address gets its confirmation link mailed at once; with a second factor enrolled the change needs `code` or `recovery_code`.', example => 'me@example.com' },
+                    { name => 'recovery_email', in => 'body', about => 'Another address of yours, or null to clear it. A new address gets its confirmation link mailed at once; with a second factor enrolled the change needs `code` or `recovery_code`, without one the account\'s current secret (the field below). A forgot-link goes to the address only once it is confirmed, and confirmed for 7 days (or the account has a second factor); clearing it needs nothing.', example => 'me@example.com' },
                     { name => 'code', in => 'body', required => 0, about => 'With a second factor enrolled: the app\'s six digits or a mailed code\'s ten (not needed with the admin token).', example => '492039' },
-                    { name => 'recovery_code', in => 'body', required => 0, about => 'A recovery code instead.', example => 'K7PQ2-XM4HC' } ],
+                    { name => 'recovery_code', in => 'body', required => 0, about => 'A recovery code instead.', example => 'K7PQ2-XM4HC' },
+                    { name => 'current_password', in => 'body', required => 0, about => 'Without a second factor: the account\'s current password, needed to set a new recovery address (400 without it, 403 when wrong). Asked for at the prompt by hearth-cli (--current-password).', example => '...' } ],
         response => '{"account_id": 12, "email": "you@example.com", "display_name": "You", "recovery_email": "me@example.com", "recovery_email_confirmed": false, "changed": ["display_name", "recovery_email", "confirmation_mailed"]}',
     },
     {
@@ -2171,12 +2175,13 @@ my @DEVICES = (
     {
         id => 'device-register', title => 'Register this device', method => 'POST', path => '/devices', who => 'signed-in', scope => 'write', status => 201,
         summary => 'Name the device the call comes from: made (201) or found and touched (200), and the calling token tied to it.',
-        description => 'What a client that already holds a token (a personal token, an app\'s, a sign-in from before devices) does once to become a device. The uuid is made by the device and kept by it; the same uuid on another account or realm is another device. A device the person renamed keeps its name: the one sent here is only a suggestion for a new device. A removed device that registers again is back. The calling token belongs to the device from now on (a sign-in token through its session, every token of it): removing the device revokes it.',
+        description => 'What a client that already holds a token (a personal token, a sign-in from before devices) does once to become a device. The uuid is made by the device and kept by it; the same uuid on another account or realm is another device. A device the person renamed keeps its name and its kind: the ones sent here are only suggestions for a new device. A REMOVED device does not come back this way: only a sign-in with the password (and the second factor) brings it back; here it answers 409. A token that already belongs to another device cannot register a second one (409). The calling token belongs to the device from now on (a sign-in token through its session, every token of it): removing the device revokes it.',
         params => [ { name => 'uuid', in => 'body', required => 1, about => 'The device\'s own uuid (8-4-4-4-12 hexadecimal digits).', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' },
                     { name => 'name', in => 'body', about => 'A name to suggest: a host name, "Pixel 9"; up to 100 characters.', example => 'Pixel 9' },
                     { name => 'kind', in => 'body', about => 'cli, android, ios, web or other.', example => 'android' } ],
         response => '{"uuid": "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d", "name": "Pixel 9", "kind": "android", "created_at": "2026-12-30T10:00:00Z", "last_seen_at": "2026-12-30T10:00:00Z", "last_seen_addr": "192.0.2.10", "revoked_at": null, "push": false, "current": true, "linked": true, "new": true}',
-        notes => [ 'An account has 100 live devices at most: past that 409 (remove one first).' ],
+        notes => [ 'An account has 100 live devices at most: past that 409 (remove one first).',
+                   'An app\'s token (OAuth) may not register a device here: an app names its device at the token exchange (device_uuid, device_name, device_kind) and is tied to it there.' ],
     },
     {
         id => 'device', title => 'Show a device', method => 'GET', path => '/devices/:uuid', who => 'signed-in', scope => 'read',
@@ -2195,7 +2200,7 @@ my @DEVICES = (
     {
         id => 'device-remove', title => 'Remove a device', method => 'DELETE', path => '/devices/:uuid', who => 'signed-in', scope => 'write',
         summary => 'Take a device off the account: its sessions end and its tokens stop working at once.',
-        description => 'Every sign-in session the device made (and every token of it), every personal or app token tied to it, and its notifications go; the row stays 90 days, marked removed. Signing in from the device again (with the password and the second factor) brings it back. What holds is the server\'s revocation: a lost phone cannot call with tokens that are gone.',
+        description => 'Every sign-in session the device made (and every token of it), every personal or app token tied to it -- an app\'s refresh token with its access token, through every rotation -- and its notifications go; the row stays 90 days, marked removed. Signing in from the device again (with the password and the second factor) brings it back. What holds is the server\'s revocation: a lost phone cannot call with tokens that are gone.',
         params => [ { name => 'uuid', in => 'path', required => 1, about => 'The device\'s uuid.', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' } ],
         response => '{"uuid": "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d", "name": "Pixel 9", "kind": "android", "created_at": "2026-12-30T10:00:00Z", "last_seen_at": "2026-12-30T11:00:00Z", "last_seen_addr": "192.0.2.10", "revoked_at": "2026-12-30T12:00:00Z", "push": false, "current": false, "revoked": {"sessions": 1, "tokens": 0}}',
         notes => [ 'Removing the device the call comes from signs the call\'s own token out with it.', 'An app\'s token (OAuth) may not remove a device: that is the person\'s, on the account page or with hearth-cli.' ],
@@ -2210,7 +2215,7 @@ my @DEVICES = (
                     { name => 'wait', in => 'query', about => 'Seconds to hold the request while nothing is there, 0 to 50 (0: answer at once).', example => '30' },
                     { name => 'limit', in => 'query', about => 'Items per answer, 1 to 500 (100 by default); `more` says there are further ones.', example => '100' } ],
         response => '{"items": [' . $NOTE_ITEM . '], "cursor": "42", "more": false}',
-        notes => [ 'A server holds a limited number of waiting requests (500 per API daemon); past that 503 with Retry-After: 5.', 'Notifications are hints to wake a device, never the content itself: a chat wake-up names the conversation, never a message.' ],
+        notes => [ 'A server holds a limited number of waiting requests: 200 per API daemon, 6 per account, 2 per token (a newer poll of the same token ends the older with its empty page); past a cap 503 with Retry-After: 5 (the daemon), 429 (the account). The waiting requests are looked after together, once every few seconds, not one query per request.', 'Notifications are hints to wake a device, never the content itself: a chat wake-up names the conversation, never a message.' ],
     },
     {
         id => 'notification-get', title => 'Read a notification', method => 'GET', path => '/notifications/:uuid', who => 'signed-in', scope => 'read', mcp => 0,
@@ -2228,7 +2233,8 @@ my @DEVICES = (
         params => [ { name => 'uuid', in => 'path', required => 1, about => 'The notification\'s uuid.', example => '8b1d2c3e-4f50-4a61-9b72-83c4d5e6f708' },
                     { name => 'device', in => 'body', about => 'The device\'s uuid (left out: the token\'s device).', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' } ],
         response => '{"uuid": "8b1d2c3e-4f50-4a61-9b72-83c4d5e6f708", "acked_at": "2026-12-30T11:01:00Z", "ok": true}',
-        notes => [ 'A notification that is not this device\'s answers 404: one device never acknowledges another\'s.' ],
+        notes => [ 'A notification that is not this device\'s answers 404: one device never acknowledges another\'s.',
+                   'A token that belongs to a device acknowledges for that device only: naming another device answers 403. An app\'s token (OAuth) tied to no device acknowledges nothing.' ],
     },
     {
         id => 'admin-devices', title => 'List an account\'s devices', method => 'GET', path => '/admin/accounts/#id/devices', who => 'admin',
@@ -2256,7 +2262,8 @@ my @DEVICES = (
 # parameters never says the word for a secret: hearth-cli asks at a prompt for any field whose words carry it.
 my $AP_ROW = '{"id": 7, "name": "Thunderbird on the laptop", "scopes": ["mail", "calendar", "contacts"], "device": {"uuid": "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d", "name": "Laptop"}, "created_at": "2026-12-30T10:00:00Z", "last_used_at": "2026-12-30T11:00:00Z", "last_used_addr": "192.0.2.10", "last_used_service": "mail", "revoked_at": null, "revoked_why": null}';
 my $AP_POLICY = '{"state": "grace", "required": true, "why": "second_factor", "since": "2026-12-30T10:00:00Z", "main_password_until": "2027-01-13T10:00:00Z", "opted_in": false, "words": "App passwords are required (the account has a second factor): your main password stops working for mail, calendars, contacts and files on 2027-01-13. Make an app password for each program before then."}';
-my $AP_CODE = 'With a second factor enrolled this asks for a FRESH code in `code` (the authenticator app\'s six digits, ten from a code mailed for this session, or a recovery code), checked by Hearth::Identity::StepUp (purpose app_passwords) and audited; without one no code is asked.';
+my $AP_CODE = 'With a second factor enrolled this asks for a FRESH code in `code` (the authenticator app\'s six digits, ten from a code mailed for this session, or a recovery code), checked by Hearth::Identity::StepUp (purpose app_passwords) and audited; without one it asks for the account\'s current password in `current_password` instead (400 without it, 403 when wrong) -- a session or write token alone makes none.';
+my $AP_CURRENT = { name => 'current_password', in => 'body', about => 'The account\'s current password, when it has no second factor (asked for at the prompt by hearth-cli: --current-password).', example => '...' };
 my @APP_PASSWORDS = (
     {
         id => 'app-passwords', title => 'List my app passwords', method => 'GET', path => '/app-passwords', who => 'signed-in', scope => 'read',
@@ -2273,7 +2280,8 @@ my @APP_PASSWORDS = (
         params => [ { name => 'name', in => 'body', required => 1, about => 'What it is for: the program or the device ("Thunderbird on the laptop"); up to 100 characters.', example => 'Thunderbird on the laptop' },
                     { name => 'scopes', in => 'body', about => 'The services it opens, a list of mail, calendar, contacts, files (all four when left out).', example => '["mail", "calendar", "contacts"]' },
                     { name => 'device', in => 'body', about => 'One of your devices (its uuid) it belongs to: removing that device revokes it.', example => '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c0d' },
-                    { name => 'code', in => 'body', type => 'code', about => 'A fresh second-factor code, when the account has a second factor. Asked for at the prompt by hearth-cli (--code).', example => '123456' } ],
+                    { name => 'code', in => 'body', type => 'code', about => 'A fresh second-factor code, when the account has a second factor. Asked for at the prompt by hearth-cli (--code).', example => '123456' },
+                    $AP_CURRENT ],
         body => '{"name": "Thunderbird on the laptop", "scopes": ["mail", "calendar", "contacts"], "code": "123456"}',
         response => '{"password": "k7mp-2xqa-hv9r-tw4e", "id": 7, "name": "Thunderbird on the laptop", "scopes": ["mail", "calendar", "contacts"], "device": null, "created_at": "2026-12-30T10:00:00Z", "last_used_at": null, "last_used_addr": null, "last_used_service": null, "revoked_at": null, "revoked_why": null, "said": "Type it into the program as its password, with ann@example.com as the user name. It is not shown again."}',
         notes => [ 'No name, an unknown service, a device that is not yours, or 50 live ones already: 400 before any code is looked at.', 'With a factor: no code 400, a wrong or used one 403, too many wrong codes in ten minutes 429.', 'An app\'s token (OAuth) may not make one: that is the person\'s, on the account page or with hearth-cli.' ],
@@ -2299,7 +2307,8 @@ my @APP_PASSWORDS = (
         summary => 'Your own choice: true = mail, calendar, contacts and files programs take only app passwords from now on (the main one refused there at once); false = your choice withdrawn.',
         description => 'Beside the realm\'s rule (app_passwords_enforce: off by default; a realm may require app passwords of every account with a second factor, or of every account, after a grace): withdrawing your own choice does not lift the realm\'s. The answer is the policy as app-passwords shows it. Make the app passwords first: a program still on the main password is refused at once. ' . $AP_CODE,
         params => [ { name => 'required', in => 'body', required => 1, about => 'true or false.', example => 'true' },
-                    { name => 'code', in => 'body', type => 'code', about => 'A fresh second-factor code, when the account has a second factor. Asked for at the prompt by hearth-cli (--code).', example => '123456' } ],
+                    { name => 'code', in => 'body', type => 'code', about => 'A fresh second-factor code, when the account has a second factor. Asked for at the prompt by hearth-cli (--code).', example => '123456' },
+                    $AP_CURRENT ],
         body => '{"required": true, "code": "123456"}',
         response => '{"state": "on", "required": true, "why": "opted_in", "since": "2026-12-30T10:00:00Z", "main_password_until": "2026-12-30T10:00:00Z", "opted_in": true, "words": "App passwords are required (you asked for it): mail programs, calendar and contact apps and file managers sign in with an app password; your main password no longer works there."}',
     },
@@ -3039,7 +3048,9 @@ sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), c
 
 # what an app's token (OAuth, kind app) may never do: the auth group but check-token, the recovery address (set-account), and
 # what hands a leased domain away (remove, give, approve a request) -- Hearth::API::App refuses them, the reference says so
-use constant NOT_FOR_APPS_IDS => qw(set-account lock-account domains-remove domains-give domains-request-approve device-remove app-password-create app-password-revoke app-password-rename app-passwords-require);
+# (device-register too: an app names its device at the token exchange; here it could resurrect or claim another device --
+# the review of 2026-12-31, S7. invite-send, invite-revoke and ai-consent-agree stay open to apps: the phone apps call them.)
+use constant NOT_FOR_APPS_IDS => qw(set-account lock-account domains-remove domains-give domains-request-approve device-remove device-register app-password-create app-password-revoke app-password-rename app-passwords-require);
 sub not_for_apps ($a) { return (($a->{path} // '') =~ m{^/auth(?:/|$)} && ($a->{id} // '') ne 'check-token') || (grep { $_ eq ($a->{id} // '') } NOT_FOR_APPS_IDS) ? 1 : 0 }
 sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
 sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }

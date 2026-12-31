@@ -359,7 +359,11 @@ SKIP: {
     $t->patch_ok('/api/v1/account' => $H->('write') => json => { display_name => 'x' x 101 })->status_is(400)->json_like('/error' => qr/up to 100 characters/);
     $t->patch_ok('/api/v1/account' => $H->('write') => json => { recovery_email => 'not an address' })->status_is(400)->json_is('/error' => 'the recovery address is not an email address');
     $t->patch_ok('/api/v1/account' => $H->('write') => json => { recovery_email => 'ANN@example.com' })->status_is(400)->json_like('/error' => qr/cannot be the account's own address/);
-    $t->patch_ok('/api/v1/account' => $H->('write') => json => { recovery_email => ' Me@Example.com ' })->status_is(200)->json_is('/recovery_email' => 'me@example.com')->json_is('/changed' => ['recovery_email']);
+    # no second factor: a new recovery address needs the current password (the review of 2026-12-31, S1); clearing needs nothing
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => { recovery_email => 'me@example.com' })->status_is(400)->json_like('/error' => qr/^changing the recovery address needs your current password \(current_password\)/, 'a token alone: 400');
+    ok !defined $S->{accounts}{1}{recovery_email}, 'nothing saved';
+    local $S->{hashes}{1} = Hearth::Identity::Password::hash('open sesame');
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => { recovery_email => ' Me@Example.com ', current_password => 'open sesame' })->status_is(200)->json_is('/recovery_email' => 'me@example.com')->json_is('/changed' => ['recovery_email']);
     is $S->{accounts}{1}{recovery_email}, 'me@example.com', 'set through the store (set_recovery_email)';
     $t->get_ok('/api/v1/account' => $H->('read'))->json_is('/recovery_email' => 'me@example.com');
     $t->patch_ok('/api/v1/account' => $H->('write') => json => { recovery_email => '' })->status_is(200)->json_is('/recovery_email' => undef, 'an empty string clears');
