@@ -75,7 +75,7 @@ EOT
         open STDOUT, '>', $log; open STDERR, '>&', \*STDOUT;
         $ENV{PYTHONPATH} = $pp if defined $pp;
         POSIX::setsid();
-        exec 'python3', '-m', 'radicale', '--config', $conf;
+        { no warnings 'exec'; exec 'python3', '-m', 'radicale', '--config', $conf; }
         POSIX::_exit(127);
     }
     my $self = bless { pid => $pid, port => $port, dir => $coll, root => $root, log => $log }, $class;
