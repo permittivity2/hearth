@@ -7,7 +7,8 @@
 //
 // Test doors (never in the real daemon): /test/login?as=<address> sets the cookie, /test/skin?light=1|0 picks the
 // stock (dark) skin or a light one, /test/ws?off=1|0 refuses WebSockets (the long-poll fallback), /test/dump is every
-// byte the relay keeps.
+// byte the relay keeps, /test/hold-removals?on=1|0 answers 503 to DELETE /api/devices/<id> (an old device that stays
+// registered after a new setup: the page tries again at its next unlock).
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -110,6 +111,7 @@ ${man.has('app.css') ? `<link rel="stylesheet" href="/app/app.css" integrity="${
     }
     if (u.pathname === '/test/ws') { state.wsOff = u.searchParams.get('off') === '1'; return send(200, JSON.stringify({ wsOff: state.wsOff })); }
     if (u.pathname === '/test/dump') return send(200, relay.dump(), 'text/plain');
+    if (u.pathname === '/test/hold-removals') { state.holdRemovals = u.searchParams.get('on') === '1'; return send(200, JSON.stringify({ holdRemovals: state.holdRemovals })); }
     if (u.pathname === '/test/blank') return send(200, '<!doctype html><title>blank</title>', 'text/html');
     if (u.pathname.startsWith('/_theme/')) {
       const f = path.join(themeDir, path.basename(u.pathname));
@@ -148,6 +150,7 @@ ${man.has('app.css') ? `<link rel="stylesheet" href="/app/app.css" integrity="${
           };
           return look();
         }
+        if (state.holdRemovals && req.method === 'DELETE' && /^\/api\/devices\//.test(u.pathname)) return send(503, JSON.stringify({ error: 'held by the test' }));
         const r = relayCall(me, req.method, p, dev, body);
         send(r.status, JSON.stringify(r.body));
       });

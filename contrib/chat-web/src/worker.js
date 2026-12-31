@@ -52,6 +52,7 @@ const OPS = {
   add: (a) => engine.run(() => engine.add(a.gid, a.addresses)),
   remove: (a) => engine.run(() => engine.remove(a.gid, a.address)),
   leave: (a) => engine.run(() => engine.leave(a.gid)),
+  removeStale: (a) => engine.run(() => engine.removeStale(a.gid)),
   answerRequest: (a) => engine.run(() => engine.answerRequest(a.gid, a.answer)),
   removeConversation: (a) => engine.run(() => engine.removeConversation(a.gid)),
   safety: (a) => engine.run(() => engine.safety(a.address)),

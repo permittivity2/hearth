@@ -530,6 +530,110 @@ try {
   // the long-poll test refused WebSockets on purpose: those connection errors are expected
   const errs = b.console.filter((c) => c.level === 'error' && !/establish a connection to the server at ws:.*\/api\/live/.test(c.text));
   check(errs.length === 0, `no error in the console${errs.length ? ': ' + errs.map((e) => e.text).slice(0, 3).join(' | ') : ''}`);
+
+  // ---- bob sets chat up again in a fresh browser profile (hearth-chat-core 0.1.1, format-v1 8.5) --------------------
+  // the realm holds the removal back at first: the old device stays registered, a third party's new chat skips it and
+  // works; the next unlock removes it; ann accepts the new safety number and removes bob's old device from their
+  // conversation ("Remove old devices"), then adds his new one
+  const liveDevs = (a) => srv.relay.handle('GET', '/chat/devices', { authorization: `Bearer ${a}` }, {}).body.devices.filter((d) => !d.revoked_at).map((d) => d.device_id);
+  const bobOld = liveDevs('bob@example.com');
+  check(bobOld.length === 1, 'bob has one chat device before setting chat up again');
+  await fetch(`${A}/test/hold-removals?on=1`);
+  const b2 = await launch();
+  try {
+    const [n0] = await b2.tabs();
+    const tn = await b2.newTab();
+    await b2.close(n0);
+    await b2.viewport(tn, 1280, 860);
+    const ev2 = (js) => b2.ev(tn, js);
+    const click2 = (sel) => ev2(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) throw new Error('no ' + ${JSON.stringify(sel)}); e.click(); return true; })()`);
+    const fill2 = (sel, v) => ev2(`(() => { for (const e of document.querySelectorAll(${JSON.stringify(sel)})) { e.value = ${JSON.stringify(v)}; e.dispatchEvent(new Event('input', { bubbles: true })); } return true; })()`);
+    await b2.nav(tn, `${B}/test/login?as=bob@example.com`);
+    await b2.waitFor(tn, `!!document.querySelector('.hc-setup')`, 'bob\'s setup in a fresh profile');
+    await b2.waitFor(tn, `document.querySelector('.hc-setup').innerText.includes('Your other chat devices are removed')`, 'the existing-identity warning', 15000);
+    check(true, 'a fresh browser profile of bob: the setup says his other chat devices will be removed');
+    await click2('.hc-kind input[value=pin]');
+    await fill2('.hc-entry input[type=password]', '24681357');
+    await click2('.hc-warn input[type=checkbox]');
+    await click2('.hc-setup .banner--warn:not(.hc-warn) input[type=checkbox]');   // "I understand: start a new chat identity here"
+    await click2('.hc-setup button[type=submit]');
+    await b2.waitFor(tn, `!!document.querySelector('.hc-layout')`, 'bob set up again', 60000);
+    const both = liveDevs('bob@example.com');
+    check(both.length === 2 && both.includes(bobOld[0]), 'with the removal held back by the realm, bob\'s old device stays registered');
+    // a third party who never met bob starts a chat: the old device is skipped (one line), the chat works
+    const dan = nodeEngine('dan@example.com');
+    await dan.open();
+    await dan.create({ kind: 'pin', text: '55505550', window: 'every-open' });
+    const gidD = await dan.newConversation(['bob@example.com']);
+    check(dan.thread(gidD).messages.some((m) => m.kind === 'system' && m.text === 'bob@example.com has an old device that was left out.'), 'the third party is told: "bob@example.com has an old device that was left out."');
+    await dan.send(gidD, 'hello new bob');
+    await b2.waitFor(tn, `document.querySelector('.hc-tab[href="#/requests"] .badge')?.textContent === '1'`, 'dan\'s request at bob\'s new browser', 20000);
+    await b2.ev(tn, `(location.hash = '#/c/${gidD}', true)`);
+    await b2.waitFor(tn, `document.querySelector('.hc-msgs')?.innerText.includes('hello new bob')`, 'dan\'s message', 20000);
+    check(true, 'the third party\'s chat reaches bob\'s new browser');
+    // the realm lets removals through again: the next unlock finishes the job
+    await fetch(`${A}/test/hold-removals?on=0`);
+    await b2.reload(tn);
+    await b2.waitFor(tn, `!!document.querySelector('.hc-lock')`, 'bob\'s new browser locked after a reload');
+    await fill2('.hc-lock input[type=password]', '24681357');
+    await click2('.hc-lock button[type=submit]');
+    await b2.waitFor(tn, `!!document.querySelector('.hc-layout')`, 'unlocked', 60000);
+    const one = liveDevs('bob@example.com');
+    check(one.length === 1 && !one.includes(bobOld[0]), 'at the next unlock the old device is removed from the account');
+    // bob's old browser is told it is no longer a chat device
+    await b.activate(tb2);
+    await b.waitFor(tb2, `document.querySelector('.hc-notice h1')?.textContent.includes('no longer a chat device')`, 'the old browser told', 40000);
+    check(true, 'bob\'s old browser says it is no longer a chat device');
+    // bob's new browser starts a chat with ann: ann's page learns his new identity
+    await b2.ev(tn, `(location.hash = '#/new', true)`);
+    await b2.waitFor(tn, `!!document.querySelector('.hc-page input[type=email]')`, 'new chat at bob\'s new browser');
+    await fill2('.hc-page input[type=email]', 'ann@example.com');
+    await click2('.hc-page button[type=submit]');
+    await b2.waitFor(tn, `!!document.querySelector('.hc-composer')`, 'bob\'s new thread with ann', 30000);
+    await b.activate(ta);
+    await hash(ta, `#/c/${gidAB}/verify/${encodeURIComponent('bob@example.com')}`);
+    await b.waitFor(ta, `[...document.querySelectorAll('.hc-page button')].some((x) => x.textContent.includes('Accept the new safety number'))`, 'ann sees bob\'s changed safety number', 30000);
+    await clickText(ta, '.hc-page button', 'Accept the new safety number');
+    await b.waitFor(ta, `![...document.querySelectorAll('.hc-page button')].some((x) => x.textContent.includes('Accept the new safety number'))`, 'accepted', 20000);
+    check(true, 'ann accepts bob\'s new safety number');
+    await hash(ta, `#/c/${gidAB}`);
+    await b.waitFor(ta, `document.querySelector('.hc-stale')?.innerText.includes('bob@example.com has an old device')`, 'the old-devices banner', 20000);
+    check(true, 'ann\'s thread with bob says he has an old device in it, with "Remove old devices"');
+    await shootAll(ta, '22-old-devices');
+    await hash(ta, `#/c/${gidAB}/about`);
+    await b.waitFor(ta, `!!document.querySelector('.hc-people')`, 'about');
+    check(!(await text(ta, '.hc-people')).includes('bob@example.com') && (await text(ta, '.hc-page')).includes('Old devices'), 'the member list shows bob\'s current devices only (none here yet); "Old devices" apart');
+    await a11y(ta, 'about with old devices');
+    await clickText(ta, '.hc-stale button', 'Remove old devices');
+    await b.waitFor(ta, `!document.querySelector('.hc-stale')`, 'the old devices removed', 30000);
+    await fill(ta, '.hc-page input[type=email]', 'bob@example.com');
+    await clickText(ta, '.hc-page button', 'Add');
+    await b.waitFor(ta, `document.querySelector('.hc-people')?.innerText.includes('bob@example.com')`, 'bob\'s new device added', 30000);
+    check(true, '"Remove old devices" commits the removal; adding bob again brings his new device in');
+    await hash(ta, `#/c/${gidAB}`);
+    await b.waitFor(ta, `document.querySelector('.hc-msgs')?.innerText.includes('You removed old devices of bob@example.com')`, 'the system line', 10000);
+    await fill(ta, '.hc-composer textarea', 'welcome back bob');
+    await click(ta, '.hc-send');
+    await b2.ev(tn, `(location.hash = '#/c/${gidAB}', true)`);
+    await b2.waitFor(tn, `document.querySelector('.hc-msgs')?.innerText.includes('welcome back bob')`, 'ann\'s message at bob\'s new browser', 30000);
+    check(true, 'bob\'s new browser reads the old conversation from now on');
+    // a person with no current device: refused in plain words
+    const gus = nodeEngine('gus@example.com');
+    await gus.open();
+    await gus.create({ kind: 'pin', text: '12121212', window: 'every-open' });
+    const g1 = liveDevs('gus@example.com')[0];
+    srv.relay.handle('DELETE', `/chat/devices/${g1}`, { authorization: 'Bearer gus@example.com' }, {});
+    const gx = srv.relay.handle('POST', '/chat/devices', { authorization: 'Bearer gus@example.com' }, { label: 'x', kind: 'web' }).body.device_id;
+    srv.relay.handle('POST', '/chat/keypackages', { authorization: 'Bearer gus@example.com', 'x-hearth-device': gx }, JSON.parse(new w.ChatClient('gus@example.com', gx).key_packages_body(2)));
+    await hash(ta, '#/new');
+    await b.waitFor(ta, `!!document.querySelector('.hc-page input[type=email]')`, 'new chat');
+    await fill(ta, '.hc-page input[type=email]', 'gus@example.com');
+    await click(ta, '.hc-page button[type=submit]');
+    await b.waitFor(ta, `document.querySelector('.hc-page .form-error')?.textContent === 'gus@example.com has not set chat up again on any current device.'`, 'the plain refusal', 20000);
+    check(true, 'a person with no current device: "gus@example.com has not set chat up again on any current device."');
+  } finally {
+    await b2.quit();
+  }
   await b.close(tb2).catch(() => {});
 } catch (e) {
   check(false, `the run stopped: ${e.message}`); console.log(e.stack);

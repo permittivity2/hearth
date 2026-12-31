@@ -7,13 +7,16 @@
 #
 #   m1-combined-proof.sh start               < two lines: the web account's password, the canary (never an argument:
 #                                             sudo logs its command lines)    accounts, sign-ins, the loopback capture
-#   m1-combined-proof.sh h WHO ARGS...        hearth-cli -j ARGS as chat-cli-WHO (bob|cat), passcode from its 0600 file;
-#                                             message text only ever on standard input (`chat send C -`)
+#   m1-combined-proof.sh h WHO ARGS...        hearth-cli -j ARGS as chat-cli-WHO (bob|cat|dan), passcode from its 0600
+#                                             file; message text only ever on standard input (`chat send C -`). bob2 and
+#                                             cat2 are a second terminal of bob / cat (the same hearth-cli profile, a
+#                                             fresh chat data directory and passcode): setting chat up again, a device
+#                                             waiting for approval
 #   m1-combined-proof.sh hn WHO ARGS...       the same without the passcode file (the lock's checks)
 #   m1-combined-proof.sh follow WHO C SECS    `chat read C --follow` for SECS seconds; nginx's 101s on /api/live counted
 #   m1-combined-proof.sh finish               stop the capture; the canary counted in every server-side place and in the
 #                                             terminal devices' files
-#   m1-combined-proof.sh cleanup              the three accounts deprovisioned (--purge), the work directory removed
+#   m1-combined-proof.sh cleanup              the four accounts deprovisioned (--purge), the work directory removed
 #
 # Passwords, tokens and passcodes stay in a 0700 directory, never printed, never on a command line.
 set -u
@@ -24,7 +27,8 @@ export PYTHONPATH="$D/cli" HEARTH_CHAT_EXTRA_ARGS="--kdf-min" HEARTH_CHAT_NO_ALP
 unset HEARTH_CHAT_BIN
 cmd=${1:?command}; shift
 
-H() { local who=$1; shift; HEARTH_CLI_CONFIG="$W/cfg-$who" XDG_DATA_HOME="$W/data-$who" python3 -m hearth_cli.cli -j "$@"; }
+# WHO's hearth-cli profile is its account's (bob2 -> bob); its chat device's data directory is its own
+H() { local who=$1; shift; HEARTH_CLI_CONFIG="$W/cfg-${who%2}" XDG_DATA_HOME="$W/data-$who" python3 -m hearth_cli.cli -j "$@"; }
 
 case $cmd in
 start)
@@ -37,20 +41,20 @@ start)
     # removes the marked line)
     getent hosts chat.example.com > /dev/null || echo "127.0.0.1 chat.example.com # m1-combined-proof" | sudo tee -a /etc/hosts > /dev/null
     sudo hearth account add chat-web-ann@example.com --name "chat web ann" < "$W/pw-ann" > "$W/accounts.log" 2>&1 || { echo "account add ann failed"; exit 1; }
-    for who in bob cat; do
+    for who in bob cat dan; do
         head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24 > "$W/pw-$who"; chmod 600 "$W/pw-$who"
         sudo hearth account add "chat-cli-$who@example.com" --name "chat cli $who" < "$W/pw-$who" >> "$W/accounts.log" 2>&1 || { echo "account add $who failed"; exit 1; }
         HEARTH_CLI_CONFIG="$W/cfg-$who" python3 -m hearth_cli.cli login --api https://api.example.com --ca "$CA" "chat-cli-$who@example.com" < "$W/pw-$who" > /dev/null 2>&1 \
             || { echo "hearth-cli login of $who failed"; exit 1; }
     done
     printf 'passphrase:%s xyz\n' "$(head -c 24 /dev/urandom | base64 | tr -dc 'a-z' | head -c 18)" > "$W/pass-bob"
-    printf 'pin:%s\n' "$(head -c 16 /dev/urandom | od -An -tu4 | tr -dc 0-9 | head -c 8)" > "$W/pass-cat"
+    for who in cat bob2 cat2 dan; do printf 'pin:%s\n' "$(head -c 16 /dev/urandom | od -An -tu4 | tr -dc 0-9 | head -c 8)" > "$W/pass-$who"; done
     chmod 600 "$W"/pass-*
     sudo grep -h 'GET /api/live' /var/log/nginx/*.log 2>/dev/null | grep -c ' 101 ' > "$W/ng0"
     sudo tcpdump -i lo -s 0 -U -w "$W/lo.pcap" 'tcp port 8087 or tcp port 8089 or tcp port 8081 or tcp port 5432' > "$W/tcpdump.out" 2>&1 &
     echo $! > "$W/tcpdump.pid"
     sleep 2
-    echo "started: chat-web-ann, chat-cli-bob, chat-cli-cat; capture on lo"
+    echo "started: chat-web-ann, chat-cli-bob, chat-cli-cat, chat-cli-dan; capture on lo"
     ;;
 h)  who=$1; shift; H "$who" "$@" --passcode-file "$W/pass-$who" ;;
 hn) who=$1; shift; H "$who" "$@" < /dev/null ;;
@@ -74,14 +78,14 @@ finish)
     n "nginx's logs" sudo cat /var/log/nginx/access.log /var/log/nginx/error.log
     n "/var/log (every file)" sudo grep -raF -f "$W/canary" /var/log
     n "the loopback capture" sudo cat "$W/lo.pcap"
-    n "the terminal devices' files" bash -c "cat $W/data-bob/hearth-chat/*/*/* $W/data-cat/hearth-chat/*/*/* 2>/dev/null"
+    n "the terminal devices' files" bash -c "cat $W/data-*/hearth-chat/*/*/* 2>/dev/null"
     echo "nginx 101 on /api/live since the start: $(( $(sudo grep -h 'GET /api/live' /var/log/nginx/*.log 2>/dev/null | grep -c ' 101 ') - $(cat "$W/ng0") ))"
     echo "capture size: $(sudo stat -c %s "$W/lo.pcap") bytes"
     ;;
 cleanup)
     [ -f "$W/tcpdump.pid" ] && sudo kill "$(cat "$W/tcpdump.pid")" 2>/dev/null
     pkill -f "hearth_cli.cli" 2>/dev/null; pkill -f "/usr/libexec/hearth-chat/hearth-chat" 2>/dev/null
-    for a in chat-web-ann chat-cli-bob chat-cli-cat; do echo "$a@example.com: $(sudo hearth account deprovision "$a@example.com" --purge 2>&1 | tail -1)"; done
+    for a in chat-web-ann chat-cli-bob chat-cli-cat chat-cli-dan; do echo "$a@example.com: $(sudo hearth account deprovision "$a@example.com" --purge 2>&1 | tail -1)"; done
     sudo sed -i '/# m1-combined-proof$/d' /etc/hosts
     sudo rm -rf "$W"
     echo "work directory removed; /etc/hosts as before"

@@ -3,7 +3,11 @@
 // hearth-chat) on the sandbox, through contrib/chat/m1-combined-proof.sh there (over ssh). Requests both ways, messages
 // both ways, a named group of three, a leave and a re-add, the lock on both sides, the live connection through nginx
 // on both sides, and the canary in no server-side place, in neither terminal device's files, in nothing of the
-// browser's IndexedDB.
+// browser's IndexedDB. Then setting chat up again (hearth-chat-core 0.1.1): a device waiting for approval skipped in a
+// new chat (chat-cli-dan, a third party), bob set up again on a fresh terminal (his old device removed, ann accepts his
+// new safety number and removes his old device from their conversation in the browser, then adds his new one), and ann
+// set up again in a fresh browser profile (her old browser told it is no chat device any more, bob's terminal removes
+// her old device with `chat remove-stale`, dan who never met her starts a chat with her new browser).
 //
 //   SANDBOX=gardner@10.20.3.52 REALM_IP=10.20.3.52 SECRETS=<0700 dir> node tests/e2e/combined.mjs [<shots>]
 // The sandbox holds /tmp/chat-combined/{m1-combined-proof.sh,cli/}. ann's password is made here, kept in SECRETS
@@ -26,7 +30,8 @@ fs.mkdirSync(shots, { recursive: true });
 const CHAT = `https://chat.${REALM}/`;
 const CANARY = `HEARTH-PLAINTEXT-CANARY-combined-${crypto.randomBytes(6).toString('hex')}`;
 const ANN_PIN = String(10000000 + crypto.randomInt(89999999));
-const BOB = `chat-cli-bob@${REALM}`, CAT = `chat-cli-cat@${REALM}`, ANN = `chat-web-ann@${REALM}`;
+const BOB = `chat-cli-bob@${REALM}`, CAT = `chat-cli-cat@${REALM}`, ANN = `chat-web-ann@${REALM}`, DAN = `chat-cli-dan@${REALM}`;
+const ANN_PIN2 = String(10000000 + crypto.randomInt(89999999));
 let failures = 0;
 const results = [];
 const check = (ok, what) => { results.push(`${ok ? 'ok' : 'NOT OK'} - ${what}`); console.log(results.at(-1)); if (!ok) failures++; };
@@ -212,6 +217,89 @@ try {
   check(!b.console.some((c) => c.text.includes(CANARY)), 'web: the console never saw the canary');
   const errs = b.console.filter((c) => c.level === 'error' || /Content.Security.Policy/i.test(c.text));
   check(errs.length === 0, `web: no error or CSP report in the console${errs.length ? ': ' + errs.slice(0, 2).map((e) => e.text).join(' | ') : ''}`);
+
+  // ---- setting chat up again (hearth-chat-core 0.1.1) -----------------------------------------------------------------
+  // a device registered but not on its account's list (cat's second terminal, waiting for approval) is skipped
+  const c2 = cli('cat2', 'chat', 'setup', '--join', '--label', 'cat-tablet');
+  check(c2.code === 0 && json(c2.out).some((x) => x.type === 'pending'), 'cli: cat\'s second terminal is registered, waiting for approval');
+  check(cli('dan', 'chat', 'setup', '--label', 'dan-terminal').code === 0, 'cli: dan (a third party) set up');
+  const nd = cli('dan', 'chat', 'new', CAT);
+  const gDC = json(nd.out).find((x) => x.type === 'conversation')?.conversation;
+  check(!!gDC && json(nd.out).some((x) => x.type === 'skipped' && x.address === CAT), `cli: dan's new chat with cat leaves her unapproved device out and starts (${gDC})`);
+  // bob sets chat up again on a fresh terminal: his old device is removed at once
+  const rs = cli('bob2', 'chat', 'setup', '--label', 'bob-reinstall');
+  const gone = json(rs.out).filter((x) => x.type === 'removed-device').length;
+  check(rs.code === 0 && gone === 1, `cli: bob set up again on a fresh terminal; his old device removed from the account (${gone})`);
+  check(cli('bob', 'chat', 'ls').code !== 0, 'cli: bob\'s old terminal is refused by the relay now');
+  // bob's new terminal writes to ann: her page learns his new identity
+  const gB2 = json(cli('bob2', 'chat', 'new', ANN).out).find((x) => x.type === 'conversation')?.conversation;
+  check(!!gB2 && say('bob2', gB2, `bob is back ${CANARY}-11`).code === 0, 'cli: bob\'s new terminal starts a chat with ann');
+  await a.hash(t, `#/c/${g1}/verify/${encodeURIComponent(BOB)}`);
+  await b.waitFor(t, `[...document.querySelectorAll('.hc-page button')].some((x) => x.textContent.includes('Accept the new safety number'))`, 'bob\'s changed safety number at ann', 60000);
+  await a.clickText(t, '.hc-page button', 'Accept the new safety number');
+  await b.waitFor(t, `![...document.querySelectorAll('.hc-page button')].some((x) => x.textContent.includes('Accept the new safety number'))`, 'accepted', 30000);
+  await a.hash(t, `#/c/${g1}`);
+  await b.waitFor(t, `document.querySelector('.hc-stale')?.innerText.includes(${JSON.stringify(BOB + ' has an old device')})`, 'the old-devices banner', 30000);
+  check(true, 'web: ann accepted bob\'s new safety number; their conversation says he has an old device in it');
+  await b.shot(t, path.join(shots, 'combined-02-old-devices.png'));
+  await a.clickText(t, '.hc-stale button', 'Remove old devices');
+  await b.waitFor(t, `!document.querySelector('.hc-stale') && document.querySelector('.hc-msgs')?.innerText.includes('You removed old devices of ${BOB}')`, 'removed', 30000);
+  await a.hash(t, `#/c/${g1}/about`);
+  await b.waitFor(t, `!!document.querySelector('.hc-people')`, 'about');
+  await a.fill(t, '.hc-page input[type=email]', BOB);
+  await a.clickText(t, '.hc-page button', 'Add');
+  await b.waitFor(t, `document.querySelector('.hc-people')?.innerText.includes(${JSON.stringify(BOB)})`, 'bob\'s new device added', 30000);
+  acceptIfAsked('bob2', g1);
+  await a.hash(t, `#/c/${g1}`);
+  await b.waitFor(t, `!!document.querySelector('.hc-composer')`, 'thread 1 again');
+  await a.fill(t, '.hc-composer textarea', `welcome back bob ${CANARY}-12`);
+  await a.click(t, '.hc-send');
+  await sleep(3000);
+  check(readHas('bob2', g1, `${CANARY}-12`), 'web: "Remove old devices" then Add; cli: bob\'s new terminal reads the old conversation');
+
+  // ann sets chat up again in a fresh browser profile
+  const b2 = await launch({ prefs: { 'network.dns.forceResolve': IP } });
+  try {
+    const [f2] = await b2.tabs();
+    const t2 = await b2.newTab();
+    await b2.close(f2);
+    await b2.viewport(t2, 1280, 860);
+    const a2 = H(b2);
+    await b2.nav(t2, CHAT);
+    await b2.waitFor(t2, `location.host === 'login.${REALM}' && !!document.querySelector('#password')`, 'the login page (fresh profile)');
+    await b2.ev(t2, `(() => { document.querySelector('#email').value = ${JSON.stringify(ANN)}; document.querySelector('#password').value = ${JSON.stringify(pw)}; document.querySelector('form').submit(); return true; })()`);
+    await b2.waitFor(t2, `location.host === 'chat.${REALM}' && !!document.querySelector('.hc-setup')`, 'the setup screen (fresh profile)', 60000);
+    await b2.waitFor(t2, `document.querySelector('.hc-setup').innerText.includes('Your other chat devices are removed')`, 'the existing-identity warning', 30000);
+    await a2.click(t2, '.hc-kind input[value=pin]');
+    await a2.fill(t2, '.hc-entry input[type=password]', ANN_PIN2);
+    await a2.click(t2, '.hc-warn input[type=checkbox]');
+    await a2.click(t2, '.hc-setup .banner--warn:not(.hc-warn) input[type=checkbox]');
+    await a2.click(t2, '.hc-setup button[type=submit]');
+    await b2.waitFor(t2, `!!document.querySelector('.hc-layout')`, 'ann set up again', 90000);
+    check(true, 'web: ann set chat up again in a fresh browser profile');
+    await b.waitFor(t, `document.querySelector('.hc-notice h1')?.textContent.includes('no longer a chat device')`, 'the old browser told', 90000);
+    check(true, 'web: ann\'s old browser says it is no longer a chat device');
+    // bob's terminal: the new safety number accepted, ann's old browser device shown apart and removed
+    check(cli('bob2', 'chat', 'verify', ANN, '--accept-new-identity').code === 0, 'cli: bob accepts ann\'s new safety number');
+    const mm = json(cli('bob2', 'chat', 'members', g1).out);
+    check(mm.some((x) => x.type === 'stale-device' && x.address === ANN) && !mm.some((x) => x.type === 'member' && x.address === ANN), 'cli: chat members shows ann\'s old browser apart (an old device), not as a member');
+    const ls2 = json(cli('bob2', 'chat', 'ls').out).find((x) => x.conversation === g1);
+    check(ls2 && ls2.stale_devices === 1, `cli: chat ls counts the old device (${ls2?.stale_devices})`);
+    const rm = cli('bob2', 'chat', 'remove-stale', g1);
+    check(rm.code === 0 && json(rm.out).some((x) => x.type === 'committed' && (x.removed || []).length === 1), 'cli: chat remove-stale commits its removal');
+    // dan never met ann: his new chat reaches her new browser
+    const gDA = json(cli('dan', 'chat', 'new', ANN).out).find((x) => x.type === 'conversation')?.conversation;
+    check(!!gDA && say('dan', gDA, `hello new ann ${CANARY}-13`).code === 0, 'cli: dan starts a chat with ann after her new setup');
+    await b2.waitFor(t2, `!!document.querySelector('.hc-tab[href="#/requests"] .badge')`, 'dan\'s request at ann\'s new browser', 60000);
+    await a2.hash(t2, `#/c/${gDA}`);
+    await b2.waitFor(t2, `document.querySelector('.hc-msgs')?.innerText.includes(${JSON.stringify(`${CANARY}-13`)})`, 'dan\'s message', 30000);
+    check(true, 'web: dan\'s chat reaches ann\'s new browser');
+    await b2.shot(t2, path.join(shots, 'combined-03-new-browser.png'));
+    const errs2 = b2.console.filter((c) => c.level === 'error' || /Content.Security.Policy/i.test(c.text));
+    check(errs2.length === 0, `web (fresh profile): no error or CSP report in the console${errs2.length ? ': ' + errs2.slice(0, 2).map((e) => e.text).join(' | ') : ''}`);
+  } finally {
+    await b2.quit();
+  }
 } catch (e) {
   check(false, `the run stopped: ${e.message}`);
   await b.shot(t, path.join(shots, 'combined-failure.png')).catch(() => {});

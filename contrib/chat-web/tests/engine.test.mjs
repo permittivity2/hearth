@@ -259,6 +259,95 @@ test('wipe after N wrong passcodes erases the store on this browser', async () =
   assert.equal((await e.idb.records()).length, 0, 'no record left in IndexedDB');
 });
 
+test('setting chat up again: old devices removed, skipped, shown apart, removed from a conversation (core 0.1.1)', async () => {
+  const { ann } = people;
+  const gid = people.gid;
+  const relayDevices = (a) => relay.handle('GET', '/chat/devices', { authorization: `Bearer ${a}` }, {}).body.devices;
+  const live = (a) => relayDevices(a).filter((d) => !d.revoked_at).map((d) => d.device_id);
+  const oldBob = live('bob@example.com');
+  assert.equal(oldBob.length, 1);
+  // bob forgets chat on a browser (or uses a fresh profile) and sets it up again: a new identity; his old device goes
+  const bob2 = engine('bob@example.com');
+  await bob2.open();
+  assert.equal(await bob2.existingIdentity(), true);
+  await bob2.create({ kind: 'pin', text: '31415926', window: 'every-open' });
+  const nowBob = live('bob@example.com');
+  assert.equal(nowBob.length, 1);
+  assert.notEqual(nowBob[0], oldBob[0], 'only the new device is left on the relay');
+  assert.ok(bob2.events.some(([t, d]) => t === 'stale-removed' && d.count === 1), 'the page is told');
+  assert.equal(bob2.getJ('state', 'me').retireStale, false, 'done once');
+  // ann: the new safety number, then bob's old device is an old one in their conversation, not a member
+  await ann.sync();
+  assert.equal(await ann.fetchTrust('bob@example.com'), 'changed');
+  await ann.acceptIdentityChange('bob@example.com');
+  let c = ann.conversations().find((x) => x.gid === gid);
+  assert.equal(c.stale.length, 1);
+  assert.equal(c.stale[0].address, 'bob@example.com');
+  assert.ok(!c.people.includes('bob@example.com'), 'the member list is the member view');
+  assert.equal(await ann.removeStale(gid), 1);
+  c = ann.conversations().find((x) => x.gid === gid);
+  assert.equal(c.stale.length, 0);
+  assert.ok(ann.thread(gid).messages.some((m) => m.kind === 'system' && /removed old devices of bob@example.com/.test(m.text)));
+  assert.equal(await ann.removeStale(gid), 0, 'nothing left to remove');
+  await ann.add(gid, ['bob@example.com']);
+  await bob2.sync();
+  await ann.send(gid, 'welcome back');
+  await bob2.sync();
+  assert.ok(bob2.thread(gid).messages.some((m) => m.text === 'welcome back'), 'bob\'s new device reads on');
+  // a third party who never met bob starts a chat: it works
+  const fay = engine('fay@example.com');
+  await fay.open();
+  await fay.create({ kind: 'pin', text: '66607080', window: 'every-open' });
+  const g2 = await fay.newConversation(['bob@example.com']);
+  await fay.send(g2, 'hi bob');
+  await bob2.sync();
+  assert.ok(bob2.thread(g2).messages.some((m) => m.text === 'hi bob'));
+  // a device registered but not on its account's list (left over, or never approved) is left out, said in one line
+  const extra = relay.handle('POST', '/chat/devices', { authorization: 'Bearer cat@example.com' }, { label: 'old', kind: 'web' }).body.device_id;
+  const extraClient = new w.ChatClient('cat@example.com', extra);
+  relay.handle('POST', '/chat/keypackages', { authorization: 'Bearer cat@example.com', 'x-hearth-device': extra }, JSON.parse(extraClient.key_packages_body(2)));
+  const g3 = await fay.newConversation(['cat@example.com']);
+  assert.ok(fay.thread(g3).messages.some((m) => m.kind === 'system' && m.text === 'cat@example.com has an old device that was left out.'));
+  // a person whose only device on the relay is not on their list: refused in plain words
+  const gus = engine('gus@example.com');
+  await gus.open();
+  await gus.create({ kind: 'pin', text: '12121212', window: 'every-open' });
+  const g1 = live('gus@example.com')[0];
+  relay.handle('DELETE', `/chat/devices/${g1}`, { authorization: 'Bearer gus@example.com' }, {});
+  const gx = relay.handle('POST', '/chat/devices', { authorization: 'Bearer gus@example.com' }, { label: 'x', kind: 'web' }).body.device_id;
+  const gxClient = new w.ChatClient('gus@example.com', gx);
+  relay.handle('POST', '/chat/keypackages', { authorization: 'Bearer gus@example.com', 'x-hearth-device': gx }, JSON.parse(gxClient.key_packages_body(2)));
+  await assert.rejects(() => fay.newConversation(['gus@example.com']), /^Error: gus@example.com has not set chat up again on any current device\.$/);
+  // the devices list shows no removed device
+  assert.ok((await bob2.devices()).every((d) => d.id !== oldBob[0]));
+  // someone who knew bob's old identity and has not accepted the new one is told that, not "no current device"
+  const { cat } = people;
+  await assert.rejects(() => cat.newConversation(['bob@example.com']), /bob@example.com's safety number changed/);
+
+  // "Forget chat on this browser" while the realm cannot be reached: the device stays registered; setting chat up
+  // again on the same browser removes it
+  const before = live('bob@example.com');
+  const realF = bob2.api.f;
+  bob2.api.f = async (url, o) => (o.method === 'DELETE' ? Promise.reject(new Error('offline')) : realF(url, o));
+  await bob2.forget();
+  assert.deepEqual(live('bob@example.com'), before, 'the forgotten device is still on the relay');
+  const bob3 = engine('bob@example.com', bob2.idb);
+  await bob3.open();
+  assert.equal(bob3.info().exists, false, 'nothing left on this browser');
+  await bob3.create({ kind: 'pin', text: '27272727', window: 'every-open' });
+  const after = live('bob@example.com');
+  assert.equal(after.length, 1);
+  assert.ok(!before.includes(after[0]), 'set up again: only the new device is left');
+  // the retry: a removal that fails at setup is done at the next unlock
+  const extraBob = relay.handle('POST', '/chat/devices', { authorization: 'Bearer bob@example.com' }, { label: 'stray', kind: 'web' }).body.device_id;
+  const me = bob3.getJ('state', 'me');
+  me.retireStale = true; bob3.putJ('state', 'me', me); await bob3.persist();
+  const bob4 = engine('bob@example.com', bob3.idb);
+  await bob4.open();
+  await bob4.unlock('pin', '27272727');
+  assert.ok(!live('bob@example.com').includes(extraBob), 'the next unlock finishes the removal');
+});
+
 test('nothing in clear: not in the relay\'s bytes, not in the IndexedDB records; present on the clients', async () => {
   assert.ok(people.bob.thread(people.gid).messages.some((m) => (m.text || '').includes(CANARY)), 'the canary is on the client (the test is not vacuous)');
   assert.equal(relay.dump().includes(CANARY), false, 'the relay holds no plaintext');

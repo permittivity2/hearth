@@ -9,7 +9,7 @@
 
 Keys: Enter sends (or runs a /command), Up/Down or Ctrl-P/Ctrl-N another conversation, PgUp/PgDn the thread's
 history, Tab moves between the list and the composer, Esc clears the composer, Ctrl-L locks now, Ctrl-Q quits.
-Commands: /new ADDRESS... , /accept, /decline, /block, /members, /verify, /leave, /name NAME, /add ADDRESS...,
+Commands: /new ADDRESS... , /accept, /decline, /block, /members, /remove-stale, /verify, /leave, /name NAME, /add ADDRESS...,
 /help, /quit. A resize redraws. Message text is drawn on the screen only: never in the terminal's title, a log or an
 error line. Locking clears the screen and drops every message this process held; unlocking asks the passcode at the
 terminal (hearth-chat asks it itself, the screen suspended).
@@ -24,7 +24,7 @@ import time
 
 from .runner import ChatError, notice
 
-HELP = "/new ADDR.. /add ADDR.. /accept /decline /block /members /verify /leave /name NAME /quit   Ctrl-L lock  Ctrl-Q quit"
+HELP = "/new ADDR.. /add ADDR.. /accept /decline /block /members /remove-stale /verify /leave /name NAME /quit   Ctrl-L lock  Ctrl-Q quit"
 
 
 class UI:
@@ -126,12 +126,16 @@ class UI:
         if not c:
             self.message = "no conversation selected"
             return None
-        if cmd in ("accept", "decline", "block", "members", "leave"):
+        if cmd in ("accept", "decline", "block", "members", "leave", "remove-stale"):
             code, lines, err = self.s.cmd(cmd, c)
             if err:
                 self._err(err)
             elif cmd == "members":
                 self.overlay = ["Members:"] + [f"  {o['address']}{' (you)' if o.get('you') else ''}  {len(o.get('devices') or [])} device(s){'  verified' if o.get('verified') else ''}" for o in lines if o.get("type") == "member"]
+                old = [o for o in lines if o.get("type") == "stale-device"]
+                if old:
+                    self.overlay += ["", "Old devices (from before they set chat up again; /remove-stale takes them out):"] + \
+                        [f"  {o['address']}  {o.get('device')}" for o in old]
             else:
                 self.message = f"{cmd}: done"
                 self.reload()

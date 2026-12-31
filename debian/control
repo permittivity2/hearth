@@ -53,7 +53,7 @@ Description: command-line client of a Hearth suite's API
 Package: python3-hearth-chat
 Section: python
 Architecture: all
-Depends: ${misc:Depends}, ${python3:Depends}, hearth-cli, hearth-chat (>= 0.1.0)
+Depends: ${misc:Depends}, ${python3:Depends}, hearth-cli, hearth-chat (>= 0.1.1)
 Description: hearth-cli's chat commands, end-to-end encrypted (alpha)
  Adds the chat commands to hearth-cli: setup, ls, new, send, read, watch,
  verify, requests, the group commands, devices, the app lock, and
