@@ -47,7 +47,7 @@ is_deeply $m->{units}, ['prometheus-node-exporter.service'], 'and runs it';
 is_deeply $m->{metrics}, [ { job => 'node', port => 9100, path => '/metrics' } ], 'the node exporter is declared the way every exporter is';
 
 # ---- fakes: systemctl, apt, promtool, du; HTTP; the fleet
-our (@cmds, %active, %age, %missing, $promtool_bad, %down, @targets, $rule_groups, $am_config, @alerts, @posted, %answers, $no_grafana, $fs_used, $tsdb_bytes, @up_recently);
+our (@cmds, %active, %age, %missing, $promtool_bad, %down, @targets, $rule_groups, $am_config, @alerts, @posted, %answers, $no_grafana, $fs_used, $tsdb_bytes, @up_recently, @flapping);
 $rule_groups = 3; $am_config = "receivers:\n  - name: mail\n    email_configs:\n      - to: x\n";
 my $mono = sub { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) };
 my $runner = sub (@cmd) {
@@ -83,8 +83,12 @@ my $http = sub ($method, $url, $body = undef) {
     return $ok->({ status => 'success', data => { version => '2.53.5' } }) if $url =~ m{/prometheus/api/v1/status/buildinfo};
     return $ok->({ status => 'success', data => { activeTargets => [ map { { labels => { job => $_->[0], instance => $_->[1], host => $_->[2], ($_->[5] ? (app => $_->[5]) : ()) }, health => $_->[3], lastError => $_->[4] // '', scrapePool => $_->[0] } } @targets ] } }) if $url =~ m{/api/v1/targets};
     return $ok->({ status => 'success', data => { groups => [ map { { name => "g$_" } } 1 .. $rule_groups ] } }) if $url =~ m{/api/v1/rules};
-    # max_over_time(up[35s]): the targets up at one of the last two scrapes (@up_recently: [job, instance, app]); unset = Prometheus cannot answer
-    return $ok->({ status => 'success', data => { resultType => 'vector', result => [ map { { metric => { job => $_->[0], instance => $_->[1], ($_->[2] ? (app => $_->[2]) : ()) }, value => [ 1767225600, '1' ] } } @up_recently ] } }) if $url =~ m{/api/v1/query\?query=max_over_time%28up%5B35s%5D%29$} && @up_recently;
+    # the blip query (Hearth::Metrics::BLIP_QUERY: up at the two scrapes before the last, at most one miss in six; @up_recently:
+    # [job, instance, app]) and the flapping one (FLAP_QUERY; @flapping: [job, instance, app, changes]); unset = Prometheus cannot answer
+    my $vec = sub (@r) { return $ok->({ status => 'success', data => { resultType => 'vector', result => [ map { { metric => { job => $_->[0], instance => $_->[1], ($_->[2] ? (app => $_->[2]) : ()) }, value => [ 1767225600, ($_->[3] // '1') . '' ] } } @r ] } }) };
+    my $enc = sub ($q) { return $q =~ s/([^A-Za-z0-9_.~-])/sprintf('%%%02X', ord $1)/ger };
+    return $vec->(@up_recently) if $url =~ m{/api/v1/query\?query=\Q${\ $enc->(Hearth::Metrics::BLIP_QUERY()) }\E$} && @up_recently;
+    return $vec->(@flapping) if $url =~ m{/api/v1/query\?query=\Q${\ $enc->(Hearth::Metrics::FLAP_QUERY()) }\E$} && @flapping;
     return $ok->({ cluster => { status => 'ready' }, versionInfo => { version => '0.28.1' }, config => { original => $am_config } }) if $url =~ m{/alertmanager/api/v2/status};
     if ($url =~ m{/alertmanager/api/v2/alerts} && $method eq 'POST') { push @posted, $J->decode($body); return $ok->([]) }
     return $ok->([ map { { labels => { alertname => $_->[0], severity => $_->[1], host => $_->[2] }, annotations => { summary => $_->[3] }, startsAt => '2026-12-12T10:00:00.000Z' } } @alerts ]) if $url =~ m{/alertmanager/api/v2/alerts};
@@ -480,6 +484,18 @@ like join("\n", @{ $ck->{problems} }), qr/^target down: postfix 10\.0\.0\.12:915
 @up_recently = (['hearth', '10.0.0.11:80', 'login']);
 like join("\n", @{ metrics()->check->{problems} }), qr/^target down: hearth 10\.0\.0\.11:80 notes \(node-a\)/m, 'the same instance up for another app does not excuse this one';
 @up_recently = ();
+# a flapping target (a crash loop, a port answering every other scrape) is a problem, never the blip note (the review of
+# 2026-12-31, S6): the blip query asks for up at the two scrapes before AND at most one miss in six -- a target down every
+# other scrape is not in its answer -- and a target up now that changed FLAP_CHANGES times in 15 minutes is a problem
+like Hearth::Metrics::BLIP_QUERY(), qr/min_over_time\(up\[35s\] offset 15s\) == 1/, 'the blip: up at the two scrapes before the last';
+like Hearth::Metrics::BLIP_QUERY(), qr/count_over_time\(up\[95s\]\) - sum_over_time\(up\[95s\]\)\) <= 1/, 'and at most one miss of the last six';
+like join("\n", @{ metrics()->check->{problems} }), qr/^target down: hearth 10\.0\.0\.11:80 notes \(node-a\)/m, 'down now and not a blip (flapping: not in the blip answer): a problem';
+@flapping = (['hearth', '10.0.0.11:80', 'login', 8]);
+$ck = metrics()->check;
+like join("\n", @{ $ck->{problems} }), qr/^target flapping: up and down 8 times in 15 minutes: hearth 10\.0\.0\.11:80 login \(node-a\)/m, 'up now but flapping: a problem';
+@flapping = (['hearth', '10.0.0.11:80', 'login', 4]);
+unlike join("\n", @{ metrics()->check->{problems} }), qr/flapping/, 'four changes (two restarts by an apply): not flapping';
+@flapping = ();
 my $jm = metrics(); $jm->{cli}{opt}{json} = 1; my ($jrc, $jout) = run_verb($jm, 'targets');
 my ($jrow) = grep { $_->{job} eq 'hearth' && ($_->{app} // '') eq 'notes' } @{ JSON::PP->new->decode($jout)->{targets} };
 is_deeply $jrow, { job => 'hearth', target => '10.0.0.11:80/_hearth/metrics/notes/', instance => '10.0.0.11:80', app => 'notes', path => '/_hearth/metrics/notes/', host => 'node-a', feature => 'notes', state => 'DOWN: server returned HTTP status 403 Forbidden' }, '--json: instance, app and path apart';
@@ -536,7 +552,7 @@ for my $f (qw(fleet sites hearth)) {
     for my $r (map { @{ $_->{rules} } } @{ $y->{groups} }) { ok defined $r->{alert} && defined $r->{expr} && ($r->{alert} eq 'Watchdog' || defined $r->{for}) && defined $r->{annotations}{summary}, "rule $r->{alert}: alert, expr, for, summary" }
 }
 my %alerts = map { $_->{alert} => 1 } map { @{ $_->{rules} } } map { @{ YAML::XS::Load(slurp("$root/share/metrics/rules/$_.yml"))->{groups} } } qw(fleet sites hearth);
-is_deeply [ sort keys %alerts ], [qw(ApiSignInThrottles ApiTokenRefusals ChatCleanupStalled ChatLimitsBiting ChatLiveConnectionDown DNSDuplicateRecords DatabaseConnectionsNearLimit DatabaseDown DomainDelegationWrong DomainExpiresSoon DomainRegistrationNotInGoodStanding ExporterDown FleetFeatureNotWell FleetNodeUnreachable HearthBackupStale HearthCertBundleExpiring HearthCertDomainSetAside HearthCertNodeStale HearthDoctorUnhealthy HearthMailboxNearlyFull HearthMailboxOverQuota HearthMonitorSilent HearthVersionSkew HostDown MailQueueBacklog PublicCertExpiringSoon PublicProbeExporterDown PublicProbesMissing PublicVhostDown RootDiskFilling RootDiskFillsSoon RootDiskGrowingFast Watchdog)], 'the rule set';
+is_deeply [ sort keys %alerts ], [qw(ApiSignInThrottles ApiTokenRefusals ChatCleanupStalled ChatLimitsBiting ChatLiveConnectionDown DNSDuplicateRecords DatabaseConnectionsNearLimit DatabaseDown DomainDelegationWrong DomainExpiresSoon DomainRegistrationNotInGoodStanding ExporterDown ExporterFlapping FleetFeatureNotWell FleetNodeUnreachable HearthBackupStale HearthCertBundleExpiring HearthCertDomainSetAside HearthCertNodeStale HearthDoctorUnhealthy HearthMailboxNearlyFull HearthMailboxOverQuota HearthMonitorSilent HearthVersionSkew HostDown MailQueueBacklog PublicCertExpiringSoon PublicProbeExporterDown PublicProbesMissing PublicVhostDown RootDiskFilling RootDiskFillsSoon RootDiskGrowingFast Watchdog)], 'the rule set';
 opendir my $dh, "$root/share/metrics/dashboards" or die;
 my @dash = sort grep { /\.json$/ } readdir $dh;
 closedir $dh;

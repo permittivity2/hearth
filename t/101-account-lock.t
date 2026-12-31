@@ -157,8 +157,15 @@ $L->post_ok('/unlock/code' => \%origin => form => { email => 'ann@example.com' }
 is scalar(@sent), 0, 'the recovery address is not confirmed: no code (and the same words)';
 $store->confirm_recovery_email($ann);
 $dbh->do("DELETE FROM identity.audit WHERE event = 'unlock.code_sent'");
+# confirmed just now: still no code -- an address pointed elsewhere and confirmed from there must not be the way back in
+# until it has stood 7 days (the review of 2026-12-31, S1); the administrators are the way meanwhile
+$L->post_ok('/unlock/code' => \%origin => form => { email => 'ann@example.com' })->status_is(200)->text_like('.notice' => qr/If ann\@example\.com is a locked account with a confirmed recovery address/);
+is scalar(@sent), 0, 'confirmed an hour ago: no code yet (the same words)';
+is $store->recovery_address($ann)->{settled}, 0, 'the address is not settled';
+$dbh->do("UPDATE identity.accounts SET recovery_email_confirmed_at = now() - interval '8 days' WHERE account_id = ?", undef, $ann);
+is $store->recovery_address($ann)->{settled}, 1, 'eight days on: settled';
 $L->post_ok('/unlock/code' => \%origin => form => { email => 'ann@example.com' })->status_is(200)->element_exists('form[action="/unlock"] input[name=code]');
-is scalar(@sent), 1, 'a code mailed'; is $sent[0]{to}, 'ann.home@example.net', 'to the confirmed recovery address';
+is scalar(@sent), 1, 'a code mailed'; is $sent[0]{to}, 'ann.home@example.net', 'to the confirmed, settled recovery address';
 my ($code) = $sent[0]{text} =~ /The code: (\d{4} \d{3} \d{3})/;
 ok $code, 'ten digits';
 $L->post_ok('/unlock' => \%origin => form => { email => 'ann@example.com', code => '0000000000' })->status_is(403, 'a wrong code');

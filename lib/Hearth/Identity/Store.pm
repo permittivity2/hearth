@@ -186,8 +186,42 @@ sub set_password ($self, $id, $hash, %o) {
 INSERT INTO identity.credentials (account_id, kind, secret_hash) VALUES (?, 'password', ?)
 ON CONFLICT (account_id, kind) DO UPDATE SET secret_hash = EXCLUDED.secret_hash, created_at = now()
 SQL
+    $self->touch_access($id);
     $self->_audit($id, 'password.set', { _via(%o) });
+    # a mail program signed in with the old password keeps its open connection until Dovecot is told (docs/login.md "What a
+    # new password ends"): the mail vip holder ends them within the minute
+    $self->kick_mail($id, 'password') unless $o{no_kick} || ($o{link} // '') eq 'invite';
     return 1;
+}
+# accounts.updated_at moves whenever the account's row OR its credentials change (a new password, a revocation, a lock, a
+# status change): a daemon that remembers an answer about a credential for a while (the webdav daemon's 60 s) reads it
+# once per request and drops its memory when it moved (docs/login.md "What a new password ends")
+sub touch_access ($self, $id) { $self->{dbh}->do('UPDATE identity.accounts SET updated_at = now() WHERE account_id = ?', undef, $id); 1 }
+# { status, locked_at, updated_at } of an account, as text -- what a cache compares (undef: no such account)
+sub access_stamp ($self, $id) {
+    return undef unless defined $id && $id =~ /^\d+$/;
+    return $self->{dbh}->selectrow_hashref('SELECT status, locked_at::text AS locked_at, updated_at::text AS updated_at FROM identity.accounts WHERE account_id = ?', undef, $id);
+}
+# The open IMAP and submission connections of the account end: a request of kind mail.kick-account for the node that holds
+# the mail vip (Hearth::Mail::request_kick_account runs `doveadm kick` and flushes Dovecot's auth cache there, within the
+# minute). Queued by every path that ends credentials -- a new password, revoke_access (a reset, a lock, "also disconnect",
+# an administrator), a suspension -- once: a queued row for the same address is not doubled. Never dies, never fails the
+# caller (a realm without the fleet schema has no queue: nothing happens). Answers the request's id, or undef.
+sub kick_mail ($self, $id, $reason = 'access') {
+    return undef unless defined $id;
+    my $dbh = $self->{dbh};
+    return undef unless $dbh->{AutoCommit};      # inside a caller's transaction: it queues after its commit (revoke_access does)
+    my $rid = eval {
+        my ($ok) = $dbh->selectrow_array("SELECT to_regclass('fleet.requests') IS NOT NULL");
+        return undef unless $ok;
+        my ($email) = $dbh->selectrow_array('SELECT lower(email) FROM identity.accounts WHERE account_id = ?', undef, $id);
+        return undef unless defined $email;
+        my ($queued) = $dbh->selectrow_array(q{SELECT request_id FROM fleet.requests WHERE kind = 'mail.kick-account' AND state = 'queued' AND args->>'email' = ? LIMIT 1}, undef, $email);
+        return $queued if $queued;
+        require Hearth::Fleet::Requests;
+        Hearth::Fleet::Requests->new(dbh => $dbh)->add(kind => 'mail.kick-account', args => { email => $email, account_id => $id + 0, reason => $reason }, asked_by => 'hearth');
+    };
+    return $rid;
 }
 # the via/token/link details of an audit row, from a verb's options (via => 'api', token => a personal token's name,
 # link => the one-time link's kind that set a password): only what was given
@@ -214,6 +248,8 @@ sub set_status ($self, $id, $status) {
         $dbh->commit;
         1;
     } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
+    # a suspended, archived or deleted account's open mail connections end too (its next sign-in is refused already)
+    $self->kick_mail($id, $status) if $status ne 'active';
     return 1;
 }
 
@@ -386,9 +422,15 @@ sub revoke_access ($self, $id, %o) {
     my $dbh = $self->{dbh};
     my %n = (sessions => 0, tokens => 0, apps => 0, browsers => 0);
     my $did = sub ($sql, @b) { my $r = $dbh->do($sql, undef, @b); return (!$r || $r eq '0E0') ? 0 : $r + 0 };
-    $dbh->begin_work;
+    # inside a caller's transaction (Hearth::Identity::Lock::lock) it writes in that one: the lock and its revocations hold or
+    # fall together
+    my $own = $dbh->{AutoCommit};
+    $dbh->begin_work if $own;
     eval {
         $n{sessions} = $did->('DELETE FROM identity.sessions WHERE account_id = ? AND session_id <> ?', $id, $keep);
+        # a reset link still in some mailbox must not set a password after this: whoever asked for it (an intruder holding
+        # the mailbox open) is what the revocation is for (the review of 2026-12-31, S9)
+        $n{reset_links} = $did->("UPDATE identity.tokens SET used_at = now() WHERE account_id = ? AND kind = 'reset' AND used_at IS NULL", $id);
         my %on = map { $_ => ($o{$_} // 1) ? 1 : 0 } qw(tokens apps browsers);
         $n{tokens} = $did->("DELETE FROM identity.oauth_tokens WHERE account_id = ? AND kind = 'personal'", $id) if $on{tokens} && $self->api_cols;
         # app passwords (identity 031) go with the personal tokens: credentials a program holds, made while signed in -- a lock,
@@ -409,10 +451,33 @@ sub revoke_access ($self, $id, %o) {
             # an open sign-in challenge was made on the old password: it goes whatever the settings say
             $did->('DELETE FROM identity.second_factor_challenges WHERE account_id = ? AND (session_id IS NULL OR session_id <> ?)', $id, $keep);
         }
+        $self->touch_access($id);
         $self->_audit($id, 'access.revoked', { %n, (map { defined $o{$_} ? ($_ => $o{$_}) : () } qw(reason by)), _via(%o) });
-        $dbh->commit;
+        $dbh->commit if $own;
         1;
-    } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
+    } or do { my $e = $@; eval { $dbh->rollback } if $own; die _clean($e) . "\n" };
+    # the open mail connections go with the rest (the vip holder ends them within the minute); inside a caller's transaction
+    # the caller queues it after its commit (Lock::lock does)
+    $self->kick_mail($id, $o{reason} // 'access') if $own;
+    return \%n;
+}
+# The owner's own password change WITHOUT "also disconnect" (docs/login.md "What a new password ends"): the sessions go
+# as before, and so do the personal API tokens and app passwords made in the last `hours` (24): the time someone else
+# holding the password could have made one. Older ones -- the owner's long-standing programs -- stay. Answers
+# { tokens, app_passwords } (how many went); audited access.revoked with reason change-recent. Nothing is kicked here:
+# the caller's set_password did.
+sub revoke_recent_credentials ($self, $id, %o) {
+    my $hours = ($o{hours} // 24) + 0;
+    my $dbh = $self->{dbh};
+    my %n = (tokens => 0, app_passwords => 0);
+    my $did = sub ($sql, @b) { my $r = $dbh->do($sql, undef, @b); return (!$r || $r eq '0E0') ? 0 : $r + 0 };
+    $n{tokens} = $did->("DELETE FROM identity.oauth_tokens WHERE account_id = ? AND kind = 'personal' AND created_at > now() - make_interval(hours => ?)", $id, $hours) if $self->api_cols;
+    if (eval { require Hearth::Identity::AppPasswords; Hearth::Identity::AppPasswords::ready($dbh) }) {
+        $n{app_passwords} = $did->('UPDATE identity.app_passwords SET revoked_at = now(), revoked_why = ? WHERE account_id = ? AND revoked_at IS NULL AND created_at > now() - make_interval(hours => ?)',
+                                   "made in the $hours hours before the password changed", $id, $hours);
+    }
+    $self->touch_access($id) if $n{tokens} || $n{app_passwords};
+    $self->_audit($id, 'access.revoked', { %n, reason => 'change-recent', hours => $hours, _via(%o) }) if $n{tokens} || $n{app_passwords};
     return \%n;
 }
 # the same counts in words, for a page or a terminal: "2 other sessions signed out, 1 personal API token revoked, ..."
@@ -854,8 +919,10 @@ sub create_personal_token ($self, $id, %o) {
     my $days = $o{days} // 365;
     die "a token lives between 1 and 3650 days\n" unless $days =~ /^\d+$/ && $days >= 1 && $days <= 3650;
     my $raw = _random(48);
-    $self->{dbh}->do("INSERT INTO identity.oauth_tokens (token_hash, kind, client_id, session_id, account_id, name, scope, expires_at) VALUES (?, 'personal', ?, NULL, ?, ?, ?, now() + make_interval(days => ?))",
-        undef, sha256_hex($raw), API_CLIENT, $id, $name, $scope, $days + 0);
+    # device_id (identity 029): the device of the token that made it -- removing that device revokes this one too
+    my $dev = (defined $o{device_id} && $o{device_id} =~ /^\d+$/ && $self->devices_col) ? 1 : 0;
+    $self->{dbh}->do("INSERT INTO identity.oauth_tokens (token_hash, kind, client_id, session_id, account_id, name, scope, expires_at" . ($dev ? ', device_id' : '') . ") VALUES (?, 'personal', ?, NULL, ?, ?, ?, now() + make_interval(days => ?)" . ($dev ? ', ?' : '') . ')',
+        undef, sha256_hex($raw), API_CLIENT, $id, $name, $scope, $days + 0, ($dev ? ($o{device_id}) : ()));
     $self->_audit($id, 'token.created', { id => personal_token_id($raw), name => $name, scope => $scope, days => $days + 0 });
     return $raw;
 }
@@ -868,6 +935,7 @@ sub revoke_personal_token ($self, $id, $tid) {
     return 0 unless defined $tid && $tid =~ /^[0-9a-f]{12}$/;
     my $row = $self->{dbh}->selectrow_hashref("SELECT token_hash, name FROM identity.oauth_tokens WHERE account_id = ? AND kind = 'personal' AND left(token_hash, 12) = ?", undef, $id, $tid) or return 0;
     $self->{dbh}->do('DELETE FROM identity.oauth_tokens WHERE token_hash = ?', undef, $row->{token_hash});
+    $self->touch_access($id);
     $self->_audit($id, 'token.revoked', { id => $tid, name => $row->{name} });
     return 1;
 }
@@ -1125,11 +1193,15 @@ sub factor_kinds ($self, $id) { return map { $_->{kind} } grep { $_->{confirmed}
 # a***@example.net: the address as a mail or a page may name it to someone who may not be its owner
 sub mask_address ($email) { my ($l, $d) = ($email // '') =~ /^(.*)@(.*)$/ or return ''; return substr($l, 0, 1) . '***@' . $d }
 
-# the recovery address with its confirmation: { address, confirmed_at, confirmed }, or undef when none is set
+# the recovery address with its confirmation: { address, confirmed_at, confirmed, settled }, or undef when none is set.
+# settled: confirmed RECOVERY_SETTLE_DAYS ago or more -- a forgot-password link and the lock's unlock code go to the address
+# only then (a change of the address clears the confirmation, so a freshly pointed address waits those days: the owner is
+# told of the change and can lock the account first; the review of 2026-12-31, S1)
+use constant RECOVERY_SETTLE_DAYS => 7;
 sub recovery_address ($self, $id) {
-    my $r = $self->{dbh}->selectrow_hashref('SELECT recovery_email' . ($self->mf_cols ? ', recovery_email_confirmed_at' : '') . ' FROM identity.accounts WHERE account_id = ?', undef, $id) or return undef;
+    my $r = $self->{dbh}->selectrow_hashref('SELECT recovery_email' . ($self->mf_cols ? ', recovery_email_confirmed_at, (recovery_email_confirmed_at <= now() - make_interval(days => ' . RECOVERY_SETTLE_DAYS . ')) AS settled' : '') . ' FROM identity.accounts WHERE account_id = ?', undef, $id) or return undef;
     return undef unless defined $r->{recovery_email} && length $r->{recovery_email};
-    return { address => $r->{recovery_email}, confirmed_at => $r->{recovery_email_confirmed_at}, confirmed => defined $r->{recovery_email_confirmed_at} ? 1 : 0 };
+    return { address => $r->{recovery_email}, confirmed_at => $r->{recovery_email_confirmed_at}, confirmed => defined $r->{recovery_email_confirmed_at} ? 1 : 0, settled => ($r->{settled} ? 1 : 0) };
 }
 # the confirmation link for the recovery address: a one-time token (kind confirm, a day), mailed by the caller to that
 # address; an earlier link still out is ended. Dies when no recovery address is set.
@@ -1608,11 +1680,13 @@ sub create_token ($self, $id, $kind, $hours) {
     $self->_audit($id, "token.$kind", { hours => $hours + 0 });
     return $raw;
 }
-# the live token with its account, or undef (unknown, spent, expired)
+# the live token with its account, or undef (unknown, spent, expired); locked_at (identity 030) says the account is locked:
+# a reset link sets no password on a locked account (the caller refuses with the locked words)
 sub token ($self, $raw) {
     return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
-    return $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw));
-SELECT t.token_hash, t.account_id, t.kind, t.expires_at, a.email, a.display_name, a.status
+    my $lk = $self->lock_cols ? ', a.locked_at' : '';
+    return $self->{dbh}->selectrow_hashref(<<"SQL", undef, sha256_hex($raw));
+SELECT t.token_hash, t.account_id, t.kind, t.expires_at, a.email, a.display_name, a.status$lk
   FROM identity.tokens t JOIN identity.accounts a USING (account_id)
  WHERE t.token_hash = ? AND t.used_at IS NULL AND t.expires_at > now()
 SQL

@@ -169,6 +169,12 @@
           "in" : "body",
           "name" : "expires_days",
           "required" : false
+        },
+        {
+          "about" : "The account's current password, when it has no second factor: a token that outlives sign-ins is not minted on a session alone (400 without it, 403 when wrong). Asked for at the prompt by hearth-cli (--current-password).",
+          "in" : "body",
+          "name" : "current_password",
+          "required" : false
         }
       ],
       "path" : "/api/v1/auth/tokens",
@@ -624,7 +630,7 @@
           "required" : false
         },
         {
-          "about" : "Another address of yours, or null to clear it. A new address gets its confirmation link mailed at once; with a second factor enrolled the change needs `code` or `recovery_code`.",
+          "about" : "Another address of yours, or null to clear it. A new address gets its confirmation link mailed at once; with a second factor enrolled the change needs `code` or `recovery_code`, without one the account's current secret (the field below). A forgot-link goes to the address only once it is confirmed, and confirmed for 7 days (or the account has a second factor); clearing it needs nothing.",
           "in" : "body",
           "name" : "recovery_email",
           "required" : false
@@ -639,6 +645,12 @@
           "about" : "A recovery code instead.",
           "in" : "body",
           "name" : "recovery_code",
+          "required" : false
+        },
+        {
+          "about" : "Without a second factor: the account's current password, needed to set a new recovery address (400 without it, 403 when wrong). Asked for at the prompt by hearth-cli (--current-password).",
+          "in" : "body",
+          "name" : "current_password",
           "required" : false
         }
       ],
@@ -5592,6 +5604,12 @@
           "name" : "code",
           "required" : false,
           "type" : "code"
+        },
+        {
+          "about" : "The account's current password, when it has no second factor (asked for at the prompt by hearth-cli: --current-password).",
+          "in" : "body",
+          "name" : "current_password",
+          "required" : false
         }
       ],
       "path" : "/api/v1/app-passwords",
@@ -5656,6 +5674,12 @@
           "name" : "code",
           "required" : false,
           "type" : "code"
+        },
+        {
+          "about" : "The account's current password, when it has no second factor (asked for at the prompt by hearth-cli: --current-password).",
+          "in" : "body",
+          "name" : "current_password",
+          "required" : false
         }
       ],
       "path" : "/api/v1/app-passwords/required",

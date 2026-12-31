@@ -36,11 +36,13 @@ my %KINDS = (
         summary  => sub ($p) { $p->{title} // "security: $p->{event}" },
     },
     mail => {
-        about    => 'mail arrived: which mailbox, how many; a phone fetches the messages itself (mail-changes)',
-        fields   => { mailbox => 'string', count => 'number', uids => 'list', from => 'string', subject => 'string' },
+        # content-free, like the chat's: which mailbox, how many, which uids -- never a sender or a subject (a notification is
+        # readable by every device of the account, and a wake-up is all a phone needs: it fetches the message itself)
+        about    => 'mail arrived: which mailbox, how many, which uids; a phone fetches the messages itself (mail-changes); never a sender or a subject',
+        fields   => { mailbox => 'string', count => 'number', uids => 'list' },
         required => [],
         ack      => 0,
-        summary  => sub ($p) { my $n = $p->{count} // 1; my $box = $p->{mailbox} // 'INBOX'; (defined $p->{from} ? "mail from $p->{from}" : "$n new message" . ($n == 1 ? '' : 's')) . " in $box" },
+        summary  => sub ($p) { my $n = $p->{count} // 1; my $box = $p->{mailbox} // 'INBOX'; "$n new message" . ($n == 1 ? '' : 's') . " in $box" },
     },
     chat => {
         about    => 'a content-free wake-up for the chat: something new in a conversation (its opaque id); never a word of a message, never who wrote it',

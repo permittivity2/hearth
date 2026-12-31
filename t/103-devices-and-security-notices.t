@@ -48,8 +48,8 @@ my $populate = sub ($h) {
     is $versions->($dbh), '28', 'a 0.134.0 database: identity at 028';
     my $id = $populate->($dbh);
     my @done = Hearth::DB::Schema->new(dbh => $dbh, dir => $src)->apply('identity');
-    is join(',', map { $_->{version} } @done), '29,30,31,32', '029 then 030 (and 031, 032, app passwords) on the populated database';
-    is $versions->($dbh), '28,29,30,31,32', 'all recorded';
+    is join(',', map { $_->{version} } @done), '29,30,31,32,33', '029 then 030 (and 031, 032, app passwords; 033 the notice mail kinds) on the populated database';
+    is $versions->($dbh), '28,29,30,31,32,33', 'all recorded';
     my ($tok) = $dbh->selectrow_array('SELECT count(*) FROM identity.oauth_tokens WHERE account_id = ? AND device_id IS NULL', undef, $id);
     is $tok, 1, 'the old token is kept, with no device';
     my ($la) = $dbh->selectrow_array('SELECT locked_at FROM identity.accounts WHERE account_id = ?', undef, $id);
@@ -70,7 +70,7 @@ my $populate = sub ($h) {
     $populate->($h);
     my @done = Hearth::DB::Schema->new(dbh => $h, dir => $src)->apply('identity');
     is join(',', map { $_->{version} } @done), '29', 'then 029 alone';
-    is $versions->($h), '28,29,30,31,32', 'both recorded (and 031, 032)';
+    is $versions->($h), '28,29,30,31,32,33', 'both recorded (and 031, 032, 033)';
     my ($ok) = $h->selectrow_array("SELECT to_regclass('identity.devices') IS NOT NULL AND to_regclass('identity.lock_tombstones') IS NOT NULL");
     ok $ok, 'the tables of both';
     $h->disconnect;
@@ -112,8 +112,8 @@ is $queued->($cat, 'new_device'), 0, 'the sign-in that brought the first device 
 
 # the mail goes, and the devices hear of it: one notification of kind security per live device
 my @l = $run->();
-ok((grep { /ann\@example\.com: first mail/ } @l), 'the notice mail for ann') or diag explain \@l;
-like join("\n", @l), qr/ann\@example\.com: first mail .*; 2 device\(s\) told/, 'two devices told';
+ok((grep { /ann\@example\.com: at_once mail/ } @l), 'the notice mail for ann') or diag explain \@l;
+like join("\n", @l), qr/ann\@example\.com: at_once mail .*; 2 device\(s\) told/, 'two devices told';
 my $sec = $notes->($ann, 'security');
 is scalar(@$sec), 2, 'a copy per device';
 is_deeply [ map { $_->{device_id} } @$sec ], [ sort { $a <=> $b } $d1->{device_id}, $d2->{device_id} ], 'both devices';

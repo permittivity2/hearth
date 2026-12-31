@@ -476,7 +476,7 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
       like((eval { $mm->account_purge('zed@home.test', as_root => 1, owner => 1); 1 } ? '' : $@), qr/^refusing to remove \Q$d\E\/vhosts\/home\.test: not an account's directory under \Q$d\E\/vhosts$/, 'a domain directory is refused') }
     # the request behind the admin page's Delete: mail.purge-account { email, account_id }
     my %rq = $mm->admin_requests;
-    is_deeply [ keys %rq ], ['mail.purge-account'], 'one kind'; is $rq{'mail.purge-account'}{code}, 'request_purge_account', 'its method';
+    is_deeply [ sort keys %rq ], ['mail.kick-account', 'mail.purge-account'], 'two kinds'; is $rq{'mail.kick-account'}{serves}, 'vip_held', 'the kick: where the mail vip is held'; is $rq{'mail.purge-account'}{code}, 'request_purge_account', 'its method';
     mkdir "$d/vhosts/home.test/zed"; $vmail_fs{"$d/vhosts/home.test/zed"} = 1;
     is_deeply [ $mm->request_purge_account({ email => 'Zed@home.test', account_id => 7, as_root => 1, owner => 1 }) ], [ "removed the mailbox $d/vhosts/home.test/zed (0 MB)" ], 'the request purges (the test\'s as_root/owner ride in the args, which account_purge takes as options)';
     is_deeply [ $mm->request_purge_account({ email => 'nobody@home.test' }) ], [ "no mailbox for nobody\@home.test under $d/vhosts on this node" ], 'nothing there: says so, no failure';

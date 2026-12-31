@@ -551,7 +551,10 @@ hearthd version and the one apt would install -- replaced every minute.
   starts `hearth fleet upgrade` as a transient unit `hearth-upgrade-<stamp>` with its output appended to
   `/var/log/hearth-fleet-upgrade-<stamp>.log`, so the roll-out outlives the worker's minute, and answers *started
   as <unit> on <host>*; a second one while it runs is refused). The backup, mail, drive and calendar features add
-  `backup.run` (target = the node) and `<feature>.purge-account { email, account_id }` for mail, drive, calendar and
+  `backup.run` (target = the node), `mail.kick-account { email, account_id, reason }` (the node holding the mail vip ends
+  the account's open IMAP and submission connections: `doveadm kick`, `doveadm auth cache flush`; queued by every path that
+  ends credentials -- a new password, a revocation, a lock, a suspension -- once per address while one waits) and
+  `<feature>.purge-account { email, account_id }` for mail, drive, calendar and
   webmail (the last: the account's Roundcube user and, by cascade, its identities, preferences and caches, on any webmail
   node) -- queued by the admin page's Delete, the API's delete-account and `hearth account deprovision --purge` for the
   features not on the node it runs on (`docs/backup.md`, `docs/mail.md`, `docs/identity.md`). The worker carries out a

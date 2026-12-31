@@ -27,16 +27,45 @@ use Hearth::Util ();
 # sign-in named it, or device-register tied the token to it); neither: 400. A device's uuid is a label, never a credential:
 # every call still needs the account's own token.
 #
-# The long poll (notifications-check with wait=1..50): when nothing is there after the cursor the request is held and the
-# table looked at once a second (one indexed query); it answers as soon as something arrives, or after `wait` seconds with the
-# empty page and the same cursor. At most MAX_WAITERS requests wait at once in one API daemon; past that the call answers
-# 503 with Retry-After: 5. A WebSocket or a push ping can take the same cursor later without a change to the tables
-# (docs/notifications.md "Transports").
+# The long poll (notifications-check with wait=1..50): when nothing is there after the cursor the request is held; it
+# answers as soon as something arrives, or after `wait` seconds with the empty page and the same cursor. Every waiting
+# request of the daemon is looked after by ONE timer (TICK seconds and a little jitter) running ONE query -- the newest
+# row of each waiting device -- not a query per request per second (the review of 2026-12-31, S5). The caps: MAX_WAITERS per
+# daemon (503, Retry-After 5), MAX_PER_ACCOUNT per account (429), MAX_PER_TOKEN per token (the oldest poll of that token is
+# answered with the empty page to make room). A WebSocket or a push ping can take the same cursor later without a change to
+# the tables (docs/notifications.md "Transports").
 
 use constant MAX_WAIT => 50;
-our $MAX_WAITERS = 500;     # per daemon (a variable: a test lowers it)
-my $WAITERS = 0;
-sub waiters () { return $WAITERS }
+use constant TICK => 3;
+our $MAX_WAITERS = 200;       # per daemon (variables: a test lowers them)
+our $MAX_PER_ACCOUNT = 6;
+our $MAX_PER_TOKEN = 2;
+my %WAITING;                  # id => { device_id, account_id, token, after, limit, finish, deadline }
+my ($NEXT, $TIMER) = (0, undef);
+sub waiters () { return scalar keys %WAITING }
+# the shared look: one query for every waiting device, then each waiter whose device has a row past its cursor is answered,
+# every waiter past its deadline with the empty page; the timer stops with the last waiter
+sub _tick ($store, $log) {
+    my %devs = map { $_->{device_id} => 1 } values %WAITING;
+    my $newest = eval { Hearth::Notifications::newest($store, [ keys %devs ]) };
+    unless (defined $newest) { $log->error('api: the notifications long poll failed: ' . Hearth::Util::errmsg($@)); $_->{finish}->(500, { error => 'something went wrong on the server' }) for values %WAITING; return }
+    for my $w (sort { $a->{id} <=> $b->{id} } values %WAITING) {
+        if (($newest->{ $w->{device_id} } // 0) > $w->{after}) {
+            my $p = eval { Hearth::Notifications::check($store, $w->{device_id}, after => $w->{after}, limit => $w->{limit}) };
+            if ($p) { $w->{finish}->(200, page_out($p)) } else { $log->error('api: the notifications long poll failed: ' . Hearth::Util::errmsg($@)); $w->{finish}->(500, { error => 'something went wrong on the server' }) }
+        }
+        elsif (time >= $w->{deadline}) { $w->{finish}->(200, { items => [], cursor => "$w->{after}", more => \0 }) }
+    }
+}
+my ($STORE, $LOG);           # the daemon's one store and log, as the last call saw them
+sub _timer_on ($store, $log) {
+    ($STORE, $LOG) = ($store, $log);
+    return if $TIMER;
+    $TIMER = Mojo::IOLoop->recurring(TICK + rand(1) => sub ($loop) { return _timer_off() unless %WAITING; _tick($STORE, $LOG) });
+}
+sub _timer_off () { Mojo::IOLoop->remove($TIMER) if $TIMER; undef $TIMER; return }
+# for a test: the tick now, without waiting for the timer
+sub tick_now () { return unless %WAITING && $STORE; _tick($STORE, $LOG) }
 
 sub register ($class, $app) {
     $app->ability(%$_, handler => Hearth::API::Abilities::handler_of(__PACKAGE__, $_->{id})) for Hearth::API::Abilities::devices();
@@ -56,7 +85,8 @@ sub ready ($c) {
     return $c->api_error(503, 'devices are not in the realm\'s database yet (identity 029): an administrator runs sudo hearth apply on an identity node');
 }
 sub client ($c) { return $c->tx->remote_address }
-sub via_of ($me) { return (via => 'api', (($me->{kind} // '') eq 'personal' && defined $me->{name} ? (token => $me->{name}) : ())) }
+# what the audit row says of who did it: via api; a personal token's name, or an app's (the review of 2026-12-31, L11)
+sub via_of ($me) { return (via => 'api', (($me->{kind} // '') eq 'personal' && defined $me->{name} ? (token => $me->{name}) : ()), (($me->{kind} // '') eq 'app' && defined $me->{name} ? (app => $me->{name}) : ())) }
 
 # the `device` a sign-in's body carries (docs/notifications.md "Devices"): (1, undef) none, (1, {uuid, name, kind}) checked;
 # () after a 400 rendered. Read from the JSON body whether the password came in it or in the Basic header.
@@ -121,11 +151,19 @@ sub device_register ($c) {
     my $b = body($c) // return;
     my $p = eval { Hearth::Identity::Devices::parse($b) } or return $c->api_error(400, Hearth::Util::errmsg($@));
     my $store = $c->app->identity;
-    my $row = eval { Hearth::Identity::Devices::register($store, $me->{account_id}, %$p, addr => client($c), via_of($me)) };
-    return $c->api_error(($@ =~ /devices already/ ? 409 : 400), Hearth::Util::errmsg($@)) unless $row;
-    # the calling token is the device's from now on: a sign-in token through its session (every token of it), a personal or an
-    # app's token itself; removing the device revokes it then
-    my $linked = defined $me->{session_id} ? Hearth::Identity::Devices::link_session($store, $me->{session_id}, $row->{device_id}) : Hearth::Identity::Devices::link_token($store, $me->{token_hash}, $row->{device_id});
+    # a token that belongs to a device already registers no other one: a stolen token must not claim the person's phone (the
+    # review of 2026-12-31, S7)
+    if (defined $me->{device_id}) {
+        my $mine = Hearth::Identity::Devices::by_id($store, $me->{device_id});
+        return $c->api_error(409, 'this token belongs to another device already (' . ($mine->{uuid} // $me->{device_id}) . '): a token registers the device it was made on, no other') if $mine && lc($mine->{uuid} // '') ne $p->{uuid};
+    }
+    # a token alone brings no removed device back (resurrect => 0): that takes a sign-in with the password
+    my $row = eval { Hearth::Identity::Devices::register($store, $me->{account_id}, %$p, addr => client($c), resurrect => 0, via_of($me)) };
+    return $c->api_error(($@ =~ /devices already|was removed/ ? 409 : 400), Hearth::Util::errmsg($@)) unless $row;
+    # the calling token is the device's from now on: a sign-in token through its session (every token of it), a personal token
+    # itself (an app's token is not let in here: Hearth::API::Abilities::NOT_FOR_APPS_IDS); removing the device revokes it then
+    my $linked = defined $me->{session_id} ? Hearth::Identity::Devices::link_session($store, $me->{session_id}, $row->{device_id})
+               : Hearth::Identity::Devices::link_token($store, $me->{token_hash}, $row->{device_id}, (($me->{kind} // '') eq 'app' ? (family => { account_id => $me->{account_id}, client_id => $me->{client_id} }) : ()));
     return $c->render(json => { %{ Hearth::Identity::Devices::row_out($row, $row->{device_id}) }, linked => ($linked ? \1 : \0), new => ($row->{new} ? \1 : \0) }, status => ($row->{new} ? 201 : 200));
 }
 sub device ($c) {
@@ -176,29 +214,28 @@ sub notifications_check ($c) {
         return $c->render(json => { items => [], cursor => "$after", more => \0 });
     }
     return $c->render(json => page_out(Hearth::Notifications::check($store, $id, after => $after, limit => $limit))) if $has;
-    # the long poll
-    if ($WAITERS >= $MAX_WAITERS) { $c->res->headers->header('Retry-After' => 5); return $c->api_error(503, 'too many devices are waiting on this server: ask again in a few seconds') }
-    $WAITERS++;
+    # the long poll: the caps first
+    if (keys %WAITING >= $MAX_WAITERS) { $c->res->headers->header('Retry-After' => 5); return $c->api_error(503, 'too many devices are waiting on this server: ask again in a few seconds') }
+    my @mine = grep { $_->{account_id} == $me->{account_id} } values %WAITING;
+    if (@mine >= $MAX_PER_ACCOUNT) { $c->res->headers->header('Retry-After' => 5); return $c->api_error(429, "this account holds $MAX_PER_ACCOUNT waiting requests already: close one, or ask again in a few seconds") }
+    my @same = sort { $a->{id} <=> $b->{id} } grep { $_->{token} eq ($me->{token_hash} // '') } @mine;
+    # a newer poll of the same token ends the oldest with its empty page: a client that reconnects never piles up
+    while (@same >= $MAX_PER_TOKEN) { my $old = shift @same; $old->{finish}->(200, { items => [], cursor => "$old->{after}", more => \0 }) }
     $c->render_later;
     $c->inactivity_timeout($wait + 15);
-    my $deadline = time + $wait;
     my $tx = $c->tx;
-    my ($done, $tid);
+    my $wid = ++$NEXT;
+    my $done;
     # one way out, whichever comes first: an answer (status, json), or the client gone (nothing)
-    my $finish = sub ($status = undef, $json = undef) {
+    my $w = { id => $wid, device_id => $id, account_id => $me->{account_id}, token => $me->{token_hash} // '', after => $after, limit => $limit, deadline => time + $wait };
+    $w->{finish} = sub ($status = undef, $json = undef) {
         return if $done++;
-        $WAITERS--;
-        Mojo::IOLoop->remove($tid) if $tid;
+        delete $WAITING{$wid};
         $c->render(json => $json, status => $status) if $json && !$tx->is_finished;
     };
-    $tx->on(finish => sub (@) { $finish->() });
-    $tid = Mojo::IOLoop->recurring(1 => sub ($loop) {
-        return if $done;
-        my $p = eval { Hearth::Notifications::pending($store, $id, $after) ? Hearth::Notifications::check($store, $id, after => $after, limit => $limit) : 0 };
-        unless (defined $p) { $c->app->log->error('api: the notifications long poll failed: ' . Hearth::Util::errmsg($@)); return $finish->(500, { error => 'something went wrong on the server' }) }
-        return $finish->(200, page_out($p)) if $p;
-        return $finish->(200, { items => [], cursor => "$after", more => \0 }) if time >= $deadline;
-    });
+    $WAITING{$wid} = $w;
+    $tx->on(finish => sub (@) { $w->{finish}->() });
+    _timer_on($store, $c->app->log);
     return;
 }
 sub notification_get ($c) {
@@ -212,6 +249,11 @@ sub notification_ack ($c) {
     my $b = body($c) // return;
     my $named = (defined $b->{device} && !ref $b->{device}) ? $b->{device} : scalar $c->param('device');
     my $d = acting_device($c, $me, $named) // return;
+    # an acknowledgement is the device's own: a token tied to a device acknowledges for that device alone, and an app's token tied
+    # to none acknowledges nothing -- one device (or an app) must not mark the phone's security notice as seen (the review of
+    # 2026-12-31, L5)
+    return $c->api_error(403, 'a device acknowledges its own notifications only: this token belongs to another device') if defined $me->{device_id} && $me->{device_id} ne $d->{device_id};
+    return $c->api_error(403, 'an app\'s token tied to no device acknowledges nothing: name the device at the token exchange') if !defined $me->{device_id} && ($me->{kind} // '') eq 'app';
     my $r = Hearth::Notifications::ack($c->app->identity, $d->{device_id}, $c->param('uuid') // '') or return $c->api_error(404, 'no such notification for this device');
     return $c->render(json => { uuid => $r->{uuid}, acked_at => Hearth::Util::iso_time($r->{acked_at}), ok => \1 });
 }

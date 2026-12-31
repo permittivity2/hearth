@@ -43,10 +43,11 @@ sub policy_json ($store, $id) {
     return { %{ Hearth::Identity::AppPasswords::policy_out($p, opted_in => Hearth::Identity::AppPasswords::opted_in($store, $id)) }, words => Hearth::Identity::AppPasswords::policy_words($p) };
 }
 
-# a fresh code when the account has a second factor: 1, or undef with the refusal rendered. An account without one goes on.
+# a fresh code when the account has a second factor, its current password (`current_password`) when it has none: 1, or undef
+# with the refusal rendered. A session or write token alone mints no app password (the review of 2026-12-31, S1b).
 sub fresh_code ($c, $me, $b, $what) {
     require Hearth::API::Auth;
-    return 1 unless Hearth::API::Auth::has_factor($c, $me);
+    return Hearth::API::Auth::current_password_ok($c, $me, $b, $what) unless Hearth::API::Auth::has_factor($c, $me);
     for my $k (qw(code recovery_code)) { if (ref $b->{$k}) { $c->api_error(400, "$k is a single value"); return undef } }
     require Hearth::Identity::StepUp;
     my %code = defined $b->{recovery_code} && !(defined $b->{code} && length $b->{code}) ? (recovery_code => $b->{recovery_code}) : Hearth::Identity::StepUp::typed($b->{code});

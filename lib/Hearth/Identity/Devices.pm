@@ -71,21 +71,26 @@ sub parse ($d) {
     return { uuid => lc $uuid, name => clean_name($d->{name}), kind => $kind };
 }
 
+# resurrect => 1 (the sign-in paths: the password, and the second factor, were just proved): a removed device that signs in
+# again is back; 0 (device-register, a token alone): a removed device stays removed and the call dies with the reason (the
+# review of 2026-12-31, S7)
 sub register ($s, $account_id, %d) {
     my $p = parse({ uuid => $d{uuid}, name => $d{name}, kind => $d{kind} });
     my $dbh = _dbh($s);
     my $old = $dbh->selectrow_hashref('SELECT ' . COLS . ' FROM identity.devices WHERE account_id = ? AND device_uuid = ?', undef, $account_id, $p->{uuid});
+    die "this device was removed from the account: only a sign-in with the password (and the second factor) brings it back\n" if $old && defined $old->{revoked_at} && !($d{resurrect} // 1);
     if (!$old || defined $old->{revoked_at}) {
         my ($n) = $dbh->selectrow_array('SELECT count(*) FROM identity.devices WHERE account_id = ? AND revoked_at IS NULL', undef, $account_id);
         die 'the account has ' . $MAX_DEVICES . " devices already: remove one first (devices, device-remove)\n" if $n >= $MAX_DEVICES;
     }
-    # a new device takes the name it was given (or a word for its kind); a known one keeps the person's name -- the client only
-    # suggests one -- unless it had none. A removed device that signs in again is back.
+    # a new device takes the name and kind it was given (or a word for its kind); a known one keeps the person's name -- the
+    # client only suggests one -- unless it had none, and keeps its kind (a phone's row is not made a terminal's by a later
+    # caller). A removed device that signs in again is back.
     my $row = $dbh->selectrow_hashref(<<'SQL', undef, $account_id, $p->{uuid}, (length $p->{name} ? $p->{name} : default_name($p->{kind})), $p->{kind}, $d{addr});
 INSERT INTO identity.devices (account_id, device_uuid, name, kind, last_seen_addr) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (account_id, device_uuid) DO UPDATE
    SET last_seen_at = now(), last_seen_addr = coalesce(EXCLUDED.last_seen_addr, identity.devices.last_seen_addr), revoked_at = NULL,
-       kind = EXCLUDED.kind, name = CASE WHEN identity.devices.name = '' THEN EXCLUDED.name ELSE identity.devices.name END
+       name = CASE WHEN identity.devices.name = '' THEN EXCLUDED.name ELSE identity.devices.name END
 RETURNING device_id
 SQL
     my $out = by_id($s, $row->{device_id});
@@ -151,6 +156,7 @@ sub remove ($s, $account_id, $uuid, %o) {
         $dbh->do('DELETE FROM identity.notifications WHERE device_id = ?', undef, $d->{device_id});      # nothing waits for a device that is gone
         require Hearth::Identity::AppPasswords;       # its hook: the device's app passwords are revoked with it (identity 031)
         $_->($dbh, $d) for @REMOVE_HOOKS;
+        $dbh->do('UPDATE identity.accounts SET updated_at = now() WHERE account_id = ?', undef, $account_id);     # the stamp a remembered answer is compared with (Store::touch_access)
         _audit($s, $account_id, 'device.removed', { uuid => $d->{uuid}, name => $d->{name}, sessions => $n{sessions}, tokens => $n{tokens}, ($o{via} ? (via => $o{via}) : ()), ($o{by} ? (by => $o{by}) : ()) });
         $dbh->commit if $own;
         1;
@@ -162,9 +168,18 @@ sub link_session ($s, $session_id, $device_id) {
     return 0 unless defined $session_id && defined $device_id;
     return _dbh($s)->do('UPDATE identity.sessions SET device_id = ? WHERE session_id = ?', undef, $device_id, $session_id) + 0;
 }
-sub link_token ($s, $token_hash, $device_id) {
+# family => { account_id, client_id } (an app's token): the app's session-less tokens of that account not tied to any device
+# yet -- the refresh token that came with this access token -- belong to the device too, so removing it ends the pair and
+# every rotation of it (the review of 2026-12-31, S4)
+sub link_token ($s, $token_hash, $device_id, %o) {
     return 0 unless defined $token_hash && defined $device_id;
-    return _dbh($s)->do('UPDATE identity.oauth_tokens SET device_id = ? WHERE token_hash = ?', undef, $device_id, $token_hash) + 0;
+    my $dbh = _dbh($s);
+    my $n = $dbh->do('UPDATE identity.oauth_tokens SET device_id = ? WHERE token_hash = ?', undef, $device_id, $token_hash) + 0;
+    if (ref $o{family} eq 'HASH' && defined $o{family}{account_id} && defined $o{family}{client_id}) {
+        $n += $dbh->do("UPDATE identity.oauth_tokens SET device_id = ? WHERE account_id = ? AND client_id = ? AND session_id IS NULL AND device_id IS NULL AND kind IN ('app', 'refresh')",
+                       undef, $device_id, $o{family}{account_id}, $o{family}{client_id}) + 0;
+    }
+    return $n;
 }
 sub touch ($s, $device_id, $addr = undef) {
     return 0 unless defined $device_id;

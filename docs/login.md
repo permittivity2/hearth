@@ -195,11 +195,18 @@ is simply not valid.
 
 ## Forgot your password? Invitations.
 The sign-in form links to `/forgot`: give the address of the account and a one-time link to set a new
-password is mailed to it -- or to the account's **recovery address** when one is set (the account page's
-"Recovery address"; the mail then says why it came there), since the mailbox here is what the person may be
-locked out of (the answer is the same whether or not the address has an account, and a client gets five asks
-per 15 minutes). The link, `login.<base_domain>/reset/<token>`, works once, for
-`reset_hours` (2); setting the password through it ends every session of the account. Only the SHA-256 of
+password is mailed to it -- or to the account's **recovery address** when one is set, **confirmed**, and confirmed
+7 days ago or more (or the account has a second factor, which the change of address itself needed) (the account
+page's "Recovery address"; the mail then says why it came there), since the mailbox here is what the person may be
+locked out of. An address someone else pointed the account at with a stolen session or token is not where the link
+goes: until it is confirmed and has stood a week the link goes to the mailbox here, and the owner has been told of the
+change at once (the review of 2026-12-31, S1). Setting a new recovery address needs the current password on an account
+without a second factor (the page's box; `current_password` over the API; hearth-cli asks at a prompt), a fresh code on
+one with a factor; clearing it needs nothing. The answer is the same whether or not the address has an account, and a
+client gets five asks per 15 minutes. The link, `login.<base_domain>/reset/<token>`, works once, for
+`reset_hours` (2); setting the password through it ends every session of the account. A link still out is spent by
+every revocation (`revoke_access`: a reset, an administrator's password, "also disconnect", a lock), and a link never
+sets the password of a locked, suspended or archived account (the page and accept-invitation refuse with the words). Only the SHA-256 of
 a token is stored (`identity.tokens`); expired and spent ones go with `hearth account sessions purge`.
 
 Invitations are the same link with a longer life (`invite_days`, 7): an account made without a password
@@ -633,7 +640,7 @@ browser forgotten"). **App passwords** ("App passwords") go wherever the persona
 | How the password was set | What goes |
 |---|---|
 | A **forgot-password reset** (the page's `/reset/<token>`, the API's accept-invitation with a reset link's token) | every session, and -- each a realm setting, all on by default -- every personal API token, every connected app (its consent, tokens, refresh tokens and codes) and every trusted browser. The reset page says so before the password is set |
-| A **change on the account page** (or the API's change-password) | every other session; with the box "Also disconnect apps, revoke personal API tokens and forget trusted browsers" (`revoke_all: true` over the API) the rest as well, this session kept. The box is off unless the realm's `revoke_all_default` turns it on (then the API's `revoke_all` left out means true too) |
+| A **change on the account page** (or the API's change-password) | every other session, and the personal API tokens and app passwords made in the **last 24 hours** (the time someone else holding the password could have made one; the answer's `revoked_recent`); with the box "Also disconnect apps, revoke personal API tokens and forget trusted browsers" (`revoke_all: true` over the API) the rest as well, this session kept. The box is off unless the realm's `revoke_all_default` turns it on (then the API's `revoke_all` left out means true too) |
 | **An administrator** sets it (the admin page, the API's set-password) | everything: every session, personal token, app and trusted browser -- an administrator sets a password when something went wrong |
 | **`sudo hearth account passwd`** | everything, as an administrator's |
 | **Roundcube's** Settings > Password (`identity.set_password()` in the database, identity 026) | every session, Roundcube's own included (the function cannot tell which is the person's): Roundcube's next call finds its token gone and the person signs in again with the new password. Tokens, apps and trusted browsers stay -- the person knew the old password |
@@ -642,7 +649,11 @@ Open second-factor challenges made on the old password go every time. **The phon
 iOS) are connected apps**: a reset (or a change with the box ticked, or an administrator's) signs them out, and they
 ask the person to sign in again -- that is the point. HTTP Basic's ten-minute memory of a good password is keyed by
 the stored hash, so it ends at the next request; the WebDAV daemon's own 60-second memory of an answer may let a
-revoked personal token through for up to a minute.
+revoked personal token through for up to a minute -- since the review of 2026-12-31 (L12) that memory is believed only
+while the account's stamp (status, lock, `updated_at`, which every new password, revocation, lock and suspension moves)
+is what it was, so a lock or a revoked credential holds there at once. **Open mail connections** end too: every path
+above, a lock and a suspension queue the fleet request `mail.kick-account` (docs/mail.md), which the node holding the
+mail vip serves within the minute (`doveadm kick`, then `doveadm auth cache flush`).
 
 ## Security notices
 Since 0.135 (identity 030; `Hearth::Security::Notice`) an account is told by mail when something happens to it that its
@@ -676,10 +687,16 @@ One mail per address per event, never two.
 **How often** (people tire of mail fast). `hearth fleet requests run` sends them once a minute on every login node (no
 timer of its own; an advisory lock lets one node of the pool send):
 
-- the first event goes at once (within the minute);
-- what happens after it within the window (`notice_window_hours`, 6) folds into ONE follow-up mail, "N more things
-  happened", sent when the window ends; the same event again and again (reset links asked for) is one line with a count;
-- at most four notice mails per account in any 24 hours; the rest wait for the next day's digest;
+- **what changes the account itself goes at once, always** (since the review of 2026-12-31, S3): a new password, a reset
+  done, the recovery address, a second factor on or off, new recovery codes, an app password made, a personal token
+  made, an app allowed in, a new device -- whatever the window and the day's count say, with whatever waited riding
+  along; such mails never count toward the cap (at most 20 of them a day before they fall back to it);
+- a reset link asked for -- which anyone who knows the address can cause -- opens no window and spends nothing of the
+  cap: it rides along with the next mail, or goes as a mail of its own at most once in 24 hours;
+- otherwise (a new place, the main password used by a program, ...) the first event goes at once (within the minute);
+  what happens after it within the window (`notice_window_hours`, 6) folds into ONE follow-up mail, "N more things
+  happened", sent when the window ends; the same event again and again is one line with a count;
+- at most four such folded mails per account in any 24 hours; the rest wait for the next day's digest;
 - a lock and an unlock go at once whatever the window and the count say.
 
 **The devices hear it too** (identity 029; docs/notifications.md). Each notice mail, once written down, is one
@@ -707,6 +724,9 @@ A **lock** is not a suspension (docs/glossary.md "lock"). Locked (`identity.acco
   remembered (`identity.lock_tombstones`), so a client that still sends one is answered 403 with why, not a bare 401;
 - sends nothing (Postfix's submission check `identity.send_check` answers REJECT);
 - still RECEIVES mail: delivery does not ask the lock. (A suspension refuses mail too.)
+- has its open IMAP and submission connections ended within the minute (the fleet request `mail.kick-account`, served
+  by the node holding the mail vip); the lock, its revocations and its tombstones are one transaction;
+- cannot be unlocked by a code to a recovery address confirmed less than 7 days before (the administrators then).
 
 The right password at a door hears that the account is locked and how to unlock it -- an **administrator's** account
 hears exactly one line and nothing else: `Your account is locked. ssh to <controller> and run: sudo hearth account
@@ -775,8 +795,14 @@ such program (`Hearth::Identity::AppPasswords`, identity 031):
   Revoked rows are kept 90 days, then deleted. **A lock revokes every one** ("Locking an account"), and so does whatever
   revokes the personal API tokens -- a forgot-password reset while `reset_revokes_tokens` is on, a password change with
   "Also disconnect apps ...", an administrator's sign-out-everywhere -- so an app password an intruder made does not
-  outlive the cleanup. A plain password change leaves them working.
-- **last used** (when, from which address, which service) is noted at most once a minute and listed beside it.
+  outlive the cleanup. A plain password change leaves the older ones working, and revokes the ones made in the last 24
+  hours (the time someone else holding the password could have made one; the review of 2026-12-31, S1b).
+- Without a second factor, making one (and turning the rule on for yourself) asks for the account's **current password**
+  (`current_password` over the API, at a prompt in hearth-cli); with a factor, a fresh code. A session or a token alone
+  makes none.
+- **last seen** (when, from which address, which service) is noted at most once a minute and listed beside it. For
+  mail it is noted when Dovecot looks the app password up -- before it checks the rest of the password -- so it says
+  "someone tried this one" rather than "it signed in" (the API's field keeps its name `last_used_at`).
 - 50 live ones per account. Making one, revoking one and an administrator revoking one are audited
   (`app_password.created|renamed|revoked`) and are **security notices** ("Security notices" above): the mail says which.
 

@@ -142,11 +142,12 @@ The rules (`/usr/share/hearth/metrics/rules/`):
 
 | rule | fires when | severity |
 |---|---|---|
-| `HostDown` | a node's node exporter has not answered for 10 min | critical |
+| `HostDown` | a node's node exporter down for most of the last 10 min, for 5 min running (an answer one scrape in ten does not reset it) | critical |
 | `RootDiskFilling` | the root filesystem past 85 % for 30 min | warning |
 | `RootDiskGrowingFast` | more than 100 MB of free space lost in an hour, for 30 min | warning |
-| `ExporterDown` | an exporter of an enabled feature down 10 min while the node answers | warning |
-| `DatabaseDown` | the PostgreSQL exporter down 5 min | critical |
+| `ExporterDown` | an exporter of an enabled feature down for most of the last 10 min, for 5 min, while the node answers | warning |
+| `ExporterFlapping` | a target up and down 6 or more times in 15 min, for 15 min (a crash loop, a port answering every other scrape) | warning |
+| `DatabaseDown` | the PostgreSQL exporter down for most of the last 6 min, for 2 min | critical |
 | `MailQueueBacklog` | more than 50 messages in a Postfix queue for 30 min | warning |
 | `PublicVhostDown` | a site's https probe failing for 5 min (no TLS, a bad certificate, a timeout, a 5xx) | critical |
 | `PublicCertExpiringSoon` | the certificate a site serves expires in under 14 days | warning |
@@ -190,8 +191,9 @@ hearth metrics url                 where the dashboards are
 ```
 
 `hearth doctor` on the server: Prometheus, Alertmanager, the prober and Grafana answering, every target up (a
-down one is a problem naming job and instance; down at its last scrape only, up at the one before -- a daemon
-`hearth apply` restarted meets one scrape -- it is a note), rules loaded, a mail receiver configured, and a note "N alerts
+down one is a problem naming job and instance; down at its last scrape only -- up at the two scrapes before it and down
+at no more than one of the last six: a daemon `hearth apply` restarted meets one scrape -- it is a note; a target up now
+that went up and down 6 times in 15 minutes is a problem, "target flapping"), rules loaded, a mail receiver configured, and a note "N alerts
 firing". On every node: the node exporter answering, and a note when `fleet.metrics` is not set. The verbs marked
 read-only are MCP tools too (`hearth mcp`).
 

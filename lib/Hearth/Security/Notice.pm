@@ -27,9 +27,17 @@ use Hearth::Util ();
 # (Hearth::Login::every_minute), under an advisory lock so a pool sends once. The rules, because people tire of mail fast:
 #   - the first event goes at once (within the minute); further events within the realm's window (notice_window_hours, 6
 #     by default: Hearth::Identity::Security) fold into ONE follow-up mail "N more things happened", sent when the window
-#     ends; the same event again and again (reset links asked for) is one line with a count
+#     ends; the same event again and again is one line with a count
 #   - at most MAILS_PER_DAY notice mails per account in any 24 hours; the rest wait for the next day's digest
 #   - a lock and an unlock (urgent) go at once whatever the window and the count say
+#   - what changes the account itself (at_once: a new password, a reset done, the recovery address, a second factor on
+#     or off, new recovery codes, an app password, a personal token, an app allowed in, a new device) goes at once too,
+#     and whatever waited rides along; such mails never count toward MAILS_PER_DAY -- a flood of them (AT_ONCE_PER_DAY
+#     in 24 hours) falls back to the window and the cap. So nobody can delay the mail that says "your password was
+#     changed" by sending cheap ones first (the review of 2026-12-31, S3)
+#   - a reset link asked for (passive: anyone who knows the address can cause one, signed in or not) opens no window
+#     and spends nothing of the cap: it rides along with the next mail, or, when nothing else is pending and no window
+#     is open, goes as a mail of its own at most once in 24 hours
 #   - one mail per address per event: the account's own address (while its mailbox takes mail), its recovery address
 #     once confirmed (a new-place sign-in goes to the account's own address only), and -- when the recovery address
 #     changed -- the old one if it was confirmed
@@ -41,31 +49,34 @@ our $CONTEXT;      # { client, ua, via, actor } of the request being served (loc
 
 use constant WINDOW_HOURS   => 6;
 use constant MAILS_PER_DAY  => 4;
+use constant AT_ONCE_PER_DAY => 20;    # at_once mails in 24 hours before they fall back to the window and the cap
 use constant LOCK_LINK_HOURS => 168;
 use constant PLACE_DAYS     => 30;
 use constant LOCK_NAME      => 'hearth.security.notices';
 use constant GIVE_UP_HOURS  => 24;     # a notice no mail could carry for this long is dropped (audited), not tried for ever
 
 # the kinds: words => what happened, as a sentence's start (the info adds to it); main_only => the account's own address
-# alone (not the recovery address); urgent => at once, outside the window and the cap
+# alone (not the recovery address); urgent => at once, outside the window and the cap; at_once => at once as well, not
+# counted toward the cap (AT_ONCE_PER_DAY a day at most that way); passive => opens no window, spends nothing: rides along,
+# or goes alone once a day
 my %KIND = (
-    reset_requested  => { words => 'A password reset link was asked for' },
-    reset_completed  => { words => 'The password was reset with a reset link' },
-    password_changed => { words => 'The password was changed' },
-    recovery_changed => { words => 'The recovery address changed' },
-    twofa_enrolled   => { words => 'A second factor was turned on' },
-    twofa_removed    => { words => 'A second factor was turned off' },
-    recovery_codes   => { words => 'New recovery codes were made for the authenticator app' },
-    app_connected    => { words => 'An app was allowed into the account' },
-    token_created    => { words => 'A personal API token was made' },
+    reset_requested  => { words => 'A password reset link was asked for', passive => 1 },
+    reset_completed  => { words => 'The password was reset with a reset link', at_once => 1 },
+    password_changed => { words => 'The password was changed', at_once => 1 },
+    recovery_changed => { words => 'The recovery address changed', at_once => 1 },
+    twofa_enrolled   => { words => 'A second factor was turned on', at_once => 1 },
+    twofa_removed    => { words => 'A second factor was turned off', at_once => 1 },
+    recovery_codes   => { words => 'New recovery codes were made for the authenticator app', at_once => 1 },
+    app_connected    => { words => 'An app was allowed into the account', at_once => 1 },
+    token_created    => { words => 'A personal API token was made', at_once => 1 },
     new_place        => { words => 'A sign-in from a new place', main_only => 1 },
-    new_device       => { words => 'A new device was added' },
+    new_device       => { words => 'A new device was added', at_once => 1 },
     locked           => { words => 'The account was locked', urgent => 1 },
     unlocked         => { words => 'The account was unlocked', urgent => 1 },
     unlock_denied    => { words => 'A request to unlock the account was turned down by an administrator' },
     suspended        => { words => 'The account was suspended by an administrator' },
     # app passwords (identity 031; Hearth::Identity::AppPasswords)
-    app_password_created => { words => 'An app password was made' },
+    app_password_created => { words => 'An app password was made', at_once => 1 },
     app_password_revoked => { words => 'An app password was revoked' },
     app_password_needed  => { words => 'The main password was used by a mail, calendar or file program' },
     unsuspended      => { words => 'The account is active again' },
@@ -75,6 +86,15 @@ my %KIND = (
 sub kinds () { return sort keys %KIND }
 sub known ($kind) { return exists $KIND{ $kind // '' } ? 1 : 0 }
 sub urgent ($kind) { return $KIND{ $kind // '' }{urgent} ? 1 : 0 }
+sub at_once ($kind) { return $KIND{ $kind // '' }{at_once} ? 1 : 0 }
+sub passive ($kind) { return $KIND{ $kind // '' }{passive} ? 1 : 0 }
+# the kinds a mail record may carry: identity 033 widened security_mails.kind to at_once and passive; a node whose database
+# is not there yet records such a mail as the nearest of the old three (urgent: counted like one; digest: no window opened)
+my %NARROW = (at_once => 'urgent', passive => 'digest');
+sub mail_kinds_wide ($dbh) {
+    my ($def) = eval { $dbh->selectrow_array("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'security_mails_kind_check' AND conrelid = 'identity.security_mails'::regclass") };
+    return (defined $def && $def =~ /at_once/) ? 1 : 0;
+}
 
 my $JSON = JSON::PP->new->canonical->utf8(0);
 sub _dbh ($h) { return undef unless $h; return (Scalar::Util::blessed($h) && !$h->isa('DBI::db') && $h->can('dbh')) ? $h->dbh : $h }
@@ -283,6 +303,7 @@ sub _run (%o) {
     my $cfg = $o{cfg} // {};
     my ($now) = $o{now} // $dbh->selectrow_array('SELECT extract(epoch FROM now())::bigint');
     my $window = _window_hours($store, $cfg) * 3600;
+    my $wide = mail_kinds_wide($dbh);
     my @l;
     my $ids = $dbh->selectcol_arrayref('SELECT DISTINCT account_id FROM identity.security_events WHERE mailed_at IS NULL ORDER BY account_id');
     for my $id (@$ids) {
@@ -291,18 +312,30 @@ sub _run (%o) {
         next unless @$events;
         my $a = $store->find_by_id($id);
         unless ($a && $a->{status} ne 'deleted') { _mark($dbh, $events, undef); next }
-        my $urgent = (grep { urgent($_->{kind}) } @$events) ? 1 : 0;
-        my ($n24, $oldest24) = $dbh->selectrow_array("SELECT count(*), min(extract(epoch FROM sent_at))::bigint FROM identity.security_mails WHERE account_id = ? AND kind <> 'urgent' AND sent_at > to_timestamp(?) - interval '24 hours'", undef, $id, $now);
+        my $urgent  = (grep { urgent($_->{kind}) } @$events) ? 1 : 0;
+        my $at_once = (grep { at_once($_->{kind}) } @$events) ? 1 : 0;
+        my $passive_only = (grep { !passive($_->{kind}) } @$events) ? 0 : 1;
+        # the folded mails of the day (the cap), the at_once ones (their own, higher cap), the passive ones (one a day)
+        my ($n24, $n_once, $n_passive) = $dbh->selectrow_array(<<'SQL', undef, $id, $now);
+SELECT count(*) FILTER (WHERE kind IN ('first', 'digest')), count(*) FILTER (WHERE kind IN ('at_once', 'urgent')), count(*) FILTER (WHERE kind = 'passive')
+  FROM identity.security_mails WHERE account_id = ? AND sent_at > to_timestamp(?) - interval '24 hours'
+SQL
         my ($first) = $dbh->selectrow_array("SELECT max(extract(epoch FROM sent_at))::bigint FROM identity.security_mails WHERE account_id = ? AND kind = 'first'", undef, $id);
+        my $open = defined $first && $now - $first < $window ? 1 : 0;           # a window is open: folded events wait for its end
         my $kind;
         if ($urgent) { $kind = 'urgent' }
+        elsif ($at_once && $n_once < AT_ONCE_PER_DAY) { $kind = 'at_once' }       # what changes the account goes now, the rest rides along
+        elsif ($passive_only) {
+            next if $open || $n_passive >= 1;                                     # rides in the window's digest, or one such mail a day
+            $kind = 'passive';
+        }
         elsif ($n24 >= MAILS_PER_DAY) { next }                                    # the day's mails are out: the next day's digest takes these
-        elsif (!defined $first || $now - $first >= $window) {
+        elsif (!$open) {
             # the window after the last first mail is over: what waited in it is the follow-up, anything newer starts afresh
             $kind = (defined $first && grep { $_->{at} < $first + $window } @$events) ? 'digest' : 'first';
         }
         else { next }                                                             # within the window: they wait for its end
-        push @l, _send($store, $cfg, $a, $events, $kind, %o, now => $now);
+        push @l, _send($store, $cfg, $a, $events, $kind, %o, now => $now, wide => $wide);
     }
     # housekeeping: what was mailed long ago, the places not seen for a year, dead tombstones and codes, old revoked app passwords
     $dbh->do("DELETE FROM identity.security_events WHERE mailed_at IS NOT NULL AND mailed_at < now() - interval '90 days'");
@@ -347,8 +380,9 @@ sub _send ($store, $cfg, $a, $events, $kind, %o) {
     # written down first (the events marked in the same transaction), sent after: a crash between the two loses a notice
     # rather than sending one twice; a send that fails everywhere puts the events back for the next minute
     $dbh->begin_work;
+    my $stored = ($o{wide} // mail_kinds_wide($dbh)) ? $kind : ($NARROW{$kind} // $kind);
     my ($mail_id) = eval {
-        my ($m) = $dbh->selectrow_array('INSERT INTO identity.security_mails (account_id, kind, events, sent_to) VALUES (?, ?, ?, ?) RETURNING mail_id', undef, $a->{account_id}, $kind, scalar(@$events), join(', ', map { $_->{to} } @to));
+        my ($m) = $dbh->selectrow_array('INSERT INTO identity.security_mails (account_id, kind, events, sent_to) VALUES (?, ?, ?, ?) RETURNING mail_id', undef, $a->{account_id}, $stored, scalar(@$events), join(', ', map { $_->{to} } @to));
         _mark($dbh, $events, $m);
         $dbh->commit; ($m);
     };
@@ -425,7 +459,7 @@ sub compose ($store, $cfg, $a, $r, $kind, %o) {
     my $intro = $kind eq 'digest' ? "Since the last notice, more happened on the account $email at $bd:" : "This is a security notice from $bd about the account $email:";
     my $body = "Hello,\n\n$intro\n\n" . join("\n", @lines) . "\n\n$why";
     if ($locked) {
-        $body .= "The account is locked now: nothing can sign in to it and nothing is sent from it; mail to it still arrives.\n\n" . Hearth::Identity::Lock::unlock_how($store, $cfg, $a, base => $base) . "\n";
+        $body .= "The account is locked now: nothing can sign in to it and nothing is sent from it; programs already connected to the mailbox are disconnected within a minute; mail to it still arrives.\n\n" . Hearth::Identity::Lock::unlock_how($store, $cfg, $a, base => $base) . "\n";
         if (grep { $_->{kind} eq 'locked' } @ev) {
             my $raw = Hearth::Identity::Lock::make_token($store, $a->{account_id}, 'unlockreq');
             $body .= "\nTo ask the administrators to unlock it, without typing anything else:\n\n  $base/unlock/request/$raw\n\nThat link works once, for 7 days.\n";
@@ -438,7 +472,8 @@ sub compose ($store, $cfg, $a, $r, $kind, %o) {
         my $raw = Hearth::Identity::Lock::make_token($store, $a->{account_id}, 'lock');
         $body .= "If this was you, there is nothing else to do.\n\n"
                . "If it was not you, lock the account now -- one click, no sign-in needed (the page asks you to confirm):\n\n  $base/lock/$raw\n\n"
-               . "The link works once, for 7 days. A locked account cannot sign in anywhere (the sign-in page, the apps, mail programs) and sends nothing; mail to it still arrives. "
+               . "The link works once, for 7 days. A locked account cannot sign in anywhere (the sign-in page, the apps, mail programs) and sends nothing; "
+               . "programs already connected to the mailbox are disconnected within a minute; mail to it still arrives. "
                . Hearth::Identity::Lock::unlock_how($store, $cfg, $a, base => $base) . "\n";
     }
     return (subject => $subject, body => $body);

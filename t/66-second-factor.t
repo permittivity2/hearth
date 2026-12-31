@@ -128,7 +128,7 @@ like exception(sub { Hearth::Identity::TOTP::seal($secret, '') }), qr/no login s
             return { token_hash => $b[0], kind => $t->{kind}, scope => $t->{scope}, name => undef, session_id => $t->{session_id}, account_id => $t->{account_id}, expires_at => $t->{expires}, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles} };
         }
         # identity 013
-        if ($sql =~ /^SELECT recovery_email(, recovery_email_confirmed_at)? FROM identity\.accounts WHERE account_id = \?/) { my $a = $self->{accounts}{ $b[0] } or return undef; return { recovery_email => $a->{recovery_email}, recovery_email_confirmed_at => $a->{recovery_confirmed} } }
+        if ($sql =~ /^SELECT recovery_email(, recovery_email_confirmed_at)?(, \(recovery_email_confirmed_at <= now\(\) - make_interval\(days => 7\)\) AS settled)? FROM identity\.accounts WHERE account_id = \?/) { my $a = $self->{accounts}{ $b[0] } or return undef; return { recovery_email => $a->{recovery_email}, recovery_email_confirmed_at => $a->{recovery_confirmed}, ($2 ? (settled => (defined $a->{recovery_confirmed} && $a->{recovery_confirmed} <= $self->{now} - 7 * 86400 ? 1 : 0)) : ()) } }
         if ($sql =~ /FROM identity\.second_factor_challenges WHERE attempt_hash = \?/) { my ($c) = grep { ($_->{attempt_hash} // '') eq $b[0] } values %{ $self->{challenges} }; return $c ? $self->_challenge_row($c) : undef }
         if ($sql =~ /FROM identity\.second_factor_challenges WHERE session_id = \? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1/) { my ($c) = sort { $b->{id} <=> $a->{id} } grep { ($_->{session_id} // '') eq $b[0] && !defined $_->{used} } values %{ $self->{challenges} }; return $c ? $self->_challenge_row($c) : undef }
         if ($sql =~ /FROM identity\.second_factor_challenges WHERE link_hash = \?/) { my ($c) = grep { ($_->{link_hash} // '') eq $b[0] } values %{ $self->{challenges} }; return $c ? $self->_challenge_row($c) : undef }
@@ -346,7 +346,7 @@ is $st->remove_second_factor(1, via => 'page'), 1; is_deeply last_event(), { acc
     is $st->recovery_address(1), undef, 'no recovery address'; is_deeply [ $st->factors_of(1) ], [], 'no factors'; ok !$st->has_factor(1); is_deeply [ $st->factor_kinds(1) ], [];
     like exception(sub { $st->enrol_mail_factor(1, domains => $suite) }), qr/^set a recovery address first/, 'the mail factor wants an address';
     like exception(sub { $st->recovery_confirm_token(1) }), qr/^no recovery address is set$/;
-    ok $st->set_recovery_email(1, 'Ann.Backup@Elsewhere.Example'); is_deeply $st->recovery_address(1), { address => 'ann.backup@elsewhere.example', confirmed_at => undef, confirmed => 0 }, 'set, unconfirmed';
+    ok $st->set_recovery_email(1, 'Ann.Backup@Elsewhere.Example'); is_deeply $st->recovery_address(1), { address => 'ann.backup@elsewhere.example', confirmed_at => undef, confirmed => 0, settled => 0 }, 'set, unconfirmed';
     like exception(sub { $st->enrol_mail_factor(1, domains => $suite) }), qr/^confirm the recovery address first/, 'unconfirmed: refused';
     my $ctok = $st->recovery_confirm_token(1); like $ctok, qr/^[A-Za-z0-9]{48}$/, 'a confirmation link token'; is $dbh->{links}{ sha256_hex($ctok) }{kind}, 'confirm', 'kind confirm, hashed'; is $dbh->{links}{ sha256_hex($ctok) }{expires}, $dbh->now + 86400, 'a day';
     is last_event()->{event}, 'token.confirm';
@@ -490,6 +490,9 @@ SKIP: {
                                        ('b' x 48) => { kind => 'access', account_id => 2, session_id => 's2', scope => 'write' } } }, $class;   # bob's
         }
         sub count_sessions ($self) { 1 }
+        # the current password (the review of 2026-12-31, S1: a new recovery address without a factor asks for it): 'open sesame' for everyone
+        sub password_hash ($self, $id) { return Hearth::Identity::Password::hash('open sesame') }
+        sub login_failed ($self, @a) { 1 }
         sub _audit ($self, $id, $event, $details) { push @{ $self->{audit} }, { account_id => $id, event => $event, details => { %$details } }; 1 }
         sub audit ($self, $id, $event, $details = {}) { $self->_audit($id, $event, $details); 1 }
         sub api_token_resolve ($self, $raw) { my $t = $self->{tokens}{ $raw // '' } or return undef; return undef if $t->{expires} && $t->{expires} <= $self->{now}; my $a = $self->{accounts}{ $t->{account_id} };
@@ -654,7 +657,9 @@ SKIP: {
         $t->post_ok('/api/v1/auth/second-factor/mail' => $auth->($BOB))->status_is(400)->json_is('/error', 'set a recovery address first (Recovery address on the account page)');
         $t->post_ok('/api/v1/auth/recovery-address/confirm' => $auth->($BOB))->status_is(400)->json_is('/error', 'no recovery address is set: set-account with recovery_email first');
         # set-account mails the confirmation link and tells the mailbox here; the address is unconfirmed until the link's button
-        $t->patch_ok('/api/v1/account' => $auth->($BOB) => json => { recovery_email => 'Bob.Backup@Elsewhere.Example' })->status_is(200)->json_is('/recovery_email', 'bob.backup@elsewhere.example')->json_is('/recovery_email_confirmed', $F)->json_is('/changed', [qw(recovery_email confirmation_mailed)]);
+        $t->patch_ok('/api/v1/account' => $auth->($BOB) => json => { recovery_email => 'Bob.Backup@Elsewhere.Example' })->status_is(400)->json_like('/error', qr/needs your current password \(current_password\)/, 'no factor: the password (the review of 2026-12-31, S1)');
+        $t->patch_ok('/api/v1/account' => $auth->($BOB) => json => { recovery_email => 'Bob.Backup@Elsewhere.Example', current_password => 'not it' })->status_is(403);
+        $t->patch_ok('/api/v1/account' => $auth->($BOB) => json => { recovery_email => 'Bob.Backup@Elsewhere.Example', current_password => 'open sesame' })->status_is(200)->json_is('/recovery_email', 'bob.backup@elsewhere.example')->json_is('/recovery_email_confirmed', $F)->json_is('/changed', [qw(recovery_email confirmation_mailed)]);
         is $mails[-1]{to}, 'bob.backup@elsewhere.example', 'the confirmation mail to the new address'; like $mails[-1]{msg}, qr{^Subject: Confirm your recovery address for example\.com\r$}m; like $mails[-1]{msg}, qr{https://login\.example\.com/confirm/cnf}, 'the link points at the login site';
         is $mails[-2]{to}, 'bob@example.com', 'the mailbox here hears of it'; like $mails[-2]{msg}, qr/The recovery address of bob\@example\.com at example\.com is now bob\.backup\@elsewhere\.example/;
         $t->post_ok('/api/v1/auth/second-factor/mail' => $auth->($BOB))->status_is(400)->json_is('/error', 'confirm the recovery address first: a confirmation mail with a link goes to it');

@@ -125,7 +125,18 @@ sub who ($self, $req, $client) {
     my $key = sha256_hex(($client // '') . "\0" . $auth);
     my $now = time;
     my $cache = $self->{who_cache} //= {};
-    if (my $c = $cache->{$key}) { return $c->{who} if $c->{until} > $now; delete $cache->{$key} }
+    if (my $c = $cache->{$key}) {
+        # a remembered credential that opened an account is believed only while the account's stamp (status, lock, updated_at --
+        # which moves with every new password, revocation, lock or suspension: Hearth::Identity::Store::touch_access) is what it
+        # was when the answer was made: one indexed read per request, and a lock or a revoked app password holds here at once,
+        # not after the minute (the review of 2026-12-31, L8/L12). A refusal is remembered as before.
+        if ($c->{until} > $now) {
+            return $c->{who} unless $c->{who}{account_id};
+            my $st = $c->{who}{account_id} ? $self->access_stamp($c->{who}{account_id}) : undef;
+            return $c->{who} if defined $st && $st eq $c->{stamp};
+        }
+        delete $cache->{$key};
+    }
     my ($user, $secret) = ('', '');
     if (lc $scheme eq 'basic') { ($user, $secret) = split /:/, (b64_decode($cred) // ''), 2; $user //= ''; $secret //= '' }
     else { $secret = $cred }
@@ -148,10 +159,19 @@ sub who ($self, $req, $client) {
     }
     my $res = $who // { status => 401, user => $user };
     delete @$cache{ grep { $cache->{$_}{until} <= $now } keys %$cache } if keys %$cache > 2000;
-    $cache->{$key} = { until => $now + $self->who_ttl, who => $res };
+    $cache->{$key} = { until => $now + $self->who_ttl, who => $res, stamp => ($who ? ($self->access_stamp($who->{account_id}) // '') : '') };
     return $res;
 }
 sub forget_who ($self) { $self->{who_cache} = {}; return }
+# the account's stamp a remembered answer is compared with: "status|updated_at" while the account is active and not locked;
+# undef when it is not (or cannot be read: the answer is asked again); '' with a store that has no stamp (a fake in a test)
+sub access_stamp ($self, $id) {
+    my $st = $self->identity;
+    return '' unless $st && $st->can('access_stamp');
+    my $r = eval { $st->access_stamp($id) } or return undef;
+    return undef if ($r->{status} // '') ne 'active' || defined $r->{locked_at};
+    return join '|', $r->{status}, $r->{updated_at} // '';
+}
 
 # an account's layout ('blobs-v1' or the old 'tree'), remembered layout_ttl seconds
 sub layout ($self, $account_id) {

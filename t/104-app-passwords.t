@@ -52,7 +52,7 @@ my $setting = sub ($name, $v) { defined $v ? $dbh->do('INSERT INTO identity.sett
     ok $back, '031 back-filled a start for the account with a factor';
     $h->do("UPDATE identity.app_password_policy SET required_since = now() - interval '30 days'");      # as if 031 ran a month ago
     my @done = Hearth::DB::Schema->new(dbh => $h, dir => $src)->apply('identity');
-    is join(',', map { $_->{version} } @done), '32', 'then 032';
+    is join(',', map { $_->{version} } @done), '32,33', 'then 032 (and 033, the notice mail kinds)';
     my ($cleared) = $h->selectrow_array('SELECT required_since IS NULL FROM identity.app_password_policy WHERE account_id = ?', undef, $old);
     ok $cleared, '032 clears the back-filled start';
     is $h->selectrow_hashref('SELECT state FROM identity.app_password_state(?)', undef, $old)->{state}, 'off', 'the default: off, the main password works';
@@ -310,10 +310,13 @@ $t->app->identity($store);
 my $H = sub ($tok) { return { Authorization => "Bearer $tok" } };
 my $tok_of = sub ($id, $email) { return $store->api_session({ account_id => $id, email => $email }, ip => '192.0.2.1', ua => 'test')->{token} };
 {
-    my $cat = $mk->('cat');                     # no factor: no code asked
+    my $cat = $mk->('cat');                     # no factor: no code asked -- the current password instead (the review of 2026-12-31, S1b)
     my $tok = $tok_of->($cat, 'cat@example.com');
     $t->get_ok('/api/v1/app-passwords' => $H->($tok))->status_is(200)->json_is('/total' => 0)->json_is('/policy/state' => 'off')->json_like('/policy/words' => qr/main password works/);
-    $t->post_ok('/api/v1/app-passwords' => $H->($tok) => json => { name => 'Thunderbird', scopes => ['mail'] })->status_is(201)
+    $t->post_ok('/api/v1/app-passwords' => $H->($tok) => json => { name => 'Thunderbird', scopes => ['mail'] })->status_is(400)->json_like('/error' => qr/needs your current password \(current_password\)/, 'a token alone makes none');
+    $t->post_ok('/api/v1/app-passwords' => $H->($tok) => json => { name => 'Thunderbird', scopes => ['mail'], current_password => 'not it' })->status_is(403)->json_like('/error' => qr/current password is not right/);
+    is $n->("SELECT count(*) FROM identity.audit WHERE event = 'login.failed' AND details->>'email' = 'cat\@example.com'"), 1, 'a wrong one counts as a failed sign-in (the throttle)';
+    $t->post_ok('/api/v1/app-passwords' => $H->($tok) => json => { name => 'Thunderbird', scopes => ['mail'], current_password => $pw })->status_is(201)
       ->json_like('/password' => qr/^[a-z2-9]{4}(-[a-z2-9]{4}){3}$/)->json_is('/scopes' => ['mail'])->json_like('/said' => qr/cat\@example\.com as the user name/);
     is $t->tx->res->headers->cache_control, 'no-store', 'the answer with the password is never cached';
     my $id = $t->tx->res->json->{id};
@@ -325,9 +328,10 @@ my $tok_of = sub ($id, $email) { return $store->api_session({ account_id => $id,
     $t->patch_ok("/api/v1/app-passwords/$id" => $H->($tok) => json => { name => 'Thunderbird 2' })->status_is(200)->json_is('/name' => 'Thunderbird 2');
     $t->delete_ok("/api/v1/app-passwords/$id" => $H->($tok))->status_is(200)->json_has('/revoked_at');
     $t->delete_ok("/api/v1/app-passwords/99999" => $H->($tok))->status_is(404);
-    $t->put_ok('/api/v1/app-passwords/required' => $H->($tok) => json => { required => JSON::PP::true })->status_is(200)->json_is('/state' => 'on')->json_is('/why' => 'opted_in')->json_is('/opted_in' => JSON::PP::true);
-    $t->put_ok('/api/v1/app-passwords/required' => $H->($tok) => json => { required => 'maybe' })->status_is(400);
-    $t->put_ok('/api/v1/app-passwords/required' => $H->($tok) => json => { required => JSON::PP::false })->status_is(200)->json_is('/state' => 'off');
+    $t->put_ok('/api/v1/app-passwords/required' => $H->($tok) => json => { required => JSON::PP::true })->status_is(400)->json_like('/error' => qr/current_password/, 'the rule too: the password');
+    $t->put_ok('/api/v1/app-passwords/required' => $H->($tok) => json => { required => JSON::PP::true, current_password => $pw })->status_is(200)->json_is('/state' => 'on')->json_is('/why' => 'opted_in')->json_is('/opted_in' => JSON::PP::true);
+    $t->put_ok('/api/v1/app-passwords/required' => $H->($tok) => json => { required => 'maybe', current_password => $pw })->status_is(400);
+    $t->put_ok('/api/v1/app-passwords/required' => $H->($tok) => json => { required => JSON::PP::false, current_password => $pw })->status_is(200)->json_is('/state' => 'off');
     # a second factor: a fresh code for a change
     my $dan = $mk->('dan');
     my $e = $store->enrol_totp($dan);
@@ -349,8 +353,8 @@ my $tok_of = sub ($id, $email) { return $store->api_session({ account_id => $id,
     ok !Hearth::API::Abilities::not_for_apps($list), 'listing them is';
     my ($create) = grep { $_->{id} eq 'app-password-create' } Hearth::API::Abilities::all();
     ok !$create->{mcp}, 'making one is no MCP tool';
-    ok !(grep { $_->{in} ne 'path' && "$_->{name} $_->{about}" =~ /password/i && ($_->{type} // '') ne 'code' } map { @{ $_->{params} } } Hearth::API::Abilities::app_passwords()),
-       'no body or query parameter\'s words name a password (hearth-cli would ask for it at a prompt)';
+    ok !(grep { $_->{in} ne 'path' && $_->{name} ne 'current_password' && "$_->{name} $_->{about}" =~ /password/i && ($_->{type} // '') ne 'code' } map { @{ $_->{params} } } Hearth::API::Abilities::app_passwords()),
+       'no body or query parameter\'s words name a password but current_password, which hearth-cli asks for at a prompt';
     # the administrator's
     my $adm_in = $store->api_session({ account_id => $root, email => 'root@example.com' }, ip => '192.0.2.1', ua => 'test');
     my $adm = $store->admin_step_up($root, $store->api_token_resolve($adm_in->{token})->{session_id})->{token};
@@ -406,8 +410,11 @@ my $tok_of = sub ($id, $email) { return $store->api_session({ account_id => $id,
     $P->get_ok('/account')->status_is(200)->element_exists('section#app-passwords form[action="/account/app-passwords/create"] input[name=name]', 'the block and its form')
       ->element_exists('a.sidenav__item[href="#app-passwords"]', 'an item in the bar at the left')
       ->element_exists_not('#app-passwords-banner', 'no requirement: no banner')
-      ->element_exists_not('section#app-passwords input[name=code]', 'no factor: no code asked');
-    $P->post_ok('/account/app-passwords/create' => \%origin => form => { name => 'Thunderbird', scopes => ['mail', 'calendar'] })->status_is(200)
+      ->element_exists_not('section#app-passwords input[name=code]', 'no factor: no code asked')
+      ->element_exists('section#app-passwords form[action="/account/app-passwords/create"] input[name=current][type=password]', 'the current password is (the review of 2026-12-31, S1b)');
+    $P->post_ok('/account/app-passwords/create' => \%origin => form => { name => 'Thunderbird', scopes => ['mail', 'calendar'] })->status_is(400)->content_like(qr/That needs your current password/, 'a session alone makes none');
+    $P->post_ok('/account/app-passwords/create' => \%origin => form => { name => 'Thunderbird', scopes => ['mail', 'calendar'], current => 'not it' })->status_is(400)->content_like(qr/That needs your current password/);
+    $P->post_ok('/account/app-passwords/create' => \%origin => form => { name => 'Thunderbird', scopes => ['mail', 'calendar'], current => $pw })->status_is(200)
       ->content_like(qr/The app password &quot;Thunderbird&quot; is made/);
     my $shown = $P->tx->res->dom->at('section#app-passwords .copyrow input')->attr('value');
     like $shown, qr/^[a-z2-9]{4}(-[a-z2-9]{4}){3}$/, 'shown once, in a box with Copy';
@@ -415,14 +422,15 @@ my $tok_of = sub ($id, $email) { return $store->api_session({ account_id => $id,
     ok Hearth::Identity::AppPasswords::check($store, $eve, $shown, 'mail'), 'and it works';
     ok !Hearth::Identity::AppPasswords::check($store, $eve, $shown, 'files'), 'for the services ticked only';
     $P->get_ok('/account')->status_is(200)->content_unlike(qr/\Q$shown\E/, 'the next view does not show it')->text_like('section#app-passwords .rows .addr' => qr/Thunderbird/);
-    $P->post_ok('/account/app-passwords/create' => \%origin => form => { name => 'x' })->status_is(400)->content_like(qr/Tick at least one service/);
+    $P->post_ok('/account/app-passwords/create' => \%origin => form => { name => 'x', current => $pw })->status_is(400)->content_like(qr/Tick at least one service/);
     my ($id) = $dbh->selectrow_array('SELECT id FROM identity.app_passwords WHERE account_id = ? AND revoked_at IS NULL', undef, $eve);
     $P->post_ok('/account/app-passwords/revoke' => \%origin => form => { id => $id })->status_is(302);
     ok !Hearth::Identity::AppPasswords::check($store, $eve, $shown, 'mail'), 'revoked from the page';
-    $P->post_ok('/account/app-passwords/require' => \%origin => form => { on => 1 })->status_is(302);
+    $P->post_ok('/account/app-passwords/require' => \%origin => form => { on => 1 })->status_is(400)->content_like(qr/That needs your current password/, 'the rule too');
+    $P->post_ok('/account/app-passwords/require' => \%origin => form => { on => 1, current => $pw })->status_is(302);
     is $state->($eve)->{state}, 'on', 'required by the owner from the page';
     $P->get_ok('/account')->element_exists('#app-passwords-banner', 'on with no app password: the banner says so');
-    $P->post_ok('/account/app-passwords/require' => \%origin => form => { on => 0 })->status_is(302);
+    $P->post_ok('/account/app-passwords/require' => \%origin => form => { on => 0, current => $pw })->status_is(302);
     is $state->($eve)->{state}, 'off', 'withdrawn';
     # a factor: the grace's banner, and a code is asked
     require Hearth::Identity::TOTP;

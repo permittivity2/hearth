@@ -77,6 +77,7 @@ my %KIND = (
     'backup.run'             => { words => 'back up a node now', fields => [], button => 1, target => 1 },
     'fleet.upgrade'          => { words => 'upgrade the fleet', fields => [], button => 1 },
     'mail.purge-account'     => { words => "remove a deleted account's mailbox" },
+    'mail.kick-account'      => { words => "end an account's open mail connections (after a new password, a revocation, a lock, a suspension)" },
     'drive.purge-account'    => { words => "remove a deleted account's drive folder" },
     'calendar.purge-account' => { words => "remove a deleted account's calendars and contacts" },
     'webmail.purge-account'  => { words => "remove a deleted account's webmail rows (identities, settings)" },
@@ -96,6 +97,7 @@ sub request_words ($kind, $args = {}, $target = undef) {
     return 'set up the registrar account ' . ($args->{name} // '?') . (defined $args->{type} ? " ($args->{type})" : '') if $kind eq 'domains.registrar-add';
     return 'check the registrar account ' . ($args->{name} // '?') if $kind eq 'domains.registrar-verify';
     return 'set the nameservers of ' . ($args->{domain} // '?') . (($args->{to} // 'suite') eq 'registrar' ? ' back to the registrar\'s own DNS' : ' to the realm\'s') if $kind eq 'domains.set-glue';
+    return 'end the open mail connections of ' . ($args->{email} // ('account ' . ($args->{account_id} // '?'))) . (defined $args->{reason} ? " (after: $args->{reason})" : '') if $kind eq 'mail.kick-account';
     if ($kind =~ /^(\w+)\.purge-account$/) {
         my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts', webmail => 'webmail identities and settings');
         return 'remove the ' . ($what{$1} // "$1 data") . ' of ' . ($args->{email} // ('account ' . ($args->{account_id} // '?')));

@@ -633,6 +633,9 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/v1/app-passwords":
             if not body.get("name"):
                 return self.answer(400, {"error": "name is required"})
+            if getattr(api, "need_current_password", False) and not body.get("current_password"):
+                # an account without a second factor (the review of 2026-12-31, S1b): the password, not the session alone
+                return self.answer(400, {"error": "making an app password needs your current password (current_password) when the account has no second factor"})
             i = len(api.app_passwords) + 1
             api.app_passwords[i] = {"email": email, "name": body["name"], "scopes": body.get("scopes") or ["mail", "calendar", "contacts", "files"], "revoked": None}
             return self.answer(201, {"password": "k7mp-2xqa-hv9r-tw4e", **row(i), "said": "It is not shown again."})

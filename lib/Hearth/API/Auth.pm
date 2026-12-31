@@ -312,6 +312,22 @@ sub check_token ($c) {
                                 expires_at => iso_time($me->{expires_at}), name => $me->{name} });
 }
 
+# The proof an account WITHOUT a second factor gives for what makes a lasting credential or points the recovery address
+# elsewhere (an app password, a personal token, `recovery_email`): its current password, in `current_password` -- a
+# stolen session or write token alone must not mint something that outlives it, nor move where a reset link goes (the
+# review of 2026-12-31, S1/S1b). An account WITH a factor gives a fresh code instead (the callers check it). 1 when it
+# checks; undef with 400 (none given) or 403 (wrong: counted as a failed sign-in, so guesses meet the throttle) rendered.
+sub current_password_ok ($c, $me, $b, $what) {
+    my $pw = str($b, 'current_password');
+    unless (length $pw) { $c->api_error(400, "$what needs your current password (current_password) when the account has no second factor"); return undef }
+    my $store = $c->app->identity;
+    return 1 if Hearth::Identity::Password::verify($pw, $store->password_hash($me->{account_id}));
+    eval { $store->login_failed($me->{email}, client($c)) };
+    $c->app->log->warn("current password wrong for " . Hearth::Util::one_line($me->{email}) . ' from ' . client($c) . " ($what)");
+    $c->api_error(403, 'the current password is not right');
+    return undef;
+}
+
 sub change_password ($c) {
     my $me = $c->api_current;
     my $b = body($c) or return;
@@ -329,7 +345,10 @@ sub change_password ($c) {
         return $c->render(json => { ok => \1, other_sessions_ended => $n->{sessions}, revoked => $n });
     }
     my $n = $store->delete_other_sessions($me->{account_id}, $me->{session_id} // '', via_of($me));
-    return $c->render(json => { ok => \1, other_sessions_ended => $n + 0 });
+    # without the box: the personal tokens and app passwords made in the last 24 hours go too (the time someone else with the
+    # password could have made one); older ones stay (docs/login.md "What a new password ends")
+    my $recent = $store->can('revoke_recent_credentials') ? $store->revoke_recent_credentials($me->{account_id}, hours => 24, via_of($me)) : { tokens => 0, app_passwords => 0 };
+    return $c->render(json => { ok => \1, other_sessions_ended => $n + 0, revoked_recent => { hours => 24, map { $_ => ($recent->{$_} // 0) + 0 } qw(tokens app_passwords) } });
 }
 
 sub session_row ($s, $me) {
@@ -377,7 +396,11 @@ sub create_token ($c) {
     return $c->api_error(400, 'a token\'s scope is read or write') unless $scope =~ /^(?:read|write)$/;
     return $c->api_error(400, 'a token lives between 1 and 3650 days') unless $days =~ /^\d+$/ && $days >= 1 && $days <= 3650;
     my $store = $c->app->identity;
-    my $raw = eval { $store->create_personal_token($me->{account_id}, name => $name, scope => $scope, days => $days) };
+    # a token that outlives sign-ins: an account without a second factor proves the password for it (a stolen session must
+    # not mint one; with a factor the session proved the factor at its sign-in)
+    unless (has_factor($c, $me)) { current_password_ok($c, $me, $b, 'making a personal token') or return }
+    # the token belongs to the device the calling token belongs to (identity 029): removing that device revokes it too
+    my $raw = eval { $store->create_personal_token($me->{account_id}, name => $name, scope => $scope, days => $days, (defined $me->{device_id} ? (device_id => $me->{device_id}) : ())) };
     return $c->api_error(400, $@ =~ s/\s+$//r) unless defined $raw;
     my $id = Hearth::Identity::Store::personal_token_id($raw);
     my ($row) = grep { $_->{id} eq $id } @{ $store->personal_tokens_of($me->{account_id}) // [] };
@@ -658,7 +681,11 @@ sub accept_invitation ($c) {
     my $store = $c->app->identity;
     my $t = $raw =~ /^[A-Za-z0-9]{32,128}$/ ? eval { $store->token($raw) } : undef;
     # a reset link or an invitation only: another kind of one-time link (a confirmation, a notice's lock link) sets no password
-    return $c->api_error(410, 'this link is not valid any more') unless $t && ($t->{status} // '') eq 'active' && ($t->{kind} // '') =~ /^(?:reset|invite)$/;
+    return $c->api_error(410, 'this link is not valid any more') unless $t && ($t->{kind} // '') =~ /^(?:reset|invite)$/;
+    # a locked (identity 030), suspended or archived account takes no password from a link: an intruder's link must not
+    # overtake the lock or the administrator (the review of 2026-12-31, S9)
+    if (defined $t->{locked_at}) { return $c->render(json => { %{ Hearth::Identity::Lock::api_answer($store, $c->app->hearth, $t, base => login_base($c)) }, link => 'refused' }, status => 403) }
+    return $c->api_error(410, 'this account is ' . ($t->{status} // 'not active') . ': its password cannot be set with a link; an administrator restores it first') unless ($t->{status} // '') eq 'active';
     if (defined(my $why = password_refusal($c, $pw, 'the password', email => $t->{email}, name => $t->{display_name}))) { return $c->api_error(400, $why) }
     $store->set_password($t->{account_id}, Hearth::Identity::Password::hash($pw), via => 'api', link => $t->{kind});
     $store->spend_token($raw);

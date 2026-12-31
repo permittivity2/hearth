@@ -719,7 +719,11 @@ sub password ($c) {
         return $c->redirect_to('/account');
     }
     $store->delete_other_sessions($s->{account_id}, $s->{session_id});
-    $c->flash(notice => 'Password changed. Every other session was signed out.');
+    # without the box: the personal tokens and app passwords made in the last 24 hours go too -- the time someone else with the
+    # password could have made one; the long-standing ones stay (docs/login.md "What a new password ends")
+    my $recent = $store->can('revoke_recent_credentials') ? $store->revoke_recent_credentials($s->{account_id}, hours => 24, via => 'page') : {};
+    my @r = ((($recent->{tokens} // 0) ? "$recent->{tokens} personal API token" . ($recent->{tokens} == 1 ? '' : 's') : ()), (($recent->{app_passwords} // 0) ? "$recent->{app_passwords} app password" . ($recent->{app_passwords} == 1 ? '' : 's') : ()));
+    $c->flash(notice => 'Password changed. Every other session was signed out' . (@r ? ', and ' . join(' and ', @r) . ' made in the last 24 hours ' . (@r == 1 && ($recent->{tokens} // 0) + ($recent->{app_passwords} // 0) == 1 ? 'was' : 'were') . ' revoked (tick the box to revoke every one)' : '') . '.');
     return $c->redirect_to('/account');
 }
 
@@ -811,7 +815,7 @@ sub recovery_set ($c) {
     }
     eval { $store->set_recovery_email($s->{account_id}, $email); 1 } or return $c->account(error => ucfirst($@ =~ s/\s+$//r) . '.');
     my $set = $email =~ /\S/ ? 1 : 0;
-    my $notice = $set ? 'Recovery address saved: a forgot-password link goes there from now on. Confirm it to make it a second factor.' : 'Recovery address cleared: a forgot-password link goes to your mailbox here.';
+    my $notice = $set ? 'Recovery address saved. Confirm it (the link mailed to it): a forgot-password link goes there once it is confirmed' . ($c->any_factor($s->{account_id}) ? '' : ' and has stood ' . Hearth::Identity::Store::RECOVERY_SETTLE_DAYS . ' days -- until then, to your mailbox here') . '; confirmed, it can be a second factor.' : 'Recovery address cleared: a forgot-password link goes to your mailbox here.';
     $notice .= ' The mail factor is off: it was bound to the old address.' if $cur && $c->mail_factor_was($s);
     # the mailbox here hears of it, in case someone else did this with the password: the security notice (identity 030, queued by
     # the store, mailed to the old address too), else -- a database before 030 -- a mail at once
@@ -859,10 +863,14 @@ sub token_revoke ($c) {
 # ---- app passwords (identity 031; docs/login.md "App passwords"; Hearth::Identity::AppPasswords) -----------------------------
 sub app_passwords_ready ($c) { my $st = $c->app->store; return ($st->can('dbh') && eval { require Hearth::Identity::AppPasswords; Hearth::Identity::AppPasswords::ready($st) }) ? 1 : 0 }
 use constant APP_PW_NOT_READY => 'App passwords are not in the realm\'s database yet: an administrator runs sudo hearth apply on an identity node.';
-# a fresh code from the second factor when the account has one: undef when it may go on, else the page's error words
+# a fresh code from the second factor when the account has one, its current password (`current`) when it has none -- a
+# session alone makes no app password (the review of 2026-12-31, S1b): undef when it may go on, else the page's error words
 sub app_pw_code ($c, $s) {
     my $store = $c->app->store;
-    return undef unless eval { $store->has_factor($s->{account_id}) };
+    unless (eval { $store->has_factor($s->{account_id}) }) {
+        return undef if Hearth::Identity::Password::verify($c->param('current') // '', $store->password_hash($s->{account_id}));
+        return 'That needs your current password.';
+    }
     return CODE_THROTTLED if $c->code_throttled($s);
     my $code = $c->param('code') // '';
     return 'That needs a fresh code from your second factor: the app\'s six digits, ten from a mailed code, or a recovery code.' unless length($code =~ s/\s+//gr);
@@ -2459,8 +2467,12 @@ sub forgot ($c) {
     if ($a && $a->{status} eq 'active') {
         my $raw  = $store->create_token($a->{account_id}, 'reset', $c->app->reset_hours);
         my $link = $c->link_base . "/reset/$raw";
-        # to the recovery address when one is set (identity 010): the mailbox here is what the person may be locked out of
-        my $to = (defined $a->{recovery_email} && length $a->{recovery_email}) ? $a->{recovery_email} : $a->{email};
+        # to the recovery address when one is set (identity 010): the mailbox here is what the person may be locked out of --
+        # but only a CONFIRMED one, and one confirmed RECOVERY_SETTLE_DAYS ago or more (or the account has a second factor,
+        # which the change of address needed): an address someone else pointed the account at with a stolen session must not
+        # receive the link (the review of 2026-12-31, S1). Otherwise the mailbox here; the page says the same either way.
+        my $rec = $store->can('recovery_address') ? eval { $store->recovery_address($a->{account_id}) } : undef;
+        my $to = ($rec && $rec->{confirmed} && ($rec->{settled} || $c->any_factor($a->{account_id}))) ? $rec->{address} : $a->{email};
         my %mail = $c->reset_mail($a, $link, lc $to ne lc $a->{email});
         my ($app, $id, $who) = ($c->app, $a->{account_id}, $a->{email});
         # the mail goes once the answer is out: the time the page takes must not say whether the address has an account
@@ -2498,7 +2510,13 @@ sub reset ($c) {
     $c->stash(t => $t);
     if (defined(my $why = $c->password_refusal($new, email => $t->{email}, name => $t->{display_name}))) { return $c->render('reset', error => $why, status => 400) }
     return $c->render('reset', error => 'The two copies differ.', status => 400) if $new ne $again;
-    return $c->render('expired', status => 410) unless $t->{status} eq 'active';
+    # a locked (identity 030), suspended or archived account takes no password from a link: an intruder's link must not
+    # overtake the lock or the administrator (the review of 2026-12-31, S9); the words say so, the link stays unspent
+    if (defined $t->{locked_at}) {
+        my %w = Hearth::Identity::Lock::words($store, $c->app->hearth, $t, base => $c->link_base);
+        return $c->render('reset', error => 'This account is locked: a link cannot set its password. ' . ($w{admin} ? $w{error} : Hearth::Identity::Lock::unlock_how($store, $c->app->hearth, $t, base => $c->link_base)), status => 403);
+    }
+    return $c->render('reset', error => "This account is $t->{status}: its password cannot be set with a link. An administrator restores it first.", status => 410) unless $t->{status} eq 'active';
     $store->set_password($t->{account_id}, Hearth::Identity::Password::hash($new), ($store->can('lock_cols') ? (link => $t->{kind}) : ()));
     $store->spend_token($c->param('token'));
     # a reset is for someone who may have lost control of the account: every session, personal API token, connected app
@@ -3707,7 +3725,7 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 %   if (@{ $ap->{rows} }) {
 <div class="rows">
 %     for my $k (@{ $ap->{rows} }) {
-  <div class="item on"><div class="who"><span class="addr"><%= $k->{name} %></span><small><%= join(', ', map { $svc{$_} // $_ } @{ $k->{scopes} }) %><%= defined $k->{device_name} ? " · device $k->{device_name}" : '' %> · made <%= substr("$k->{created_at}", 0, 10) %> · last used <%= $k->{last_used_at} ? substr("$k->{last_used_at}", 0, 16) . (defined $k->{last_used_addr} ? " from $k->{last_used_addr}" : '') . (defined $k->{last_used_service} ? " ($k->{last_used_service})" : '') : 'never' %></small></div>
+  <div class="item on"><div class="who"><span class="addr"><%= $k->{name} %></span><small><%= join(', ', map { $svc{$_} // $_ } @{ $k->{scopes} }) %><%= defined $k->{device_name} ? " · device $k->{device_name}" : '' %> · made <%= substr("$k->{created_at}", 0, 10) %> · last seen <%= $k->{last_used_at} ? substr("$k->{last_used_at}", 0, 16) . (defined $k->{last_used_addr} ? " from $k->{last_used_addr}" : '') . (defined $k->{last_used_service} ? " ($k->{last_used_service})" : '') : 'never' %></small></div>
   <div class="acts"><form method="post" action="/account/app-passwords/revoke"><input type="hidden" name="id" value="<%= $k->{id} %>"><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div></div>
 %     }
 </div>
@@ -3734,6 +3752,9 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 %   if ($ap->{factor}) {
   <div class="form-row"><label class="form-label" for="ap-code">A fresh code <small>(your authenticator app, a mailed code, or a recovery code)</small></label>
   <input class="form-input" id="ap-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required style="max-width:9rem"></div>
+%   } else {
+  <div class="form-row"><label class="form-label" for="ap-current">Your current password <small>(an app password opens your mail and files on its own: proving the password is what stands in for a second factor)</small></label>
+  <input class="form-input" id="ap-current" name="current" type="password" autocomplete="current-password" required style="max-width:24rem"></div>
 %   }
   <div class="form-actions"><button type="submit" class="btn btn-primary">Make an app password</button></div>
 </form>
@@ -3747,6 +3768,8 @@ if(navigator.clipboard)navigator.clipboard.writeText(s).then(done,sel);else{sel(
 <form method="post" action="/account/app-passwords/require"><input type="hidden" name="on" value="<%= $ap->{opted_in} ? 0 : 1 %>">
 %     if ($ap->{factor}) {
   <div class="form-row"><label class="form-label" for="ap-req-code">A fresh code</label><input class="form-input" id="ap-req-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required style="max-width:9rem"></div>
+%     } else {
+  <div class="form-row"><label class="form-label" for="ap-req-current">Your current password</label><input class="form-input" id="ap-req-current" name="current" type="password" autocomplete="current-password" required style="max-width:24rem"></div>
 %     }
   <div class="form-actions"><button type="submit" class="btn<%= $ap->{opted_in} ? '' : ' btn-danger' %>"><%= $ap->{opted_in} ? 'Withdraw my choice' : 'Refuse my main password there' %></button></div>
 </form>

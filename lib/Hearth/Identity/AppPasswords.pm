@@ -153,10 +153,14 @@ sub set_name ($s, $account_id, $id, $name, %o) {
     _audit($s, $account_id, 'app_password.renamed', { id => $r->{id} + 0, from => $r->{name}, to => $n, _ctx(%o) });
     return get($s, $account_id, $id);
 }
+# the account's stamp moves with a revocation: a daemon that remembers an answer about a credential (the webdav daemon's
+# 60 s; Hearth::Identity::Store::touch_access) asks again at once (the review of 2026-12-31, L12)
+sub _touch ($dbh, $account_id) { $dbh->do('UPDATE identity.accounts SET updated_at = now() WHERE account_id = ?', undef, $account_id); 1 }
 sub revoke ($s, $account_id, $id, %o) {
     my $r = get($s, $account_id, $id) or return undef;
     return $r if defined $r->{revoked_at};
     _dbh($s)->do('UPDATE identity.app_passwords SET revoked_at = now(), revoked_why = ? WHERE id = ? AND revoked_at IS NULL', undef, $o{why} // 'revoked', $r->{id});
+    _touch(_dbh($s), $account_id);
     _audit($s, $account_id, 'app_password.revoked', { id => $r->{id} + 0, name => $r->{name}, ($o{why} ? (why => $o{why}) : ()), _ctx(%o) });
     return get($s, $account_id, $id);
 }
@@ -171,6 +175,7 @@ sub revoke_all ($s, $account_id, %o) {
 sub revoke_for_device ($dbh, $device) {
     return 0 unless ready($dbh);
     my $rows = $dbh->selectall_arrayref('UPDATE identity.app_passwords SET revoked_at = now(), revoked_why = ? WHERE device_id = ? AND revoked_at IS NULL RETURNING id, account_id, name', { Slice => {} }, 'device removed', $device->{device_id});
+    _touch($dbh, $_) for do { my %u = map { $_->{account_id} => 1 } @$rows; keys %u };
     for my $r (@$rows) {
         my $d = { id => $r->{id} + 0, name => $r->{name}, why => 'device removed', device => $device->{name} // $device->{uuid} };
         $dbh->do('INSERT INTO identity.audit (account_id, event, details) VALUES (?, ?, ?::jsonb)', undef, $r->{account_id}, 'app_password.revoked', JSON::PP->new->canonical->encode($d));

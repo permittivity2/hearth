@@ -26,7 +26,10 @@ push address for later (`push_token`, empty today).
   login.<bd>/oauth/token`, the phone apps). The session the sign-in makes (and so every token of it: the API's access,
   refresh and admin tokens), or the app's tokens and every refresh of them, then **belong to the device**. A client that
   already holds a token (a personal token, a sign-in from before devices) calls `POST /devices` (device-register) once:
-  the device is made or found, and the calling token is tied to it.
+  the device is made or found, and the calling token is tied to it. Since the review of 2026-12-31 (S7) an app's token
+  may not call it (an app names its device at the token exchange), a token that belongs to a device already registers
+  no other (409), a REMOVED device does not come back this way (409: only a sign-in with the password does), and a
+  known device keeps its kind. A personal token made by a token of a device belongs to that device too.
 - **A known device keeps its name.** A sign-in that names a known device touches it (last seen, the address) and keeps
   the person's name; the name it sends is only a suggestion for a new device.
 - **At most 100 live devices per account.** Past that a sign-in goes on without one (its answer says `device_error`);
@@ -43,8 +46,11 @@ push address for later (`push_token`, empty today).
   `new_device` (mailed); every notice mail is also a `security` notification to each live device; a lock or an unlock
   a `device-control` hint. A device removed while its account is locked goes like any other; an old token of it still
   hears the locked words until the unlock (the lock's tombstones), then a plain 401.
-- An app's token (OAuth) may list, name and register devices but not remove one: removing ends sign-ins, the person's
-  door (on the account page or with hearth-cli), like ending a session.
+- An app's token (OAuth) may list and name devices but not register or remove one: removing ends sign-ins, the person's
+  door (on the account page or with hearth-cli), like ending a session. An app's tokens tied to a device -- the access
+  token and its refresh token, through every rotation -- go when the device is removed.
+- **Acknowledging is the device's own**: a token that belongs to a device acknowledges that device's notifications only
+  (naming another answers 403), and an app's token tied to no device acknowledges nothing.
 
 ### hearth-cli's device
 
@@ -120,10 +126,12 @@ clients keep it as an opaque token and send it back as `after`:
 ## Transports
 
 - **Poll** -- `GET /notifications?after=` with or without the ETag.
-- **Long poll** -- `wait=1..50`: when nothing is there the request is held, the table looked at once a second (one
-  indexed query on `(device_id, seq)`), and answered as soon as a row arrives or with the empty page when the seconds
-  run out. At most 500 held requests per API daemon; past that 503 with `Retry-After: 5`. Every API node answers for
-  every device: the table is the realm's, so a write on one node wakes a waiter on another within a second.
+- **Long poll** -- `wait=1..50`: when nothing is there the request is held and answered as soon as a row arrives or with
+  the empty page when the seconds run out. Every held request of an API daemon is looked after by ONE timer (every 3
+  seconds or so) running ONE query -- the newest row of each waiting device -- not a query per request. At most 200 held
+  requests per API daemon (503 with `Retry-After: 5`), 6 per account (429), 2 per token (a newer poll of the same token
+  answers the oldest with its empty page). Every API node answers for every device: the table is the realm's, so a write
+  on one node wakes a waiter on another within a few seconds.
 - **Later, without a change to the tables:** a WebSocket would send `{after}` once and receive rows as they come (the
   same cursor, the same rows); PostgreSQL `LISTEN/NOTIFY` on the write can replace the once-a-second look; a push ping
   (FCM, APNs, UnifiedPush) to `identity.devices.push_token` would say only "check" and the device would poll as above.

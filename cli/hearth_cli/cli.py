@@ -708,6 +708,13 @@ class UsageError(ApiError):
         super().__init__(2, message)
 
 
+def needs_current_password(cmd, body, err):
+    """A 400 that asks for the account's current password (current_password), on a command whose record takes it, when the
+    body did not carry it: the one refusal worth answering at the prompt."""
+    return (err.status == 400 and "(current_password)" in (err.message or "") and "current_password" not in (body or {})
+            and any(p.get("name") == "current_password" for p in cmd.secret_optional + cmd.secret_required))
+
+
 def run_ability(cmd, args, ctx):
     if cmd.one_file:
         return run_one_file(cmd, args, ctx)
@@ -730,8 +737,18 @@ def run_ability(cmd, args, ctx):
     if cmd.bytes and not output and cmd.stdout_default:
         output = "-"      # contacts export: a text file to pipe on, to standard output unless -o names a file
     # a file ability is asked for the bytes, JSON first so a refusal still comes in the server's words
-    _, data, _ = ctx.session().call(method, path, who=cmd.ability.get("who") or "signed-in", json=body or None, params=query or None,
-                                    accept="application/json, */*;q=0.5" if cmd.bytes or output else None)
+    def call(body):
+        return ctx.session().call(method, path, who=cmd.ability.get("who") or "signed-in", json=body or None, params=query or None,
+                                  accept="application/json, */*;q=0.5" if cmd.bytes or output else None)
+    try:
+        _, data, _ = call(body)
+    except ApiError as e:
+        # an account without a second factor proves its password for what outlives a sign-in or moves the recovery address
+        # (app passwords, personal tokens, set-account's recovery_email): the server says so, the password is asked for at the
+        # prompt (never an argument) and the call made once more -- --current-password asks up front
+        if not needs_current_password(cmd, body, e):
+            raise
+        _, data, _ = call(dict(body, current_password=read_secret("current password: ")))
     if isinstance(data, Bytes):
         # a list that answers text when asked for it (admin domains ls --format csv): to standard output, like a table
         return save_bytes(data, output if cmd.bytes else "-", ctx, fallback=_fallback_name(path, query))
