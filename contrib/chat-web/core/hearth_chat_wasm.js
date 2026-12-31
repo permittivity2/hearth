@@ -175,6 +175,30 @@ export class ChatClient {
         wasm.__wbg_chatclient_free(ptr, 0);
     }
     /**
+     * What this device knows of an account: `{"address", "known", "verified", "key_changed", "version", "devices":
+     * [{"device_id", "label", "kind"}]}` (`known: false` and nothing else when no list was taken in).
+     * @param {string} address
+     * @returns {string}
+     */
+    trust_info(address) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(address, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.chatclient_trust_info(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred2_0 = r0;
+            deferred2_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export2(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * The members not vouched for by their account's signed list (empty: all are).
      * @param {string} group_id
      * @returns {string}
@@ -203,6 +227,37 @@ export class ChatClient {
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
             wasm.__wbindgen_export2(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * @param {string} address
+     * @returns {boolean}
+     */
+    is_verified(address) {
+        const ptr0 = passStringToWasm0(address, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.chatclient_is_verified(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
+    }
+    /**
+     * Mark an account verified (the person compared the safety number) or not. Kept in the client's state (the trust
+     * store), so it is saved with [`ChatStore::save_client`]; a change of the account's identity key drops it.
+     * @param {string} address
+     * @param {boolean} verified
+     */
+    set_verified(address, verified) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(address, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.chatclient_set_verified(retptr, this.__wbg_ptr, ptr0, len0, verified);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
         }
     }
     /**
@@ -949,6 +1004,27 @@ export class ChatStore {
         wasm.__wbg_chatstore_free(ptr, 0);
     }
     /**
+     * Change the window (every-open | daily | weekly) and the wipe (0 = off, else at least 5). The store must be
+     * unlocked; the cached unlock goes (the next unlock writes one for the new window).
+     * @param {string} window
+     * @param {number} wipe_after
+     */
+    set_policy(window, wipe_after) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(window, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.chatstore_set_policy(retptr, this.__wbg_ptr, ptr0, len0, wipe_after);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * @returns {ChatClient | undefined}
      */
     load_client() {
@@ -1210,6 +1286,93 @@ export class ChatStore {
         }
     }
     /**
+     * Change the passcode, in three calls around the two WebCrypto signatures (the store is not rebuilt; the data
+     * key stays): `ch1 = begin_change_passcode(old_kind, old, new_kind, new, now, boot)`;
+     * `ch2 = continue_change_passcode(HMAC(key, ch1), now, boot)` (checks the old passcode: a wrong one counts like
+     * any wrong unlock); `finish_change_passcode(HMAC(key, ch2))`. The cached unlock goes.
+     * @param {string} old_kind
+     * @param {string} old
+     * @param {string} new_kind
+     * @param {string} _new
+     * @param {number} now_ms
+     * @param {string} boot
+     * @returns {Uint8Array}
+     */
+    begin_change_passcode(old_kind, old, new_kind, _new, now_ms, boot) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(old_kind, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(old, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passStringToWasm0(new_kind, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len2 = WASM_VECTOR_LEN;
+            const ptr3 = passStringToWasm0(_new, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len3 = WASM_VECTOR_LEN;
+            const ptr4 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len4 = WASM_VECTOR_LEN;
+            wasm.chatstore_begin_change_passcode(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, now_ms, ptr4, len4);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            if (r3) {
+                throw takeObject(r2);
+            }
+            var v6 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export2(r0, r1 * 1, 1);
+            return v6;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * @param {Uint8Array} mixed_new
+     */
+    finish_change_passcode(mixed_new) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passArray8ToWasm0(mixed_new, wasm.__wbindgen_export3);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.chatstore_finish_change_passcode(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * @param {Uint8Array} mixed_old
+     * @param {number} now_ms
+     * @param {string} boot
+     * @returns {Uint8Array}
+     */
+    continue_change_passcode(mixed_old, now_ms, boot) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passArray8ToWasm0(mixed_old, wasm.__wbindgen_export3);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len1 = WASM_VECTOR_LEN;
+            wasm.chatstore_continue_change_passcode(retptr, this.__wbg_ptr, ptr0, len0, now_ms, ptr1, len1);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            if (r3) {
+                throw takeObject(r2);
+            }
+            var v3 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export2(r0, r1 * 1, 1);
+            return v3;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * @param {string} ns
      * @param {string} key
      * @returns {Uint8Array | undefined}
@@ -1317,7 +1480,7 @@ export class ChatStore {
         }
     }
     /**
-     * Zero the keys in memory.
+     * Zero the keys in memory (the cached unlock, if the window keeps one, stays: see [`ChatStore::lock_hard`]).
      */
     lock() {
         wasm.chatstore_lock(this.__wbg_ptr);
@@ -1439,6 +1602,22 @@ export class ChatStore {
     is_locked() {
         const ret = wasm.chatstore_is_locked(this.__wbg_ptr);
         return ret !== 0;
+    }
+    /**
+     * Lock AND forget the cached unlock: the next open -- a reload in the same session included -- needs the passcode.
+     */
+    lock_hard() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.chatstore_lock_hard(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
     }
 }
 if (Symbol.dispose) ChatStore.prototype[Symbol.dispose] = ChatStore.prototype.free;

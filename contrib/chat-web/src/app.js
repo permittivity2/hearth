@@ -1,6 +1,6 @@
 // Hearth Chat in the browser: the page. It draws the screens and asks the Worker (worker.js) for everything else;
 // the WASM core, the keys and the encrypted store live there. Loaded by the chat site's shell as /app/app.js with
-// its Subresource Integrity hash; it fills <div id="chat-app" data-api data-live data-version [data-address]>.
+// its Subresource Integrity hash; it fills <div id="chat-app" data-api data-live data-version data-address>.
 //
 // Rules this file keeps (README.md, "What the page never does"): text is only ever set as text (no HTML sinks, Trusted
 // Types refuse them anyway), no inline style, no message text in a URL, a title, a notification or the console, and
@@ -17,7 +17,7 @@ const cfg = {
   api: D.api || '/api',
   live: D.live || '/api/live',
   version: D.version || '',
-  address: (D.address || document.querySelector('.menu-email')?.textContent || '').trim().toLowerCase(),
+  address: (D.address || '').trim().toLowerCase(),
   realm: location.hostname.replace(/^chat\./, ''),
 };
 const APP_BASE = new URL('./', import.meta.url);
@@ -196,7 +196,10 @@ function updateTitle() {
   const n = Math.max(unread, S.unseen);
   document.title = n ? `(${n}) ${baseTitle}` : baseTitle;
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { S.unseen = 0; updateTitle(); } });
+// back on the network, or the page looked at again: the worker catches up and reopens the live connection at once
+const wake = () => { if (S.phase === 'ready' && worker) call('wake').catch(() => {}); };
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { S.unseen = 0; updateTitle(); wake(); } });
+window.addEventListener('online', wake);
 
 // ---- routes (only ids in the URL: never text) -----------------------------------------------------------------------
 function route() {
@@ -901,7 +904,8 @@ function settingsView() {
       h('p', null, `Your passcode is ${l.kind === 'pin' ? 'a PIN' : l.kind === 'passphrase' ? 'a passphrase' : 'animals from the grid'}; chat asks for it ${words}, and always after the browser was closed. `,
         l.wipeAfter ? `After ${l.wipeAfter} wrong passcodes in a row, chat on this browser is erased.` : 'Wrong passcodes are never erased: each wrong guess past four waits longer.'),
       h('div', { class: 'form-actions' },
-        h('button', { class: 'btn', type: 'button', onclick: () => { lock.replaceWith(changeLockForm(l)); } }, 'Change passcode or lock setting'),
+        h('button', { class: 'btn', type: 'button', onclick: () => { lock.replaceWith(lockSettingForm(l)); } }, 'Change the lock setting'),
+        h('button', { class: 'btn', type: 'button', onclick: () => { lock.replaceWith(changePasscodeForm(l)); } }, 'Change the passcode'),
         h('button', { class: 'btn', type: 'button', onclick: async () => { S.info = await call('lock'); S.phase = 'locked'; render(); } }, icon('lock', 16), ' Lock now')));
   }).catch(() => {});
 
@@ -932,18 +936,54 @@ function settingsView() {
   return page;
 }
 
-function changeLockForm(l) {
-  const chooser = passcodeChooser({ initial: l.kind, lock: l });
+function lockSettingForm(l) {
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save the lock setting');
+  const win = h('fieldset', { class: 'hc-kinds' }, h('legend', { class: 'form-label' }, 'Ask for the passcode'),
+    ...[['every-open', 'Every time I open chat'], ['daily', 'Once a day'], ['weekly', 'Once a week']].map(([v, words]) => {
+      const id = nid('hc-win');
+      return h('label', { class: 'check', for: id }, h('input', { id, type: 'radio', name: 'hc-window', value: v, checked: l.window === v }), ` ${words}`);
+    }), h('p', { class: 'form-hint' }, 'Always after the browser was closed and opened again, whatever you choose here.'));
+  const wipeId = nid('hc-wipe');
+  const wipe = h('select', { id: wipeId, class: 'form-select' }, ...[[0, 'Never (wrong guesses only wait longer and longer)'], [5, 'After 5 wrong passcodes in a row'], [10, 'After 10'], [20, 'After 20']]
+    .map(([v, t]) => h('option', { value: String(v), selected: l.wipeAfter === v }, t)));
+  const form = h('form', { class: 'hc-section hc-lockform', novalidate: true, onsubmit: async (e) => {
+    e.preventDefault(); err.textContent = ''; btn.disabled = true;
+    try {
+      await call('setLock', { window: form.querySelector('input[name="hc-window"]:checked').value, wipeAfter: Number(wipe.value) });
+      S.flash = 'The new lock setting is in place.'; render();
+    } catch (x) { err.textContent = x.message; btn.disabled = false; }
+  } }, h('h3', null, 'Lock setting'), win,
+  h('div', { class: 'form-row' }, h('label', { class: 'form-label', for: wipeId }, 'Erase chat on this browser after wrong passcodes'), wipe),
+  h('div', { class: 'form-actions' }, btn, h('a', { class: 'btn btn-ghost', href: '#/settings', onclick: (e) => { e.preventDefault(); render(); } }, 'Cancel')), err);
+  return form;
+}
+
+function changePasscodeForm(l) {
+  const old = passcodeEntry(l.kind, { confirm: false, autocomplete: 'current-password' });
+  const chooser = passcodeChooser({ initial: l.kind, withLock: false });
   const err = h('p', { class: 'form-error', role: 'alert' });
   const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save the new passcode');
-  return h('form', { class: 'hc-section', novalidate: true, onsubmit: async (e) => {
+  return h('form', { class: 'hc-section hc-passform', novalidate: true, onsubmit: async (e) => {
     e.preventDefault(); err.textContent = '';
+    const o = old.value();
+    const op = problem(l.kind, o);
+    if (op) { err.textContent = `Your current passcode: ${op}`; return; }
     const v = chooser.read();
     if (v.error) { err.textContent = v.error; if (v.again) chooser.reset(); return; }
     btn.disabled = true; btn.classList.add('is-loading');
-    try { await call('changeLock', v); S.flash = 'The new passcode and lock setting are in place.'; render(); } catch (x) { err.textContent = x.message; btn.disabled = false; btn.classList.remove('is-loading'); }
-  } }, h('h3', null, 'A new passcode'), h('p', { class: 'form-hint' }, 'Choose it again (it may be the same one) with the lock setting you want. Forgetting it loses the messages on this browser.'),
-  chooser.el, h('div', { class: 'form-actions' }, btn, h('a', { class: 'btn btn-ghost', href: '#/settings', onclick: (e) => { e.preventDefault(); render(); } }, 'Cancel')), err);
+    try {
+      await call('changePasscode', { oldKind: l.kind, oldText: canonical(l.kind, o), kind: v.kind, text: v.text });
+      S.flash = 'The new passcode is in place.'; render();
+    } catch (x) {
+      err.textContent = /wrong passcode/i.test(x.message) ? 'That is not your current passcode.' : /try again/i.test(x.message) ? 'Too many wrong passcodes: wait a little.' : x.message;
+      old.reset(); btn.disabled = false; btn.classList.remove('is-loading');
+    }
+  } }, h('h3', null, 'Change the passcode'),
+  h('p', { class: 'form-hint' }, 'Your messages stay as they are; only the passcode that opens them changes. Forgetting the new one loses the messages on this browser.'),
+  h('h4', { class: 'form-label' }, 'Your current passcode'), old.el,
+  h('h4', { class: 'form-label' }, 'The new passcode'), chooser.el,
+  h('div', { class: 'form-actions' }, btn, h('a', { class: 'btn btn-ghost', href: '#/settings', onclick: (e) => { e.preventDefault(); render(); } }, 'Cancel')), err);
 }
 
 // what this browser loaded, hashed here, beside what the realm says it serves (/app/version)

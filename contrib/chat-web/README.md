@@ -9,6 +9,7 @@ another site. `docs/chat.md` ("The web client's files") is the server's side.
 |---|---|
 | `src/app.js` | the page: screens, routes (ids only in the URL), the alpha notice, the footer line, "Verify this page" |
 | `src/worker.js` | the dedicated Worker that holds the chat: the WASM, the store, the MLS state, the live connection |
+| `src/live.js` | the live connection: WebSocket, the long-poll fallback, the watchdog and wake-ups (below) |
 | `src/engine.js` | the engine around the core (`ChatClient`, `ChatStore`): first use, the lock, sync, sending, groups, safety numbers, settings; no DOM (the Node tests drive it) |
 | `src/idb.js` | the IndexedDB bridge of the encrypted store, and the non-extractable device key |
 | `src/passcode.js` | the passcode kinds, the browser's minimums (`Rules::web()`), the strength estimate (a port of the store's) |
@@ -41,8 +42,23 @@ has lost focus. Ask for it every open, once a day or once a week; **always after
 "boot session" is, in a browser, an id in `sessionStorage` that a new tab asks the open tabs for (BroadcastChannel)
 and makes anew when none answers. Known limit: a browser that restores a session on start ("continue where you left
 off") restores sessionStorage too. From the fifth wrong passcode each attempt waits longer (30 s, 1 min, 5 min ...);
-optionally the store erases itself after 5/10/20. One tab holds the store at a time (Web Locks); another tab says so
+optionally the store erases itself after 5/10/20. "Lock now" forgets the cached unlock (the core's `lock_hard`), so even a reload asks again. The lock setting changes in place (`set_policy`) and so does the passcode (the core's three-step change: the old passcode checked, the data key re-wrapped, nothing rebuilt). Verified marks live in the core's trust store (`set_verified`), which drops one when the person's identity key changes. One tab holds the store at a time (Web Locks); another tab says so
 and can take over.
+
+## Dropped connections (the rule; the apps and hearth-cli follow the same one)
+
+`src/live.js`, tested with a fake clock in `tests/live.test.mjs`:
+- **Watchdog.** The daemon sends a frame at least every 25 s (a `heartbeat` when nothing else). When **no frame of
+  any kind** has arrived for **60 s**, the client closes the socket itself and reconnects **at once** (backoff reset to
+  1 s), resuming from its cursor: a half-open connection (after a sleep, a NAT that forgot it) is not waited out.
+- **Wake.** On the `online` event and when the page becomes visible again after being hidden: one plain poll
+  (`chat-changes`) first so the screen is current, and the socket reopened at once without the backoff (a socket that
+  spoke in the last 30 s is kept). In the long-poll fallback the held `/wait` is aborted and re-issued at once.
+- **Otherwise** a drop waits 1, 2, 4 ... 60 s with jitter; two sockets that never open switch to the long poll for five
+  minutes, then the socket is tried again.
+- **The indicator** says `Live` (socket), `Connected` (long poll), `Reconnecting...` (in a gap: a drop, the watchdog,
+  a wake) or `Offline` (locked).
+- Nothing about the connection is logged, and no frame's content leaves the engine.
 
 ## The headers the chat site sends (the server's shell route and every file)
 
@@ -58,15 +74,14 @@ Cache-Control: no-cache            (the files: revalidated each load; /app/versi
 Content-Type: application/wasm     (hearth_chat_wasm_bg.wasm; text/javascript for .js, text/css for .css)
 ```
 
-The last two directives of the policy (Trusted Types) are **new** against `docs/chat.md` as built on `chat-m1`: the
-page creates exactly one policy, `hearth-chat`, which allows only the Worker's own URL; with them every HTML sink is
+The two Trusted Types directives are in the daemon's `csp()` since chat-m1 64a0a20. The page creates exactly one policy, `hearth-chat`, which allows only the Worker's own URL; with them every HTML sink is
 refused by the browser (Firefox 162 and Chromium enforce them; the theme's `shell.js` uses no sink). The browser tests
 run under them. The shell loads `/app/app.js` (and `/app/app.css`) with the manifest's integrity hashes.
 
 ## Tests
 
 ```
-node --test contrib/chat-web/tests/*.test.mjs      # Node 22: the QR encoder, the passcode rules, the alpha words, the engine with the real WASM through the relay stub
+node --test contrib/chat-web/tests/*.test.mjs      # Node 22: the QR encoder, the passcode rules, the alpha words, the live connection's rule (fake clock), the engine with the real WASM through the relay stub
 node contrib/chat-web/tests/e2e/run.mjs [DIR]      # headless Firefox (WebDriver BiDi, no dependency) through tests/harness/server.mjs; screenshots into DIR
 prove -l t/96-chat-web-client.t                    # the build, the manifest, the static rules
 ```

@@ -22,14 +22,14 @@ export class Api {
   constructor({ base = '/api', fetch: f = globalThis.fetch.bind(globalThis), headers = {} } = {}) {
     this.base = base; this.f = f; this.headers = headers; this.device = null;
   }
-  async call(method, path, body) {
+  async call(method, path, body, { signal } = {}) {
     const headers = { accept: 'application/json', ...this.headers };
     if (body !== undefined) headers['content-type'] = 'application/json';
     if (this.device) headers['x-hearth-device'] = this.device;
     let res;
     try {
       res = await this.f(this.base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body),
-        credentials: 'same-origin', cache: 'no-store', referrerPolicy: 'no-referrer', redirect: 'error' });
+        credentials: 'same-origin', cache: 'no-store', referrerPolicy: 'no-referrer', redirect: 'error', signal });
     } catch {
       throw new ApiError(0, 'The realm could not be reached. Check the connection; nothing was lost.');
     }
@@ -195,12 +195,28 @@ export class Engine {
     if (me) this.api.device = me.device_id;
     if (!me || !me.published || !this.client) await this.register();
     this.cursor = this.getJ('state', 'cursor') || '';
+    this.migrateVerified();
   }
-  lock() {
+  // an earlier build of this page kept verified marks in a namespace of its own: move them onto the core's trust store
+  // (once; a mark whose identity key changed since is dropped, as the core would have)
+  migrateVerified() {
+    const old = this.keysOf('verified');
+    if (!old.length) return;
+    for (const a of old) {
+      const v = this.getJ('verified', a);
+      const ident = this.getJ('ident', a);
+      if (v && ident && !ident.changed && ident.key === v.key) { try { this.client.set_verified(a, true); } catch { /* unknown to the core */ } }
+      this.del('verified', a);
+    }
+    return this.persist();
+  }
+  async lock() {
+    if (this.client) this.store.save_client(this.client);
     this.client?.free?.();
     this.client = null;
-    this.store.lock();
+    this.store.lock_hard();       // the cached unlock goes too: a reload in this session needs the passcode
     this.manualLock = true;
+    await this.idb.apply(JSON.parse(this.store.take_changes()));
     return this.info();
   }
 
@@ -221,27 +237,9 @@ export class Engine {
       if (page.cursor && (have === null || (seqNum(page.cursor) ?? 0) >= have)) { this.cursor = page.cursor; }
       return { events: [] };
     }
-    // a Welcome starts a new batch: the events before it are applied first (a removal drops the old MLS group, so a
-    // Welcome back into the same conversation in the same page is taken: see applyEvents)
-    const batches = [];
-    for (const it of items) { if (!batches.length || it.kind === 'welcome') batches.push([]); batches.at(-1).push(it); }
-    const r = { events: [], errors: [], lists_needed: [] };
-    const out = { touched: new Set(), commitFor: new Set(), arrived: 0 };
-    for (const batch of batches) {
-      // a Welcome into a conversation this device still holds an old MLS group of (it was removed while away and added
-      // back): the Welcome is the truth, the old group goes first (core 0.1.0 refuses the Welcome otherwise and spends
-      // the key package)
-      if (batch[0].kind === 'welcome' && JSON.parse(this.client.conversations()).some((g) => g.group_id === batch[0].group_id)) {
-        try { this.client.forget(batch[0].group_id); } catch { /* gone */ }
-      }
-      const one = JSON.parse(this.client.ingest(JSON.stringify({ items: batch })));
-      for (const a of one.lists_needed || []) await this.fetchTrust(a);
-      const o = await this.applyEvents(one.events, one.errors || []);
-      r.events.push(...one.events); r.errors.push(...(one.errors || [])); r.lists_needed.push(...(one.lists_needed || []));
-      for (const g of o.touched) out.touched.add(g);
-      for (const g of o.commitFor) out.commitFor.add(g);
-      out.arrived += o.arrived;
-    }
+    const r = JSON.parse(this.client.ingest(JSON.stringify({ items })));
+    for (const a of r.lists_needed || []) await this.fetchTrust(a);
+    const out = await this.applyEvents(r.events, r.errors || []);
     this.cursor = page.cursor || items[items.length - 1].seq;
     this.putJ('state', 'cursor', this.cursor);
     await this.persist();
@@ -267,7 +265,6 @@ export class Engine {
       const s = String(e);
       if (s.startsWith('identity-changed')) {
         this.putJ('ident', address, { key: a.identity_key, changed: true });
-        this.del('verified', address);
         this.emit('changed', { gids: [] });
         return 'changed';
       }
@@ -294,7 +291,6 @@ export class Engine {
     const commitFor = new Set();
     let arrived = 0;
     const metas = new Map();
-    const dropped = new Set();
     const M = (gid) => { if (!metas.has(gid)) metas.set(gid, this.meta(gid)); touched.add(gid); return metas.get(gid); };
     for (const e of events) {
       const gid = e.group_id;
@@ -346,23 +342,14 @@ export class Engine {
           if (a === this.address && e.removed_me) continue;
           this.addSystem(gid, now.has(a) ? `${a} removed a device.` : `${a} left the conversation.`);
         }
-        if (e.removed_me) {
-          m.active = false;
-          this.addSystem(gid, 'You are no longer in this conversation.');
-          // core 0.1.0 keeps the old MLS group of a removed device, and a Welcome into the same conversation later is
-          // then refused (GroupAlreadyExists, its key package spent): drop the MLS group at once; what this device kept
-          // of the conversation stays in the store and is listed as one it left
-          dropped.add(gid);
-        }
+        if (e.removed_me) { m.active = false; this.addSystem(gid, 'You are no longer in this conversation.'); }
         for (const p of e.problems || []) this.addSystem(gid, `Warning: a change was refused: ${p}`);
       } else if (e.type === 'proposal') {
         commitFor.add(gid);
       }
     }
     for (const err of errors) if (err.group_id && /not.*member|unlisted|ghost|forged/i.test(err.error || '')) this.addSystem(err.group_id, `Warning: ${err.error}`);
-    for (const gid of dropped) { try { this.client.forget(gid); } catch { /* gone */ } }
     for (const [gid, m] of metas) {
-      if (dropped.has(gid)) { this.putJ('conv', gid, m); continue; }
       m.people = this.people(gid);
       // every member is checked against its account's signed device list: fetch the lists this device lacks first
       for (const a of m.people) if (!this.getJ('ident', a)) { try { await this.fetchTrust(a); } catch { /* checked below */ } }
@@ -430,16 +417,6 @@ export class Engine {
         changed: others.some((a) => this.getJ('ident', a)?.changed),
       };
     });
-    const have = new Set(core.map((g) => g.group_id));
-    for (const gid of this.keysOf('conv')) {
-      if (have.has(gid)) continue;
-      const m = this.getJ('conv', gid);
-      if (!m) continue;
-      const people = m.people || [];
-      const others = people.filter((a) => a !== this.address);
-      out.push({ gid, title: this.title(m.name, people), named: !!m.name, request: false, active: false, people, others, unread: m.unread || 0,
-        last_ts: m.last_ts || 0, preview: m.preview || '', preview_mine: m.preview_from === this.address, group: others.length > 1 || !!m.name, changed: false });
-    }
     return out.sort((a, b) => b.last_ts - a.last_ts);
   }
   thread(gid, limit = 300) {
@@ -462,7 +439,7 @@ export class Engine {
       return { id: m.id, ts: m.ts, from: m.from, mine: m.from === this.address, kind: m.kind, text: m.text, deleted: !!m.deleted, edited: !!m.edited,
         state: m.state, quote, reactions: reacts[m.id] || {} };
     });
-    const idents = Object.fromEntries(conv.others.map((a) => [a, { ...(this.getJ('ident', a) || {}), verified: !!this.getJ('verified', a) }]));
+    const idents = Object.fromEntries(conv.others.map((a) => [a, { ...(this.getJ('ident', a) || {}), verified: this.client.is_verified(a) }]));
     return { ...conv, messages, idents, me: this.address };
   }
   async view(gid) {
@@ -678,12 +655,13 @@ export class Engine {
     const a = normAddr(address);
     const number = this.client.safety_number(a);
     const ident = this.getJ('ident', a) || {};
-    return { address: a, number, qr: `hcsn1:${number.replace(/\s+/g, '')}`, verified: !!this.getJ('verified', a), changed: !!ident.changed };
+    return { address: a, number, qr: `hcsn1:${number.replace(/\s+/g, '')}`, verified: this.client.is_verified(a), changed: !!ident.changed, trust: JSON.parse(this.client.trust_info(a)) };
   }
   async setVerified(address, yes) {
     const a = normAddr(address);
     const ident = this.getJ('ident', a);
-    if (yes) { if (!ident || ident.changed) throw new Error('Accept the new safety number first.'); this.putJ('verified', a, { key: ident.key, at: this.now() }); } else this.del('verified', a);
+    if (yes && (!ident || ident.changed)) throw new Error('Accept the new safety number first.');
+    this.client.set_verified(a, !!yes);
     await this.persist();
     this.emit('changed', { gids: [] });
   }
@@ -692,7 +670,6 @@ export class Engine {
     const ans = await this.api.call('GET', `/identity/${encodeURIComponent(a)}`);
     this.client.accept_identity_change(a, JSON.stringify(ans), this.now());
     this.putJ('ident', a, { key: ans.identity_key, changed: false });
-    this.del('verified', a);
     await this.persist();
     await this.sync();
     this.emit('changed', { gids: [] });
@@ -722,35 +699,25 @@ export class Engine {
     return { kind: st.kind, window: st.window, wipeAfter: st.wipe_after || 0 };
   }
 
-  // A new passcode and/or lock setting. The store's WASM surface (core 0.1.0) has no set_policy / change_passcode yet,
-  // so this makes a new store with the new settings and the same device key, copies every value this device keeps
-  // into it, rebuilds the search index, and swaps the IndexedDB records in one transaction.
-  async changeLock({ kind, text, window, wipeAfter = 0 }) {
-    const data = [];
-    const nss = ['state', 'conv', 'mid', 'ident', 'verified'];
-    for (const g of this.keysOf('conv')) nss.push(`msg:${g}`, `react:${g}`);
-    for (const ns of nss) for (const k of this.keysOf(ns)) { const v = this.store.get(ns, k); if (v) data.push([ns, k, v]); }
-    const s2 = this.w.ChatStore.load('[]');
-    const ch = s2.begin_create(kind, text, window, wipeAfter);
-    s2.finish_create(await this.mix(ch), this.now(), this.boot);
-    for (const [ns, k, v] of data) s2.put(ns, k, v);
-    s2.save_client(this.client);
-    for (const [ns, , v] of data) {
-      if (!ns.startsWith('msg:')) continue;
-      const m = JSON.parse(dec.decode(v));
-      if (m.text && m.kind !== 'system' && !m.deleted) s2.index(m.id, m.text);
-    }
-    const old = this.store;
-    this.store = s2;
-    const st = JSON.parse(s2.status(this.now(), this.boot));
-    if (st.window !== 'every-open') {
-      const c2 = s2.session_challenge(this.now(), this.boot);
-      s2.cache_unlock(await this.mix(c2), this.now(), this.boot);
-    }
-    const c = JSON.parse(s2.take_changes());
-    await this.idb.replaceAll(c.changes);
-    old.lock();
-    old.free?.();
+  // The lock setting: the window and the wipe (the store unlocked). The cached unlock goes with it; one is written
+  // again for the new window.
+  async setLock({ window, wipeAfter = 0 }) {
+    this.store.set_policy(window, wipeAfter);
+    await this.persist();
+    await this.cacheUnlock();
+    return this.lockSettings();
+  }
+  // A new passcode, in the core's three steps around the two device-key signatures; the data key and every record
+  // stay. The old passcode is checked (a wrong one counts like a wrong unlock).
+  async changePasscode({ oldKind, oldText, kind, text }) {
+    let ch2;
+    try {
+      const ch1 = this.store.begin_change_passcode(oldKind, oldText, kind, text, this.now(), this.boot);
+      ch2 = this.store.continue_change_passcode(await this.mix(ch1), this.now(), this.boot);
+    } catch (e) { await this.afterFailure(); throw e; }
+    this.store.finish_change_passcode(await this.mix(ch2));
+    await this.persist();
+    await this.cacheUnlock();
     return this.lockSettings();
   }
 

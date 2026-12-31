@@ -135,6 +135,9 @@ try {
   const sa = await ba.ev(ta, `[...document.querySelectorAll('.hc-safety span')].map((s) => s.textContent).join(' ')`);
   const sb = await bb.ev(tb, `[...document.querySelectorAll('.hc-safety span')].map((s) => s.textContent).join(' ')`);
   check(/^(\d{5} ){11}\d{5}$/.test(sa) && sa === sb, 'both browsers show the same safety number');
+  await a.clickText(ta, '.hc-page button', 'mark as verified');
+  await ba.waitFor(ta, `document.querySelector('.hc-page .pill--ok')?.textContent === 'Verified'`, 'verified', 30000);
+  check(true, 'marked verified (kept in the core\'s trust store)');
 
   // verify this page against the daemon's manifest
   await bh.hash(tb, '#/verify-page');
@@ -151,6 +154,9 @@ try {
   await bb.waitFor(tb, `[...document.querySelectorAll('.hc-section button')].some((x) => x.textContent.includes('Lock now'))`, 'settings');
   await bh.clickText(tb, '.hc-section button', 'Lock now');
   await bb.waitFor(tb, `!!document.querySelector('.hc-lock')`, 'locked');
+  await bb.reload(tb);
+  await bb.waitFor(tb, `!!document.querySelector('.hc-layout, .hc-lock')`, 'after reload');
+  check(await bb.ev(tb, `!!document.querySelector('.hc-lock')`), 'after Lock now a reload in the same session asks for the passcode (lock_hard)');
   await bh.fill(tb, '.hc-lock input[type=password]', '99998888');
   await bh.click(tb, '.hc-lock button[type=submit]');
   await bb.waitFor(tb, `document.querySelector('.hc-lock .form-error')?.textContent.includes('not the passcode')`, 'wrong refused', 30000);

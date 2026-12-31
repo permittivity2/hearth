@@ -188,21 +188,50 @@ test('the lock: reload, wrong passcodes counted with growing delays, the right o
   people.ann = a2;
 });
 
-test('changing the passcode and the lock setting keeps everything', async () => {
+test('changing the lock setting and the passcode keeps everything (the core\'s calls, no rebuild)', async () => {
   const { bob } = people;
   const before = bob.thread(people.gid).messages.length;
-  const s = await bob.changeLock({ kind: 'animals', text: 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon', window: 'weekly', wipeAfter: 10 });
+  const recsBefore = (await bob.idb.records()).length;
+  assert.deepEqual(await bob.setLock({ window: 'weekly', wipeAfter: 10 }), { kind: 'pin', window: 'weekly', wipeAfter: 10 });
+  await assert.rejects(() => bob.changePasscode({ oldKind: 'pin', oldText: '11112222', kind: 'animals', text: 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon' }), /wrong|passcode/i);
+  assert.equal(bob.info().status.failed, 1, 'a wrong current passcode counts like a wrong unlock');
+  const s = await bob.changePasscode({ oldKind: 'pin', oldText: '27182818', kind: 'animals', text: 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon' });
   assert.deepEqual(s, { kind: 'animals', window: 'weekly', wipeAfter: 10 });
+  assert.ok(Math.abs((await bob.idb.records()).length - recsBefore) < 5, 'the store was not rebuilt');
   const b2 = engine('bob@example.com', bob.idb, 'boot-9');
   await b2.open();
   await assert.rejects(() => b2.unlock('pin', '27182818'));
   await b2.unlock('animals', 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon');
   assert.equal(b2.thread(people.gid).messages.length, before);
-  assert.equal(b2.search('hello').length, 2, 'the search index was rebuilt');
+  assert.equal(b2.search('hello').length, 2, 'the search index is intact');
   await people.ann.send(people.gid, 'still there?');
   await b2.sync();
   assert.ok(b2.thread(people.gid).messages.some((m) => m.text === 'still there?'));
-  people.bob = b2;
+  // Lock now is lock_hard: the same session needs the passcode again
+  const b3 = engine('bob@example.com', bob.idb, 'boot-9');
+  assert.equal((await b3.open()).status.resumable, true, 'weekly: the same session reopens without the passcode');
+  await b2.lock();
+  const b4 = engine('bob@example.com', bob.idb, 'boot-9');
+  assert.equal((await b4.open()).status.resumable, false, 'after Lock now, a reload in the same session asks for the passcode');
+  await b4.unlock('animals', 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon');
+  people.bob = b4;
+});
+
+test('verified marks live in the core\'s trust store; an older build\'s marks are moved there once', async () => {
+  const { ann } = people;
+  assert.equal(ann.client.is_verified('bob@example.com'), true);
+  assert.equal(JSON.parse(ann.client.trust_info('bob@example.com')).verified, true);
+  assert.equal(ann.keysOf('verified').length, 0, 'no side store');
+  await ann.setVerified('bob@example.com', false);
+  const ident = ann.getJ('ident', 'bob@example.com');
+  ann.putJ('verified', 'bob@example.com', { key: ident.key, at: 1 });   // what the earlier build kept
+  await ann.persist();
+  const a2 = engine('ann@example.com', ann.idb, 'boot-1');
+  await a2.open();
+  await a2.unlock('animals', ANN_ANIMALS);
+  assert.equal(a2.client.is_verified('bob@example.com'), true, 'migrated');
+  assert.equal(a2.keysOf('verified').length, 0, 'and the old namespace emptied');
+  people.ann = a2;
 });
 
 test('wipe after N wrong passcodes erases the store on this browser', async () => {

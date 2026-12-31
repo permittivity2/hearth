@@ -1,4 +1,4 @@
-// A copy of hearth-chat-core's tests/relay-stub/relay.mjs at core commit 1cd05ead97426389635f1e068f2eb955a601de95
+// A copy of hearth-chat-core's tests/relay-stub/relay.mjs at core commit 1cd05ead97426389635f1e068f2eb955a601de95 (unchanged at 94fffd4)
 // (the model of the relay the core's own tests use), for this web client's tests; refresh it with the core.
 // A stand-in for the realm's chat relay (hearthd's `chat` feature), in plain Node with no dependencies: the M1
 // relay contract of docs/relay-contract-m1.md (and M0's abilities), in memory. It exists so the core's clients --

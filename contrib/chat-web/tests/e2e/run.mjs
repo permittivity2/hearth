@@ -32,7 +32,8 @@ w.initSync({ module: fs.readFileSync(path.join(top, 'core/hearth_chat_wasm_bg.wa
 
 const CANARY = `HEARTH-PLAINTEXT-CANARY-browser-${Date.now()}`;
 const ANN = ['dog', 'cat', 'gerbil', 'hamster', 'monkey', 'elephant', 'giraffe', 'penguin', 'badger'];
-const BOB_PIN = '27182818';
+const BOB_PIN0 = '27182818';
+const BOB_PIN = '61803398';
 let failures = 0;
 const results = [];
 const check = (ok, what) => { results.push(`${ok ? 'ok' : 'NOT OK'} - ${what}`); console.log(results.at(-1)); if (!ok) failures++; };
@@ -198,7 +199,7 @@ try {
   await click(tb, '.hc-kind input[value=pin]');
   await fillAll(tb, '.hc-entry input[type=password]', '123456');
   check((await text(tb, '.hc-strength')).includes('weak'), 'a straight-run PIN is called weak');
-  await fillAll(tb, '.hc-entry input[type=password]', BOB_PIN);
+  await fillAll(tb, '.hc-entry input[type=password]', BOB_PIN0);
   await shootAll(tb, '04-setup-pin', null, { full: true });
   await click(tb, 'input[name=hc-window][value=daily]');
   await click(tb, '.hc-setup button[type=submit]');
@@ -276,6 +277,11 @@ try {
   await noConfirm(ta);
   await b.ev(ta, `[...document.querySelectorAll('.hc-person')].find((li) => li.innerText.includes('cat@example.com')).querySelector('button').click()`);
   await b.waitFor(ta, `!document.querySelector('.hc-people').innerText.includes('cat@example.com')`, 'cat removed');
+  // cat (online) sees its removal before it is added back. (The relay stub forgets a removed device's first
+  // membership when it is added again, so a device away for both would get only the Welcome, which core 0.1.0
+  // refuses while it still holds the conversation: reported.)
+  await cat.sync();
+  check(cat.conversations().find((c) => c.gid === gidG)?.active === false, 'cat learned it was removed');
   await fill(ta, '.hc-page input[type=email]', 'cat@example.com');
   await clickText(ta, '.hc-page button', 'Add');
   await b.waitFor(ta, `document.querySelector('.hc-people').innerText.includes('cat@example.com')`, 'cat added back');
@@ -356,14 +362,41 @@ try {
   await b.waitFor(tb, `[...document.querySelectorAll('.hc-section button')].some((x) => x.textContent.includes('Lock now'))`, 'lock now');
   await clickText(tb, '.hc-section button', 'Lock now');
   await b.waitFor(tb, `!!document.querySelector('.hc-lock')`, 'locked');
+  await b.reload(tb);
+  await b.waitFor(tb, `!!document.querySelector('.hc-layout') || !!document.querySelector('.hc-lock')`, 'after reload');
+  check(await q(tb, '.hc-lock'), 'after Lock now, a reload in the same session asks for the passcode (lock_hard)');
   await fill(tb, '.hc-lock input[type=password]', '11112222');
   await click(tb, '.hc-lock button[type=submit]');
   await b.waitFor(tb, `document.querySelector('.hc-lock .form-error')?.textContent.includes('not the passcode')`, 'wrong PIN refused');
   check((await text(tb, '.hc-wait')).includes('1 wrong passcode'), 'the wrong passcode is counted and said');
-  await fill(tb, '.hc-lock input[type=password]', BOB_PIN);
+  await fill(tb, '.hc-lock input[type=password]', BOB_PIN0);
   await click(tb, '.hc-lock button[type=submit]');
   await b.waitFor(tb, `!!document.querySelector('.hc-layout')`, 'unlocked');
   check(true, 'the right PIN opens it');
+  // change the passcode (the core's three steps; the messages stay) and the lock setting
+  await hash(tb, '#/settings');
+  await b.waitFor(tb, `[...document.querySelectorAll('.hc-section button')].some((x) => x.textContent.includes('Change the passcode'))`, 'settings again');
+  await clickText(tb, '.hc-section button', 'Change the passcode');
+  await b.waitFor(tb, `!!document.querySelector('.hc-passform')`, 'the passcode form');
+  await shootAll(tb, '20-change-passcode', null, { full: true });
+  await b.ev(tb, `(() => { const i = document.querySelectorAll('.hc-passform input[type=password]'); i[0].value = '00001111'; i[1].value = i[2].value = ${JSON.stringify(BOB_PIN)}; return true; })()`);
+  await click(tb, '.hc-passform button[type=submit]');
+  await b.waitFor(tb, `document.querySelector('.hc-passform .form-error')?.textContent.includes('not your current passcode')`, 'wrong current passcode refused', 30000);
+  check(true, 'a wrong current passcode is refused');
+  await b.ev(tb, `(() => { const i = document.querySelectorAll('.hc-passform input[type=password]'); i[0].value = ${JSON.stringify(BOB_PIN0)}; i[1].value = i[2].value = ${JSON.stringify(BOB_PIN)}; return true; })()`);
+  await click(tb, '.hc-passform button[type=submit]');
+  await b.waitFor(tb, `document.querySelector('.hc-pane .banner')?.textContent.includes('new passcode')`, 'passcode changed', 30000);
+  check(true, 'the passcode changed in place');
+  await clickText(tb, '.hc-section button', 'Change the lock setting');
+  await b.waitFor(tb, `!!document.querySelector('.hc-lockform')`, 'the lock form');
+  await shootAll(tb, '21-lock-setting', null, { full: true });
+  await click(tb, '.hc-lockform input[name=hc-window][value=weekly]');
+  await click(tb, '.hc-lockform button[type=submit]');
+  await b.waitFor(tb, `document.querySelector('.hc-pane .banner')?.textContent.includes('lock setting')`, 'lock setting saved', 30000);
+  check((await text(tb, '.hc-pane')).includes('once a week'), 'the lock setting changed to once a week');
+  await b.reload(tb);
+  await b.waitFor(tb, `!!document.querySelector('.hc-layout') || !!document.querySelector('.hc-lock')`, 'after reload 2');
+  check(await q(tb, '.hc-layout'), 'within the new window a reload in the same session opens without the passcode');
   // a browser restart: every tab of the origin closed, a new one opened (a new browser session): the passcode again
   await b.close(tb);
   const tb2 = await b.newTab();
