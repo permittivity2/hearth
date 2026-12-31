@@ -1,3 +1,32 @@
+hearthd (0.145.0) unstable; urgency=medium
+
+  * contacts, Merge & fix: the "sure" tier is now only the same e-mail
+    address under names that agree (middle initials agree, "John Smith"
+    and "John Smith Jr" do not); a shared phone alone, a shared name alone
+    or one address under two names (a family address) is "likely" and is
+    never merged by Merge all; Merge all re-checks each queued pair against
+    the current rule just before merging and skips it with a stated reason.
+    A merge no longer rewrites the kept card: its lines stay byte for byte,
+    the other card's missing lines (with their own parameters and groups)
+    are added, everything else on the other card (anniversaries, related
+    names, IMPP, GEO, ...) is carried over, and the most recently updated
+    card is the one kept.
+  * contacts import: vCard 2.1 exports (Android, Outlook) are converted to
+    3.0 before writing; after each import the files written are compared
+    with what Radicale lists, a card Radicale cannot read is counted failed
+    with its reason, kept for the failed-cards download and hidden so its
+    UID is free again; `hearth contacts verify <email>` lists such files;
+    the doctor notes Radicale's 'Skip broken item' lines; a regenerated
+    export with a new REV/PRODID no longer imports as duplicates (also for
+    cards imported by 0.138); the scan of a hostile 50 MB file takes
+    seconds and never holds the daemon for more than ~70 ms.
+  * contacts: Restore twice no longer makes a second copy; a world-readable
+    AI token is a doctor problem; Markdown export cannot produce links;
+    the card cache is also bounded by bytes (`features.contacts.cache_bytes`,
+    256M); leftover import temp files are swept; a big import reads
+    Radicale's book once after the first batch and once at the end.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 31 Dec 2026 16:44:32 -0600
 hearthd (0.144.0) unstable; urgency=medium
 
   * chat (an independent review's findings): an unanswered message request
