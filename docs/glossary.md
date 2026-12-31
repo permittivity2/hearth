@@ -85,6 +85,19 @@ An administrator's harsh stop (status `disabled`, the admin page's Suspend, `hea
 mail in or out, until unsuspended. Not the same as a **lock**, which keeps the mailbox taking mail and which the owner can
 undo. **Archive** is a suspension meant to stay, out of the day-to-day lists.
 
+## message request
+
+A chat conversation started by someone the account has not chatted with (stage M1 of the chat plan, `docs/chat.md` "Who
+may chat with whom"): it waits in the account's Requests until the account accepts it (or replies), declines it or
+blocks the one who started it -- who is told nothing either way. Not to be confused with a **request** of the admin page
+(`fleet.requests`, a button press waiting for a node).
+
+## chat device
+
+One phone, browser or terminal that chats as an account: its own MLS member in every conversation of the account
+(`chat.devices`). Today a list of its own beside the account's devices (`docs/notifications.md` "Relation to the chat's
+devices").
+
 ## ability
 One thing the API can do, at `api.<base domain>/api/v1/...`; the reference lists the abilities the signed-in
 account may use (`docs/api.md`). hearth-cli turns each ability into a command and keeps one profile per realm.

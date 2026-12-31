@@ -4816,6 +4816,317 @@
       "who" : "signed-in"
     },
     {
+      "id" : "chat-identity-set",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The Ed25519 public key, 32 bytes, base64.",
+          "in" : "body",
+          "name" : "identity_key",
+          "required" : true
+        },
+        {
+          "about" : "The signed device list (CBOR, format-v1 section 8), base64.",
+          "in" : "body",
+          "name" : "device_list",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/identity",
+      "scope" : "write",
+      "summary" : "Publish the account's chat identity key (public) and the list of its devices that key signed.",
+      "title" : "Publish my chat identity",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-identity",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The exact address.",
+          "in" : "path",
+          "name" : "address",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/identity/{address}",
+      "scope" : "read",
+      "summary" : "An address's chat identity key and signed device list: what an app checks a person's devices against.",
+      "title" : "Show a chat identity",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-proposal",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The conversation's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The conversation's epoch now.",
+          "in" : "body",
+          "name" : "epoch",
+          "required" : true
+        },
+        {
+          "about" : "The proposal, base64.",
+          "in" : "body",
+          "name" : "body",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/conversations/{id}/proposals",
+      "scope" : "write",
+      "summary" : "Post an MLS proposal -- in M1 a leave: this device's account asks to be removed; a member commits it.",
+      "title" : "Propose a change (leave)",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-settings",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/chat/settings",
+      "scope" : "read",
+      "summary" : "Who may start a chat with you, whether strangers land in Requests, whom you blocked, your contacts list for chat.",
+      "title" : "Show my chat settings",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-settings-set",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "anyone or known.",
+          "in" : "body",
+          "name" : "who_may_start",
+          "required" : false
+        },
+        {
+          "about" : "true or false: whether a stranger's first conversation waits in Requests.",
+          "in" : "body",
+          "name" : "message_requests",
+          "required" : false
+        },
+        {
+          "about" : "Addresses to block.",
+          "in" : "body",
+          "name" : "block",
+          "required" : false
+        },
+        {
+          "about" : "Addresses to unblock.",
+          "in" : "body",
+          "name" : "unblock",
+          "required" : false
+        },
+        {
+          "about" : "Addresses to add to the chat contacts list.",
+          "in" : "body",
+          "name" : "contacts_add",
+          "required" : false
+        },
+        {
+          "about" : "Addresses to take off it.",
+          "in" : "body",
+          "name" : "contacts_remove",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/chat/settings",
+      "scope" : "write",
+      "summary" : "Set who may start a chat with you, message requests on or off; block or unblock addresses; add to or take from your chat contacts.",
+      "title" : "Change my chat settings",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-lookup",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The exact address.",
+          "in" : "query",
+          "name" : "address",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/lookup",
+      "scope" : "read",
+      "summary" : "An exact address: is it an account, may you start a chat with it, has it a chat identity.",
+      "title" : "Look up an address for chat",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-requests",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/chat/requests",
+      "scope" : "read",
+      "summary" : "Conversations someone you have not chatted with started with you, waiting for your accept, decline or block.",
+      "title" : "List my message requests",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-request-accept",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The conversation's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/requests/{id}/accept",
+      "scope" : "write",
+      "summary" : "Take the conversation: it moves out of Requests, and its starter becomes someone you have chatted with.",
+      "title" : "Accept a message request",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-request-decline",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The conversation's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/requests/{id}/decline",
+      "scope" : "write",
+      "summary" : "Say no: nothing more of the conversation reaches your devices. The starter is not told.",
+      "title" : "Decline a message request",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-request-block",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The conversation's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/requests/{id}/block",
+      "scope" : "write",
+      "summary" : "Decline, and block the one who started it: they find you nowhere from now on and are told nothing.",
+      "title" : "Block a message request",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-report",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The conversation's id.",
+          "in" : "body",
+          "name" : "group_id",
+          "required" : true
+        },
+        {
+          "about" : "The device that sent the message.",
+          "in" : "body",
+          "name" : "reported_device",
+          "required" : true
+        },
+        {
+          "about" : "spam, abuse, harassment, illegal or other.",
+          "in" : "body",
+          "name" : "reason",
+          "required" : false
+        },
+        {
+          "about" : "Your own words, up to 1000 characters.",
+          "in" : "body",
+          "name" : "comment",
+          "required" : false
+        },
+        {
+          "about" : "What the app packs: the message, its signature, the sender's credential; base64, 64 KB at most.",
+          "in" : "body",
+          "name" : "proof",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/chat/reports",
+      "scope" : "write",
+      "summary" : "Send the realm's administrators a message you received, as proof: the one way readable chat text ever reaches the server.",
+      "title" : "Report a message",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "chat-web-version",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/chat/app/version",
+      "scope" : "read",
+      "summary" : "What the realm serves as the chat web client: every file with its sha256, the manifest's own hash, the core version.",
+      "title" : "The chat web client's files",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "admin-chat-status",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/chat",
+      "scope" : "admin",
+      "summary" : "The realm's chat in counts only: devices, conversations, stored posts and bytes, the oldest undelivered, open reports.",
+      "title" : "Chat in numbers",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-chat-reports",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "open (the default), resolved, dismissed or all.",
+          "in" : "query",
+          "name" : "state",
+          "required" : false
+        },
+        {
+          "about" : "How many, newest first: 1 to 200 (50).",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/chat/reports",
+      "scope" : "admin",
+      "summary" : "The reports members sent: who reported whom, in which conversation, why, the reporter's words and proof.",
+      "title" : "List chat abuse reports",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-chat-report",
+      "method" : "PATCH",
+      "params" : [
+        {
+          "about" : "The report's number.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "resolved, dismissed or open.",
+          "in" : "body",
+          "name" : "state",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/chat/reports/{id}",
+      "scope" : "admin",
+      "summary" : "Mark a report resolved or dismissed (or open again).",
+      "title" : "Resolve a chat abuse report",
+      "who" : "admin"
+    },
+    {
       "id" : "devices",
       "method" : "GET",
       "params" : [

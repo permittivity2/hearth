@@ -5,12 +5,14 @@
 `chat.<base_domain>`, behind the login. It has two halves:
 
 - **The page.** `chat.<base_domain>/` is one page in the realm's look -- the shared header with the app launcher and the
-  account menu, the skin's stylesheet and footer (`docs/theme.md`) -- whose body says:
+  account menu, the skin's stylesheet and footer (`docs/theme.md`). Until the web client's files are on the node (see
+  "The web client's files" below) its body says:
 
   > Coming end of Q1 2027 or before
 
-  Every visitor sees that page until the web client ships (stage M1 of the chat plan), whatever else is switched on. A
-  visitor who is not signed in is sent to the login and comes back to the page afterwards, as on every app.
+  Once they are, the same address serves the web client's shell. A visitor who is not signed in is sent to the login and
+  comes back to the page afterwards, as on every app. Every answer of the chat site carries a strict
+  Content-Security-Policy (below).
 
 - **The relay** (stage M0 of the chat plan, off by default). Hearth Chat is **end-to-end encrypted** with MLS (RFC 9420):
   all the crypto runs on the people's own devices, in the shared client library `hearth-chat-core` (Rust, OpenMLS; its
@@ -74,11 +76,191 @@ the order they were given and a device's cursor never skips one.
 - **The membership change is said in clear** (`added_devices`, `removed_devices`); every member's app checks it against
   the commit itself and refuses a commit it does not match. A lying server can delay or drop, never add a member.
 - **A removed device** receives the commit that removed it (so it learns it was removed) and nothing after it; its
-  posts are refused. A device removed from its account (`chat-device-remove`) gets nothing at all any more.
+  posts are refused. **Added again later** (a fresh key package, a new Welcome), its old span is kept (`chat.member_spans`,
+  schema 002): `chat-changes` hands it everything up to and including the commit that removed it, then the Welcome of its
+  new membership, then what follows -- nothing posted while it was out (nor the commit that added it again), no gap and
+  no repeat in the cursor. The span goes once the device has acked past it, or after the retention. A device removed from its account (`chat-device-remove`) gets nothing at all any more.
 - **Idempotent sends.** `client_id` is the app's own random key for a post, unrelated to the message's id inside the
   encryption: the same one again answers the first post's number and stores nothing.
-- **Clean-up** (`Hearth::Chat::Store::prune`; its timer is stage M1): a post every member device has acked goes, and so
-  does anything older than 30 days.
+- **Clean-up** (`Hearth::Chat::Store::prune`, once a minute: below): a post every member device has acked goes, and so
+  does anything older than `retention_days` (30) -- the plan's DECIDE 8: ciphertext is kept until every device has it or
+  30 days. Welcomes past the same days, the rate counters' old windows, and attachments past `attachment_days` (45; the
+  attachments themselves are stage M3, the clean-up's hook for their blobs is there).
+
+## Who may chat with whom (stage M1)
+
+The plan's DECIDE 4, as built:
+
+The shapes follow hearth-chat-core's relay contract (`docs/relay-contract-m1.md` in the core's repository; the core is
+the reference).
+
+- **Exact addresses only.** `chat-lookup?address=` answers `{address, exists, accepts, has_identity, available}`:
+  `exists` an active account, `accepts` the caller may start a conversation with it, `has_identity` it published a chat
+  identity, `available` all that and a chat device with a key package left (never the caller's own). **An account that
+  blocked the caller answers exactly as an address the realm does not have** (everything false). One that takes chats
+  only from people it knows says `exists: true, accepts: false` (the contract). No search, no suggestions.
+  `chat-keypackages-claim` follows the same rule: such an account comes back in `refused` (none of its key packages
+  handed out), a blocker in `missing` exactly as an unknown address.
+- **Each account chooses** (`chat-settings-set`): `who_may_start` = `anyone` (the default) or `known` -- only people it
+  has, or had, a conversation with (both accounts members or asked in one; a declined or never-delivered conversation does
+  not count; a conversation one started with the other does) or put on its chat contacts list (the plan's words
+  `anyone_in_realm` and `contacts_or_chatted` are taken for the same two) (`contacts_add`/`contacts_remove`: the apps fill it from the
+  person's contacts with their say-so; the server keeps only accounts of the realm, an address that is no account is passed
+  over without a word).
+- **Message requests** (`message_requests`, on by default). A conversation started by someone the account has not chatted
+  with lands in its **Requests**: the account's devices still get the Welcome and the messages (so the app can show what
+  was sent; the Welcome item says `request: true`, `chat-conversations` says `state: request` and `added_by`), and the
+  account answers with `chat-request-accept`, `-decline` or `-block` (`chat-requests` lists them). **Replying accepts.**
+  Declining ends the account's devices' membership at the last post (nothing more reaches them; their Welcomes go);
+  blocking declines and blocks the one who added it. **The starter is told nothing either way.**
+- **Blocks** (`block`/`unblock` in the settings, or a blocked request): the blocked account finds the blocker nowhere
+  (above), a conversation it starts with the blocker's devices anyway is made without a word and never delivered to them,
+  and in a conversation they share its **messages** are not delivered to the blocker (its commits are: every member needs
+  them to keep the group's keys).
+- **Groups** are 50 people (accounts) at most (`max_members`; past it 400 `{"error": "a conversation holds 50 people"}`);
+  another device of a member is no new person.
+- **A Welcome item** carries `request: true|false` (the account's standing in that conversation: decided before the new
+  membership is written, false for the account's own devices; once accepted it reads false) and `sender_device`.
+- **Limits per account** (`features.chat.limits`; 0 = none), a 429 with `retry_after` and `Retry-After` past each:
+  `conversations_per_day` 50, `messages_per_minute` 120 (commits count; a retry of a post that went through does not),
+  `lookups_per_hour` 200 (a lookup, and every address of a key package claim), `reports_per_day` 20.
+- **A suspended, archived or locked account posts nothing** (403 with the reason: `docs/login.md` "Locking an account"),
+  and its live connections are closed at the next heartbeat.
+
+## Abuse reports (stage M1; the signature check M4)
+
+`chat-report` (a device of a member): `{group_id, reported_device, reason: spam|abuse|harassment|illegal|other, comment,
+proof}`. The proof is what the reporter's app packs -- the decrypted message, its MLS signature, the sender's credential --
+the **one** way readable chat text reaches the server, and only because a member chose to send it (64 KB at most). The
+server checks both devices are in the conversation; checking the signatures (that the device really wrote it) is stage
+M4, until then `verified` is false. The administrator reads them with `admin-chat-reports` (audited
+`chat.reports.read`) and closes them with `admin-chat-report` (`resolved`, `dismissed`, or `open` again; audited). A
+report changes nobody's standing by itself; the reported account is not told.
+
+## Delivery: the long poll, the live connection, NOTIFY (stage M1)
+
+- **Every post sends `NOTIFY hearth_chat, 'g.<conversation id>.<seq>'`** inside its transaction, so PostgreSQL hands it
+  to every chat daemon of the realm at the commit. Each daemon holds **one** extra database connection that LISTENs --
+  only while someone waits on it (`Hearth::Chat::Live`) -- and wakes its waiters whose device is a member of that
+  conversation; they read their page from the database themselves. A post on one chat node wakes a waiter on another at
+  once (`t/95-chat-m1-relays.t`: two daemons, two processes, one database, ~20 ms).
+- **Through nginx** the chat site has its own location for `/api/live` with the upgrade (HTTP/1.1, the client's `Upgrade`
+  and `Connection` headers, no buffering, read and send timeouts of 120 s against the 25-second heartbeat; the module's
+  site says `websocket: ['/api/live']`, `Hearth::Web` renders it), behind the same login check as the rest of the site.
+- **The fallback.** Every waiter is also looked for every `wake_fallback_seconds` (5) in case a notification was lost,
+  and every second while the LISTEN connection is down (it reconnects by itself every 5 s; `/healthz` says `live:
+  listening|idle|down`, the doctor and the alert ChatLiveConnectionDown say it too).
+- **`chat-wait`** (the long poll, through the API or at `chat.<bd>/api/wait`) is woken this way.
+- **Caps.** One daemon holds `max_connections` (2000) long polls and sockets, one account `max_connections_per_account`
+  (30); past them 503 (the node) or 429 (the account), both with `Retry-After: 5`, a WebSocket refused at the handshake.
+
+### The live connection (WebSocket)
+
+`wss://chat.<base_domain>/api/live?since=<cursor>[&device=<device id>]` -- straight at the chat site (the API does not
+relay it). An app sends its bearer token and `X-Hearth-Device`; a browser sends the realm cookie and names the device in
+the query (a browser cannot set a header on a WebSocket), and its `Origin` must be a page of the realm. Frames are JSON
+text. The server's:
+
+| Frame | When |
+|---|---|
+| `{"type":"hello","cursor":"c1.N","heartbeat":25}` | first, with the cursor it starts after |
+| `{"type":"items","items":[...],"cursor":"c1.N","more":false}` | as posts come: every item exactly as `chat-changes` answers it (ciphertext and ids only); with `more` the next page follows at once |
+| `{"type":"acked","acked":"c1.N"}` | the answer to an ack |
+| `{"type":"heartbeat"}` | every 25 s (the server also checks then that the device and the account may still chat) |
+| `{"type":"pong"}` | the answer to a ping |
+| `{"type":"error","error":"...","retry_after":N}` | then the close: 4400 a bad frame, 4403 the device removed or the account may not chat, 4500 the server |
+
+The client's: `{"type":"ack","cursor":"c1.N"}` (as `chat-ack`), `{"type":"ping"}`. **Resume** = reconnect with
+`since=<the last cursor the client processed>`: nothing is lost, the server keeps every post until it is acked or its
+retention ends. **Backoff** on a drop: 1, 2, 4 ... 60 s with jitter; a refused handshake says `Retry-After`.
+
+### The content-free notification
+
+Each post also writes a `chat` notification (`docs/notifications.md`) for every other account of the conversation
+(members and requests, not a blocker of the poster), so a device holding no live connection can be woken later (a push
+ping, stage M3): `{"event": "new", "conversation_id": "<base64url>"}` -- **no text, no sender, nothing a person wrote**.
+The kind registry allows exactly `event` (only `new`), `conversation_id` and `conversation` (each must be an opaque
+base64url id: a sentence is refused) and `count`. One unread wake-up per account and conversation is enough: while one
+waits undelivered, no other is written. `features.chat.notify: false` turns them off.
+
+## The web client's files (stage M1)
+
+The web client (hearth-chat-core's WASM and its JavaScript, built elsewhere) is served from one directory,
+`features.chat.web_dir` (default `/usr/share/hearth/chat-web`), **only when it holds a manifest**:
+
+```
+chat-web.sha256   one line per file, as sha256sum writes it: "<64 hex>  <relative path>"; every file served is listed
+app.js            the entry point, an ES module
+app.css           optional, the client's stylesheet
+VERSION           optional, one line: the hearth-chat-core release the files were built from
+...               anything else the client loads by a relative URL under /app/ (the .wasm, a worker script)
+```
+
+- `chat.<bd>/` and `chat.<bd>/app` serve the **shell**: the realm's header and footer around `<div id="chat-app"
+  data-api="/api" data-live="/api/live" data-version="..." data-address="<the signed-in address>">`, with `<script type="module" src="/app/app.js"
+  integrity="sha256-...">` (and `app.css` the same way) -- the integrity hashes taken from the manifest. Without a manifest
+  and an `app.js`, the placeholder above.
+- `chat.<bd>/app/<file>`: **only a file the manifest names**, its bytes checked against the manifest before it goes out
+  (once per change of the file); a file that does not match is refused (500) and named in the log; anything else 404.
+  `.wasm` is `application/wasm`.
+- `chat.<bd>/app/version` (and the ability `chat-web-version`): `{present, version, manifest_sha256, files: [{path,
+  sha256, bytes}], hearthd, source}` -- what the realm serves, to compare with the core release's signed SHA256SUMS. This
+  is how the plan's risk 1 (the operator serves the web client's code on every load) is made visible; it is not solved.
+- **Content-Security-Policy on every answer of the chat site** (the shell, the placeholder, the files, the JSON):
+  `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' wss://chat.<bd>;
+  img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self'; font-src 'self'; manifest-src 'self';
+  frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://login.<bd>; require-trusted-types-for 'script';
+  trusted-types hearth-chat` (the header's invite box posts to the login; Trusted Types: the client creates one policy,
+  `hearth-chat`, and every other HTML sink is refused), plus `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`.
+  No inline script and no inline style anywhere on the chat site (the placeholder's few lines of style are `/chat.css`).
+  Contract for the web client's builder: everything it loads is a file in the manifest under `/app/`, it talks only to
+  `/api/...` and `wss://chat.<bd>/api/live`, and it puts nothing inline.
+
+## The minute's housekeeping, the doctor, the metrics (stage M1)
+
+- **No timer of its own:** `hearth fleet requests run` (every minute on every node with a database block) calls the
+  feature's `minutely`: on a node with `preview: true`, the clean-up above, under the advisory lock
+  `hashtext('hearth.chat.prune')` so one node of a pool does it a minute. `sudo hearth chat prune` does it by hand.
+- **The doctor** (on a node with `preview: true`): the daemon's LISTEN connection down (a problem); one round trip to the
+  realm's database slower than 500 ms (a note); the oldest undelivered post older than a week (a note: some device has not
+  come back) or older than the retention and a day (a problem: the clean-up is not running); the chat schema over
+  `max_schema_mb` (2048; a note); open abuse reports (a note).
+- **Metrics** at the daemon's `/metrics` (no label per person or conversation, ever): counters
+  `hearth_chat_messages_total`, `hearth_chat_commits_total`, `hearth_chat_conversations_total`,
+  `hearth_chat_rate_limited_total`, `hearth_chat_connections_refused_total`; gauges of this daemon `hearth_chat_sockets`,
+  `hearth_chat_waiters`, `hearth_chat_listener_up`; and the realm's numbers (read at most once a minute; every chat node
+  reports the same ones) `hearth_chat_devices`, `hearth_chat_conversations`, `hearth_chat_undelivered`,
+  `hearth_chat_oldest_undelivered_seconds`, `hearth_chat_stored_bytes`, `hearth_chat_table_bytes`,
+  `hearth_chat_reports_open`. Alerts (`share/metrics/rules/hearth.yml`): ChatLiveConnectionDown, ChatCleanupStalled,
+  ChatLimitsBiting.
+
+## hearth-cli chat
+
+The account's side of chat is plain JSON, so hearth-cli generates it from the ability index like every command:
+
+```
+hearth-cli chat settings show | set [--who-may-start anyone|known] [--message-requests true|false]
+                                    [--block <addr>]... [--unblock <addr>]... [--contacts-add <addr>]... [--contacts-remove <addr>]...
+hearth-cli chat lookup <address>
+hearth-cli chat requests ls | accept <id> | decline <id> | block <id>
+hearth-cli chat report --group-id <id> --reported-device <id> --proof <base64> [--reason spam] [--comment ...]
+hearth-cli chat web-version
+hearth-cli admin chat status | reports [--state all] | resolve <id> <state>
+```
+
+**The messages themselves** are end-to-end encrypted, so sending and reading need the chat core on the box: its own
+package **`python3-hearth-chat`** (the plan's 3.3) with a module `hearth_chat_cli`. That is hearth-cli's **extension
+point**: when the module is importable, hearth-cli calls
+
+```python
+hearth_chat_cli.register(chat_subparsers, ids=<the ability ids of this account>, prog="hearth-cli")
+```
+
+and the module adds its commands to the `chat` group (`setup`, `ls`, `new`, `send`, `read`, `watch`, `verify`,
+`interactive`, ... the plan's section 5), each with `func(args, ctx)` like every hearth-cli command (`ctx.session()` the
+signed-in API session that refreshes its token, `ctx.profile` the realm; the core's state under
+`~/.local/share/hearth-cli/chat/<realm>/`). Without the module those commands are listed and each says `sudo apt install
+python3-hearth-chat`.
 
 ## Configuration
 
@@ -91,6 +273,20 @@ features:
     epoch_lag: 5                    # how many epochs back a message may be made and still be accepted
     max_body_kb: 1024               # the largest commit, Welcome or message the relay stores
     balance: hash                   # how the edges share chat.<bd> over the chat nodes (default hash)
+    retention_days: 30              # a post not every device has acked is deleted after this many days
+    attachment_days: 45             # an attachment (stage M3) after this many
+    max_members: 50                 # people in one conversation
+    limits:                         # per account; 0 = none
+      conversations_per_day: 50
+      messages_per_minute: 120
+      lookups_per_hour: 200
+      reports_per_day: 20
+    max_connections: 2000           # long polls + WebSockets one chat daemon holds
+    max_connections_per_account: 30
+    wake_fallback_seconds: 5        # how often a waiter is looked for besides NOTIFY (every second while LISTEN is down)
+    notify: true                    # the content-free `chat` notification on a post
+    web_dir: /usr/share/hearth/chat-web   # the web client's files and their manifest
+    max_schema_mb: 2048             # the doctor notes a chat schema larger than this
 ```
 
 **A pool of chat nodes.** `chat.<base_domain>` is shared by the edges **sticky per client address** (`balance: hash`,
@@ -124,12 +320,30 @@ notes' (`docs/api.md`, "The relay"), `who: signed-in`, bodies of ciphertext as b
 | `chat-changes` | GET `/chat/changes?since=&limit=` | **check for new messages** |
 | `chat-wait` | GET `/chat/wait?since=&timeout=25` | the same, held open |
 | `chat-ack` | POST `/chat/ack` | `{cursor}` |
+| `chat-identity-set` | PUT `/chat/identity` | `{identity_key (32 bytes), device_list (1..65536 bytes)}`, both base64: shapes only, never parsed; audited without the bytes |
+| `chat-identity` | GET `/chat/identity/{address}` | `{address, identity_key, device_list, updated_at}`; 404 alike for no identity, no account, a blocker |
+| `chat-proposal` | POST `/chat/conversations/{id}/proposals` | `{epoch, body}` (in M1 a leave): members only (403), the current epoch only (409 with the epoch) |
+| `chat-settings` | GET `/chat/settings` | who may start a chat with me, message requests, blocked, contacts |
+| `chat-settings-set` | PUT `/chat/settings` | `{who_may_start, message_requests, block, unblock, contacts_add, contacts_remove}` |
+| `chat-lookup` | GET `/chat/lookup?address=` | `{address, exists, accepts, has_identity, available}`; a blocker answers as an unknown address |
+| `chat-requests` | GET `/chat/requests` | the conversations waiting in my Requests |
+| `chat-request-accept` / `-decline` / `-block` | POST `/chat/requests/{id}/accept|decline|block` | answer one |
+| `chat-report` | POST `/chat/reports` | `{group_id, reported_device, reason, comment, proof}` |
+| `chat-web-version` | GET `/chat/app/version` | the web client's files and their sha256 |
+| `admin-chat-status` | GET `/admin/chat` | counts only (admin token) |
+| `admin-chat-reports` | GET `/admin/chat/reports?state=&limit=` | the abuse reports (admin token; audited) |
+| `admin-chat-report` | PATCH `/admin/chat/reports/{id}` | `{state: resolved|dismissed|open}` (admin token; audited) |
 
-**Not MCP tools, no AI path, no admin ability:** a server-side caller holds no keys, so there is nothing for it to read;
+The settings, the lookup and the requests are the account's (no `X-Hearth-Device`); the report acts as a device. The
+administrator's three are answered by the API daemon from the realm's database (no relay; 503 where the database has no
+chat schema). Answer fields added at M1 (additive: no M0 field changed): `state` and `added_by` on a conversation,
+`request` and `sender_device` on a Welcome item, `refused` beside `missing` in a key package claim, items of `kind:
+proposal` in `chat-changes`.
+
+**Not MCP tools, no AI path:** a server-side caller holds no keys, so there is nothing for it to read;
 a script chats only through the core (hearth-cli's `chat` commands from stage M1, the core's test client today). The
 same family answers at `chat.<base_domain>/api/...` (without `/chat` in the path) for a page or an app on the realm's
-cookie or bearer token. Still to come (the plan's API table): the identity key and device lists, settings, lookup,
-proposals (leave), attachments, device linking, push, reports, the administrator's counts.
+cookie or bearer token. Still to come (the plan's API table): attachments, device linking, push. The administrator's chat abilities are no MCP tools either.
 
 ## The launcher tile
 
@@ -165,6 +379,7 @@ reissues the node's certificate with the new name.
 ```
 hearth chat status [--json]     is the daemon answering, which version, is its database there
 hearth chat url                 where it is served
+hearth chat prune [--json]      the clean-up now (the minute's job does it)
 ```
 
 No verb shows anything of a conversation: there is nothing readable to show.
@@ -172,4 +387,14 @@ No verb shows anything of a conversation: there is nothing readable to show.
 ## Metrics
 
 The daemon's own counters (`Hearth::App::Metrics`) at `/_hearth/metrics/chat/` on the node's default server, for the
-metrics node, as every Hearth daemon's (`docs/metrics-exposed.md`).
+metrics node, as every Hearth daemon's (`docs/metrics-exposed.md`); the chat's own `hearth_chat_*` are listed under
+"The minute's housekeeping, the doctor, the metrics".
+
+## The no-plaintext proof (stage M1)
+
+`contrib/chat/m1-proof.sh` on a sandbox: throwaway accounts, real MLS traffic from the core's test client through the API,
+a canary string in every message, then a search for it (and its base64 at each alignment) in the chat schema's dump, the
+whole database's dump, the database's WAL files, every journal, nginx's logs, all of `/var/log`, a dump of the chat schema
+as a backup would take it, and a loopback capture of the plain-HTTP hops behind nginx (8087 api, 8089 chat, 8081 login,
+and the database's port): **0 hits**, and the canary present on the clients (the check is not vacuous). The daemons log a
+call's method, path and status at most -- never a body, at any level (`t/95-chat-m1-api.t` runs the daemons at debug).
