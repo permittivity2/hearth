@@ -29,5 +29,6 @@ debian/hearth-contacts.8
 __pycache__/
 *.pyc
 debian/hearth-cli/
+debian/python3-hearth-chat/
 debian/hearth-cli.1
 debian/hearth-cli.*.debhelper

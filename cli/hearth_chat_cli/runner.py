@@ -36,9 +36,28 @@ class ChatError(Exception):
         self.message, self.code, self.reason = message, code, reason
 
 
+# where the package hearth-chat puts the program: off PATH, because /usr/bin/hearth-chat is hearthd's relay daemon
+LIBEXEC = "/usr/libexec/hearth-chat/hearth-chat"
+
+
+def _native(path):
+    """A compiled program (ELF), not a script: hearthd's /usr/bin/hearth-chat is a Perl daemon of the same name."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
 def binary():
-    """The hearth-chat program: HEARTH_CHAT_BIN (tests, a build from source), else the one on PATH."""
-    b = os.environ.get("HEARTH_CHAT_BIN") or shutil.which("hearth-chat") or ("/usr/bin/hearth-chat" if os.path.exists("/usr/bin/hearth-chat") else None)
+    """The hearth-chat program: HEARTH_CHAT_BIN (tests, a build from source), else the package's in /usr/libexec, else
+    one on PATH that is the chat core's program (never hearthd's relay daemon, which has the same name)."""
+    b = os.environ.get("HEARTH_CHAT_BIN")
+    if not b:
+        for c in (LIBEXEC, shutil.which("hearth-chat")):
+            if c and os.access(c, os.X_OK) and _native(c):
+                b = c
+                break
     if not b:
         raise ChatError(f"the chat core's program is not installed: sudo apt install {PACKAGE}", 2)
     return b

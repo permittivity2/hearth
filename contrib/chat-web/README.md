@@ -87,4 +87,5 @@ prove -l t/96-chat-web-client.t                    # the build, the manifest, th
 ```
 
 `tests/relay-stub/relay.mjs` is a copy of the core's relay model (its header names the core commit).
-`tests/e2e/real.mjs` runs a browser against a real realm's chat site (the sandbox proof).
+`tests/e2e/real.mjs` runs a browser against a real realm's chat site (the sandbox proof); `tests/e2e/combined.mjs`
+runs one beside two terminal accounts (hearth-cli chat) on the same relay (docs/chat.md).

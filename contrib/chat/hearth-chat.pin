@@ -1,2 +1,4 @@
 # The hearth-chat release the next hearthd release ships beside it: TAG SHA256 of hearth-chat_<ver>_amd64.deb
-# (from the release's SHA256SUMS, after reading the core's CI run of that tag). Not set until the first tag exists.
+# (from the release's SHA256SUMS, after reading the core's CI run of that tag: 52926900559, conclusion success;
+# the same sha256 as the main run 52926898310 built from the same commit 0057857).
+hearth-chat-v0.1.0 9b7c7760776c5656e5256a8aa19aac46e7efc838b9fe65da2584349fb6d56061

@@ -251,7 +251,11 @@ hearth-cli admin chat status | reports [--state all] | resolve <id> <state>
 **The messages themselves** are end-to-end encrypted, so sending and reading need the chat core on the box: two
 packages, **`python3-hearth-chat`** (the module `hearth_chat_cli`, from this repository's `cli/`, `Architecture: all`,
 standard library only) and **`hearth-chat`** (the core's Rust program `hearth-chat`, `hearth-chat(1)`, built in
-hearth-chat-core's CI; below). hearth-cli `Recommends: python3-hearth-chat`, which `Depends: hearth-chat`.
+hearth-chat-core's CI; below). hearth-cli `Recommends: python3-hearth-chat`, which `Depends: hearth-chat`. The
+package installs the program **off PATH, as `/usr/libexec/hearth-chat/hearth-chat`**: `/usr/bin/hearth-chat` is
+hearthd's relay daemon (above), so the two could not share the path (dpkg refuses a second owner of a file). The
+module looks for it in this order: `HEARTH_CHAT_BIN`, `/usr/libexec/hearth-chat/hearth-chat`, then a `hearth-chat` on
+PATH only if it is a compiled program (never hearthd's Perl daemon).
 
 > Hearth Chat is alpha software. Use it at your own risk: messages can be lost, and it can change or break without notice.
 
@@ -312,8 +316,8 @@ passcode, 4 refused (the other side's settings, a trust check).
 - **The device's state** is `${XDG_DATA_HOME:-~/.local/share}/hearth-chat/<realm>/<account>/` (0700): `store`
   (hearth-chat-store: every record encrypted under a data key wrapped by Argon2id(passcode) mixed with the device
   secret), `device.secret` (32 random bytes, 0600), `lock` (one hearth-chat at a time changes the store; a running
-  `serve` reads it again when another one wrote it). The unlock window (`lock-settings --window`, daily by default on a
-  terminal) lets later commands open the store without the passcode **until the computer restarts** (the cached unlock
+  `serve` reads it again when another one wrote it). The unlock window (`lock-settings --window`; every open by default, as on
+  the web: daily or weekly) lets later commands open the store without the passcode **until the computer restarts** (the cached unlock
   is bound to `/proc/sys/kernel/random/boot_id`) or `hearth-cli chat lock`; wrong passcodes are delayed from the fifth
   on; `--wipe-after N` (off by default) erases the store.
 - **Live delivery**: `watch`, `read --follow` and `interactive` hold the live connection (`wss://chat.<realm>/api/live`,
@@ -335,14 +339,21 @@ redraw. (The plan named Textual; curses was chosen for no dependency at all.)
 **Packages and releases.** `python3-hearth-chat` is built with hearthd and hearth-cli (`debian/control`, its files in
 `debian/python3-hearth-chat.install`). `hearth-chat` is built by hearth-chat-core's CI (the private repository): the
 `build`/`compare` jobs build it twice with the pinned toolchain and compare the hashes, the `deb` job packs
-`hearth-chat_<ver>_amd64.deb` (`packaging/deb/build-deb.sh`: reproducible, lintian-clean, the man page and bash
-completion) and, on a tag `hearth-chat-v<ver>`, attaches it and its SHA256SUMS to that GitHub release. The hearth
-release script then runs `contrib/chat/fetch-hearth-chat-deb.sh`: the release downloaded by tag, its sha256 checked
+`hearth-chat_<ver>_amd64.deb` (`packaging/deb/build-deb.sh`: reproducible, lintian-clean, the program in
+`/usr/libexec/hearth-chat/` and its man page) and, on a tag `hearth-chat-v<ver>`, attaches it and its SHA256SUMS to that GitHub
+release. The hearth release script then runs `contrib/chat/fetch-hearth-chat-deb.sh`: the release downloaded by tag, its sha256 checked
 against the release's SHA256SUMS **and** the value pinned in `contrib/chat/hearth-chat.pin`, the .deb left beside
-hearthd's for `reprepro includedeb`. arm64 is not built yet (a second runner when a node needs it).
+hearthd's for `reprepro includedeb`; `contrib/chat/release-step.sh` is the whole step for the release script (the
+fetch and both checks, lintian, `reprepro includedeb` unless the repository holds that version already). arm64 is not
+built yet (a second runner when a node needs it; until then python3-hearth-chat, `Architecture: all`, cannot be
+installed on arm64).
 
 The sandbox proof: `contrib/chat/m1-cli-proof.sh` (two real `hearth-chat`s through hearth-cli against the relay, every
-command above, `interactive` through a pty, the canary technique of the M1 proof).
+command above, `interactive` through a pty, the canary technique of the M1 proof). Both clients against one relay:
+`contrib/chat-web/tests/e2e/combined.mjs` (a web account in headless Firefox on the operator's box, two terminal
+accounts on the sandbox through `contrib/chat/m1-combined-proof.sh` with the packaged `hearth-chat`): requests both
+ways, messages both ways, a group of three, a leave and a re-add, the lock on both sides, the live connection through
+nginx on both sides, the canary in no server-side place, device file or browser store.
 
 ## Configuration
 

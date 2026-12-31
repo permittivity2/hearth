@@ -38,7 +38,7 @@ def register(sub, ids=None, prog="hearth-cli"):
     p = add("setup", "make this terminal a chat device (the passcode is set here; --join for a further device of yours)")
     p.add_argument("--label", metavar="<name>", help="what your other devices call this one (default: the host name)")
     p.add_argument("--join", action="store_true", help="a further device of an account that has one: prints the line to approve it with")
-    p.add_argument("--window", choices=WINDOWS, help="how long an unlock lasts (default daily; a restart always asks)")
+    p.add_argument("--window", choices=WINDOWS, help="how long an unlock lasts (default every-open: the passcode each time; a restart always asks)")
     p.add_argument("--wipe-after", metavar="<n|off>", help="erase the chats on this device after n wrong passcodes in a row (5 or more; off by default)")
     p.set_defaults(func=cmd_setup)
 

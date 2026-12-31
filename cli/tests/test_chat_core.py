@@ -95,6 +95,15 @@ def test_the_core_takes_over_the_requests_group():
     assert args.func.__module__ == "hearth_chat_cli" and args.action == "block" and args.conversation == "G1"
 
 
+def test_setup_leaves_the_window_to_hearth_chat_whose_default_is_every_open(fake, capsys):
+    # Gardner: the stricter default -- the passcode on every open unless the person picks daily or weekly
+    run(["setup"], ctx_for())
+    assert "--window" not in calls(fake)[-1]["argv"]
+    run(["setup", "--window", "daily"], ctx_for())
+    argv = calls(fake)[-1]["argv"]
+    assert argv[argv.index("--window") + 1] == "daily"
+
+
 def test_no_passcode_argument_exists():
     with pytest.raises(SystemExit):
         parser().parse_args(["chat", "unlock", "--passcode", "123456"])
@@ -149,9 +158,28 @@ def test_text_from_stdin_with_a_dash(fake, monkeypatch):
 def test_missing_binary_names_the_package(monkeypatch, capsys):
     monkeypatch.setenv("HEARTH_CHAT_BIN", "")
     monkeypatch.setattr(runner.shutil, "which", lambda n: None)
-    monkeypatch.setattr(runner.os.path, "exists", lambda p: False)
+    monkeypatch.setattr(runner, "LIBEXEC", "/nonexistent/hearth-chat")
     assert run(["ls"], ctx_for()) == 2
     assert "sudo apt install hearth-chat" in capsys.readouterr().err
+
+
+def test_the_program_is_found_in_libexec_and_never_hearthds_daemon(monkeypatch, tmp_path):
+    # /usr/bin/hearth-chat on a realm's node is hearthd's relay daemon (a Perl script): never run it as the client
+    daemon = tmp_path / "bin" / "hearth-chat"
+    daemon.parent.mkdir()
+    daemon.write_text("#!/usr/bin/perl\n")
+    daemon.chmod(0o755)
+    monkeypatch.setenv("HEARTH_CHAT_BIN", "")
+    monkeypatch.setattr(runner.shutil, "which", lambda n: str(daemon))
+    monkeypatch.setattr(runner, "LIBEXEC", str(tmp_path / "nonexistent"))
+    with pytest.raises(runner.ChatError):
+        runner.binary()
+    client = tmp_path / "libexec" / "hearth-chat"
+    client.parent.mkdir()
+    client.write_bytes(b"\x7fELF" + b"\0" * 60)
+    client.chmod(0o755)
+    monkeypatch.setattr(runner, "LIBEXEC", str(client))
+    assert runner.binary() == str(client)
 
 
 # ---- the alpha notice -----------------------------------------------------------------------------------------------------
