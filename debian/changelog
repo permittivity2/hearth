@@ -1,3 +1,17 @@
+hearthd (0.138.0) unstable; urgency=medium
+
+  * mail-recipients (API, `hearth-cli mail recipients`, MCP): recipient
+    suggestions for a compose screen, merged from the account's address
+    book and the people it wrote to most recently (the To, Cc and Bcc of
+    the newest 300 messages in Sent, newer counting more), ranked by match,
+    favorites, frequency and recency. Never offers the account's own
+    addresses, masked addresses or aliases. The typed text is never logged
+    (the api site's nginx location for it writes no access log), answers
+    are `no-store`, and an account may ask 10 times a second. Additive:
+    nothing existing changes.
+  * the web feature's per-path rate limits accept `log: off`.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 30 Dec 2026 23:59:04 -0600
 hearthd (0.137.1) unstable; urgency=medium
 
   * no change to the program: the CI smoke test's app-password step signs
