@@ -1,4 +1,6 @@
 #!/bin/bash
+# (Stage M0, for the core's M0 test client of branch main. The M1 client -- an encrypted store behind --passcode-file -- has its
+# own proof beside this one: contrib/chat/m1-proof.sh.)
 # (Copy hearth-chat-testclient from the hearth-chat-core repo next to this script on a sandbox with chat enabled and
 # features.chat.preview: true -- and hearth-api restarted after the enable, so its relay knows chat runs here.)
 # Hearth Chat M0 proof on a sandbox (example.com): two throwaway accounts, three devices (ann; bob's phone; bob's second

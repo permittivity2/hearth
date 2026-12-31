@@ -1289,6 +1289,8 @@ def build_parser(index=None, profile_names=None):
         p.add_argument("--state-file", dest="r_state_file", metavar="<path>", help="fake (tests): the JSON file under /var/lib/hearth/")
         p.add_argument("--wait", action="store_true", help="wait (up to two and a half minutes) for the node's words: the account added, the check, what it can do")
         p.set_defaults(func=cmd_registrar_add)
+    # the chat's own commands (docs/chat.md "hearth-cli chat"): the extension point for the chat core's binding
+    chat_extension(sub, parsers, ids)
     # devices and notifications: this profile's own device unless another is named
     if ("devices",) in parsers and "device-register" in ids:
         p = parsers[("devices",)].add_parser("register", help="make this box (this profile) a device of the account and tie the token to it; hearth-cli login does it by itself",
@@ -1336,6 +1338,49 @@ def pre_scan_profile(argv):
         if a.startswith("-p") and len(a) > 2 and not a.startswith("--"):
             return a[2:]
     return os.environ.get("HEARTH_CLI_PROFILE") or store.current_profile()
+
+
+# ---- hearth-cli chat: the extension point (docs/chat.md "hearth-cli chat") -----------------------------------------------
+# The messages are end-to-end encrypted: sending and reading one needs the chat core (hearth-chat-core) on this box, which
+# comes as its own package, python3-hearth-chat, with a module hearth_chat_cli. When that module is there, it adds its
+# commands to the `chat` group itself:
+#
+#     hearth_chat_cli.register(chat_subparsers, ids=<the ability ids of this account>, prog="hearth-cli")
+#
+# each command it adds sets func(args, ctx) like every command here: ctx.session() is the signed-in API session (its
+# call() refreshes the token), ctx.profile the realm's base domain; the core keeps its device state under
+# ~/.local/share/hearth-cli/chat/<realm>/. hearth-cli's own commands in the group (settings, lookup, requests, report,
+# web-version) are generated from the index as every other. Without the module, the core's commands below are listed
+# and each says which package to install.
+CHAT_CORE_COMMANDS = (("setup", "make this terminal a chat device (or link it to one of yours)"), ("ls", "your conversations, unread counts"),
+                      ("new", "start a conversation with one address or several"), ("send", "send to a conversation"), ("read", "print a conversation's messages"),
+                      ("watch", "print messages as they arrive"), ("verify", "a person's safety number"), ("interactive", "the terminal chat"))
+CHAT_CORE_PACKAGE = "python3-hearth-chat"
+
+
+def chat_extension(sub, parsers, ids):
+    if not any(i.startswith("chat-") for i in ids):
+        return None
+    if ("chat",) not in parsers:
+        p = sub.add_parser("chat", help=abilities.group_help(("chat",)))
+        parsers[("chat",)] = p.add_subparsers(dest="chat_command", metavar="<command>", required=True)
+    try:
+        import hearth_chat_cli  # noqa: the chat core's binding, from python3-hearth-chat
+    except ImportError:
+        hearth_chat_cli = None
+    if hearth_chat_cli is not None and hasattr(hearth_chat_cli, "register"):
+        hearth_chat_cli.register(parsers[("chat",)], ids=set(ids), prog=PROG)
+        return hearth_chat_cli
+    for name, about in CHAT_CORE_COMMANDS:
+        q = parsers[("chat",)].add_parser(name, help=f"{about} (needs the chat core: {CHAT_CORE_PACKAGE})", add_help=False)
+        q.add_argument("rest", nargs=argparse.REMAINDER)
+        q.set_defaults(func=cmd_chat_core_missing, chat_core_command=name)
+    return None
+
+
+def cmd_chat_core_missing(args, ctx):
+    raise UsageError(f"chat {args.chat_core_command}: the messages are end-to-end encrypted and need the chat core on this box: "
+                     f"sudo apt install {CHAT_CORE_PACKAGE} (it adds hearth-cli chat setup, ls, new, send, read, watch, verify, interactive)")
 
 
 def index_for(profile, entry, completing):

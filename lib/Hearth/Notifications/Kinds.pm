@@ -13,6 +13,7 @@ use Encode ();
 #   ack        1: the device is expected to acknowledge it (notification-ack); 0: delivery is enough
 #   summary    a code ref: the one line a check answers, from the payload (never more than SUMMARY_MAX characters)
 #   values     optional: { field => [allowed values] }
+#   patterns   optional: { field => qr/.../ } the value must match (the chat's ids: an opaque id fits, a sentence does not)
 #
 # The privacy rule (docs/notifications.md "What never goes through here"): a chat notification is a wake-up -- which
 # conversation, how many -- never a message's content (the server cannot read it anyway); a push ping carries nothing at
@@ -42,11 +43,15 @@ my %KINDS = (
         summary  => sub ($p) { my $n = $p->{count} // 1; my $box = $p->{mailbox} // 'INBOX'; (defined $p->{from} ? "mail from $p->{from}" : "$n new message" . ($n == 1 ? '' : 's')) . " in $box" },
     },
     chat => {
-        about    => 'a wake-up for the chat: which conversation has something new and how much; never a message\'s content',
-        fields   => { conversation => 'string', count => 'number' },
+        about    => 'a content-free wake-up for the chat: something new in a conversation (its opaque id); never a word of a message, never who wrote it',
+        # every field is an opaque id, a number or a fixed word -- nothing a person wrote fits (patterns, below); the
+        # chat relay writes { event => 'new', conversation_id => <base64url> } (Hearth::Chat::Store::notify_accounts)
+        fields   => { event => 'string', conversation_id => 'string', conversation => 'string', count => 'number' },
+        values   => { event => [qw(new)] },
+        patterns => { conversation_id => qr/^[A-Za-z0-9_-]{11,86}$/, conversation => qr/^[A-Za-z0-9_-]{11,86}$/ },
         required => [],
         ack      => 0,
-        summary  => sub ($p) { my $n = $p->{count} // 1; "$n new in a conversation" },
+        summary  => sub ($p) { my $n = $p->{count} // 1; $n == 1 ? 'something new in a conversation' : "$n new in a conversation" },
     },
     'device-control' => {
         about    => 'a hint to the device itself: lock, sign out, forget the local copy. Only a hint: the server\'s revocation is what holds',
@@ -88,6 +93,7 @@ sub check ($kind, $payload) {
         elsif ($type eq 'number') { die "$f is a number\n" unless plain($v) && $v =~ /^-?\d+(?:\.\d+)?$/; $payload->{$f} = $v + 0 }
         else { die "$f is a string\n" unless plain($v); $payload->{$f} = "$v" }
         if (my $allowed = ($k->{values} // {})->{$f}) { die "$f is one of " . join(', ', @$allowed) . "\n" unless grep { $_ eq $v } @$allowed }
+        if (my $re = ($k->{patterns} // {})->{$f}) { die "$f is an opaque id (base64url), never text\n" unless "$v" =~ $re }
     }
     for my $f (@{ $k->{required} }) { die "a $kind notification needs $f\n" unless defined $payload->{$f} && length $payload->{$f} }
     my $text = $JSON->encode($payload);

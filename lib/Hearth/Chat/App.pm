@@ -3,6 +3,9 @@ use Mojo::Base 'Hearth::App', -signatures;
 use Hearth;
 use Hearth::Util qw(bool);
 use Hearth::Chat::Store;
+use Hearth::Chat::Live;
+use Hearth::Chat::Web;
+use Hearth::DB::Client;
 
 # Hearth Chat's daemon (docs/chat.md): chat.<base_domain>, behind the login. Two halves:
 #
@@ -28,8 +31,17 @@ use Hearth::Chat::Store;
 #   GET    /api/changes?since=&limit=                                           everything after the cursor -> {items, cursor, more}
 #   GET    /api/wait?since=&timeout=25                                          the same, held until there is something
 #   POST   /api/ack                          {cursor}
+#   (stage M1)
+#   GET    /api/settings  PUT /api/settings  {who_may_start, message_requests, block, unblock, contacts_add, contacts_remove}
+#   GET    /api/lookup?address=                                                 {address, available}: the same answer for unknown and refused
+#   GET    /api/requests                     POST /api/requests/:gid/accept|decline|block
+#   POST   /api/reports                      {group_id, reported_device, reason, comment, proof}   (X-Hearth-Device)
+#   GET    /api/live?since=&device=          the WebSocket (docs/chat.md "The live connection")
+#   GET    /app/version                      the web client's files and their sha256 (Hearth::Chat::Web)
+#   GET    /app/, /app/<file>                the web client's shell and files, when the directory has them
 #
-# Every call but the device's registration, the device list and a removal acts as one device: `X-Hearth-Device:
+# The settings, the lookup and the requests are the account's (no device needed). Every other call but the device's
+# registration, the device list and a removal acts as one device: `X-Hearth-Device:
 # <device_id>`, one of the account's own and not revoked (400 without one, 403 for a removed one). Bytes travel as
 # base64 (bodies: standard with padding; conversation ids: base64url without padding, in paths too). Cursors are
 # opaque strings.
@@ -46,19 +58,69 @@ sub store ($self) {
     if (ref $s eq 'Hearth::Chat::Store') {
         $s->{epoch_lag} = $f->{epoch_lag} + 0 if defined $f->{epoch_lag} && $f->{epoch_lag} =~ /^\d+$/;
         $s->{max_body} = $f->{max_body_kb} * 1024 if defined $f->{max_body_kb} && $f->{max_body_kb} =~ /^\d+$/;
+        $s->{max_members} = $f->{max_members} + 0 if defined $f->{max_members} && $f->{max_members} =~ /^\d+$/;
+        $s->{notify} = bool($f->{notify}) ? 1 : 0 if defined $f->{notify};
+        if (ref $f->{limits} eq 'HASH') { for my $k (keys %{ +Hearth::Chat::Store::LIMITS }) { $s->{limits}{$k} = $f->{limits}{$k} + 0 if defined $f->{limits}{$k} && $f->{limits}{$k} =~ /^\d+$/ } }
     }
     return $s;
 }
 sub preview ($self) { return bool($self->feature('chat')->{preview}) ? 1 : 0 }
 
+# the live side (Hearth::Chat::Live): one per process; its LISTEN connection is the realm's database as the daemon's role
+# (a test sets ->{live_connect})
+sub live ($self) {
+    return $self->{live} //= do {
+        my $f = $self->feature('chat');
+        my $num = sub ($k, $d) { defined $f->{$k} && $f->{$k} =~ /^\d+$/ ? $f->{$k} + 0 : $d };
+        Hearth::Chat::Live->new(connect => $self->{live_connect} // sub { Hearth::DB::Client->connect($self->hearth) }, log => $self->log,
+                                max_node => $num->('max_connections', 2000), max_account => $num->('max_connections_per_account', 30), fallback => $num->('wake_fallback_seconds', 5));
+    };
+}
+# the web client's files (Hearth::Chat::Web): features.chat.web_dir, else /usr/share/hearth/chat-web (HEARTH_CHAT_WEB_DIR in a test)
+sub web ($self) {
+    my $dir = $ENV{HEARTH_CHAT_WEB_DIR} // $self->feature('chat')->{web_dir} // '/usr/share/hearth/chat-web';
+    return $self->{web} = Hearth::Chat::Web->new(dir => $dir) unless $self->{web} && $self->{web}->dir eq $dir;
+    return $self->{web};
+}
+# the Content-Security-Policy of every chat page and file: no inline script, nothing from another site; the WebSocket and
+# the API on chat.<bd> itself; the invite box in the header posts to the login
+sub csp ($self) {
+    my $bd = $self->base_domain // 'localhost';
+    return join '; ', "default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "worker-src 'self'", "connect-src 'self' wss://chat.$bd",
+                      "img-src 'self' blob: data:", "media-src 'self' blob:", "style-src 'self'", "font-src 'self'", "manifest-src 'self'",
+                      "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self' https://login.$bd";
+}
+
 sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
     $self->max_request_size(4 * 1048576);      # a commit for a large group with its Welcomes, in base64
+    $self->types->type(wasm => 'application/wasm');
+    $self->types->type(mjs => 'text/javascript');
+    # the chat daemon's own counters (docs/metrics-exposed.md): never a label per person or per conversation
+    Hearth::App::Metrics::counter($self, 'hearth_chat_messages_total', 'Chat messages accepted (ciphertext).');
+    Hearth::App::Metrics::counter($self, 'hearth_chat_commits_total', 'Chat commits accepted (group changes).');
+    Hearth::App::Metrics::counter($self, 'hearth_chat_conversations_total', 'Chat conversations started.');
+    Hearth::App::Metrics::counter($self, 'hearth_chat_rate_limited_total', 'Chat calls refused by a per-account limit.');
+    Hearth::App::Metrics::counter($self, 'hearth_chat_connections_refused_total', 'Live chat connections refused at a cap.');
+    $self->{hearth_metrics}{extra} = sub { $self->metrics_text };
+    # every answer of the chat site carries the strict policy (the shell, the placeholder, the files, the JSON alike)
+    $self->hook(after_dispatch => sub ($c) {
+        my $h = $c->res->headers;
+        return if $c->req->url->path->to_string eq '/metrics';
+        $h->header('Content-Security-Policy' => $self->csp) unless $h->header('Content-Security-Policy');
+        $h->header('X-Content-Type-Options' => 'nosniff');
+        $h->header('Referrer-Policy' => 'no-referrer');
+        $h->header('Cross-Origin-Opener-Policy' => 'same-origin');
+    });
     my $r = $self->routes;
     my $gid = [ gid => qr/[A-Za-z0-9_-]{11,86}/ ];
     $r->get('/healthz')->to('main#healthz');
+    $r->get('/chat.css')->to('main#page_css');
     my $me = $r->under('/')->to('main#signed_in');
     $me->get('/')->to('main#index');
+    $me->get('/app')->to('main#index');
+    $me->get('/app/version')->to('main#web_version');
+    $me->get('/app/*file' => [ file => qr{[A-Za-z0-9._/-]+} ])->to('main#web_file');
     my $api = $me->under('/api')->to('main#gate');
     $api->get('/devices')->to('main#devices');
     $api->get('/keypackages')->to('main#kp_count');
@@ -66,6 +128,11 @@ sub startup ($self) {
     $api->get('/conversations/:gid' => $gid)->to('main#conversation');
     $api->get('/changes')->to('main#changes');
     $api->get('/wait')->to('main#long_poll');
+    $api->websocket('/live')->to('main#live');
+    $api->get('/settings')->to('main#settings');
+    $api->get('/lookup')->to('main#lookup');
+    $api->get('/requests')->to('main#requests');
+    $api->get('/identity/:address' => [ address => qr/[^\/]{3,320}/ ])->to('main#identity');
     my $w = $api->under('/')->to('main#same_origin');
     $w->post('/devices')->to('main#device_add');
     $w->delete('/devices/:id' => [ id => qr/[A-Za-z0-9_-]{16,64}/ ])->to('main#device_remove');
@@ -74,19 +141,86 @@ sub startup ($self) {
     $w->post('/conversations')->to('main#create');
     $w->post('/conversations/:gid/commits' => $gid)->to('main#commit');
     $w->post('/conversations/:gid/messages' => $gid)->to('main#send_message');
+    $w->post('/conversations/:gid/proposals' => $gid)->to('main#proposal');
+    $w->put('/identity')->to('main#identity_set');
     $w->post('/ack')->to('main#ack');
+    $w->put('/settings')->to('main#settings_set');
+    $w->post('/requests/:gid/:answer' => [ @$gid, answer => [qw(accept decline block)] ])->to('main#request_answer');
+    $w->post('/reports')->to('main#report');
     $api->any('/*rest')->to('main#no_such');
     return;
+}
+
+# the gauges /metrics adds to the counters: the live connections here, and the realm's chat numbers from the database
+# (read at most once a minute: every chat node reports the same realm-wide numbers; alerts take the max)
+sub metrics_text ($self) {
+    my $l = $self->{live} ? $self->{live}->counts : { waiters => 0, sockets => 0 };
+    my $up = !$self->{live} ? 1 : $self->{live}->state eq 'down' ? 0 : 1;
+    my @g = ([ hearth_chat_sockets => 'Live WebSocket connections held by this chat daemon.', $l->{sockets} ],
+             [ hearth_chat_waiters => 'Long polls held by this chat daemon.', $l->{waiters} ],
+             [ hearth_chat_listener_up => 'Whether the daemon\'s LISTEN connection to the database is up (1) or down (0).', $up ]);
+    if ($self->preview) {
+        my $now = time;
+        if (!$self->{stats_at} || $self->{stats_at} < $now - 60) { $self->{stats} = eval { $self->store->stats } // $self->{stats}; $self->{stats_at} = $now }
+        if (my $s = $self->{stats}) {
+            push @g, [ hearth_chat_devices => 'Chat devices registered and not removed (the realm).', $s->{devices} ],
+                     [ hearth_chat_conversations => 'Chat conversations (the realm).', $s->{conversations} ],
+                     [ hearth_chat_undelivered => 'Chat posts stored because some member device has not acked them (the realm).', $s->{undelivered} ],
+                     [ hearth_chat_oldest_undelivered_seconds => 'Age of the oldest stored chat post (the realm).', $s->{oldest_undelivered_seconds} ],
+                     [ hearth_chat_stored_bytes => 'Bytes of ciphertext stored (posts and Welcomes; the realm).', $s->{stored_bytes} ],
+                     [ hearth_chat_table_bytes => 'Size of the chat schema on disk (the realm).', $s->{table_bytes} ],
+                     [ hearth_chat_reports_open => 'Abuse reports waiting for an administrator (the realm).', $s->{open_reports} ];
+        }
+    }
+    return join '', map { sprintf("# HELP %s %s\n# TYPE %s gauge\n%s{app=\"chat\"} %d\n", $_->[0], $_->[1], $_->[0], $_->[0], $_->[2] // 0) } @g;
 }
 
 package Hearth::Chat::App::Controller::Main;
 use Mojo::Base 'Hearth::App::Controller', -signatures;
 use MIME::Base64 ();
 use Mojo::IOLoop;
+use Mojo::JSON ();
+use Hearth;
 use Hearth::Util qw(errmsg);
 
-sub healthz ($c) { return $c->health(1, preview => ($c->app->preview ? \1 : \0)) }
-sub index ($c) { return $c->render('index', soon => Hearth::Chat::App::SOON) }
+sub healthz ($c) {
+    my $live = $c->app->{live};
+    my $l = $live ? $live->counts : { waiters => 0, sockets => 0 };
+    return $c->health(1, preview => ($c->app->preview ? \1 : \0), live => ($live ? $live->state : 'idle'), sockets => $l->{sockets}, waiters => $l->{waiters},
+                      web_client => ($c->app->web->present ? \1 : \0));
+}
+
+# the page: the web client's shell when its files are here (Hearth::Chat::Web), else the placeholder. The shell is the
+# realm's header and footer around one element the client fills, its entry script loaded with the manifest's integrity
+# hash; no inline script, no inline style (the policy in csp() would refuse both)
+sub index ($c) {
+    my $web = $c->app->web;
+    return $c->render('index', soon => Hearth::Chat::App::SOON) unless $web->present;
+    return $c->render('shell', entry_sri => $web->sri(Hearth::Chat::Web::ENTRY), css_sri => $web->sri('app.css'), version => $web->version->{version} // '');
+}
+# the placeholder's few lines of style, as a file (the policy allows no inline style)
+sub page_css ($c) {
+    $c->res->headers->content_type('text/css; charset=utf-8');
+    $c->res->headers->cache_control('public, max-age=300');
+    return $c->render(data => ".soon{max-width:40rem;margin:var(--space-6) auto;text-align:center;color:var(--text-secondary);font-size:var(--app-md)}\n"
+                            . "#chat-app{min-height:60vh}\n.chat-noscript{max-width:40rem;margin:var(--space-6) auto;text-align:center}\n");
+}
+# GET /app/version: the web client's files with their sha256, the manifest's own hash, the core version -- what the realm
+# serves, for a person or an app to compare with the core release's signed SHA256SUMS
+sub web_version ($c) {
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => { %{ $c->app->web->version }, hearthd => $Hearth::VERSION, source => 'https://github.com/permittivity2/hearth-chat-core' });
+}
+# GET /app/<file>: a file the manifest names, its bytes checked against it
+sub web_file ($c) {
+    my ($abs, $status, $why) = $c->app->web->file($c->stash('file'));
+    unless ($abs) {
+        $c->app->log->error("chat: $why") if $status == 500;
+        return $c->render(text => "$why\n", status => $status);
+    }
+    $c->res->headers->cache_control('no-cache');      # revalidated every load: a changed file is seen (and checked) at once
+    return $c->reply->file($abs);
+}
 
 # ---- the gate, the errors, the bytes -----------------------------------------------------------------------------
 
@@ -105,7 +239,11 @@ sub attempt ($c, $code) {
     my @r = eval { $code->() };
     return @r unless $@;
     my $e = $@;
-    if (ref $e eq 'HASH') { $c->fail($e->{status}, $e->{error}, map { $_ => $e->{$_} } grep { !/^(?:status|error)$/ } keys %$e); return }
+    if (ref $e eq 'HASH') {
+        if (($e->{status} // 0) == 429) { $c->res->headers->header('Retry-After' => $e->{retry_after} // 60); Hearth::App::Metrics::count($c->app, 'hearth_chat_rate_limited_total') }
+        $c->fail($e->{status}, $e->{error}, map { $_ => $e->{$_} } grep { !/^(?:status|error)$/ } keys %$e);
+        return;
+    }
     $c->app->log->error('chat: ' . errmsg($e));
     $c->fail(500, 'something went wrong on the server');
     return;
@@ -142,7 +280,8 @@ sub cursor_out ($n) { return 'c1.' . ($n + 0) }
 # the device the call acts as: X-Hearth-Device, the account's own, not revoked
 sub device ($c) {
     my $me = $c->current;
-    my $id = $c->req->headers->header('X-Hearth-Device');
+    # a browser cannot set a header on a WebSocket: the live connection may name its device in the query (device=)
+    my $id = $c->req->headers->header('X-Hearth-Device') // ($c->stash('device_from_query') ? $c->param('device') : undef);
     return $c->fail(400, 'X-Hearth-Device names the device this call acts as (register one with POST /api/devices)') unless defined $id && length $id;
     my ($dev) = $c->attempt(sub { $c->app->store->device_for($me->{account_id}, $id) });
     return undef if $c->res->code;
@@ -161,12 +300,13 @@ sub device_out ($d, $current = undef) {
 }
 sub conv_out ($g) {
     return { group_id => gid_out($g->{group_id}), epoch => $g->{epoch} + 0, last_seq => (defined $g->{last_seq} ? cursor_out($g->{last_seq}) : undef),
+             state => $g->{state} // 'member', added_by => $g->{added_by},
              created_at => iso($g->{created_at}), last_activity_at => iso($g->{last_activity_at}),
              members => [ map { { device_id => $_->{device_id}, address => $_->{address}, kind => $_->{kind}, revoked => ($_->{revoked} ? \1 : \0) } } @{ $g->{members} } ] };
 }
 sub item_out ($i) {
     return { seq => cursor_out($i->{seq}), kind => $i->{kind}, group_id => gid_out($i->{group_id}), body => b64($i->{body}), created_at => iso($i->{created_at}),
-             ($i->{kind} eq 'welcome' ? () : (sender_device => $i->{sender_device}, epoch => $i->{epoch} + 0)),
+             ($i->{kind} eq 'welcome' ? (request => ($i->{request} ? \1 : \0), sender_device => $i->{sender_device}) : (sender_device => $i->{sender_device}, epoch => $i->{epoch} + 0)),
              ($i->{kind} eq 'commit' ? (added_devices => $i->{added_devices} // [], removed_devices => $i->{removed_devices} // []) : ()) };
 }
 
@@ -220,7 +360,7 @@ sub kp_claim ($c) {
     my ($r) = $c->attempt(sub { $c->app->store->kp_claim($dev, $j->{addresses}) });
     return unless $r;
     return $c->render(json => { key_packages => [ map { { address => $_->{address}, device_id => $_->{device_id}, key_package => b64($_->{key_package}), last_resort => ($_->{last_resort} ? \1 : \0) } } @{ $r->{key_packages} } ],
-                                missing => $r->{missing} });
+                                missing => $r->{missing}, refused => $r->{refused} // [] });
 }
 
 # ---- conversations ----------------------------------------------------------------------------------------------------
@@ -247,6 +387,7 @@ sub create ($c) {
     my $w = $c->welcomes_in($j->{welcomes}) // return;
     my ($r) = $c->attempt(sub { $c->app->store->create($dev, $gid, epoch => $j->{epoch}, devices => $j->{devices}, welcomes => $w) });
     return unless $r;
+    Hearth::App::Metrics::count($c->app, 'hearth_chat_conversations_total');
     return $c->render(json => { group_id => gid_out($gid), epoch => $r->{epoch}, seq => cursor_out($r->{seq}) }, status => 201);
 }
 sub conversations ($c) {
@@ -271,6 +412,7 @@ sub commit ($c) {
     my $w = $c->welcomes_in($j->{welcomes}) // return;
     my ($r) = $c->attempt(sub { $c->app->store->commit($dev, $gid, epoch => $j->{epoch}, body => $body, added => $j->{added_devices} // [], removed => $j->{removed_devices} // [], welcomes => $w) });
     return unless $r;
+    Hearth::App::Metrics::count($c->app, 'hearth_chat_commits_total');
     return $c->render(json => { seq => cursor_out($r->{seq}), epoch => $r->{epoch} }, status => 201);
 }
 sub send_message ($c) {
@@ -280,6 +422,7 @@ sub send_message ($c) {
     my $body = $c->unb64($j->{body}, 'body') // return;
     my ($r) = $c->attempt(sub { $c->app->store->send_message($dev, $gid, epoch => $j->{epoch}, body => $body, client_id => $j->{client_id}, expires_at => $j->{expires_at}) });
     return unless $r;
+    Hearth::App::Metrics::count($c->app, 'hearth_chat_messages_total') unless $r->{duplicate};
     return $c->render(json => { seq => cursor_out($r->{seq}), ($r->{duplicate} ? (duplicate => \1) : ()) }, status => ($r->{duplicate} ? 200 : 201));
 }
 
@@ -300,7 +443,9 @@ sub changes ($c) {
 }
 
 # the long poll: answers as soon as there is something after the cursor, else after `timeout` seconds (1-25) with an
-# empty page and the same cursor. Looked for once a second on the database (PostgreSQL's NOTIFY wakes it at once: M1).
+# empty page and the same cursor. Woken by PostgreSQL's NOTIFY (Hearth::Chat::Live) the moment a post for the device
+# commits on any chat node; looked for every few seconds too in case a wake-up was lost (every second while the
+# daemon's LISTEN connection is down). Past the node's cap 503, past the account's 429, both with Retry-After.
 sub long_poll ($c) {
     my $dev = $c->device or return;
     my $since = $c->cursor_in($c->param('since')) // return;
@@ -309,17 +454,193 @@ sub long_poll ($c) {
     my $limit = $c->param('limit');
     my $p = $c->page($dev, $since, $limit) or return;
     return $c->render_page($p) if @{ $p->{items} };
+    my $live = $c->app->live;
+    my $deadline = time + $timeout;
+    my ($w, $done, $tick, $end);
+    my $finish = sub ($q = undef) {
+        return if $done++;
+        Mojo::IOLoop->remove($_) for grep { defined } ($tick, $end);
+        $live->remove($w);
+        return $c->render_page($q // { items => [], cursor => $since, more => 0 });
+    };
+    my $look = sub {
+        return if $done;
+        my $q = $c->page($dev, $since, $limit);
+        unless ($q) { $done++; Mojo::IOLoop->remove($_) for grep { defined } ($tick, $end); $live->remove($w); return }   # the page answered an error already
+        $finish->($q) if @{ $q->{items} } || time >= $deadline;
+    };
+    ($w, my $status, my $why) = $live->add(device => $dev, wake => $look);
+    unless ($w) {
+        Hearth::App::Metrics::count($c->app, 'hearth_chat_connections_refused_total');
+        $c->res->headers->header('Retry-After' => 5);
+        return $c->fail($status, $why, retry_after => 5);
+    }
     $c->render_later;
     $c->inactivity_timeout($timeout + 15);
-    my $deadline = time + $timeout;
-    my $tx = $c->tx;
-    my $id; $id = Mojo::IOLoop->recurring(1 => sub ($loop) {
-        return $loop->remove($id) if !$tx || $tx->is_finished;
-        my $q = $c->page($dev, $since, $limit);
-        return $loop->remove($id) unless $q;
-        if (@{ $q->{items} } || time >= $deadline) { $loop->remove($id); $c->render_page($q) }
-    });
+    $c->on(finish => sub { $done++; Mojo::IOLoop->remove($_) for grep { defined } ($tick, $end); $live->remove($w) });
+    $end = Mojo::IOLoop->timer($timeout => sub { $end = undef; $look->() });
     return;
+}
+
+# ---- the live connection (WebSocket): chat.<bd>/api/live?since=<cursor>[&device=<id>] -----------------------------
+#
+# The same items chat-changes answers, pushed as they come. Frames are JSON text; the server's:
+#   {"type":"hello","cursor":"c1.N","heartbeat":25}           first, with the cursor it starts after
+#   {"type":"items","items":[...],"cursor":"c1.N","more":false}  every item exactly as chat-changes gives it (ciphertext + ids)
+#   {"type":"acked","acked":"c1.N"}                            the answer to the client's ack
+#   {"type":"heartbeat"} every 25 s; {"type":"pong"} to a ping
+#   {"type":"error","error":"...","retry_after":N}             then the close (4400 bad request, 4403 device removed or
+#                                                              account may not chat, 4429/4503 over a cap, 4500 server)
+# the client's: {"type":"ack","cursor":"c1.N"}  {"type":"ping"}. Resume = reconnect with since=<the last cursor the client
+# processed>; nothing is lost (the server keeps every post until it is acked or its retention ends). A refused
+# handshake (over a cap) is an HTTP 429/503 with Retry-After. Backoff on a drop: 1, 2, 4 ... 60 s, with jitter.
+sub live ($c) {
+    $c->stash(device_from_query => 1);
+    # a browser sends the realm cookie and an Origin: it must be a page of the realm (a bearer token is no browser's)
+    if (($c->req->headers->authorization // '') !~ /^Bearer\s/) {
+        my $o = $c->req->headers->origin // '';
+        my ($host) = $o =~ m{^https?://([^/:]+)} ? lc $1 : ('');
+        my $bd = $c->app->base_domain;
+        return $c->fail(403, "this connection did not come from a page of $bd") unless length $host && ($host eq $bd || $host =~ /\.\Q$bd\E$/);
+    }
+    my $dev = $c->device or return;
+    my $since = $c->cursor_in($c->param('since')) // return;
+    my $live = $c->app->live;
+    my $store = $c->app->store;
+    my ($w, $sent, $busy, $hb, $closed) = (undef, $since, 0, undef, 0);
+    my $send = sub ($h) { $c->send({ text => Mojo::JSON::encode_json($h) }) unless $closed };
+    my $close = sub ($code, $error, %more) { return if $closed; $send->({ type => 'error', error => $error, %more }); $closed = 1; $c->finish($code) };
+    my $push; $push = sub {
+        return if $closed || !($c->tx && $c->tx->established) || $busy++;
+        my $p = eval { $store->changes($dev, $sent, 100) };
+        $busy = 0;
+        unless ($p) { $c->app->log->error('chat: live: ' . errmsg($@)); return $close->(4500, 'something went wrong on the server', retry_after => 5) }
+        return unless @{ $p->{items} };
+        $sent = $p->{cursor};
+        $send->({ type => 'items', items => [ map { item_out($_) } @{ $p->{items} } ], cursor => cursor_out($p->{cursor}), more => ($p->{more} ? \1 : \0) });
+        Mojo::IOLoop->next_tick($push) if $p->{more};
+    };
+    my $status;
+    ($w, $status, my $why) = $live->add(device => $dev, socket => 1, wake => sub { Mojo::IOLoop->next_tick($push) });
+    unless ($w) {
+        Hearth::App::Metrics::count($c->app, 'hearth_chat_connections_refused_total');
+        $c->res->headers->header('Retry-After' => 5);
+        return $c->fail($status, $why, retry_after => 5);
+    }
+    $c->inactivity_timeout(90);
+    # the heartbeat also asks again whether the device and its account may still chat (removed, suspended, locked: closed)
+    $hb = Mojo::IOLoop->recurring(25 => sub {
+        my $d = eval { $store->device_for($dev->{account_id}, $dev->{device_id}) };
+        return $close->(4403, 'this device was removed from the account') if !$d || $d->{revoked_at};
+        return $close->(4403, 'this account may not chat now') unless eval { $store->may_send($dev->{account_id}) };
+        $send->({ type => 'heartbeat' });
+    });
+    $c->on(message => sub ($c, $text) {
+        my $m = eval { Mojo::JSON::decode_json($text) };
+        return $close->(4400, 'a frame is a JSON object') unless ref $m eq 'HASH';
+        my $type = $m->{type} // '';
+        if ($type eq 'ping') { return $send->({ type => 'pong' }) }
+        if ($type eq 'ack') {
+            my $s = (defined $m->{cursor} && !ref $m->{cursor} && $m->{cursor} =~ /^c1\.(\d{1,18})$/) ? $1 : undef;
+            return $send->({ type => 'error', error => 'not a cursor this realm gave' }) unless defined $s;
+            my $r = eval { $store->ack($dev, $s) };
+            return $send->({ type => 'error', error => (ref $@ eq 'HASH' ? $@->{error} : 'the ack failed') }) unless $r;
+            return $send->({ type => 'acked', acked => cursor_out($r->{acked}) });
+        }
+        return $send->({ type => 'error', error => "no such frame: '$type' (ack, ping)" });
+    });
+    $c->on(finish => sub { $closed = 1; Mojo::IOLoop->remove($_) for grep { defined } ($hb); $live->remove($w) });
+    # nothing is sent before the server has written the handshake's 101 and taken the connection over (a frame written
+    # into the handshake's turn finished the connection under Mojolicious 9: a resume with a backlog died at once)
+    my $begin; $begin = sub {
+        return if $closed;
+        return Mojo::IOLoop->timer(0.02 => $begin) unless $c->tx && $c->tx->established;
+        $send->({ type => 'hello', cursor => cursor_out($since), heartbeat => 25 });
+        $push->();
+    };
+    Mojo::IOLoop->next_tick($begin);
+    return;
+}
+
+# ---- the identity key and signed device list, proposals (the relay contract of hearth-chat-core M1) ---------------------
+
+sub identity_set ($c) {
+    my $dev = $c->device or return;
+    my $j = $c->body or return;
+    my $key = $c->unb64($j->{identity_key}, 'identity_key') // return;
+    my $list = $c->unb64($j->{device_list}, 'device_list') // return;
+    my ($r) = $c->attempt(sub { $c->app->store->identity_set($dev->{account_id}, $key, $list) });
+    return unless $r;
+    # audited without the bytes: whether the key changed
+    eval { $c->app->identity->_audit($dev->{account_id}, 'chat.identity.set', { device => $dev->{device_id}, key_changed => $r->{key_changed}, first => $r->{first} }) };
+    return $c->render(json => { updated_at => iso($r->{updated_at}) });
+}
+sub identity ($c) {
+    my $me = $c->current;
+    my ($r) = $c->attempt(sub { $c->app->store->identity_of($me->{account_id}, $c->stash('address')) });
+    return if $c->res->code;
+    return $c->fail(404, 'no chat identity for that address') unless $r;
+    return $c->render(json => { address => lc $r->{address}, identity_key => b64($r->{identity_key}), device_list => b64($r->{device_list}), updated_at => iso($r->{updated_at}) });
+}
+sub proposal ($c) {
+    my $dev = $c->device or return;
+    my $gid = $c->gid_in($c->stash('gid')) // return;
+    my $j = $c->body or return;
+    my $body = $c->unb64($j->{body}, 'body') // return;
+    my ($r) = $c->attempt(sub { $c->app->store->proposal($dev, $gid, epoch => $j->{epoch}, body => $body) });
+    return unless $r;
+    return $c->render(json => { seq => cursor_out($r->{seq}) }, status => 201);
+}
+
+# ---- settings, lookup, message requests, reports (stage M1) -----------------------------------------------------------
+
+sub settings_out ($s) {
+    return { who_may_start => $s->{who_may_start}, message_requests => ($s->{message_requests} ? \1 : \0), blocked => $s->{blocked} // [], contacts => $s->{contacts} // [],
+             updated_at => iso($s->{updated_at}) };
+}
+sub settings ($c) {
+    my $me = $c->current;
+    my ($s) = $c->attempt(sub { $c->app->store->settings($me->{account_id}) });
+    return unless $s;
+    return $c->render(json => settings_out($s));
+}
+sub settings_set ($c) {
+    my $j = $c->body or return;
+    my $me = $c->current;
+    my @bad = grep { !/^(?:who_may_start|message_requests|block|unblock|contacts_add|contacts_remove)$/ } sort keys %$j;
+    return $c->fail(400, "no such setting: $bad[0] (who_may_start, message_requests, block, unblock, contacts_add, contacts_remove)") if @bad;
+    my ($s) = $c->attempt(sub { $c->app->store->settings_set($me->{account_id}, %$j) });
+    return unless $s;
+    return $c->render(json => settings_out($s));
+}
+sub lookup ($c) {
+    my $me = $c->current;
+    my ($r) = $c->attempt(sub { $c->app->store->lookup({ account_id => $me->{account_id} }, $c->param('address')) });
+    return unless $r;
+    return $c->render(json => { address => $r->{address}, map { $_ => ($r->{$_} ? \1 : \0) } qw(exists accepts has_identity available) });
+}
+sub requests ($c) {
+    my $me = $c->current;
+    my ($r) = $c->attempt(sub { $c->app->store->requests($me->{account_id}) });
+    return unless $r;
+    return $c->render(json => { requests => [ map { { group_id => gid_out($_->{group_id}), added_by => $_->{added_by}, people => $_->{people} + 0, created_at => iso($_->{created_at}),
+                                                      last_activity_at => iso($_->{last_activity_at}) } } @$r ] });
+}
+sub request_answer ($c) {
+    my $me = $c->current;
+    my $gid = $c->gid_in($c->stash('gid')) // return;
+    my ($r) = $c->attempt(sub { $c->app->store->request_answer($me->{account_id}, $gid, $c->stash('answer')) });
+    return unless $r;
+    return $c->render(json => { group_id => gid_out($r->{group_id}), state => $r->{state} });
+}
+sub report ($c) {
+    my $dev = $c->device or return;
+    my $j = $c->body or return;
+    my $gid = $c->gid_in($j->{group_id}) // return;
+    my $proof = $c->unb64($j->{proof}, 'proof') // return;
+    my ($r) = $c->attempt(sub { $c->app->store->report($dev, group_id => $gid, reported_device => $j->{reported_device}, reason => $j->{reason}, comment => $j->{comment}, proof => $proof) });
+    return unless $r;
+    return $c->render(json => { report_id => $r->{report_id} + 0, state => $r->{state}, verified => ($r->{verified} ? \1 : \0), created_at => iso($r->{created_at}) }, status => 201);
 }
 
 sub ack ($c) {
@@ -341,12 +662,30 @@ __DATA__
 @@ index.html.ep
 <!doctype html>
 <html lang="en"><head><%= theme_head('Chat') %>
-<style>.soon{max-width:40rem;margin:var(--space-6) auto;text-align:center;color:var(--text-secondary);font-size:var(--app-md)}</style>
+<link rel="stylesheet" href="/chat.css">
 </head><body class="app">
 % my $me = current();
 <%= theme_header app => 'Chat', email => ($me ? $me->{email} // '' : ''), home => '/' %>
 <div class="app__body"><main class="app__main">
 <p class="soon"><%= $soon %></p>
+</main></div>
+<%= theme_footer %>
+</body></html>
+
+@@ shell.html.ep
+<!doctype html>
+<html lang="en"><head><%= theme_head('Chat') %>
+<link rel="stylesheet" href="/chat.css">
+% if ($css_sri) {
+<link rel="stylesheet" href="/app/app.css" integrity="<%= $css_sri %>">
+% }
+<script type="module" src="/app/app.js" integrity="<%= $entry_sri %>"></script>
+</head><body class="app">
+% my $me = current();
+<%= theme_header app => 'Chat', email => ($me ? $me->{email} // '' : ''), home => '/' %>
+<div class="app__body"><main class="app__main">
+<div id="chat-app" data-api="/api" data-live="/api/live" data-version="<%= $version %>"></div>
+<noscript><p class="chat-noscript">Chat runs in the browser and needs JavaScript. For the strongest privacy use the app.</p></noscript>
 </main></div>
 <%= theme_footer %>
 </body></html>

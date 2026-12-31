@@ -41,7 +41,7 @@ is_deeply [ $mod->http_sites ], [ { name => 'chat', host => 'chat', proxy => 'ht
 is_deeply [ map { $_->{balance} } Hearth::Chat->new(cli => $cli, name => 'chat', config => $cfg, fcfg => { enabled => 1, balance => 'least_conn' })->http_sites ], ['least_conn'], 'features.chat.balance moves it';
 like join("\n", @{ Hearth::Chat->new(cli => $cli, name => 'chat', config => $cfg, fcfg => { enabled => 1, balance => 'sticky' }, runner => sub { (0, '', '') })->check->{problems} }), qr/balance must be round_robin, hash or least_conn \(got 'sticky'\)/, 'a bad balance is a problem';
 is $mod->unit, 'hearth-chat.service'; is $mod->service_user, 'hearth-chat';
-is_deeply [ map { $_->{name} } $mod->verbs ], [qw(status url)], 'the two verbs every daemon has';
+is_deeply [ map { $_->{name} } $mod->verbs ], [qw(status url prune)], 'the two verbs every daemon has, and the clean-up by hand';
 my $other = Hearth::Chat->new(cli => $cli, name => 'chat', config => $cfg, fcfg => { enabled => 1, listen => 'http://127.0.0.1:9999' });
 is $other->listen, 'http://127.0.0.1:9999', 'features.chat.listen moves it';
 

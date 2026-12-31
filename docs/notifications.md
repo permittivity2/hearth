@@ -87,14 +87,16 @@ expected to acknowledge it (`needs_ack`). `hearth account notifications kinds` p
 |---|---|---|---|
 | `security` | event, title, body, at, client, device, link | event | yes |
 | `mail` | mailbox, count, uids, from, subject | | no |
-| `chat` | conversation, count | | no |
+| `chat` | event (`new`), conversation_id, conversation (each an opaque base64url id: a sentence is refused), count | | no |
 | `device-control` | action (lock, unlock, sign-out, suspend-device, wipe-local), reason, event (what caused it: `locked`, `unlocked`) | action | yes |
 | `system` | title, body, link | | no |
 
 ### What never goes through here
 
 **Chat message content never goes through this table** -- a chat notification is a wake-up (which conversation, how
-many), and the realm cannot read a message anyway (`docs/chat.md`). **A push ping, when it comes, carries no content at
+many), and the realm cannot read a message anyway (`docs/chat.md`). The chat relay writes `{"event": "new",
+"conversation_id": "<base64url>"}` on a post, one unread per account and conversation (`docs/chat.md` "The content-free
+notification"); the registry holds the chat kind to ids, a count and that one word. **A push ping, when it comes, carries no content at
 all**: it only says "check your notifications"; the device then asks over its own TLS connection with its own token.
 A security notification says what happened, never a secret (no code, no token, no password).
 

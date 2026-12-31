@@ -41,6 +41,12 @@ NAMES = {
     # chat (docs/chat.md): the relay of the end-to-end encrypted chat; hearth-cli chat comes with the core's Python binding
     # (python3-hearth-chat, stage M1 of the chat plan) -- a raw call would only move ciphertext about, so no command is generated
     "chat-devices": None, "chat-device-add": None, "chat-device-remove": None, "chat-keypackages-upload": None, "chat-keypackages-count": None, "chat-keypackages-claim": None, "chat-conversations": None, "chat-conversation": None, "chat-conversation-create": None, "chat-commit": None, "chat-send": None, "chat-changes": None, "chat-wait": None, "chat-ack": None,
+    "chat-identity-set": None, "chat-identity": None, "chat-proposal": None,
+    # ...the account's side of chat is plain JSON and gets commands (stage M1): settings, lookup, requests, reports, the web client's files
+    "chat-settings": ("chat", "settings", "show"), "chat-settings-set": ("chat", "settings", "set"), "chat-lookup": ("chat", "lookup"),
+    "chat-requests": ("chat", "requests", "ls"), "chat-request-accept": ("chat", "requests", "accept"), "chat-request-decline": ("chat", "requests", "decline"), "chat-request-block": ("chat", "requests", "block"),
+    "chat-report": ("chat", "report"), "chat-web-version": ("chat", "web-version"),
+    "admin-chat-status": ("admin", "chat", "status"), "admin-chat-reports": ("admin", "chat", "reports"), "admin-chat-report": ("admin", "chat", "resolve"),
     "sign-in": None, "refresh-token": None, "sign-out": None, "check-token": None, "sign-in-second-factor": None,
     "change-password": ("password", "change"),
     "list-sessions": ("sessions", "list"), "end-session": ("sessions", "end"), "sign-out-other-sessions": ("sessions", "end-others"),
@@ -198,6 +204,10 @@ GROUP_HELP = {
     ("domains", "request"): "a request for a lease: ask for one, withdraw yours, approve or decline one for a lease you hold",
     ("admin", "domains", "account-settings"): "the settings of leases for accounts: the pool (none | unassigned), max_leases, max_open_requests, max_new_per_day, offer_days, request_days",
     ("admin", "domains", "lease-settings"): "the lease terms: lease_max_years (10), lease_grace_days (14), lease_reminder_days (30; 0 = none)",
+    ("chat",): "the end-to-end encrypted chat: settings (who may start a chat with you, blocks), lookup, message requests, reports; the messages themselves are the chat core's commands (package python3-hearth-chat)",
+    ("chat", "settings"): "who may start a chat with you, message requests, blocks, your chat contacts",
+    ("chat", "requests"): "conversations from people you have not chatted with: ls, accept, decline, block",
+    ("admin", "chat"): "the realm's chat in numbers, and the abuse reports",
     ("devices",): "the phones, terminals and browsers your account signed in from: ls, show, rename, rm (its sessions and tokens end), register (this profile's own device)",
     ("app-passwords",): "passwords for mail programs, calendar and contact apps and file managers, one per program: ls (and the rule on your main password there), create <name> [--scopes mail|calendar|contacts|files]...  [--device <uuid>] [--code] (printed once), rename <id> <name>, revoke <id>, require true|false [--code] (your own choice, at once; the realm requires them of nobody by default)",
     ("notifications",): "the notifications waiting for a device: check [<device>] [--after <cursor>] [--wait <seconds>], get <uuid>, ack [<device>] <uuid>; this profile's device when none is named",
@@ -212,6 +222,7 @@ GROUP_HELP = {
 # not carry is still a positional (drive put's local files are no parameter of the API).
 ARGUMENTS = {
     "search": [("q", "+")],
+    "chat-lookup": [("address", "1")], "chat-report": [],
     "invite-send": [("address", "1")], "set-standing": [("standing", "1")], "set-invite-allowance": [("left", "?")], "set-second-factor-lifetime": [("minutes", "?")],
     "set-send-limit-settings": [("per_day", "?")], "set-send-limit": [("per_day", "?")],
     "drive-list": [("path", "?")], "drive-tree": [("dir", "?")], "drive-find": [("q", "1")], "drive-item": [("path", "?")],
@@ -243,6 +254,7 @@ LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "
                ("contacts-create", "emails"), ("contacts-create", "tels"), ("contacts-create", "urls"), ("contacts-create", "labels"),
                ("contacts-update", "emails"), ("contacts-update", "tels"), ("contacts-update", "urls"), ("contacts-update", "labels"), ("contacts-label", "labels"),
                ("set-registrar-allow", "who"), ("set-registrar-deny", "who"),
+               ("chat-settings-set", "block"), ("chat-settings-set", "unblock"), ("chat-settings-set", "contacts_add"), ("chat-settings-set", "contacts_remove"),
                ("domains-check", "tlds")}
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
 TEXT_FIELDS = ("text", "body", "content")

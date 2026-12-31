@@ -36,8 +36,12 @@ routing, never anything it could read (schema chat). It is normally run by B<hea
 (group hearth), listening where C<features.chat.listen> says, fronted by the web
 feature. Enable it with C<hearth enable chat>.
 
-Routes: C</> (the page), C</healthz>, C</api/...> (the relay: devices,
-keypackages, conversations, changes, wait, ack).
+Routes: C</> (the page: the web client's shell when its files and their
+manifest are in C<features.chat.web_dir>, else the placeholder), C</app/...>
+(the web client's files, each checked against the manifest; C</app/version>),
+C</healthz>, C</api/...> (the relay: devices, keypackages, conversations,
+changes, wait, ack, settings, lookup, requests, reports) and the WebSocket
+C</api/live>. Every answer carries a strict Content-Security-Policy.
 
 =head1 SEE ALSO
 

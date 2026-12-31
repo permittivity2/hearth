@@ -28,6 +28,12 @@ my %NAMES = (
     # chat (docs/chat.md): the relay of the end-to-end encrypted chat; hearth-cli chat comes with the core's Python binding
     # (python3-hearth-chat, stage M1 of the chat plan) -- a raw call would only move ciphertext about, so no command is generated
     'chat-devices' => undef, 'chat-device-add' => undef, 'chat-device-remove' => undef, 'chat-keypackages-upload' => undef, 'chat-keypackages-count' => undef, 'chat-keypackages-claim' => undef, 'chat-conversations' => undef, 'chat-conversation' => undef, 'chat-conversation-create' => undef, 'chat-commit' => undef, 'chat-send' => undef, 'chat-changes' => undef, 'chat-wait' => undef, 'chat-ack' => undef,
+    'chat-identity-set' => undef, 'chat-identity' => undef, 'chat-proposal' => undef,
+    # ...the account's side of chat is plain JSON and gets commands (stage M1): settings, lookup, requests, reports, the web client's files
+    'chat-settings' => [qw(chat settings show)], 'chat-settings-set' => [qw(chat settings set)], 'chat-lookup' => [qw(chat lookup)],
+    'chat-requests' => [qw(chat requests ls)], 'chat-request-accept' => [qw(chat requests accept)], 'chat-request-decline' => [qw(chat requests decline)], 'chat-request-block' => [qw(chat requests block)],
+    'chat-report' => [qw(chat report)], 'chat-web-version' => [qw(chat web-version)],
+    'admin-chat-status' => [qw(admin chat status)], 'admin-chat-reports' => [qw(admin chat reports)], 'admin-chat-report' => [qw(admin chat resolve)],
     'sign-in' => undef, 'refresh-token' => undef, 'sign-out' => undef, 'check-token' => undef, 'sign-in-second-factor' => undef,
     'change-password' => [qw(password change)],
     'list-sessions' => [qw(sessions list)], 'end-session' => [qw(sessions end)], 'sign-out-other-sessions' => [qw(sessions end-others)],
@@ -140,6 +146,7 @@ my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token', '/auth/browse
 # ARGUMENTS: the positionals of the few commands the rule would spell badly, in order, with how many each takes
 my %ARGUMENTS = (
     'search' => [ [ q => '+' ] ],
+    'chat-lookup' => [ [ address => '1' ] ], 'chat-report' => [],
     'invite-send' => [ [ address => '1' ] ], 'set-standing' => [ [ standing => '1' ] ], 'set-invite-allowance' => [ [ left => '?' ] ], 'set-second-factor-lifetime' => [ [ minutes => '?' ] ],
     'set-send-limit-settings' => [ [ per_day => '?' ] ], 'set-send-limit' => [ [ per_day => '?' ] ],
     'drive-list' => [ [ path => '?' ] ], 'drive-tree' => [ [ dir => '?' ] ], 'drive-find' => [ [ q => '1' ] ], 'drive-item' => [ [ path => '?' ] ],
@@ -170,6 +177,7 @@ my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive
     'contacts-create emails', 'contacts-create tels', 'contacts-create urls', 'contacts-create labels',
     'contacts-update emails', 'contacts-update tels', 'contacts-update urls', 'contacts-update labels', 'contacts-label labels',
     'set-registrar-allow who', 'set-registrar-deny who',
+    'chat-settings-set block', 'chat-settings-set unblock', 'chat-settings-set contacts_add', 'chat-settings-set contacts_remove',
     'domains-check tlds');
 my %TEXT_FIELDS = map { $_ => 1 } qw(text body content);
 my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment mail-raw mail-part notes-export contacts-vcard contacts-photo);
@@ -191,20 +199,23 @@ my %METHOD_WORD = (GET => 'show', POST => 'add', PUT => 'set', PATCH => 'set', D
 # the built-ins, for the abilities words() leaves out
 my %BUILTIN = (
     # chat: no command yet (the core's Python binding and `hearth-cli chat`, `hearth-cli chat interactive` are stage M1)
-    'chat-devices' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-device-add' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-device-remove' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-keypackages-upload' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-keypackages-count' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-keypackages-claim' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-conversations' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-conversation' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-conversation-create' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-commit' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-send' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-changes' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-wait' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
-    'chat-ack' => '(no command yet: hearth-cli chat, built on the chat core, comes in stage M1 of the chat plan; the core\'s test client speaks this today)',
+    'chat-devices' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-device-add' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-device-remove' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-keypackages-upload' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-keypackages-count' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-keypackages-claim' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-conversations' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-conversation' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-conversation-create' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-commit' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-send' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-changes' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-wait' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
+    'chat-identity-set' => '(no command yet: the chat core publishes it -- python3-hearth-chat: hearth-cli chat setup; the core\'s test client speaks this today)',
+    'chat-identity' => '(no command yet: the chat core reads it -- python3-hearth-chat: hearth-cli chat verify; the core\'s test client speaks this today)',
+    'chat-proposal' => '(no command yet: the chat core makes it -- python3-hearth-chat: hearth-cli chat leave; the core\'s test client speaks this today)',
+    'chat-ack' => '(no command yet: hearth-cli chat, built on the chat core, comes with the chat core\'s Python binding (python3-hearth-chat: hearth-cli chat send|read|watch|interactive ...); the core\'s test client speaks this today)',
     'sign-in' => 'hearth-cli login you@example.com', 'sign-out' => 'hearth-cli logout', 'check-token' => 'hearth-cli whoami',
     'drive-upload-start' => 'hearth-cli drive put holiday.mp4 --dir Videos   # a file over 60 MB goes up in parts by itself; --chunked makes any file go that way',
     'drive-upload-part' => '(no command: hearth-cli drive put sends the parts by itself, with the progress on standard error)',

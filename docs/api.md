@@ -193,7 +193,7 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | calendar | the account's calendars and events, relayed to the calendar app's JSON family ("Calendar", below): calendars list/create/rename/recolour/delete, the events of a range (one row per occurrence), one event or one occurrence of a series, add, change, move, delete, guests and reminders, invitations sent (by mail, iTIP) and received (from accounts of the realm), a guest's answer, the settings, the AI's suggestions |
 | contacts | the account's address book, relayed to the contacts app's JSON family ("Contacts", below): the books, the paged list with its filters, one card (as JSON or as a .vcf), add, change, trash and restore, the trash emptied and one card deleted for good (`confirm=true`), the photo's bytes and setting or taking it off, labels, favorites, an import; Merge & fix -- the pairs that may be one person in tiers, a merge, a tier merged whole, not duplicates, the AI's merged card and the consent it needs |
 | search | one search over everything the realm runs, relayed to the search app; every hit carries the handle its own ability takes; `ai=1` is Ask |
-| chat | the end-to-end encrypted chat's relay, relayed to the chat app (`docs/chat.md`; stage M0, answers only where `features.chat.preview` is on): devices, the key package directory, conversations, commits (409 on a stale epoch), send, changes, wait (a long poll), ack -- every body base64 ciphertext the server cannot read; `X-Hearth-Device` names the calling device; **no MCP tool and no AI path** for any of them |
+| chat | the end-to-end encrypted chat's relay, relayed to the chat app (`docs/chat.md`; answers only where `features.chat.preview` is on): devices, the key package directory, conversations, commits (409 on a stale epoch), send, changes, wait (a long poll woken by NOTIFY), ack -- every body base64 ciphertext the server cannot read; `X-Hearth-Device` names the calling device; since M1 the account's settings (who may start a chat, blocks), the exact-address lookup, message requests, abuse reports, the web client's file list, and the administrator's counts and reports; **no MCP tool and no AI path** for any of them |
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use; the person's identities as the webmail keeps them (list, show, add, change -- name, reply-to, Bcc, signature, the default -- remove) |
 | AI approvals | every use of the realm's AI that needs the person's agreement -- search's Ask, the calendar's AI, events proposed from incoming mail, Merge & fix's AI -- with its notice and whether the person agreed; agree (by the notice's sha) and withdraw each ("AI approvals", below) |
 | billing | the account's plan (subscriptions, entitlements, the prices on sale), its invoices, a Checkout link to buy (`billing-checkout`: a link the person confirms in a browser, never a charge); the administrator's Stripe customers ("Billing", below; `docs/billing.md`) |
@@ -219,9 +219,14 @@ no ability of its own: the account answer is what an app reads at start anyway, 
 
 Every feature is reviewed for the API; chat is `API: in (chat-devices, chat-device-add, chat-device-remove,
 chat-keypackages-upload, chat-keypackages-count, chat-keypackages-claim, chat-conversations, chat-conversation,
-chat-conversation-create, chat-commit, chat-send, chat-changes, chat-wait, chat-ack)` since stage M0 of the chat plan --
-not as MCP tools (a server-side caller holds no keys: there is nothing for it to read) and not as generated hearth-cli
-commands (`hearth-cli chat` comes with the chat core's Python binding, stage M1).
+chat-conversation-create, chat-commit, chat-send, chat-changes, chat-wait, chat-ack)` since stage M0 of the chat plan,
+and since M1 `chat-settings, chat-settings-set, chat-lookup, chat-requests, chat-request-accept, chat-request-decline,
+chat-request-block, chat-report, chat-web-version` with the administrator's `admin-chat-status, admin-chat-reports,
+admin-chat-report` -- none of them MCP tools (a server-side caller holds no keys: there is nothing for it to read; the
+reports carry what a member forwarded). The M1 abilities are generated hearth-cli commands (`hearth-cli chat settings|
+lookup|requests|report|web-version`, `hearth-cli admin chat ...`); the messages' own commands come with the chat core's
+Python binding, `python3-hearth-chat` (docs/chat.md "hearth-cli chat"). The live WebSocket is `chat.<bd>/api/live`
+itself, not relayed.
 
 Phase 2 brought the person's data through the one address: mail as the person over IMAP and submission with
 XOAUTH2 ("Mail", below), the drive, notes and search relayed to their daemons with the token ("The relay",

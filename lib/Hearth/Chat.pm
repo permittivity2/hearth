@@ -3,7 +3,11 @@ use v5.36;
 use parent 'Hearth::Daemon';
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
+use Hearth::Chat::Store ();
 use Hearth::Util qw(bool);
+use HTTP::Tiny ();
+use JSON::PP ();
+use Time::HiRes ();
 
 # Feature module `chat`: chat.<base_domain>, behind the login, in the realm's look (the shared header with the app
 # launcher and the account menu); the launcher shows a Chat tile wherever the feature runs in the realm
@@ -21,8 +25,21 @@ use Hearth::Util qw(bool);
 #       preview: false                  # true: the relay answers (stage M0 of the chat plan: sandboxes only)
 #       epoch_lag: 5                    # how many epochs back a message may be made and still be accepted
 #       max_body_kb: 1024               # the largest commit, Welcome or message the relay stores
+#       retention_days: 30              # a post every device has not acked is deleted after this many days (DECIDE 8)
+#       attachment_days: 45             # an attachment's ciphertext (stage M3) after this many
+#       max_members: 50                 # people in one conversation
+#       limits: { conversations_per_day: 50, messages_per_minute: 120, lookups_per_hour: 200, reports_per_day: 20 }   # per account; 0 = none
+#       max_connections: 2000           # live connections (long polls + WebSockets) one chat daemon holds
+#       max_connections_per_account: 30
+#       notify: true                    # a content-free `chat` notification to the other accounts' devices on a post
+#       web_dir: /usr/share/hearth/chat-web   # the web client's files and their manifest (Hearth::Chat::Web)
+#       max_schema_mb: 2048             # the doctor notes a chat schema larger than this
 #
-#   hearth chat status | url
+#   hearth chat status | url | prune
+#
+# The minute's housekeeping (minutely, run by `hearth fleet requests run` on every node with the feature; one node of
+# the pool does it a minute, under an advisory lock): the clean-up of Hearth::Chat::Store::prune -- posts every member
+# device has acked, posts and Welcomes past retention_days, the rate counters' old windows, attachments past their day.
 
 sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{migrate} = $o{migrate} }
 sub default_port ($self) { return 8089 }
@@ -56,13 +73,91 @@ sub prepare ($self) {
 }
 sub reconcile ($self) { return ((delete $self->{migrated} ? () : $self->migrate), $self->SUPER::reconcile) }
 
+use constant NUMBERS => qw(epoch_lag max_body_kb retention_days attachment_days max_members max_connections max_connections_per_account wake_fallback_seconds max_schema_mb);
+use constant SLOW_DB_MS => 500;       # the doctor's note: one round trip to the realm's database slower than this
 sub check ($self) {
     my $r = $self->SUPER::check;
     my $f = $self->fcfg;
-    push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $f->{$_} && $f->{$_} !~ /^\d+$/ } qw(epoch_lag max_body_kb);
+    push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $f->{$_} && $f->{$_} !~ /^\d+$/ } NUMBERS;
     push @{ $r->{problems} }, 'preview must be true or false' if defined $f->{preview} && "$f->{preview}" !~ /^(?:true|false|yes|no|on|off|1|0)$/i;
-    push @{ $r->{notes} }, 'preview is on: the chat relay answers here (a stage-M0 preview; the page still says when chat comes)' if bool($f->{preview});
+    if (defined $f->{limits}) {
+        if (ref $f->{limits} ne 'HASH') { push @{ $r->{problems} }, 'limits is a map: conversations_per_day, messages_per_minute, lookups_per_hour, reports_per_day' }
+        else {
+            my %ok = map { $_ => 1 } keys %{ +Hearth::Chat::Store::LIMITS };
+            push @{ $r->{problems} }, "limits.$_ is no limit (" . join(', ', sort keys %ok) . ')' for grep { !$ok{$_} } sort keys %{ $f->{limits} };
+            push @{ $r->{problems} }, "limits.$_ must be a whole number" for grep { $ok{$_} && ($f->{limits}{$_} // '') !~ /^\d+$/ } sort keys %{ $f->{limits} };
+        }
+    }
+    return $r unless bool($f->{preview});
+    push @{ $r->{notes} }, 'preview is on: the chat relay answers here (a preview of the chat plan; see docs/chat.md)';
+    # the relay's own health: its LISTEN connection (live wake-ups), the database's round trip, what waits undelivered, sizes
+    my $h = $self->{http} ? $self->{http}->($self->listen =~ s{/+$}{}r . '/healthz') : HTTP::Tiny->new(timeout => 3)->get($self->listen =~ s{/+$}{}r . '/healthz');
+    my $j = ($h->{content} // '') =~ /^\s*\{/ ? (eval { JSON::PP->new->decode($h->{content}) } // {}) : {};
+    push @{ $r->{problems} }, 'the chat daemon\'s live connection to the database is down: live wake-ups fall back to looking once a second (it reconnects by itself; hearth apply restarts it)'
+        if ($j->{live} // '') eq 'down';
+    my $st = eval {
+        my $dbh = $self->dbh;
+        my $t0 = Time::HiRes::time();
+        $dbh->selectrow_array('SELECT 1');
+        my $ms = int((Time::HiRes::time() - $t0) * 1000);
+        push @{ $r->{notes} }, "the realm's database answered in $ms ms (more than " . SLOW_DB_MS . ' ms): chat posts and wake-ups wait on it' if $ms > SLOW_DB_MS;
+        require Hearth::Chat::Store;
+        my $s = Hearth::Chat::Store->new(dbh => $dbh);
+        $s->m1 ? $s->stats : undef;
+    };
+    if ($@) { push @{ $r->{problems} }, 'the chat schema could not be read: ' . Hearth::Util::errmsg($@); return $r }
+    return $r unless $st;
+    my $days = defined $f->{retention_days} && $f->{retention_days} =~ /^\d+$/ ? $f->{retention_days} : 30;
+    my $age = $st->{oldest_undelivered_seconds} // 0;
+    # older than retention + a day: the minute's clean-up is not running (it deletes those); a week: someone's device is away
+    if ($age > ($days + 1) * 86400) { push @{ $r->{problems} }, sprintf('the oldest stored chat post is %d days old, past the retention of %d days: the minute\'s clean-up is not running (hearth fleet requests run)', $age / 86400, $days) }
+    elsif ($age > 7 * 86400) { push @{ $r->{notes} }, sprintf('the oldest undelivered chat post is %d days old (%d posts wait for a device that has not come back; they go after %d days)', $age / 86400, $st->{undelivered}, $days) }
+    my $mb = defined $f->{max_schema_mb} && $f->{max_schema_mb} =~ /^\d+$/ ? $f->{max_schema_mb} : 2048;
+    push @{ $r->{notes} }, sprintf('the chat schema takes %d MB (more than max_schema_mb %d)', $st->{table_bytes} / 1048576, $mb) if $mb && $st->{table_bytes} > $mb * 1048576;
+    push @{ $r->{notes} }, "$st->{open_reports} chat abuse report" . ($st->{open_reports} == 1 ? '' : 's') . ' wait for an administrator (admin-chat-reports)' if $st->{open_reports};
     return $r;
+}
+
+# the minute's housekeeping (Hearth::Fleet::requests_run): one node of the pool a minute (an advisory lock the others
+# skip), the clean-up of the chat schema. Lines for the journal; nothing when there was nothing to do.
+sub minutely ($self) {
+    my $f = $self->fcfg;
+    return () unless bool($f->{preview});
+    my $dbh = $self->dbh;
+    my ($got) = $dbh->selectrow_array(q{SELECT pg_try_advisory_lock(hashtext('hearth.chat.prune'))});
+    return () unless $got;
+    my $p = eval { $self->prune };
+    my $e = $@;
+    $dbh->selectrow_array(q{SELECT pg_advisory_unlock(hashtext('hearth.chat.prune'))});
+    die $e if $e;
+    my $n = 0; $n += $_ // 0 for @{$p}{qw(acked old welcomes attachments)};
+    return () unless $n;
+    return (sprintf('deleted %d chat post%s every device had, %d past retention, %d old Welcome%s, %d attachment%s past their day',
+                    $p->{acked}, ($p->{acked} == 1 ? '' : 's'), $p->{old}, $p->{welcomes}, ($p->{welcomes} == 1 ? '' : 's'), $p->{attachments} // 0, (($p->{attachments} // 0) == 1 ? '' : 's')));
+}
+sub prune ($self) {
+    require Hearth::Chat::Store;
+    my $f = $self->fcfg;
+    my $num = sub ($k, $d) { defined $f->{$k} && $f->{$k} =~ /^\d+$/ ? $f->{$k} : $d };
+    # attachment_gone: stage M3 deletes the blob through the drive daemon here; until then there are none to delete
+    return Hearth::Chat::Store->new(dbh => $self->dbh)->prune(retention_days => $num->('retention_days', 30), attachment_days => $num->('attachment_days', 45),
+                                                              attachment_gone => sub ($row) { $self->{attachment_gone} ? $self->{attachment_gone}->($row) : () });
+}
+
+sub verbs ($self) {
+    return ($self->SUPER::verbs,
+            { name => 'prune', summary => 'the clean-up of the chat schema now (the minute\'s job does it): acked posts, posts past retention, old Welcomes', code => 'cmd_prune', root => 1 });
+}
+
+# hearth chat prune: the minute's clean-up by hand (counts only)
+sub cmd_prune ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth chat prune [--json]\n" if @args;
+    if ($self->dry_run) { $self->say('chat: would delete the posts every device has acked and the ones past retention'); return 0 }
+    my $p = $self->prune;
+    if ($self->opt('json')) { $self->json($p); return 0 }
+    $self->say(sprintf('chat: deleted %d acked post(s), %d past retention, %d Welcome(s), %d rate window(s), %d attachment(s)', map { $_ // 0 } @{$p}{qw(acked old welcomes rate attachments)}));
+    return 0;
 }
 
 # forget: nothing on disk; the ciphertext and the routing are the database's

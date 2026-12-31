@@ -1,0 +1,276 @@
+# Hearth Chat stage M1 in the store (Hearth::Chat::Store, schema chat/002) on a throwaway PostgreSQL: chat 002 applied
+# on a populated 001 schema; who may start a chat (anyone_in_realm | contacts_or_chatted), the lookup (one answer for
+# unknown and refused), message requests (request, accept, decline, block; replying accepts), blocks (no signal: the
+# key packages and the lookup answer as for an unknown address; a blocked sender's messages not delivered, commits
+# still), the per-account limits (429 with the seconds), suspended and locked accounts cannot post, the size of a
+# conversation, abuse reports and the administrator's list, the content-free `chat` notification (one per account and
+# conversation while unread; the registry refuses text), NOTIFY on every post, the clean-up and the numbers.
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use File::Copy qw(copy);
+use FindBin ();
+use lib "$FindBin::Bin/../lib", "$FindBin::Bin/lib";
+use MIME::Base64 qw(encode_base64url);
+use Pg;
+use Hearth::DB::Schema;
+use Hearth::Chat::Store;
+use Hearth::Notifications;
+use Hearth::Notifications::Kinds;
+use Hearth::Identity::Devices;
+
+my $pg = Pg::start(modules => [qw(identity)]) or plan skip_all => $Pg::why;
+my $dbh = $pg->{dbh};
+my $mk = sub ($email) { my ($id) = $dbh->selectrow_array('INSERT INTO identity.accounts (email) VALUES (?) RETURNING account_id', undef, $email); $id };
+sub refused :prototype(&$$) ($code, $status, $what) { my $r = eval { $code->(); 1 } ? undef : $@; is ref $r eq 'HASH' ? $r->{status} : "lived (" . ($r // '') . ")", $status, $what; return $r }
+# a statement whose arguments are bound as they come, a scalar ref as bytea (a conversation id)
+sub sq ($sql, @a) { my $sth = $dbh->prepare($sql); my $i = 0; for (@a) { $i++; ref eq 'SCALAR' ? $sth->bind_param($i, $$_, { pg_type => 17 }) : $sth->bind_param($i, $_) } $sth->execute; return $sth }
+sub ct ($n = 300) { open my $fh, '<:raw', '/dev/urandom' or die; my $b; read $fh, $b, $n; return $b }
+
+# ---- chat 002 on a populated 001: the schema as M0 left it, with a conversation and a settings row in it
+{
+    my $d = tempdir(CLEANUP => 1);
+    mkdir "$d/chat";
+    copy("$FindBin::Bin/../schema/chat/001_relay.sql", "$d/chat/001_relay.sql") or die $!;
+    Hearth::DB::Schema->new(dbh => $dbh, dir => $d)->apply('chat');
+}
+my ($ann, $bob, $cat, $dan, $eve, $fay, $gus) = map { $mk->("$_\@example.com") } qw(ann bob cat dan eve fay gus);
+my $old = Hearth::Chat::Store->new(dbh => $dbh);
+ok !$old->m1, 'before chat 002 the store says so';
+my $oa = $old->device_add($ann, kind => 'cli'); my $ob = $old->device_add($bob, kind => 'web');
+my $og = ct(16);
+$old->create($oa, $og, epoch => 1, devices => [ $ob->{device_id} ], welcomes => { $ob->{device_id} => ct(200) });
+$dbh->do(q{INSERT INTO chat.settings (account_id, who_may_start) VALUES (?, 'known')}, undef, $gus);
+my @done = Hearth::DB::Schema->new(dbh => $dbh, dir => "$FindBin::Bin/../schema")->apply('chat');
+is_deeply [ map { $_->{version} } @done ], [2], 'chat 002 applied over the populated 001';
+is $dbh->selectrow_array('SELECT who_may_start FROM chat.settings WHERE account_id = ?', undef, $gus), 'known', '001\'s settings row kept as it was';
+is_deeply $dbh->selectall_arrayref(q{SELECT account_id, state FROM chat.group_accounts ORDER BY account_id}), [ [ $ann, 'member' ], [ $bob, 'member' ] ], 'the conversation\'s accounts are members';
+is $dbh->selectrow_array('SELECT count(*) FROM chat.known'), 2, 'and have chatted with each other, both ways';
+
+my $s = Hearth::Chat::Store->new(dbh => $dbh, epoch_lag => 2, max_body => 4096, max_members => 4, limits => { messages_per_minute => 30, lookups_per_hour => 40 });
+ok $s->m1, 'chat 002 is there';
+my %dev;
+for my $who (qw(ann bob cat dan eve fay gus)) {
+    my $id = { ann => $ann, bob => $bob, cat => $cat, dan => $dan, eve => $eve, fay => $fay, gus => $gus }->{$who};
+    $dev{$who} = $s->device_add($id, kind => 'cli', label => $who);
+    $s->kp_upload($dev{$who}, [ map { ct(279) } 1 .. 5 ], ct(279));
+}
+my %acct = (ann => $ann, bob => $bob, cat => $cat, dan => $dan, eve => $eve, fay => $fay, gus => $gus);
+my $conv = sub ($from, @to) {
+    my $g = ct(16);
+    my @d = map { $dev{$_}{device_id} } @to;
+    $s->create($dev{$from}, $g, epoch => 1, devices => \@d, welcomes => { map { $_ => ct(300) } @d });
+    return $g;
+};
+my $kinds = sub ($dev, $g = undef) { [ map { $_->{kind} } grep { !defined $g || $_->{group_id} eq $g } @{ $s->changes($dev, 0, 500)->{items} } ] };
+
+# ---- settings
+is_deeply $s->settings($cat), { who_may_start => 'anyone', message_requests => 1, updated_at => undef, blocked => [], contacts => [] }, 'the defaults';
+refused { $s->settings_set($cat, who_may_start => 'friends') } 400, 'an unknown setting value';
+is $s->settings_set($cat, who_may_start => 'known')->{who_may_start}, 'known'; $s->settings_set($cat, who_may_start => 'anyone');
+refused { $s->settings_set($cat, block => 'x@example.com') } 400, 'block is a list';
+my $set = $s->settings_set($cat, contacts_add => [ 'ann@example.com', 'nobody@example.com', 'CAT@example.com' ]);
+is_deeply $set->{contacts}, ['ann@example.com'], 'an unknown address and one\'s own are passed over without a word';
+is $s->settings_set($cat, message_requests => 'false')->{message_requests}, 0, 'message requests off';
+is $s->settings_set($cat, message_requests => JSON::PP::true)->{message_requests}, 1, 'and on again (a JSON true)';
+$s->settings_set($cat, contacts_remove => ['ann@example.com']);
+
+# ---- the lookup: the same answer for unknown, refused, without a device, and one's own
+is_deeply $s->lookup($dev{ann}, 'Bob@Example.com'), { address => 'bob@example.com', exists => 1, accepts => 1, has_identity => 0, available => 1 }, 'bob takes chats from ann';
+is_deeply $s->lookup($dev{ann}, 'nobody@example.com'), { address => 'nobody@example.com', exists => 0, accepts => 0, has_identity => 0, available => 0 }, 'an unknown address: nothing';
+is $s->lookup($dev{ann}, 'ann@example.com')->{available}, 0, 'one\'s own: not available';
+my $hal = $mk->('hal@example.com');
+is $s->lookup($dev{ann}, 'hal@example.com')->{available}, 0, 'an account without a chat device: the same answer';
+is_deeply $s->lookup($dev{ann}, 'gus@example.com'), { address => 'gus@example.com', exists => 1, accepts => 0, has_identity => 0, available => 0 }, 'gus takes chats only from people he knows: exists, does not accept (the relay contract)';
+is_deeply $s->kp_claim($dev{ann}, ['gus@example.com']), { key_packages => [], missing => [], refused => ['gus@example.com'] }, '...and his key packages are refused, none handed out';
+$s->settings_set($gus, contacts_add => ['ann@example.com']);
+is $s->lookup($dev{ann}, 'gus@example.com')->{available}, 1, '...until he puts ann on his contacts list';
+refused { $s->lookup($dev{ann}, ['x']) } 400, 'one address, not a list';
+
+# ---- a stranger's conversation lands in Requests; replying accepts it
+my $g1 = $conv->(cat => 'dan');
+is sq('SELECT state FROM chat.group_accounts WHERE group_id = ? AND account_id = ?', \$g1, $dan)->fetchrow_array, 'request', 'dan has not chatted with cat: a request';
+my $w = $s->changes($dev{dan}, 0)->{items}[0];
+is $w->{kind}, 'welcome'; ok $w->{request}, 'the Welcome says it is a request';
+is $s->conversation($dev{dan}, $g1)->{state}, 'request', 'the conversation list says so too';
+is_deeply [ map { $_->{added_by} } @{ $s->requests($dan) } ], ['cat@example.com'], 'dan\'s Requests: cat\'s';
+$s->send_message($dev{dan}, $g1, epoch => 1, body => ct(), client_id => 'dan-reply-1');
+is $s->conversation($dev{dan}, $g1)->{state}, 'member', 'dan replied: accepted';
+is_deeply $s->requests($dan), [], 'nothing waits any more';
+my $g1b = $conv->(cat => 'dan');
+is $s->conversation($dev{dan}, $g1b)->{state}, 'member', 'now they have chatted: cat\'s next conversation is no request';
+
+# accept, decline, block
+my $g2 = $conv->(ann => 'eve');
+is $s->request_answer($eve, $g2, 'accept')->{state}, 'member', 'eve accepts';
+is $s->request_answer($eve, $g2, 'accept')->{state}, 'member', 'twice: the same answer';
+refused { $s->request_answer($eve, $g2, 'decline') } 409, 'a conversation taken is no request to decline';
+refused { $s->request_answer($fay, $g2, 'accept') } 404, 'no request of fay\'s';
+my $g3 = $conv->(bob => 'fay');
+$s->send_message($dev{bob}, $g3, epoch => 1, body => ct(), client_id => 'bob-to-fay-1');
+is $s->request_answer($fay, $g3, 'decline')->{state}, 'declined', 'fay declines';
+my $seen = scalar @{ $kinds->($dev{fay}, $g3) };
+$s->send_message($dev{bob}, $g3, epoch => 1, body => ct(), client_id => 'bob-to-fay-2');
+is scalar @{ $kinds->($dev{fay}, $g3) }, $seen, 'nothing more of it reaches her';
+my $g4 = $conv->(eve => 'fay');
+is $s->request_answer($fay, $g4, 'block')->{state}, 'blocked', 'fay blocks eve\'s request';
+is_deeply $s->settings($fay)->{blocked}, ['eve@example.com'], 'eve is on fay\'s blocks';
+is_deeply $s->kp_claim($dev{eve}, ['fay@example.com']), { key_packages => [], missing => ['fay@example.com'], refused => [] }, 'eve claims fay\'s key packages: missing, as for an unknown address';
+is_deeply $s->lookup($dev{eve}, 'fay@example.com'), { address => 'fay@example.com', exists => 0, accepts => 0, has_identity => 0, available => 0 }, 'and the lookup answers as for an address the realm does not have';
+# a blocked sender who names the device anyway: taken without a word, never delivered
+my $g5 = ct(16);
+my $r5 = $s->create($dev{eve}, $g5, epoch => 1, devices => [ $dev{fay}{device_id} ], welcomes => { $dev{fay}{device_id} => ct(300) });
+ok $r5->{seq}, 'eve is told nothing: the conversation is made';
+is_deeply $kinds->($dev{fay}, $g5), [], 'fay receives nothing of it, not even the Welcome';
+ok !$s->conversation($dev{fay}, $g5), 'nor sees it';
+refused { $s->request_answer($fay, $g5, 'accept') } 404, 'nor is it a request of hers';
+
+# in a conversation they share, the blocked one's messages do not reach the blocker; commits do
+my $g6 = $conv->(ann => 'eve', 'fay');
+$s->request_answer($fay, $g6, 'accept');
+my $before = scalar @{ $kinds->($dev{fay}, $g6) };
+$s->send_message($dev{eve}, $g6, epoch => 1, body => ct(), client_id => 'eve-in-g6-1');
+$s->send_message($dev{ann}, $g6, epoch => 1, body => ct(), client_id => 'ann-in-g6-1');
+$s->commit($dev{eve}, $g6, epoch => 1, body => ct(500));
+is_deeply [ @{ $kinds->($dev{fay}, $g6) }[ $before .. $before + 1 ] ], [qw(app commit)], 'fay gets ann\'s message and eve\'s commit, not eve\'s message';
+$s->settings_set($fay, unblock => ['eve@example.com']);
+is $s->lookup($dev{eve}, 'fay@example.com')->{available}, 1, 'unblocked: eve finds fay again';
+
+# who may start: contacts_or_chatted
+$s->settings_set($bob, who_may_start => 'contacts_or_chatted');
+is $s->settings($bob)->{who_may_start}, 'known', 'the plan\'s word, stored as the contract\'s';
+is_deeply $s->kp_claim($dev{gus}, ['bob@example.com'])->{refused}, ['bob@example.com'], 'gus is no contact of bob\'s and never chatted with him: refused';
+ok scalar @{ $s->kp_claim($dev{ann}, ['bob@example.com'])->{key_packages} }, 'ann has chatted with bob (M0\'s conversation): found';
+$s->settings_set($bob, who_may_start => 'anyone');
+
+# ---- suspended and locked accounts post nothing
+my $g7 = $conv->(ann => 'bob');
+$dbh->do(q{UPDATE identity.accounts SET locked_at = now() WHERE account_id = ?}, undef, $ann);
+my $e = refused { $s->send_message($dev{ann}, $g7, epoch => 1, body => ct(), client_id => 'ann-locked-1') } 403, 'a locked account cannot send';
+like $e->{error}, qr/locked/, '...and is told why';
+refused { $s->commit($dev{ann}, $g7, epoch => 1, body => ct()) } 403, 'nor commit';
+refused { $s->create($dev{ann}, ct(16), epoch => 1, devices => [ $dev{bob}{device_id} ], welcomes => { $dev{bob}{device_id} => ct() }) } 403, 'nor start one';
+$dbh->do(q{UPDATE identity.accounts SET locked_at = NULL, status = 'disabled' WHERE account_id = ?}, undef, $ann);
+like +(refused { $s->send_message($dev{ann}, $g7, epoch => 1, body => ct(), client_id => 'ann-susp-1') } 403, 'a suspended account cannot send')->{error}, qr/suspended/;
+$dbh->do(q{UPDATE identity.accounts SET status = 'active' WHERE account_id = ?}, undef, $ann);
+
+# ---- the limits: 429 with the seconds to wait; a retry of a post that went through is not counted again
+{
+    my $l = Hearth::Chat::Store->new(dbh => $dbh, limits => { messages_per_minute => 3, conversations_per_day => 2, lookups_per_hour => 2 });
+    my $g = $conv->(ann => 'bob');
+    my $err;
+    $dbh->do(q{DELETE FROM chat.rate});
+    sleep 61 - (gmtime)[0] if (gmtime)[0] > 54;      # the posts below stay inside one minute's window
+    $l->send_message($dev{ann}, $g, epoch => 1, body => ct(), client_id => 'lim-0001');
+    $l->send_message($dev{ann}, $g, epoch => 1, body => ct(), client_id => 'lim-0001') for 1 .. 5;
+    $l->send_message($dev{ann}, $g, epoch => 1, body => ct(), client_id => "lim-000$_") for 2 .. 3;
+    $err = refused { $l->send_message($dev{ann}, $g, epoch => 1, body => ct(), client_id => 'lim-0004') } 429, 'the fourth post in a minute: 429';
+    like $err->{error}, qr/posts a minute \(3\)/, 'the limit in words';
+    ok $err->{retry_after} >= 1 && $err->{retry_after} <= 60, "with the seconds to wait ($err->{retry_after})";
+    $l->lookup($dev{cat}, 'ann@example.com') for 1 .. 2;
+    refused { $l->lookup($dev{cat}, 'ann@example.com') } 429, 'lookups an hour';
+    refused { $l->kp_claim($dev{cat}, ['bob@example.com']) } 429, 'claiming key packages counts as a lookup';
+    $l->create($dev{dan}, ct(16), epoch => 1, devices => [ $dev{cat}{device_id} ], welcomes => { $dev{cat}{device_id} => ct() }) for 1 .. 2;
+    refused { $l->create($dev{dan}, ct(16), epoch => 1, devices => [ $dev{cat}{device_id} ], welcomes => { $dev{cat}{device_id} => ct() }) } 429, 'new conversations a day';
+    $dbh->do(q{DELETE FROM chat.rate});
+}
+
+# ---- the size of a conversation (max_members 4 here)
+refused { $s->create($dev{ann}, ct(16), epoch => 1, devices => [ map { $dev{$_}{device_id} } qw(bob cat dan eve) ], welcomes => { map { $dev{$_}{device_id} => ct() } qw(bob cat dan eve) }) } 400, 'five people: one too many';
+my $g8 = $conv->(ann => qw(bob cat dan));
+refused { $s->commit($dev{ann}, $g8, epoch => 1, body => ct(), added => [ $dev{eve}{device_id} ], welcomes => { $dev{eve}{device_id} => ct() }) } 400, 'adding a fifth: refused';
+my $ann2 = $s->device_add($ann, kind => 'web');
+ok $s->commit($dev{ann}, $g8, epoch => 1, body => ct(), added => [ $ann2->{device_id} ], welcomes => { $ann2->{device_id} => ct() })->{seq}, 'another device of a member is no new person';
+
+# ---- the identity key and signed device list (shapes only), and proposals (current epoch, members, never back to the poster)
+refused { $s->identity_set($ann, 'k' x 31, 'list') } 400, 'a key is 32 bytes';
+refused { $s->identity_set($ann, 'k' x 32, 'l' x 65537) } 400, 'a list is 64 KiB at most';
+my $id1 = $s->identity_set($ann, 'k' x 32, ct(200));
+ok $id1->{first} && !$id1->{key_changed}, 'the first identity';
+ok $s->identity_set($ann, 'K' x 32, ct(200))->{key_changed}, 'a new key replaces the old (said, for the audit)';
+is $s->identity_of($bob, 'ANN@example.com')->{identity_key}, 'K' x 32, 'anyone of the realm reads it';
+is $s->identity_of($bob, 'nobody@example.com'), undef, 'no such account: nothing';
+is $s->lookup($dev{bob}, 'ann@example.com')->{has_identity}, 1, 'the lookup says it has one';
+$s->settings_set($ann, block => ['hal@example.com']);
+is $s->identity_of($hal, 'ann@example.com'), undef, 'blocked: nothing, as for no account';
+my ($ge) = $dbh->selectrow_array('SELECT epoch FROM chat.groups WHERE created_by_device = ? ORDER BY created_at DESC LIMIT 1', undef, $dev{ann}{device_id});
+my $gp = $conv->(bob => 'ann');
+my $pr = $s->proposal($dev{ann}, $gp, epoch => 1, body => ct(150));
+ok $pr->{seq}, 'a member proposes (a leave)';
+my ($item) = grep { $_->{kind} eq 'proposal' } @{ $s->changes($dev{bob}, 0, 500)->{items} };
+is $item->{sender_device}, $dev{ann}{device_id}, 'delivered with its sender'; is $item->{epoch}, 1, 'and its epoch';
+ok !(grep { $_->{kind} eq 'proposal' } @{ $s->changes($dev{ann}, 0, 500)->{items} }), 'never back to the poster';
+$s->commit($dev{bob}, $gp, epoch => 1, body => ct(300));
+my $stale = refused { $s->proposal($dev{ann}, $gp, epoch => 1, body => ct(150)) } 409, 'a proposal belongs to its epoch';
+is $stale->{epoch}, 2, '...the epoch now';
+refused { $s->proposal($dev{cat}, $gp, epoch => 2, body => ct(150)) } 403, 'a non-member: 403';
+my ($wi) = grep { $_->{kind} eq 'welcome' && $_->{group_id} eq $gp } @{ $s->changes($dev{ann}, 0, 500)->{items} };
+is $wi->{sender_device}, $dev{bob}{device_id}, 'a Welcome names the device whose post brought it';
+
+# ---- reports
+my $rep = $s->report($dev{dan}, group_id => $g1, reported_device => $dev{cat}{device_id}, reason => 'spam', comment => 'links', proof => ct(500));
+is $rep->{state}, 'open'; ok !$rep->{verified}, 'not verified (the signature check is a later stage)';
+refused { $s->report($dev{dan}, group_id => $g1, reported_device => $dev{dan}{device_id}, proof => ct()) } 400, 'not about oneself';
+refused { $s->report($dev{gus}, group_id => $g1, reported_device => $dev{cat}{device_id}, proof => ct()) } 404, 'only a member reports';
+refused { $s->report($dev{dan}, group_id => $g1, reported_device => $dev{cat}{device_id}, reason => 'boring', proof => ct()) } 400, 'a reason from the list';
+refused { $s->report($dev{dan}, group_id => $g1, reported_device => $dev{cat}{device_id}, proof => ct(70000)) } 413, 'proof over 64 KB';
+my $list = $s->reports;
+is scalar @$list, 1; is $list->[0]{reporter}, 'dan@example.com'; is $list->[0]{reported}, 'cat@example.com'; is $list->[0]{reason}, 'spam';
+is $s->report_set($rep->{report_id}, 'resolved', by => $ann)->{resolved_by}, 'ann@example.com', 'resolved, by whom';
+is_deeply $s->reports, [], 'no open report left';
+is scalar @{ $s->reports(state => 'all') }, 1;
+refused { $s->report_set(999999, 'resolved') } 404, 'no such report';
+
+# ---- the content-free notification: one per account and conversation while unread
+my $uuid = sub { sprintf '3f0c9a52-7d1e-4b8a-9c2f-%012x', $_[0] };
+Hearth::Identity::Devices::register($dbh, $bob, uuid => $uuid->(1), kind => 'android');
+Hearth::Identity::Devices::register($dbh, $bob, uuid => $uuid->(2), kind => 'cli');
+my $g9 = $conv->(ann => 'bob');
+my $notes = sub { $dbh->selectall_arrayref(q{SELECT payload::text, delivered_at FROM identity.notifications WHERE account_id = ? AND kind = 'chat' ORDER BY seq}, undef, $bob) };
+is scalar @{ $notes->() }, 2, 'bob\'s two devices each got a wake-up for the new conversation';
+is_deeply JSON::PP::decode_json($notes->()->[0][0]), { event => 'new', conversation_id => encode_base64url($g9) }, 'the payload: the event and the opaque id, nothing else';
+$s->send_message($dev{ann}, $g9, epoch => 1, body => ct(), client_id => 'ann-g9-0001');
+is scalar @{ $notes->() }, 2, 'a second post while the wake-up is unread: none more';
+$dbh->do(q{UPDATE identity.notifications SET delivered_at = now() WHERE account_id = ?}, undef, $bob);
+$s->send_message($dev{ann}, $g9, epoch => 1, body => ct(), client_id => 'ann-g9-0002');
+is scalar @{ $notes->() }, 4, 'once delivered, the next post wakes again';
+is $dbh->selectrow_array(q{SELECT count(*) FROM identity.notifications WHERE account_id = ?}, undef, $ann), 0, 'the poster is not woken';
+like((eval { Hearth::Notifications::Kinds::check('chat', { conversation_id => 'hello ann, see you at 5' }) } // $@), qr/opaque id/, 'the registry refuses a sentence as a conversation id');
+like((eval { Hearth::Notifications::Kinds::check('chat', { event => 'new', sender => 'ann' }) } // $@), qr/takes no field 'sender'/, 'and any field it does not list');
+like((eval { Hearth::Notifications::Kinds::check('chat', { event => 'message from ann' }) } // $@), qr/event is one of new/, 'and an event it does not know');
+is_deeply [ sort keys %{ Hearth::Notifications::Kinds::get('chat')->{fields} } ], [qw(conversation conversation_id count event)], 'the chat kind takes ids, a count and the event: nothing a person wrote';
+
+# ---- NOTIFY on every post
+{
+    my $l = $pg->{connect}->();
+    $l->do('LISTEN hearth_chat');
+    my $p = $s->send_message($dev{ann}, $g9, epoch => 1, body => ct(), client_id => 'ann-g9-0003');
+    my $n;
+    for (1 .. 50) { $n = $l->pg_notifies and last; select undef, undef, undef, 0.05 }
+    is $n->[0], 'hearth_chat', 'a notification on the channel';
+    is $n->[2], 'g.' . encode_base64url($g9) . ".$p->{seq}", 'naming the conversation and the post: nothing else';
+    $l->disconnect;
+}
+
+# ---- the clean-up and the numbers
+$dbh->do(q{INSERT INTO chat.rate (account_id, what, window_start, n) VALUES (?, 'message', now() - interval '3 days', 5)}, undef, $ann);
+sq(q{INSERT INTO chat.attachments (attachment_id, uploader_device, group_id, size, drive_blob, expires_at) VALUES (?, ?, ?, 10, 'blob-1', now() - interval '1 minute')}, 'a' x 22, $dev{ann}{device_id}, \$g9);
+sq(q{INSERT INTO chat.attachments (attachment_id, uploader_device, group_id, size, created_at) VALUES (?, ?, ?, 10, now() - interval '50 days')}, 'b' x 22, $dev{ann}{device_id}, \$g9);
+sq(q{INSERT INTO chat.attachments (attachment_id, uploader_device, group_id, size) VALUES (?, ?, ?, 10)}, 'c' x 22, $dev{ann}{device_id}, \$g9);
+my @gone;
+my $p = $s->prune(retention_days => 30, attachment_days => 45, attachment_gone => sub ($r) { push @gone, $r->{attachment_id} });
+is $p->{rate}, 1, 'an old rate window goes';
+is $p->{attachments}, 2, 'the attachments past their day go';
+is_deeply [ sort @gone ], [ 'a' x 22, 'b' x 22 ], 'and the hook is told each one (M3 deletes the blob there)';
+my $st = $s->stats;
+ok exists $st->{$_}, "stats: $_" for qw(devices conversations posts undelivered oldest_undelivered_seconds stored_bytes table_bytes open_reports requests active_devices welcomes key_packages);
+ok !(grep { ref } values %$st), 'numbers only';
+
+# ---- nothing readable in the new tables
+my $canary = 'HEARTH-PLAINTEXT-CANARY-' . join('', map { ('a' .. 'z')[rand 26] } 1 .. 12);
+$s->send_message($dev{ann}, $g9, epoch => 1, body => "x$canary" . ct(40), client_id => 'ann-canary-1');
+my $dump = join "\n", map { my $t = $_; map { join "\x1f", map { $_ // '' } @$_ } @{ $dbh->selectall_arrayref("SELECT * FROM chat.$t") } } qw(group_accounts known blocks rate settings);
+unlike $dump, qr/\Q$canary\E/, 'the M1 tables hold routing and choices only';
+
+$pg->{stop}->();
+done_testing;

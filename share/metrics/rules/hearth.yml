@@ -164,6 +164,36 @@ groups:
           summary: "{{ $labels.host }}: the API's sign-in throttle refused {{ $value | printf \"%.0f\" }} attempts in ten minutes"
           description: "On {{ $labels.host }}: hearth account audit shows the login.throttled rows (which address, which client); journalctl -u hearth-api.service has the same lines; the badips rules ban a client whose own failures reached the limit."
 
+      # The chat daemon (hearth_chat_*: the hearth-chat daemon's /metrics on every chat node; docs/chat.md "Metrics"). Counts
+      # only, never a label per person or conversation. Its LISTEN connection down for ten minutes: live wake-ups between chat
+      # nodes fall back to a look once a second. The oldest stored post past the retention (30 days) and a day: the minute's
+      # clean-up is not running. Many calls refused by the per-account limits, or live connections refused at a cap: a client
+      # looping, or somebody probing addresses.
+      - alert: ChatLiveConnectionDown
+        expr: hearth_chat_listener_up == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the chat daemon's live connection to the database is down"
+          description: "On {{ $labels.host }}: journalctl -u hearth-chat.service (the reconnects), hearth doctor; hearth apply restarts the daemon. Chat still delivers, a second or so late."
+      - alert: ChatCleanupStalled
+        expr: max(hearth_chat_oldest_undelivered_seconds) > 31 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "the oldest stored chat post is {{ $value | humanizeDuration }} old: past the retention"
+          description: "The minute's clean-up deletes those (hearth fleet requests run on a chat node, Hearth::Chat::minutely); hearth chat prune runs it by hand; journalctl -t hearth on the chat nodes says why it did not."
+      - alert: ChatLimitsBiting
+        expr: increase(hearth_chat_rate_limited_total[10m]) > 100 or increase(hearth_chat_connections_refused_total[10m]) > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: chat refused {{ $value | printf \"%.0f\" }} calls at its limits in ten minutes"
+          description: "On {{ $labels.host }}: journalctl -u hearth-chat.service; the relay's lines (journalctl -u hearth-api.service, 'relay chat ->') name the paths and statuses. features.chat.limits and max_connections set the limits."
+
       # The realm's domains (hearth_domain_*: domains.prom, written by every node with the domains feature after each check run;
       # docs/domains.md). The same series come from each such node, so the alerts take the max (or min) by domain. A live domain
       # whose delegation is not the realm's at the public resolvers is mail and web gone for it; a registration that runs out
