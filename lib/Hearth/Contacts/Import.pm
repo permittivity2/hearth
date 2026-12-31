@@ -57,7 +57,7 @@ use constant ERRORS_KEPT => 20;
 use constant FAILED_MAX  => 2 * MB;     # the failed cards kept for the download
 use constant SAVE_EVERY  => 50;
 use constant WRITE_BATCH => 100;
-use constant SLICE_MS    => 40;         # the scan on the event loop: this long, then a turn of the loop
+use constant SLICE_MS    => 25;         # the scan on the event loop: this long, then a turn of the loop
 
 # ---- reading ---------------------------------------------------------------------------------------------------------
 # the bytes as characters: UTF-8 when they are, else as they came (Latin-1); a BOM goes. One copy of the bytes (utf8::decode
@@ -77,10 +77,12 @@ sub kind_of ($text, $name = '') {
 }
 
 # the vCard blocks of a text, in order: a closure answering (start, end) offsets of the next whole card, or () at the end;
-# a BEGIN:VCARD with no END:VCARD before the next BEGIN (or the end) is passed over and told to $bad->($offset)
+# a BEGIN:VCARD with no END:VCARD before the next BEGIN (or the end) is passed over and told to $bad->($offset); with
+# yield => 1 the closure answers (undef, undef) for such a block instead of going on (the scan's slices: a file of nothing
+# but broken blocks hands the event loop back between them too)
 my $BEGIN = qr/(?:^|\G)BEGIN:VCARD[ \t]*\r?$/mi;
 my $EDGE  = qr/^(BEGIN|END):VCARD[ \t]*\r?$/mi;
-sub _blocks ($tref, $bad = undef) {
+sub _blocks ($tref, $bad = undef, %o) {
     pos($$tref) = _bom_len($tref);
     return sub {
         while (1) {
@@ -90,6 +92,7 @@ sub _blocks ($tref, $bad = undef) {
                 if (uc $1 eq 'END') { my $end = pos($$tref); $end++ if substr($$tref, $end, 1) eq "\n"; return ($start, $end) }
                 $bad->($start) if $bad;
                 pos($$tref) = $-[0];                 # the next BEGIN starts the next card
+                return (undef, undef) if $o{yield};
                 next;
             }
             $bad->($start) if $bad;
@@ -142,8 +145,9 @@ sub scanner (%o) {
     my %n = (cards => 0, with_email => 0, with_phone => 0);
     my ($one, $finish);
     if ($kind eq 'csv') {
-        my $rows = Hearth::Contacts::VCard::csv_rows($tref);
-        my $head = $rows->() or die "nothing to import: the file is empty\n";
+        my $rows = Hearth::Contacts::VCard::csv_rows($tref, yield => 1);     # an empty row answers [] (a turn of the loop between)
+        my $head; do { $head = $rows->() } while ($head && !@$head);
+        die "nothing to import: the file is empty\n" unless $head;
         die "nothing to import: the file is neither vCards (BEGIN:VCARD) nor a Google Contacts CSV export (its first row names no Google column)\n"
             unless grep { /^(?:E-mail 1 - Value|Phone 1 - Value|Given Name|First Name|Group Membership|Labels|Name)$/ } map { s/^\s+|\s+$//gr } @$head;
         my @h = map { s/^\s+|\s+$//gr } @$head;
@@ -153,10 +157,11 @@ sub scanner (%o) {
         my $row_no = 1;
         $one = sub {
             my $r = $rows->() or return 0;
+            return 1 unless @$r;      # an empty row: passed over, as it always was
             $row_no++;
-            my $has_em = grep { length(($r->[$_] // '') =~ s/\s+//gr) } @em;
-            my $has_tel = grep { length(($r->[$_] // '') =~ s/\s+//gr) } @tel;
-            my $has_name = grep { length(($r->[$_] // '') =~ s/\s+//gr) } @name;
+            my $has_em = grep { ($r->[$_] // '') =~ /\S/ } @em;
+            my $has_tel = grep { ($r->[$_] // '') =~ /\S/ } @tel;
+            my $has_name = grep { ($r->[$_] // '') =~ /\S/ } @name;
             $problem->(sprintf('row %d has %d fields, the header %d', $row_no, scalar @$r, scalar @h)) if @$r != @h;
             unless ($has_em || $has_tel || $has_name) { $problem->("row $row_no has no name, email or phone: it is left out"); return 1 }
             $n{cards}++; $n{with_email}++ if $has_em; $n{with_phone}++ if $has_tel;
@@ -166,9 +171,10 @@ sub scanner (%o) {
     }
     else {
         my $line_of = _line_counter($tref);
-        my $next = _blocks($tref, sub ($off) { $count++; push @problems, 'line ' . $line_of->($off) . ': BEGIN:VCARD without END:VCARD -- that card is left out' if @problems < ERRORS_KEPT });
+        my $next = _blocks($tref, sub ($off) { $count++; push @problems, 'line ' . $line_of->($off) . ': BEGIN:VCARD without END:VCARD -- that card is left out' if @problems < ERRORS_KEPT }, yield => 1);
         $one = sub {
             my ($s, $e) = $next->() or return 0;
+            return 1 unless defined $s;      # a broken block passed over (counted above)
             $n{cards}++;
             my $card = substr($$tref, $s, $e - $s);
             $n{with_email}++ if $card =~ /^(?:[A-Za-z0-9-]+\.)?EMAIL[;:]/mi;

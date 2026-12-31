@@ -469,24 +469,42 @@ sub parse_csv ($text) {
 }
 # the rows of a CSV text one at a time (a closure answering an array of fields, undef at the end), read the way the
 # exports write them: a field in double quotes may hold commas and line breaks, "" inside it is one quote; a row with no
-# field filled in is passed over; a BOM goes. Walks the text with anchored patterns, so 50 MB reads in about a second.
-sub csv_rows ($tref) {
+# field filled in is passed over; a BOM goes (as a character, or as the three bytes of a text not decoded). Walks the text
+# with anchored, possessive patterns, so 50 MB reads in about a second -- an unclosed quote too. With yield => 1 a row with
+# no field filled in answers [] instead of being passed over (the scan's slices: a file of nothing but empty rows hands the
+# event loop back between them too).
+sub csv_rows ($tref, %o) {
     pos($$tref) = 0;
-    pos($$tref) = 1 if substr($$tref, 0, 1) eq "\x{FEFF}";
+    pos($$tref) = substr($$tref, 0, 1) eq "\x{FEFF}" ? 1 : substr($$tref, 0, 3) eq "\xEF\xBB\xBF" ? 3 : 0;
     return sub {
         while (1) {
+            # empty rows (nothing but commas) passed over ten thousand at a time
+            if ($$tref =~ /\G(?:,*+(?:\r\n|\r|\n)){1,10000}/gc) { return [] if $o{yield}; next }
             return undef if pos($$tref) >= length $$tref;
             my (@row, $field);
             $field = '';
             while (1) {
-                if ($$tref =~ /\G([^",\r\n]+)/gc) { $field .= $1; next }
-                if ($$tref =~ /\G"((?:[^"]|"")*)("?)/gc) { $field .= $1 =~ s/""/"/gr; next }
+                if ($$tref =~ /\G([^",\r\n]++)/gc) { $field .= $1; next }
+                if ($$tref =~ /\G"/gc) {
+                    # a quoted field, by index() from quote to quote ("" is one quote; an unclosed one runs to the end)
+                    my $p = pos($$tref);
+                    while (1) {
+                        my $q = index($$tref, '"', $p);
+                        if ($q < 0) { $field .= substr($$tref, $p); pos($$tref) = length $$tref; last }
+                        $field .= substr($$tref, $p, $q - $p);
+                        if (substr($$tref, $q + 1, 1) eq '"') { $field .= '"'; $p = $q + 2; next }
+                        pos($$tref) = $q + 1;
+                        last;
+                    }
+                    next;
+                }
                 if ($$tref =~ /\G,/gc) { push @row, $field; $field = ''; next }
                 $$tref =~ /\G(?:\r\n|\r|\n)/gc;
                 push @row, $field;
                 last;
             }
             return \@row if grep { length } @row;
+            return [] if $o{yield};
         }
     };
 }
