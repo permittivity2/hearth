@@ -389,6 +389,18 @@ def test_mail_send_takes_to_repeated_and_text_from_a_file_or_stdin(signed_in, ru
     assert code == 1 and "missing.txt" in err
 
 
+def test_mail_send_passes_names_and_outlook_lists_through(signed_in, run):
+    """--to/--cc/--bcc go as written: the server reads names, quoted names and Outlook's "Last, First <a@x>; b@y"
+    (docs/api.md "Names and addresses"); hearth-cli splits nothing, so an unquoted comma in a name stays a name."""
+    outlook = "Gardner, Jeff <jeff@example.com>; Other Person <o@example.org>"
+    code, out, err = run("mail", "send", "--to", outlook, "--to", '"Doe, Jane" <jane@example.net>', "--cc", "Bob <bob@example.com>", "--bcc", "c@example.com (Cee)", "--subject", "Hi", "--text", "x")
+    assert code == 0, err
+    assert signed_in.log[-1][3] == {"to": [outlook, '"Doe, Jane" <jane@example.net>'], "cc": ["Bob <bob@example.com>"], "bcc": ["c@example.com (Cee)"], "subject": "Hi", "text": "x"}
+    code, out, err = run("mail", "draft-save", "--to", outlook, "--subject", "Hi")
+    assert code == 0, err
+    assert signed_in.log[-1][3]["to"] == [outlook], "the draft too"
+
+
 def test_mail_send_with_attachments(signed_in, run, tmp_path, monkeypatch):
     """--attach sends the call as multipart/form-data: the text fields as form fields (a list repeated), every file as a part
     named file; --drive-id repeated is a list in the JSON body (no file: no multipart)."""

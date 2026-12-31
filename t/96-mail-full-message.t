@@ -170,7 +170,7 @@ is_deeply [ grep { !exists $j->{$_} } @old ], [], 'every earlier field still the
 $t->get_ok('/api/v1/mail/messages/7?parts=0' => $R)->status_is(200);
 my $j0 = $t->tx->res->json;
 ok !exists $j0->{headers} && !exists $j0->{headers_list} && !exists $j0->{parts}, 'parts=0 leaves the three out';
-is_deeply [ sort keys %$j0 ], [ sort @old ], 'and the answer is the earlier one';
+is_deeply [ sort keys %$j0 ], [ sort @old, qw(from_parsed to_list cc_list reply_to_list) ], 'and the answer is the earlier one, with the parsed addresses (docs/api.md "Names and addresses")';
 is $seen->(7), 0, 'mail-read leaves \\Seen alone as before';
 # every part id of the list reaches the bytes the parser gives that part
 for my $p (grep { $_->{role} ne 'multipart' } @{ $j->{parts} }) {

@@ -666,6 +666,12 @@ jobs:
           echo "ci-password" | hearth-cli -p example.com login --api http://127.0.0.1:8087 recip@example.com >/dev/null
           hearth-cli -j mail recipients --q rh > /tmp/recip.json || { cat /tmp/recip.json; sudo journalctl -u hearth-api -n 20 --no-pager; exit 1; }
           python3 -c "import json; d = json.load(open('/tmp/recip.json')); i = d['items']; assert d['total'] == 2 and d['unavailable'] == {}, d; assert [(x['address'], x['source']) for x in i] == [('rhys@example.net', 'recent'), ('rhoda@example.org', 'contact')], d; assert i[0]['name'] == 'Rhys Recent' and i[0]['last_used'] and i[1]['contact_id'] == 'ci-r1' and i[1]['label'] == 'work', d"
+          # names and addresses (docs/api.md "Names and addresses"): Outlook-style recipients in one string through mail-send; the envelope bare, the delivered To line a proper mailbox list
+          hearth-cli -j mail send --to '"Gardner, Jeff" <ops@example.com>; Box, Mailbox <mailbox@example.com>' --subject 'ci names' --text 'hi' > /tmp/names.json || { cat /tmp/names.json; sudo journalctl -u hearth-api -n 30 --no-pager; exit 1; }
+          python3 -c "import json; d = json.load(open('/tmp/names.json')); assert d['to'] == ['ops@example.com', 'mailbox@example.com'], d; assert [x['name'] for x in d['to_list']] == ['Gardner, Jeff', 'Box, Mailbox'], d"
+          got=""; for i in $(seq 1 20); do got=$(sudo sh -c 'grep -l "^Subject: ci names" /var/mail/vhosts/example.com/ops/new/*' 2>/dev/null | head -1); test -n "$got" && break; sleep 1; done; test -n "$got"
+          sudo perl -0ne 'my ($h) = /\A(.*?)\r?\n\r?\n/s; $h =~ s/\r?\n[ \t]+/ /g; exit($h =~ /^To: "Gardner, Jeff" <ops\@example\.com>, "Box, Mailbox" <mailbox\@example\.com>\r?$/m ? 0 : 1)' "$got" || { sudo sed -n '1,/^\r*$/p' "$got"; exit 1; }
+          for i in $(seq 1 20); do sudo sh -c 'grep -l "^Subject: ci names" /var/mail/vhosts/example.com/mailbox/new/*' >/dev/null 2>&1 && break; sleep 1; done; sudo sh -c 'grep -l "^Subject: ci names" /var/mail/vhosts/example.com/mailbox/new/*' >/dev/null
           hearth-cli logout
           if sudo grep -rh "mail/recipients?q=" /var/log/nginx/ 2>/dev/null | grep . >/dev/null; then echo "an access log carries the words typed"; exit 1; fi
           sudo hearth doctor

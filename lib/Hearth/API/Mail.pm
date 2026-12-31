@@ -3,6 +3,7 @@ use v5.36;
 use Hearth::API::Abilities ();
 use Hearth::API::Account ();
 use Hearth::Mail::Client ();
+use Hearth::Mail::Addresses ();
 use Hearth::Util qw(valid_ipv4 bool errmsg);
 use JSON::PP ();
 use Encode ();
@@ -196,7 +197,6 @@ sub with_mailbox ($c, $code) {
 }
 
 # ---- what the handlers share --------------------------------------------------------------------------------------
-my $ADDRESS = qr/^[^\s@"<>]+@[^\s@"<>]+\.[^\s@"<>]+$/;
 sub jbool ($v) { return $v ? JSON::PP::true : JSON::PP::false }
 # the folder named in the query or the body: INBOX when none; on the wire in modified UTF-7
 sub folder_param ($c, $b = undef) {
@@ -217,23 +217,37 @@ sub list_item ($s) {
     my $ct = lc($s->{content_type} // '');
     return { uid => $s->{uid} + 0, from => Hearth::Mail::Client::decode_header($s->{from}), to => Hearth::Mail::Client::decode_header($s->{to}), cc => Hearth::Mail::Client::decode_header($s->{cc}),
              subject => Hearth::Mail::Client::decode_header($s->{subject}), date => iso(Hearth::Mail::Client::parse_date($s->{date}) // Hearth::Mail::Client::parse_date($s->{internal})),
-             flags => flag_set($s->{flags}), size => (defined $s->{size} && $s->{size} =~ /^\d+$/ ? $s->{size} + 0 : undef), has_attachments => jbool($ct =~ m{^multipart/(?:mixed|report)} ? 1 : 0) };
+             flags => flag_set($s->{flags}), size => (defined $s->{size} && $s->{size} =~ /^\d+$/ ? $s->{size} + 0 : undef), has_attachments => jbool($ct =~ m{^multipart/(?:mixed|report)} ? 1 : 0),
+             from_parsed => addr_one($s->{from}), to_list => addr_rows($s->{to}), cc_list => addr_rows($s->{cc}) };
 }
-# a list in the body: a list of strings, one string, or nothing -> the addresses, each checked
+# a header as stored -> [ { name, address } ] (docs/api.md "Names and addresses": the apps parse no header themselves); the
+# string fields beside them stay as they were
+sub addr_rows ($raw) { my ($i) = Hearth::Mail::Addresses::from_header($raw); return [ map { { name => $_->{name}, address => $_->{address} } } @$i ] }
+sub addr_one ($raw) { my $l = addr_rows($raw); return @$l ? $l->[0] : undef }
+# a list in the body: a list of strings (each may hold several recipients, as mail clients write them: `Name <a@x>`,
+# `"Last, First" <a@x>`, Outlook's `Last, First <a@x>; b@y` ...), one such string, {name, address} objects, or nothing ->
+# the { name, address } entries, each address checked hard (Hearth::Mail::Addresses, strict), duplicates once; the first
+# piece that will not do answers 400 naming it
 sub address_list ($b, $key) {
     my $v = $b->{$key};
     return () unless defined $v;
     my @l = ref $v eq 'ARRAY' ? @$v : ($v);
-    my @out;
-    for my $a (@l) {
-        fail(400, "$key: every recipient is an address like someone\@example.com") if !defined $a || ref $a;
-        my $x = $a =~ s/^\s+|\s+$//gr;
-        next unless length $x;
-        fail(400, "$key: '$x' is not an address") unless $x =~ $ADDRESS && length $x <= 254;
-        push @out, $x;
-    }
-    return @out;
+    fail(400, "$key: every recipient is an address like someone\@example.com, or Name <someone\@example.com>") if grep { !defined || (ref && ref ne 'HASH') } @l;
+    my ($items, $problems) = Hearth::Mail::Addresses::parse(\@l, strict => 1);
+    fail(400, address_problem($key, $problems->[0])) if @$problems;
+    return @$items;
 }
+# the sentence for a piece the reader refused
+sub address_problem ($key, $p) {
+    my $piece = $p->{piece} // '';
+    return "$key: every recipient is an address like someone\@example.com, or Name <someone\@example.com>" unless length $piece;
+    $piece =~ s/[\x00-\x1f\x7f]+/ /g;
+    $piece = substr($piece, 0, 100) . '...' if length $piece > 100;
+    return "$key: '$piece' is not an address" if ($p->{why} // '') eq 'not an address';
+    return "$key: the name given with '$piece' holds control characters" if $p->{why} =~ /control/;
+    return "$key: '$piece' is not an address: $p->{why}";
+}
+sub bare ($l) { return map { $_->{address} } @$l }
 # the Trash: the folder flagged \Trash, else one named Trash, made when there is none
 sub trash_of ($imap) { return $imap->special('\trash') // $imap->ensure_folder('Trash') }
 
@@ -282,7 +296,7 @@ sub cursor_decode ($s) {
     return $h;
 }
 # one changed message, as the app shows a row: uid, seen, the flags, date, from, subject
-sub change_item ($s) { my $i = list_item($s); return { uid => $i->{uid}, seen => $i->{flags}{seen}, flags => $i->{flags}, date => $i->{date}, from => $i->{from}, subject => $i->{subject}, size => $i->{size}, has_attachments => $i->{has_attachments} } }
+sub change_item ($s) { my $i = list_item($s); return { uid => $i->{uid}, seen => $i->{flags}{seen}, flags => $i->{flags}, date => $i->{date}, from => $i->{from}, from_parsed => $i->{from_parsed}, subject => $i->{subject}, size => $i->{size}, has_attachments => $i->{has_attachments} } }
 sub mail_changes ($c) {
     my $since = cursor_decode(scalar $c->param('since'));
     return $c->api_error(400, 'since is not a cursor this API made: send back the cursor of an earlier answer, or leave it out to start') unless $since;
@@ -340,6 +354,7 @@ sub mail_read ($c) {
         my ($html, $cut) = html_capped($m->{html});
         my ($from_addr) = Hearth::Mail::Client::addresses_of($m->{from});
         my $reply_from = reply_from($c, $m->{message_id});
+        my %hr = Hearth::Mail::Client::parse_headers(Hearth::Mail::Client::header_section($raw));
         my $flags = $imap->flags($uid);
         if ($mark && !grep { lc($_) eq '\\seen' } @{ $flags // [] }) { $imap->set_flags($uid, add => ['\\Seen']); $flags = $imap->flags($uid) }
         return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), from => $m->{from}, from_address => $from_addr, to => $m->{to}, cc => $m->{cc}, reply_to => $m->{reply_to},
@@ -347,6 +362,7 @@ sub mail_read ($c) {
                            size => $m->{size}, text => $m->{text}, text_from => $m->{text_from}, attachments => attachments_json($m->{attachments}),
                            html => $html, html_truncated => jbool($cut),
                            delivered_to => _addr_line($m->{delivered_to}), original_to => _addr_line($m->{original_to}), reply_from => $reply_from,
+                           from_parsed => addr_one($hr{from}), to_list => addr_rows($hr{to}), cc_list => addr_rows($hr{cc}), reply_to_list => addr_rows($hr{'reply-to'}),
                            ($full ? full_fields($raw, $m) : ()) } };
     });
 }
@@ -538,7 +554,9 @@ sub send_body ($c) {
     my $ct = $req->headers->content_type // '';
     if ($req->content->is_multipart || $ct =~ m{^application/x-www-form-urlencoded}) {
         my %f;
-        for my $k (qw(to cc bcc drive_id)) { my @v = map { split /\s*,\s*/ } grep { defined && length } @{ $req->every_param($k) }; $f{$k} = \@v if @v }
+        # the recipients as they came, each field whole (the address reader splits them, and knows Outlook's "Last, First <a@x>")
+        for my $k (qw(to cc bcc)) { my @v = grep { defined && length } @{ $req->every_param($k) }; $f{$k} = \@v if @v }
+        { my @v = map { split /\s*,\s*/ } grep { defined && length } @{ $req->every_param('drive_id') }; $f{drive_id} = \@v if @v }
         for my $k (qw(subject text from from_chosen in_reply_to attachments draft_uid uid)) { my $v = $req->param($k); $f{$k} = $v if defined $v }
         return { fields => \%f, uploads => [ grep { defined $_->filename && length $_->filename } @{ $req->every_upload('file') } ] };
     }
@@ -578,7 +596,8 @@ sub room_for ($so_far) { my $room = int((MAX_MESSAGE_BYTES - 4096 - $so_far) * 5
 # that will not do. need_to => 1: at least one recipient (a draft may have none yet)
 sub text_fields ($me, $b, %o) {
     my %m;
-    $m{to} = [ address_list($b, 'to') ]; $m{cc} = [ address_list($b, 'cc') ]; $m{bcc} = [ address_list($b, 'bcc') ];
+    # the entries ({ name, address }) for the header lines, the bare addresses for the envelope and the answer's to/cc/bcc
+    for my $k (qw(to cc bcc)) { $m{"${k}_list"} = [ address_list($b, $k) ]; $m{$k} = [ bare($m{"${k}_list"}) ] }
     fail(400, 'to: at least one recipient') if $o{need_to} && !@{ $m{to} };
     fail(400, 'at most ' . MAX_RECIPIENTS . ' recipients in all') if @{ $m{to} } + @{ $m{cc} } + @{ $m{bcc} } > MAX_RECIPIENTS;
     for my $k (qw(subject text from in_reply_to)) { fail(400, "$k is a string") if defined $b->{$k} && ref $b->{$k} }
@@ -587,10 +606,16 @@ sub text_fields ($me, $b, %o) {
     $m{subject} = $subject;
     $m{text} = $b->{text} // '';
     fail(400, 'the text is at most 5 MB') if length $m{text} > 5 * 1024 * 1024;
-    my $from = lc(($b->{from} // '') =~ s/^\s+|\s+$//gr);
-    $from = lc $me->{email} unless length $from;
-    fail(400, "from: '$from' is not an address") unless $from =~ $ADDRESS;
-    $m{from} = $from;
+    # from: an address, or `Name <address>` (the name then goes on the From line instead of the account's)
+    my $f = $b->{from};
+    if (defined $f && $f =~ /\S/) {
+        my ($fi, $fp) = Hearth::Mail::Addresses::parse($f, strict => 1);
+        fail(400, address_problem('from', $fp->[0])) if @$fp;
+        fail(400, 'from: one address, one of yours') if @$fi != 1;
+        $m{from} = lc $fi->[0]{address};
+        $m{from_name} = $fi->[0]{name};
+    }
+    else { $m{from} = lc $me->{email} }
     my $irt = $b->{in_reply_to}; $irt = undef unless defined $irt && $irt =~ /\S/;
     if (defined $irt) { $irt =~ s/^\s+|\s+$//g; $irt = "<$irt>" unless $irt =~ /^<.*>$/; fail(400, 'in_reply_to is one Message-ID like <id@host>') if $irt =~ /[\s<>]/ && $irt !~ /^<[^\s<>]+>$/ }
     $m{irt} = $irt;
@@ -645,7 +670,16 @@ sub mail_identity_update ($c) { require Hearth::API::Identities; return Hearth::
 sub mail_identity_delete ($c) { require Hearth::API::Identities; return Hearth::API::Identities::remove($c) }
 # END pim-contacts-identities
 # the From of a message: the address, with the account's display name
-sub from_of ($c, $me, $from) { my $acct = eval { $c->app->identity->find($me->{email}) } // {}; return { address => $from, name => ($acct->{display_name} // $me->{display_name}) } }
+# the From of a message: the address, with the name the request gave, else the account's display name
+sub from_of ($c, $me, $from, $name = undef) {
+    return { address => $from, name => $name } if defined $name && length $name;
+    my $acct = eval { $c->app->identity->find($me->{email}) } // {};
+    return { address => $from, name => ($acct->{display_name} // $me->{display_name}) };
+}
+# the envelope's recipients: every one once, whatever the case
+sub envelope (@l) { my %seen; return grep { !$seen{ lc $_ }++ } @l }
+# the entries as the answers give them
+sub entries ($l) { return [ map { { name => $_->{name}, address => $_->{address} } } @{ $l // [] } ] }
 # a message out over submission as the person and its copy in Sent: { queued, saved_to }, or dies fail() with the status a refusal
 # earns. $client is signed in to IMAP already when signed_in => 1 (a draft was read through it), else signed in here for the copy.
 sub deliver ($client, $me, $tok, $from, $rcpts, $raw, %o) {
@@ -694,20 +728,21 @@ sub mail_send ($c) {
     my ($from, @to, @cc, @bcc) = ($m->{from});
     @to = @{ $m->{to} }; @cc = @{ $m->{cc} }; @bcc = @{ $m->{bcc} };
     if (defined(my $no = not_own_sender($c, $me, $from))) { return $c->api_error(400, $no) }
-    my ($raw_msg, $mid) = Hearth::Mail::Client::compose(from => from_of($c, $me, $from), to => \@to, cc => \@cc, subject => $m->{subject}, text => $m->{text}, in_reply_to => $m->{irt}, references => $m->{irt},
+    my ($raw_msg, $mid) = Hearth::Mail::Client::compose(from => from_of($c, $me, $from, $m->{from_name}), to => $m->{to_list}, cc => $m->{cc_list}, subject => $m->{subject}, text => $m->{text}, in_reply_to => $m->{irt}, references => $m->{irt},
                                                         (@att ? (attachments => \@att) : ()));
     my $s = settings_of($app) or return $c->api_error(503, NO_MAIL_SERVER);
     my ($tok, $drop) = eval { mint($app->identity, $me) };
     return $c->api_error(500, 'could not make a token for the mail server: ' . errmsg($@)) unless defined $tok;
     my $client = $app->mail_client->(%$s, timeout => TIMEOUT);
     my $mark = wants_mark($me, $from, $m->{chosen}, defined $m->{irt});
-    my $r = eval { deliver($client, $me, $tok, $from, [ @to, @cc, @bcc ], $raw_msg, mark => $mark) };
+    my $r = eval { deliver($client, $me, $tok, $from, [ envelope(@to, @cc, @bcc) ], $raw_msg, mark => $mark) };
     my $err = $@;
     eval { $client->logout };
     $drop->();
     return mail_error($c, $err) unless $r;
     $c->audit('mail.sent', from => $from, recipients => scalar(@to) + scalar(@cc) + scalar(@bcc), message_id => $mid, (@att ? (attachments => scalar @att) : ()));
     return $c->render(json => { message_id => $mid, from => $from, from_chosen => jbool($m->{chosen}), to => \@to, cc => \@cc, bcc => \@bcc, queued => $r->{queued}, saved_to => $r->{saved_to},
+                                to_list => entries($m->{to_list}), cc_list => entries($m->{cc_list}), bcc_list => entries($m->{bcc_list}),
                                 attachments => [ map { { name => $_->{name}, type => $_->{type}, size => length($_->{body}), (defined $_->{drive_id} ? (drive_id => $_->{drive_id}) : ()) } } @att ], size => length $raw_msg }, status => 202);
 }
 
@@ -729,7 +764,8 @@ sub appended_uid ($imap, $folder, $uid, $mid) {
 }
 sub draft_item ($s) {
     my $i = list_item($s);
-    return { uid => $i->{uid}, subject => $i->{subject}, to => $i->{to}, cc => $i->{cc}, bcc => Hearth::Mail::Client::decode_header($s->{bcc}), date => $i->{date}, size => $i->{size}, has_attachments => $i->{has_attachments} };
+    return { uid => $i->{uid}, subject => $i->{subject}, to => $i->{to}, cc => $i->{cc}, bcc => Hearth::Mail::Client::decode_header($s->{bcc}), date => $i->{date}, size => $i->{size}, has_attachments => $i->{has_attachments},
+             to_list => $i->{to_list}, cc_list => $i->{cc_list}, bcc_list => addr_rows($s->{bcc}) };
 }
 
 sub mail_drafts ($c) {
@@ -754,7 +790,7 @@ sub mail_draft_save ($c) {
     my $old;
     if (exists $b->{uid}) { $old = draft_uid_of($b->{uid}) // return $c->api_error(400, 'uid is the whole number of a draft to replace (from mail-drafts)') }
     if (defined(my $no = not_own_sender($c, $me, $m->{from}))) { return $c->api_error(400, $no) }
-    my ($raw, $mid) = Hearth::Mail::Client::compose(from => from_of($c, $me, $m->{from}), to => $m->{to}, cc => $m->{cc}, bcc => $m->{bcc}, subject => $m->{subject}, text => $m->{text},
+    my ($raw, $mid) = Hearth::Mail::Client::compose(from => from_of($c, $me, $m->{from}, $m->{from_name}), to => $m->{to_list}, cc => $m->{cc_list}, bcc => $m->{bcc_list}, subject => $m->{subject}, text => $m->{text},
                                                     in_reply_to => $m->{irt}, references => $m->{irt}, ($m->{chosen} ? (headers => [ CHOSEN_HEADER, 'yes' ]) : ()));
     return with_mailbox($c, sub ($imap) {
         my $folder = drafts_of($imap);
@@ -807,13 +843,14 @@ sub send_draft ($c, $in) {
         $d->{chosen} = $chosen;
         # the draft goes once the message is on its way; a draft that cannot be deleted stays, and the answer says so
         my $gone = eval { $imap->select($folder); $imap->destroy($uid); 1 } ? 1 : 0;
-        +{ %$d, from => $from, mid => $mid, raw => $raw, to => $msg->{to}, cc => $msg->{cc}, bcc => $msg->{bcc}, gone => $gone };
+        +{ %$d, from => $from, mid => $mid, raw => $raw, to => $msg->{to}, cc => $msg->{cc}, bcc => $msg->{bcc}, lists => $msg->{lists}, gone => $gone };
     };
     my $err = $@;
     $done->();
     return mail_error($c, $err) unless $r;
     $c->audit('mail.sent', from => $r->{from}, recipients => scalar(@{ $r->{to} }) + scalar(@{ $r->{cc} }) + scalar(@{ $r->{bcc} }), message_id => $r->{mid}, draft => 1);
     return $c->render(json => { message_id => $r->{mid}, from => $r->{from}, from_chosen => jbool($r->{chosen}), to => $r->{to}, cc => $r->{cc}, bcc => $r->{bcc}, queued => $r->{queued}, saved_to => $r->{saved_to}, attachments => [],
+                                (map { ("${_}_list" => $r->{lists}{$_}) } qw(to cc bcc)),
                                 size => length $r->{raw}, draft_uid => $uid, draft_deleted => jbool($r->{gone}) }, status => 202);
 }
 # a stored draft read for sending: { mime (Email::MIME), from (the address), to, cc, bcc (address lists), rcpts (every one, once) }
@@ -823,7 +860,8 @@ sub draft_message ($raw) {
     my %l = map { $_ => [ Hearth::Mail::Client::addresses_of(scalar $mime->header_raw(ucfirst $_)) ] } qw(to cc bcc);
     my ($from) = Hearth::Mail::Client::addresses_of(scalar $mime->header_raw('From'));
     my %seen;
-    return { mime => $mime, from => $from, %l, rcpts => [ grep { !$seen{$_}++ } map { @{ $l{$_} } } qw(to cc bcc) ] };
+    my %lists = map { $_ => addr_rows(scalar $mime->header_raw(ucfirst $_)) } qw(to cc bcc);
+    return { mime => $mime, from => $from, %l, lists => \%lists, rcpts => [ grep { !$seen{$_}++ } map { @{ $l{$_} } } qw(to cc bcc) ] };
 }
 # the draft as it goes out: a new Date and Message-ID, the From line the send sets, no Bcc line; ($raw, $message_id)
 sub restamp ($mime, %o) {
@@ -833,7 +871,7 @@ sub restamp ($mime, %o) {
     $mime->header_raw_set(CHOSEN_HEADER);        # the draft's marker: deliver puts it back on for submission where it counts, never in Sent
     $mime->header_raw_set('Date' => Email::Date::Format::email_date($o{now} // time));
     $mime->header_raw_set('Message-ID' => $mid);
-    $mime->header_str_set('From' => Hearth::Mail::Client::address_line([ $o{from} ]));
+    $mime->header_raw_set('From' => Hearth::Mail::Addresses::header([ $o{from} ]));
     return ($mime->as_string, $mid);
 }
 

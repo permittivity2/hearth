@@ -557,10 +557,16 @@ sub compose (%m) {
     my $from = ref $m{from} eq 'HASH' ? $m{from} : { address => $m{from} };
     my ($host) = $m{host} // ($from->{address} =~ /@(.+)$/)[0] // 'localhost';
     my $mid = $m{message_id} // Email::MessageID->new(host => $host)->in_brackets;
-    my @hdr = ('From' => address_line([$from]));
-    push @hdr, 'To' => address_line($m{to}) if ref $m{to} ne 'ARRAY' || @{ $m{to} };     # a draft may have no recipient yet
-    push @hdr, 'Cc' => address_line($m{cc}) if ref $m{cc} eq 'ARRAY' && @{ $m{cc} };
-    push @hdr, 'Bcc' => address_line($m{bcc}) if ref $m{bcc} eq 'ARRAY' && @{ $m{bcc} };      # a draft's alone: a message sent never carries one
+    # the address lines are written here as RFC 5322 mailbox lists in ASCII (Hearth::Mail::Addresses::header: a name quoted
+    # where it needs it, RFC 2047 when it is not ASCII) and set raw in their places after the message is made: Email::MIME's
+    # own encoding of header_str turned every name with a comma into base64
+    require Hearth::Mail::Addresses;
+    my @lines = ([ From => [$from] ]);
+    push @lines, [ To => $m{to} ] if ref $m{to} ne 'ARRAY' || @{ $m{to} };     # a draft may have no recipient yet
+    push @lines, [ Cc => $m{cc} ] if ref $m{cc} eq 'ARRAY' && @{ $m{cc} };
+    push @lines, [ Bcc => $m{bcc} ] if ref $m{bcc} eq 'ARRAY' && @{ $m{bcc} };      # a draft's alone: a message sent never carries one
+    my @hdr = map { ($_->[0] => 'placeholder@example.invalid') } @lines;
+    my $set = sub ($mime) { $mime->header_raw_set($_->[0] => Hearth::Mail::Addresses::header(ref $_->[1] eq 'ARRAY' ? $_->[1] : [ $_->[1] ])) for @lines; return $mime };
     push @hdr, 'Subject' => ($m{subject} // ''), 'Date' => Email::Date::Format::email_date($m{now} // time), 'Message-ID' => $mid;
     push @hdr, 'In-Reply-To' => $m{in_reply_to} if defined $m{in_reply_to} && length $m{in_reply_to};
     push @hdr, 'References' => $m{references} if defined $m{references} && length $m{references};
@@ -570,7 +576,7 @@ sub compose (%m) {
     $text .= "\n" unless $text eq '' || $text =~ /\n\z/;
     my @att = @{ ref $m{attachments} eq 'ARRAY' ? $m{attachments} : [] };
     unless (@att) {
-        my $mime = Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'text/plain', charset => 'UTF-8', encoding => 'quoted-printable' }, body_str => $text);
+        my $mime = $set->(Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'text/plain', charset => 'UTF-8', encoding => 'quoted-printable' }, body_str => $text));
         return ($mime->as_string, $mid);
     }
     my @parts = Email::MIME->create(attributes => { content_type => 'text/plain', charset => 'UTF-8', encoding => 'quoted-printable' }, body_str => $text);
@@ -586,7 +592,7 @@ sub compose (%m) {
         }
         push @parts, Email::MIME->create(header => [ 'Content-Disposition' => $disp ], attributes => { content_type => $type, name => $plain, encoding => $enc }, body => $body);
     }
-    my $mime = Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'multipart/mixed' }, parts => \@parts);
+    my $mime = $set->(Email::MIME->create(header_str => \@hdr, attributes => { content_type => 'multipart/mixed' }, parts => \@parts));
     return ($mime->as_string, $mid);
 }
 # an attachment's name on the wire: ($ascii, $content_disposition) -- control characters, quotes and slashes out, the ASCII

@@ -1771,19 +1771,19 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The recipients: a list of addresses, or one. Required, unless draft_uid sends a saved draft.",
+          "about" : "The recipients: a list, or one string; each entry an address, Name <address>, or several separated by commas or semicolons. Required, unless draft_uid sends a saved draft.",
           "in" : "body",
           "name" : "to",
           "required" : false
         },
         {
-          "about" : "Copy recipients, a list.",
+          "about" : "Copy recipients, a list (or one string) like to.",
           "in" : "body",
           "name" : "cc",
           "required" : false
         },
         {
-          "about" : "Blind copies, a list (delivered, not written in the headers).",
+          "about" : "Blind copies, a list (or one string) like to (delivered, not written in the headers).",
           "in" : "body",
           "name" : "bcc",
           "required" : false
@@ -1801,7 +1801,7 @@
           "required" : false
         },
         {
-          "about" : "One of your own addresses; yours when left out.",
+          "about" : "One of your own addresses, or Name <address> with one; yours when left out.",
           "in" : "body",
           "name" : "from",
           "required" : false
@@ -1878,19 +1878,19 @@
           "required" : false
         },
         {
-          "about" : "The recipients: a list of addresses, or one.",
+          "about" : "The recipients as mail-send takes them: a list, or one string; addresses, Name <address>, or several separated by commas or semicolons.",
           "in" : "body",
           "name" : "to",
           "required" : false
         },
         {
-          "about" : "Copy recipients, a list.",
+          "about" : "Copy recipients, a list (or one string) like to.",
           "in" : "body",
           "name" : "cc",
           "required" : false
         },
         {
-          "about" : "Blind copies, a list (kept in the draft, never in the message sent).",
+          "about" : "Blind copies, a list (or one string) like to (kept in the draft, never in the message sent).",
           "in" : "body",
           "name" : "bcc",
           "required" : false
@@ -1908,7 +1908,7 @@
           "required" : false
         },
         {
-          "about" : "One of your own addresses; yours when left out.",
+          "about" : "One of your own addresses, or Name <address> with one; yours when left out.",
           "in" : "body",
           "name" : "from",
           "required" : false

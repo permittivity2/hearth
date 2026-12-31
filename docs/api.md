@@ -847,6 +847,65 @@ server's certificate is not trusted (it must carry the name imap.example.com)").
 `hearth apply`) and a way to 993 and 587 on the mail server -- on a pool, the mail nodes' firewall opens them
 to the nodes the API runs on as it does for the web pool's Roundcube.
 
+### Names and addresses
+
+The mail abilities take recipients the way people and mail clients write them, and answer them already parsed, so an
+app never parses a header itself. The reader is one module, `Hearth::Mail::Addresses` (`lib/Hearth/Mail/Addresses.pm`),
+used for both directions.
+
+**What mail-send, mail-draft-save (and `from`) take.** `to`, `cc` and `bcc` are a list or one string; each string may
+hold several recipients, in any of the shapes mail clients produce -- `ann@example.com`, `<ann@example.com>`,
+`Ann Example <ann@example.com>`, `"Example, Ann" <ann@example.com>` (quoted names with commas, semicolons, escaped
+quotes), **Outlook's** `Example, Ann <ann@example.com>; Bob <bob@example.org>` (the name's comma unquoted: a piece
+without an address is the start of the next one's name when that one is `Name <address>`), `ann@example.com (Ann)`
+(an old comment as the name), encoded-word names (`=?UTF-8?B?...?=`, decoded), group syntax (`undisclosed-recipients:;`:
+the group's name dropped, its members kept), `mailto:` links (the prefix and a `?query` dropped) -- separated by `,`,
+`;`, line ends (and the full-width comma/semicolon and the ideographic comma), whitespace around them (non-breaking
+spaces too) and trailing separators ignored. A list element may also be an object `{"name": ..., "address": ...}`
+(what `to_list` answers). Duplicates go once, without regard to case, keeping the first one with the first name
+given. The address itself is checked hard: `something@domain.tld` with no spaces, quotes, angle brackets, control
+characters or `, ; ( ) [ ] \ :`, at most 254 characters (64 before the @); a domain in letters outside ASCII goes out
+in its ASCII form (`xn--`, IDNA, via the punycode of Mojolicious), letters outside ASCII before the @ are refused (they
+need SMTPUTF8). A name holding a control character -- a CR or LF that would smuggle a header in, written plainly or
+inside an encoded word -- is refused. The first piece that will not do answers `400` naming it:
+`to: 'xyz' is not an address`, `cc: 'bob@y' is not an address`, `to: the name given with 'j@x.com' holds control
+characters`. `from` takes one address or one `Name <address>` (the name then goes on the From line instead of the
+account's display name); the address must be the account's, as before.
+
+**What goes out.** The To, Cc (and a draft's Bcc) lines are a proper RFC 5322 mailbox list written by Hearth: a name
+as it is when it is plain words, quoted (`"Gardner, Jeff" <jeff@x.com>`) when it holds a comma, a dot or other
+specials, RFC 2047 (`=?UTF-8?Q?...?=`) when it holds letters outside ASCII; long lines folded. The SMTP envelope gets
+the bare addresses only, every one once; a message sent never carries a Bcc line (as before). The copy in Sent is the
+message as sent, names included. mail-send's answer keeps `to`, `cc` and `bcc` as lists of the bare addresses (as
+always) and adds `to_list`, `cc_list`, `bcc_list` (`[{name, address}]`; `name` null when none was given), for the
+draft send too.
+
+**What the read side answers** (additions; every earlier field keeps its name and type -- `from`, `to`, `cc`,
+`reply_to` stay the decoded header strings):
+
+- mail-read: `from_parsed` (`{name, address}`, null when the message has no From), `to_list`, `cc_list`,
+  `reply_to_list` (`[{name, address}]`, empty lists when there is no such header);
+- mail-list: `from_parsed`, `to_list`, `cc_list` on every item; mail-changes: `from_parsed` on every changed message;
+  mail-drafts: `to_list`, `cc_list`, `bcc_list` on every draft.
+
+They come from the header as stored, read leniently (Outlook's unquoted commas, encoded words with commas in them,
+8-bit bytes as UTF-8 else Latin-1; control characters in a name become spaces; an address is anything shaped like
+`name@domain`). `name` is null when the header gave none, or gave the address itself as the name.
+
+```json
+"from": "Gardner, Jeff <jeff@x.com>",
+"from_parsed": {"name": "Gardner, Jeff", "address": "jeff@x.com"},
+"to_list": [{"name": "Ann Example", "address": "ann@example.com"}, {"name": "Doe, John", "address": "john@example.com"}],
+"cc_list": [], "reply_to_list": [{"name": null, "address": "list@lists.example"}]
+```
+
+**For client authors.** Send either plain addresses or full mailboxes -- `"ann@example.com"`, `"Ann <ann@example.com>"`,
+`{"name": "Ann", "address": "ann@example.com"}` -- one per list element is best; the server accepts both and anything
+a person pastes. Show names from `from_parsed` / `to_list` / `cc_list` and reply to `address`; never split a header
+string on commas yourself. hearth-cli passes `--to`/`--cc`/`--bcc` through as written (`--to 'Gardner, Jeff
+<jeff@x.com>; bob@y.com'`). `API: in (mail-send, mail-draft-save: mailboxes accepted; mail-read, mail-list,
+mail-changes, mail-drafts: the parsed fields)`.
+
 ### Recipient suggestions
 
 `GET /mail/recipients?q=<what was typed>&limit=8&kinds=contacts,recent` (the ability `mail-recipients`, a read
