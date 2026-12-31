@@ -44,23 +44,65 @@ sub _line ($l) {
     }
     return { group => $group, name => uc $name, params => \%p, value => $value, raw => $l };
 }
-# the text of a .vcf -> every card in it, as objects; CRLF or LF, folded lines, anything outside BEGIN/END ignored
+# the text of a .vcf -> every card in it, as objects; CRLF or LF, folded lines, anything outside BEGIN/END ignored.
+# What Radicale's parser (vobject) will not read is smoothed here, so a phone's export can be stored at all; a line so
+# changed remembers how it came (`orig`, and the card its `orig_version`: Hearth::Contacts::Import derives a UID-less
+# card's UID from the lines as they were, so the smoothing does not change it):
+#   - a vCard 2.1 (Android's, Outlook's and Windows' exports) is read as 3.0: ENCODING=QUOTED-PRINTABLE values decoded
+#     (their CHARSET honoured, soft line breaks joined) and escaped the 3.0 way, ENCODING=BASE64 written as ENCODING=b,
+#     a bare-word type (TEL;CELL:) as TYPE=CELL, CHARSET dropped;
+#   - an empty parameter (EMAIL;TYPE=INTERNET;X-FOO=;:x@example.org) is dropped from the line.
 sub parse_vcards ($raw) {
     $raw //= '';
     $raw =~ s/^\x{FEFF}//;
     $raw =~ s/\r\n?/\n/g;
     $raw =~ s/\n[ \t]//g;
     my (@cards, $cur);
-    for my $l (split /\n/, $raw) {
+    my @lines = split /\n/, $raw;
+    for (my $i = 0; $i < @lines; $i++) {
+        my $l = $lines[$i];
         next unless $l =~ /\S/;
         if ($l =~ /^BEGIN:VCARD\s*$/i) { $cur = { version => '3.0', props => [] }; next }
-        if ($l =~ /^END:VCARD\s*$/i) { push @cards, bless($cur, __PACKAGE__) if $cur; $cur = undef; next }
+        if ($l =~ /^END:VCARD\s*$/i) { if ($cur) { _smooth($cur); push @cards, bless($cur, __PACKAGE__) } $cur = undef; next }
         next unless $cur;
         my $p = _line($l) or next;
         if ($p->{name} eq 'VERSION') { $cur->{version} = $p->{value} =~ s/\s+//gr; next }
+        # a 2.1 quoted-printable value goes on over the next line while it ends with '=' (a soft line break)
+        if (lc(($p->{params}{ENCODING} // [''])->[0] // '') eq 'quoted-printable') {
+            while ($p->{value} =~ /=$/ && $i < $#lines) { my $more = $lines[ ++$i ]; $p->{value} =~ s/=$//; $p->{value} .= $more; $p->{raw} .= "\n$more" }
+        }
         push @{ $cur->{props} }, $p;
     }
     return @cards;
+}
+# the smoothing above, once a card is whole: a changed line loses its `raw` (it is rebuilt from its parts when written) and
+# keeps the original in `orig`
+my %STRUCTURED = map { $_ => 1 } qw(N ADR ORG CATEGORIES NICKNAME GEO);
+sub _smooth ($c) {
+    my $v21 = ($c->{version} // '') =~ /^2(?:\.|$)/;
+    for my $p (@{ $c->{props} }) {
+        my $dirty = $v21;
+        my $enc = lc(($p->{params}{ENCODING} // [''])->[0] // '');
+        if ($enc eq 'quoted-printable') {
+            my $v = $p->{value};
+            $v =~ s/=([0-9A-Fa-f]{2})/chr hex $1/ge;
+            my $cs = lc(($p->{params}{CHARSET} // ['utf-8'])->[0] // 'utf-8');
+            if ($cs =~ /^utf-?8$/) { utf8::decode($v) }
+            elsif (my $e = eval { require Encode; Encode::find_encoding($cs) }) { $v = eval { $e->decode($v) } // $v }
+            $v =~ s/\\/\\\\/g;
+            $v =~ s/\r?\n/\\n/g;
+            $v =~ s/([,;])/\\$1/g unless $STRUCTURED{ $p->{name} };
+            $p->{value} = $v;
+            delete $p->{params}{ENCODING};
+            $dirty = 1;
+        }
+        elsif ($enc eq 'base64') { $p->{params}{ENCODING} = ['b']; $dirty = 1 }
+        if (exists $p->{params}{CHARSET}) { delete $p->{params}{CHARSET}; $dirty = 1 }
+        $dirty = 1 if !$dirty && defined $p->{raw} && $p->{raw} =~ /^(?:[A-Za-z0-9-]+\.)?[A-Za-z0-9-]+(?:;[^:"]*)?(?:;;|;:|=;|=:)/;    # an empty parameter
+        if ($dirty) { $p->{orig} //= $p->{raw}; delete $p->{raw} }
+    }
+    if ($v21) { $c->{orig_version} = $c->{version}; $c->{version} = '3.0' }
+    return $c;
 }
 sub parse ($class, $text) { my ($c) = parse_vcards($text); return $c }
 # a copy to change: every property its own hash, its parameters their own lists (the original is left as it was)
@@ -316,28 +358,72 @@ sub touch ($self) {
     $stamp = sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1], $t[0]) unless $v4;
     return $self->replace('REV', { group => undef, name => 'REV', params => {}, value => $stamp });
 }
-# the 'name' fields of two cards joined: every list-valued property of the other card the keeper
-# lacks is added, every single-valued one the keeper is missing is filled in, notes are joined
+# The other card folded into this one (a merge: Hearth::Contacts::Merge). This card keeps every line it has exactly as it
+# is -- its itemN groups and their X-ABLabel custom labels, TYPE=IPHONE, TYPE=INTERNET, PREF, LABEL= on an address: nothing
+# of the keeper is rewritten. What comes over from the other card, as new lines with their own parameters:
+#   - its emails, phones, websites and postal addresses this card lacks (by normal form: the address lower-cased, the
+#     number's last ten digits, the website lower-cased, the address's parts);
+#   - every other property this card has no line of the same name and value for -- X-ANDROID-CUSTOM events, X-ABDATE,
+#     X-ABRELATEDNAMES, IMPP, X-SOCIALPROFILE, GEO, KEY, ROLE, RELATED, ... -- except the lines that are the card's own
+#     (UID, REV, PRODID, KIND) and Hearth's X-HEARTH- memory;
+#   - a line that stands in an itemN group brings its group's X-ABLabel and X-ABADR with it, the group renamed to one this
+#     card does not use when the names collide (item1 of the other becomes item5 here); a line whose group is not carried
+#     leaves its label behind.
+# The single-valued fields -- FN, N, NICKNAME, ORG, TITLE, BDAY, PHOTO and the like -- keep THIS card's value when it has
+# one and take the other's line otherwise; the labels (CATEGORIES) are joined; the notes are joined with a line break
+# when the other's is not already in this one. Only CATEGORIES and NOTE of the keeper are ever rewritten, and only when
+# the other card adds to them.
+my %OWN = map { $_ => 1 } qw(UID REV PRODID VERSION KIND MEMBER);                  # never taken from the other card
+my %COMPANION = map { $_ => 1 } qw(X-ABLABEL X-ABADR);                             # Apple's: ride with their group's line
+my %SINGLE = map { $_ => 1 } qw(FN N NICKNAME ORG TITLE ROLE BDAY ANNIVERSARY PHOTO LOGO SOUND GENDER TZ CLASS SORT-STRING MAILER PROFILE NAME SOURCE X-ABSHOWAS X-ABUID);
+my %NORMAL = (EMAIL => sub ($p) { normal_email(unescape($p->{value})) }, TEL => sub ($p) { normal_phone($p->{value}) }, URL => sub ($p) { lc _trim(unescape($p->{value})) },
+              ADR => sub ($p) { lc join ';', map { _trim_lines($_) } split_structured($p->{value}) });
 sub absorb ($self, $other) {
-    my %have = map { lc normal_email($_->{value}) => 1 } $self->emails;
-    $self->set_emails([ $self->emails, grep { !$have{ lc normal_email($_->{value}) }++ } $other->emails ]) if $other->emails;
-    my %tel = map { normal_phone($_->{value}) => 1 } $self->tels;
-    $self->set_tels([ $self->tels, grep { !$tel{ normal_phone($_->{value}) }++ } $other->tels ]) if $other->tels;
-    my %url = map { lc $_->{value} => 1 } $self->urls;
-    $self->set_urls([ $self->urls, grep { !$url{ lc $_->{value} }++ } $other->urls ]) if $other->urls;
-    my %adr = map { lc $_->{text} => 1 } $self->adrs;
-    $self->set_adrs([ $self->adrs, grep { !$adr{ lc $_->{text} }++ } $other->adrs ]) if $other->adrs;
-    $self->set_categories([ $self->categories, $other->categories ]) if $other->categories;
-    $self->set_fn($other->fn) if !length $self->fn && length $other->fn;
-    my ($n, $on) = ($self->n, $other->n);
-    $self->set_n(%$on) if !grep { length } values %$n and grep { length } values %$on;
-    $self->set_nickname($other->nickname) if !length $self->nickname && length $other->nickname;
-    $self->set_org($other->org, $other->org_units) if !length $self->org && length $other->org;
-    $self->set_title($other->title) if !length $self->title && length $other->title;
-    $self->set_bday($other->bday) if !length $self->bday && length $other->bday;
+    my %groups = map { $_->{group} => 1 } grep { $_->{group} } @{ $self->{props} };
+    my (%renamed, $n);
+    my $free = sub { my $g; do { $g = 'item' . ++$n } while $groups{$g}; $groups{$g} = 1; return $g };
+    # what this card has, by name: the normal form of its emails, phones, websites and addresses; the value of everything else
+    my %have;
+    for my $p (@{ $self->{props} }) { my $k = $NORMAL{ $p->{name} } ? $NORMAL{ $p->{name} }->($p) : lc _trim(unescape($p->{value})); $have{ $p->{name} }{$k} = 1 if length $k }
+    my %filled = map { $_ => 1 } grep { $SINGLE{$_} && $self->_single_filled($_) } map { $_->{name} } @{ $other->{props} };
+    my (@carry, %carry_group);
+    for my $p (@{ $other->{props} }) {
+        my $name = $p->{name};
+        next if $OWN{$name} || $name =~ /^X-HEARTH-/ || $COMPANION{$name} || $name eq 'CATEGORIES' || $name eq 'NOTE';
+        my $k = $NORMAL{$name} ? $NORMAL{$name}->($p) : lc _trim(unescape($p->{value}));
+        next unless length $k;
+        if ($SINGLE{$name}) { next if $filled{$name}; $filled{$name} = 1 }
+        next if $have{$name}{$k}++;
+        push @carry, $p;
+        $carry_group{ $p->{group} } = 1 if $p->{group};
+    }
+    push @carry, grep { $COMPANION{ $_->{name} } && $_->{group} && $carry_group{ $_->{group} } } @{ $other->{props} };
+    # a PHOTO line of ours that reads as no picture gives way to the other's
+    $self->remove('PHOTO') if $self->has('PHOTO') && !$self->photo && grep { $_->{name} eq 'PHOTO' } @carry;
+    # in the other card's order, each a copy of its own; a group that collides with one of ours is renamed on every line
+    my %at = map { $other->{props}[$_] => $_ } 0 .. $#{ $other->{props} };     # the other card's order: a label right after its line
+    my %adopted;
+    for my $p (sort { $at{$a} <=> $at{$b} } @carry) {
+        my %c = (%$p, params => { map { $_ => [ @{ $p->{params}{$_} // [] } ] } keys %{ $p->{params} // {} } });
+        if (my $g = $c{group}) {
+            # the line as it came, under the group's new name (only the name in front changes)
+            my $rename = sub ($to) { $c{group} = $to; $c{raw} =~ s/^\Q$g\E\./$to./i if defined $c{raw} };
+            if ($renamed{$g}) { $rename->($renamed{$g}) }
+            elsif (!$adopted{$g} && $groups{$g}) { $rename->($renamed{$g} = $free->()) }
+            else { $groups{$g} = 1; $adopted{$g} = 1 }                                            # a free name: the line byte for byte
+        }
+        push @{ $self->{props} }, \%c;
+    }
+    $self->set_categories([ $self->categories, $other->categories ]) if grep { my $l = lc $_; !grep { lc $_ eq $l } $self->categories } $other->categories;
     if (length $other->note && index($self->note, $other->note) < 0) { $self->set_note(length $self->note ? $self->note . "\n" . $other->note : $other->note) }
-    if (!$self->photo && $other->photo) { my $p = $other->first('PHOTO'); push @{ $self->{props} }, { %$p } }
     return $self;
+}
+# does this card have a value for a single-valued field: a line with something in it (a PHOTO that reads as a picture)
+sub _single_filled ($self, $name) {
+    return $self->photo ? 1 : 0 if $name eq 'PHOTO';
+    return length($self->bday) ? 1 : 0 if $name eq 'BDAY';
+    return (grep { length } values %{ $self->n }) ? 1 : 0 if $name eq 'N';
+    return (grep { length _trim(unescape($_->{value})) } $self->all($name)) ? 1 : 0;
 }
 
 # ---- writing -------------------------------------------------------------------------------------
@@ -383,24 +469,42 @@ sub parse_csv ($text) {
 }
 # the rows of a CSV text one at a time (a closure answering an array of fields, undef at the end), read the way the
 # exports write them: a field in double quotes may hold commas and line breaks, "" inside it is one quote; a row with no
-# field filled in is passed over; a BOM goes. Walks the text with anchored patterns, so 50 MB reads in about a second.
-sub csv_rows ($tref) {
+# field filled in is passed over; a BOM goes (as a character, or as the three bytes of a text not decoded). Walks the text
+# with anchored, possessive patterns, so 50 MB reads in about a second -- an unclosed quote too. With yield => 1 a row with
+# no field filled in answers [] instead of being passed over (the scan's slices: a file of nothing but empty rows hands the
+# event loop back between them too).
+sub csv_rows ($tref, %o) {
     pos($$tref) = 0;
-    pos($$tref) = 1 if substr($$tref, 0, 1) eq "\x{FEFF}";
+    pos($$tref) = substr($$tref, 0, 1) eq "\x{FEFF}" ? 1 : substr($$tref, 0, 3) eq "\xEF\xBB\xBF" ? 3 : 0;
     return sub {
         while (1) {
+            # empty rows (nothing but commas) passed over ten thousand at a time
+            if ($$tref =~ /\G(?:,*+(?:\r\n|\r|\n)){1,10000}/gc) { return [] if $o{yield}; next }
             return undef if pos($$tref) >= length $$tref;
             my (@row, $field);
             $field = '';
             while (1) {
-                if ($$tref =~ /\G([^",\r\n]+)/gc) { $field .= $1; next }
-                if ($$tref =~ /\G"((?:[^"]|"")*)("?)/gc) { $field .= $1 =~ s/""/"/gr; next }
+                if ($$tref =~ /\G([^",\r\n]++)/gc) { $field .= $1; next }
+                if ($$tref =~ /\G"/gc) {
+                    # a quoted field, by index() from quote to quote ("" is one quote; an unclosed one runs to the end)
+                    my $p = pos($$tref);
+                    while (1) {
+                        my $q = index($$tref, '"', $p);
+                        if ($q < 0) { $field .= substr($$tref, $p); pos($$tref) = length $$tref; last }
+                        $field .= substr($$tref, $p, $q - $p);
+                        if (substr($$tref, $q + 1, 1) eq '"') { $field .= '"'; $p = $q + 2; next }
+                        pos($$tref) = $q + 1;
+                        last;
+                    }
+                    next;
+                }
                 if ($$tref =~ /\G,/gc) { push @row, $field; $field = ''; next }
                 $$tref =~ /\G(?:\r\n|\r|\n)/gc;
                 push @row, $field;
                 last;
             }
             return \@row if grep { length } @row;
+            return [] if $o{yield};
         }
     };
 }

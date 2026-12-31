@@ -92,7 +92,7 @@ def test_merge_all_shows_the_pairs_and_asks(signed_in, run, answers):
     code, out, err = run("contacts", "merge-all")
     assert code == 0, err
     assert "A. Other -> Ann Other (kept): the same email address, ann@example.com" in out
-    assert answers.prompts == ["Merge these 1 sure pair? The older card of each is kept, the other goes to the trash [y/N] "]
+    assert answers.prompts == ["Merge these 1 sure pair? The card updated most recently is kept in each, the other goes to the trash [y/N] "]
     assert "nothing merged" in out
     assert [e[:2] for e in signed_in.log if e[1].startswith("/api/v1/contacts/merge")] == [], "no merge was sent"
     answers.queue.append("y")

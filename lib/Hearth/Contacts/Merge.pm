@@ -96,6 +96,7 @@ sub start ($self, %o) {
                results => [ @{ $o{results} // [] } ], finished => 0, stopped => 0 };
     $st->{live} = { map { $_->{uid} => $_ } grep { length $_->{uid} } @{ $o{rows} } };
     $st->{into} = { map { $_->{drop} => $_->{keep} } grep { $_->{result} eq 'merged' } @{ $st->{results} } };
+    $st->{tier} = $o{tier} if defined $o{tier};
     $st->{finished} = 1 if $st->{position} >= @{ $st->{plan} };
     return $st;
 }
@@ -123,9 +124,15 @@ sub step ($self, $st) {
     }
     else {
         my ($keep, $drop) = @$live{ $ua, $ub };
-        my $kept = eval { $self->merge_one($keep, $drop) };
-        if ($kept) { $st->{merged}++; $live->{$ua} = $kept; delete $live->{$ub}; $into->{$ub} = $ua; push @{ $st->{results} }, { keep => $ua, drop => $ub, result => 'merged', why => $p->{why} } }
-        else { my $why = _clean($@); $skip->($ua, $ub, "$drop->{name} into $keep->{name}", $why, $why) }
+        # the sure tier: the pair checked again by today's rule (a plan queued by an older rule, a card changed since)
+        if (($st->{tier} // '') eq 'sure' && !Hearth::Contacts::Duplicates::sure_pair($keep, $drop)) {
+            $skip->($ua, $ub, $names, 'no longer a sure pair', 'not merged: the two cards no longer share an email address under names that agree');
+        }
+        else {
+            my $kept = eval { $self->merge_one($keep, $drop) };
+            if ($kept) { $st->{merged}++; $live->{$ua} = $kept; delete $live->{$ub}; $into->{$ub} = $ua; push @{ $st->{results} }, { keep => $ua, drop => $ub, result => 'merged', why => $p->{why} } }
+            else { my $why = _clean($@); $skip->($ua, $ub, "$drop->{name} into $keep->{name}", $why, $why) }
+        }
     }
     $st->{position}++;
     $st->{finished} = 1 if $st->{position} >= @$plan;

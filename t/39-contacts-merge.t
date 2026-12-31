@@ -37,15 +37,15 @@ sub pairs_of (@rows) { return map { [ $_->{a}{uid}, $_->{b}{uid}, $_->{tier}, $_
 # ---- the rules, one case each ---------------------------------------------------------------------------------------------
 {
     is_deeply [ pairs_of(row('a1', 'FN:Ann Other', 'EMAIL:Ann@Example.com', 'REV:2020-01-01T00:00:00Z'), row('a2', 'FN:Other, Ann', 'EMAIL:ann@example.com', 'REV:2021-01-01T00:00:00Z')) ],
-        [ [ 'a1', 'a2', 'sure', 1, 'the same email address, ann@example.com; the same words of the name in another order' ] ], 'sure: the same email address, whatever the case (and the swapped name noticed); the older card by REV is kept';
+        [ [ 'a2', 'a1', 'sure', 1, 'the same email address, ann@example.com; the same words of the name in another order' ] ], 'sure: the same email address, whatever the case, names that agree (the swapped name noticed); the card updated most recently (the later REV) is kept';
     is_deeply [ pairs_of(row('p1', 'FN:Pat One', 'TEL:(816) 204-5705'), row('p2', 'FN:Pat Uno', 'TEL:+1 816 204 5705')) ],
-        [ [ 'p1', 'p2', 'sure', 1, 'the same phone number once the punctuation and a country code are set aside' ] ], 'sure: the same phone by its last ten digits, a country code tolerated; no REV: by uid';
-    is_deeply [ pairs_of(row('p3', 'FN:A', 'TEL:555 0100 200'), row('p4', 'FN:B', 'TEL:555 0100 200')) ], [ [ 'p3', 'p4', 'sure', 1, 'the same phone number' ] ], 'written the same way: said plainly';
-    is_deeply [ pairs_of(row('n1', 'FN:Kristine Kelly'), row('n2', 'FN:kristine  kelly.')) ], [ [ 'n1', 'n2', 'sure', 0.9, 'the same name' ] ], 'sure: the same name, case and punctuation aside';
+        [ [ 'p1', 'p2', 'likely', 0.6, 'the same phone number once the punctuation and a country code are set aside, though the names differ' ] ], 'likely, never sure: the same phone by its last ten digits, a country code tolerated, under two names (a household line); no REV, the same size: by uid';
+    is_deeply [ pairs_of(row('p3', 'FN:A', 'TEL:555 0100 200'), row('p4', 'FN:B', 'TEL:555 0100 200')) ], [ [ 'p3', 'p4', 'likely', 0.6, 'the same phone number, though the names differ' ] ], 'written the same way: said plainly';
+    is_deeply [ pairs_of(row('n1', 'FN:Kristine Kelly'), row('n2', 'FN:kristine  kelly.')) ], [ [ 'n1', 'n2', 'likely', 0.9, 'the same name' ] ], 'likely, never sure: the same name, case and punctuation aside (two people share a name)';
     is_deeply [ pairs_of(row('f1', 'FN:Zoë Example'), row('f2', 'FN:Zoe Example')) ], [ [ 'f1', 'f2', 'likely', 0.8, 'the same name once accents and punctuation are set aside' ] ], 'likely: accents set aside';
-    is_deeply [ pairs_of(row('s1', 'FN:Kelly Kristine'), row('s2', 'FN:Kristine Kelly', 'N:Kelly;Kristine;;;')) ], [ [ 's1', 's2', 'likely', 0.7, 'the same words of the name in another order' ] ], 'likely: given and family swapped';
+    is_deeply [ pairs_of(row('s1', 'FN:Kelly Kristine'), row('s2', 'FN:Kristine Kelly', 'N:Kelly;Kristine;;;')) ], [ [ 's2', 's1', 'likely', 0.7, 'the same words of the name in another order' ] ], 'likely: given and family swapped';
     is_deeply [ pairs_of(row('i1', 'FN:A. Becker', 'REV:2020-01-01T00:00:00Z'), row('i2', 'FN:Aaron Becker', 'N:Becker;Aaron;;;', 'REV:2021-01-01T00:00:00Z')) ],
-        [ [ 'i1', 'i2', 'likely', 0.6, 'the initial A. Becker could stand for Aaron, with the same last name' ] ], 'likely: an initial against a first name, the same last name';
+        [ [ 'i2', 'i1', 'likely', 0.6, 'the initial A. Becker could stand for Aaron, with the same last name' ] ], 'likely: an initial against a first name, the same last name';
     is_deeply [ pairs_of(row('i3', 'FN:A. Becker'), row('i4', 'FN:Bruno Becker')) ], [], 'an initial that does not match the first name: nothing';
     is_deeply [ pairs_of(row('k1', 'FN:William Jones', 'N:Jones;William;;;'), row('k2', 'FN:Bill Jones', 'N:Jones;Bill;;;')) ], [ [ 'k1', 'k2', 'likely', 0.7, 'Bill is a short form of William, with the same last name' ] ], 'likely: a short form of the first name';
     is_deeply [ pairs_of(row('k3', 'FN:Harry Smith'), row('k4', 'FN:Henry Smith')) ], [ [ 'k3', 'k4', 'likely', 0.7, 'Harry is a short form of Henry, with the same last name' ] ], 'a short form that stands for two names';
@@ -55,10 +55,10 @@ sub pairs_of (@rows) { return map { [ $_->{a}{uid}, $_->{b}{uid}, $_->{tier}, $_
     is_deeply [ pairs_of(row('l1', 'FN:Local One', 'TEL:555-0100'), row('l2', 'FN:Local Two', 'TEL:+1 816 555 0100')) ], [ [ 'l1', 'l2', 'likely', 0.6, 'the same phone number without the area code' ] ], 'likely: a seven-digit number against the tail of a longer one';
     is_deeply [ pairs_of(row('e1', 'FN:Pat Email', 'EMAIL:pat.one@example.com'), row('e2', 'FN:Patricia E.', 'EMAIL:pat.one@example.org')) ], [ [ 'e1', 'e2', 'likely', 0.5, 'the same email name, pat.one@, at different domains' ] ], 'likely: the same email name at another domain';
     is_deeply [ pairs_of(row('e3', 'FN:Shop One', 'EMAIL:info@example.com'), row('e4', 'FN:Shop Two', 'EMAIL:info@example.org')) ], [], 'a role name (info@) says nothing';
-    is_deeply [ pairs_of(row('b1', 'FN:Lee Brown', 'BDAY:1990-04-12'), row('b2', 'FN:Max Brown', 'N:Brown;Max;;;', 'BDAY:--04-12')) ], [ [ 'b1', 'b2', 'likely', 0.7, 'the same last name and the same birthday' ] ], 'likely: the last name and the birthday (the year may be missing)';
+    is_deeply [ pairs_of(row('b1', 'FN:Lee Brown', 'BDAY:1990-04-12'), row('b2', 'FN:Max Brown', 'N:Brown;Max;;;', 'BDAY:--04-12')) ], [ [ 'b2', 'b1', 'likely', 0.7, 'the same last name and the same birthday' ] ], 'likely: the last name and the birthday (the year may be missing)';
     is_deeply [ pairs_of(row('b3', 'FN:Lee Brown', 'BDAY:1990-04-12'), row('b4', 'FN:Max Brown', 'BDAY:1990-05-12')) ], [], 'another birthday: nothing';
     is_deeply [ pairs_of(row('o1', 'FN:Sam Hill', 'ORG:Example Ltd'), row('o2', 'FN:Sam Dale', 'ORG:example ltd.')) ], [ [ 'o1', 'o2', 'likely', 0.5, 'the same first name at the same company, Example Ltd' ] ], 'likely: the first name at the company';
-    is_deeply [ pairs_of(row('o3', 'FN:Sam Hill', 'ORG:Example Ltd'), row('o4', 'FN:Sam Hill', 'ORG:Example Ltd')) ], [ [ 'o3', 'o4', 'sure', 0.9, 'the same name' ] ], 'the same full name at the company: the name rule alone says so';
+    is_deeply [ pairs_of(row('o3', 'FN:Sam Hill', 'ORG:Example Ltd'), row('o4', 'FN:Sam Hill', 'ORG:Example Ltd')) ], [ [ 'o3', 'o4', 'likely', 0.9, 'the same name' ] ], 'the same full name at the company: the name rule alone says so (likely)';
     # several reasons: the tier of the strongest, every reason listed in reading order, the confidence the strongest's
     is_deeply [ pairs_of(row('m1', 'FN:William Jones', 'EMAIL:wj@example.com'), row('m2', 'FN:Bill Jones', 'EMAIL:wj@example.com')) ],
         [ [ 'm1', 'm2', 'sure', 1, 'the same email address, wj@example.com; Bill is a short form of William, with the same last name' ] ], 'a sure and a likely reason: sure, both said';
@@ -69,7 +69,7 @@ sub pairs_of (@rows) { return map { [ $_->{a}{uid}, $_->{b}{uid}, $_->{tier}, $_
     is_deeply [ pairs_of(row('a1', 'FN:Ann Other', 'EMAIL:ann@example.com', 'X-HEARTH-NOT-DUP:a2'), row('a2', 'FN:Other, Ann', 'EMAIL:ann@example.com')) ], [], 'marked not duplicates: the sure pair is gone';
     is_deeply [ pairs_of(row('k1', 'FN:William Jones'), row('k2', 'FN:Bill Jones', 'X-HEARTH-NOT-DUP:k1')) ], [], 'and the likely pair, with the memory on the other card';
     is_deeply [ pairs_of(row('t1', 'FN:Pat One', 'EMAIL:s@example.com', 'X-HEARTH-NOT-DUP:t2'), row('t2', 'FN:Pat Two', 'EMAIL:s@example.com'), row('t3', 'FN:Pat Three', 'EMAIL:s@example.com')) ],
-        [ [ 't1', 't3', 'sure', 1, 'the same email address, s@example.com' ], [ 't2', 't3', 'sure', 1, 'the same email address, s@example.com' ] ], 'a third card is still proposed with each';
+        [ [ 't1', 't3', 'likely', 0.8, 'the same email address, s@example.com, though the names differ' ], [ 't2', 't3', 'likely', 0.8, 'the same email address, s@example.com, though the names differ' ] ], 'a third card is still proposed with each -- likely: one address under three names is a shared mailbox';
     # a card without a name, a card with nothing to compare: no noise
     is_deeply [ pairs_of(row('z1', 'TEL:+1 555 0100'), row('z2', 'ORG:Shop'), row('z3', 'FN:X')) ], [], 'nameless and lonely cards pair with nothing';
     # the helpers
@@ -220,12 +220,12 @@ my %bearer = (Authorization => 'Bearer ' . ('t' x 48));
 sub head ($t) { my $h = $t->tx->res->dom->at('h2.hd') or return 'no heading'; return $h->all_text =~ s/\s+/ /gr =~ s/^ | $//gr }
 sub tier_count ($t, $tier) { my $e = $t->tx->res->dom->at("section#$tier h3 small") or return undef; return $e->text }
 $dav->add_book('ann@home.test', 'contacts', name => 'Contacts');
-$dav->add('ann@home.test', 'contacts', 'ann.vcf', vcf('VERSION:3.0', 'UID:ann', 'FN:Ann Other', 'N:Other;Ann;;;', 'EMAIL:ann@example.com', 'TEL:+1 555 0100', 'ORG:Example Ltd', 'BDAY:1990-04-12', 'NOTE:secret note', 'ADR:;;1 Main St;Springfield;;12345;', 'REV:2020-01-01T00:00:00Z'));
-$dav->add('ann@home.test', 'contacts', 'ann2.vcf', vcf('VERSION:3.0', 'UID:ann2', 'FN:A. Other', 'EMAIL:ann@example.com', 'REV:2021-01-01T00:00:00Z'));
-$dav->add('ann@home.test', 'contacts', 'bill.vcf', vcf('VERSION:3.0', 'UID:bill', 'FN:Bill Jones', 'N:Jones;Bill;;;', 'TEL:816-555-0199', 'REV:2021-01-01T00:00:00Z'));
-$dav->add('ann@home.test', 'contacts', 'will.vcf', vcf('VERSION:3.0', 'UID:will', 'FN:William Jones', 'N:Jones;William;;;', 'TEL:+1 816 555 0199', 'REV:2020-06-01T00:00:00Z'));
-$dav->add('ann@home.test', 'contacts', 'zoe1.vcf', vcf('VERSION:3.0', 'UID:zoe1', 'FN:Zoë Example', 'REV:2020-01-01T00:00:00Z'));
-$dav->add('ann@home.test', 'contacts', 'zoe2.vcf', vcf('VERSION:3.0', 'UID:zoe2', 'FN:Zoe Example', 'REV:2022-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'ann.vcf', vcf('VERSION:3.0', 'UID:ann', 'FN:Ann Other', 'N:Other;Ann;;;', 'EMAIL:ann@example.com', 'TEL:+1 555 0100', 'ORG:Example Ltd', 'BDAY:1990-04-12', 'NOTE:secret note', 'ADR:;;1 Main St;Springfield;;12345;', 'REV:2021-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'ann2.vcf', vcf('VERSION:3.0', 'UID:ann2', 'FN:A. Other', 'EMAIL:ann@example.com', 'REV:2020-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'bill.vcf', vcf('VERSION:3.0', 'UID:bill', 'FN:Bill Jones', 'N:Jones;Bill;;;', 'TEL:816-555-0199', 'EMAIL:wj@example.com', 'REV:2020-06-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'will.vcf', vcf('VERSION:3.0', 'UID:will', 'FN:William Jones', 'N:Jones;William;;;', 'TEL:+1 816 555 0199', 'EMAIL:WJ@example.com', 'REV:2021-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'zoe1.vcf', vcf('VERSION:3.0', 'UID:zoe1', 'FN:Zoë Example', 'REV:2022-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'zoe2.vcf', vcf('VERSION:3.0', 'UID:zoe2', 'FN:Zoe Example', 'REV:2020-01-01T00:00:00Z'));
 $dav->add('ann@home.test', 'contacts', 'pat1.vcf', vcf('VERSION:3.0', 'UID:pat1', 'FN:Pat One', 'EMAIL:pat@example.com', 'X-HEARTH-NOT-DUP:pat2', 'REV:2020-01-01T00:00:00Z'));
 $dav->add('ann@home.test', 'contacts', 'pat2.vcf', vcf('VERSION:3.0', 'UID:pat2', 'FN:Pat Two', 'EMAIL:pat@example.com', 'REV:2021-01-01T00:00:00Z'));
 $dav->add('ann@home.test', 'contacts', 'lone.vcf', vcf('VERSION:3.0', 'UID:lone', 'FN:Lone Card', 'EMAIL:lone@example.com'));
@@ -235,7 +235,7 @@ my $ann = fresh(as => 'ann@home.test');
 $ann->get_ok('/merge')->status_is(200); is head($ann), 'Merge & fix (3)', 'two sure pairs and one likely (the marked pair left out)';
 is tier_count($ann, 'sure'), '(2)'; is tier_count($ann, 'likely'), '(1)';
 $ann->element_exists('section#sure ul.pairs li[data-a=ann][data-b=ann2]')->text_like('section#sure li[data-a=ann] .why' => qr/^Why: the same email address, ann\@example\.com; the initial A\. Other could stand for Ann, with the same last name\.$/)
-    ->element_exists('section#sure li[data-a=will][data-b=bill]', 'the older William kept')->text_like('section#sure li[data-a=will] .why' => qr/^Why: the same phone number once the punctuation and a country code are set aside; Bill is a short form of William, with the same last name\.$/)
+    ->element_exists('section#sure li[data-a=will][data-b=bill]', 'the William updated most recently kept')->text_like('section#sure li[data-a=will] .why' => qr/^Why: the same email address, wj\@example\.com; the same phone number once the punctuation and a country code are set aside; Bill is a short form of William, with the same last name\.$/)
     ->element_exists('section#likely li[data-a=zoe1][data-b=zoe2]')->text_like('section#likely .why' => qr/accents and punctuation/)
     ->element_exists('section#sure form.all input[name=tier][value=sure]')->element_exists('section#sure form.all input[name=confirm][value=yes]')->text_is('section#sure form.all button' => 'Merge all 2 sure pairs')
     ->element_exists_not('section#likely form.all', 'no bulk button for the likely tier on the page')
@@ -338,24 +338,24 @@ $ann->get_ok('/api/duplicates')->status_is(200)->json_is('/tiers' => { sure => 1
 $ann->post_ok('/api/not-duplicates' => \%bearer => json => { a => 'zoe1' })->status_is(400);
 
 # merge all: three cards sharing an address make three pairs; the third is one card already after two merges; a changed card skipped
-$dav->add('ann@home.test', 'contacts', 'trio1.vcf', vcf('VERSION:3.0', 'UID:trio1', 'FN:Pat Trio', 'EMAIL:trio@example.com', 'REV:2020-01-01T00:00:00Z'));
-$dav->add('ann@home.test', 'contacts', 'trio2.vcf', vcf('VERSION:3.0', 'UID:trio2', 'FN:Pat Trio Two', 'EMAIL:trio@example.com', 'TEL:+1 555 0177', 'REV:2021-01-01T00:00:00Z'));
-$dav->add('ann@home.test', 'contacts', 'trio3.vcf', vcf('VERSION:3.0', 'UID:trio3', 'FN:Pat Trio Three', 'EMAIL:trio@example.com', 'ORG:Trio Ltd', 'REV:2022-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'trio1.vcf', vcf('VERSION:3.0', 'UID:trio1', 'FN:Pat Trio', 'EMAIL:trio@example.com', 'REV:2022-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'trio2.vcf', vcf('VERSION:3.0', 'UID:trio2', 'FN:P. Trio', 'EMAIL:trio@example.com', 'TEL:+1 555 0177', 'REV:2021-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'trio3.vcf', vcf('VERSION:3.0', 'UID:trio3', 'FN:Patricia Trio', 'EMAIL:trio@example.com', 'ORG:Trio Ltd', 'REV:2020-01-01T00:00:00Z'));
 $ann->get_ok('/api/duplicates?tier=sure')->status_is(200)->json_is('/total' => 4, 'ann/ann2 and the trio\'s three');
 $ann->post_ok('/api/merge/all' => \%bearer => json => { tier => 'ai' })->status_is(400)->json_like('/error' => qr/never merged in bulk/);
 $ann->post_ok('/api/merge/all' => \%bearer => json => { tier => 'likely' })->status_is(200)->json_is('/merged' => 0)->json_is('/skipped' => 0)->json_is('/tier' => 'likely')->json_is('/pairs' => [], 'no likely pair left: nothing done');
 $ann->post_ok('/merge/all' => \%origin => form => { tier => 'sure' })->status_is(400, 'the page needs the confirm');
 $ann->post_ok('/merge/all' => \%origin => form => { tier => 'sure', confirm => 'yes' })->status_is(302)->header_is(Location => '/merge');
-$ann->get_ok('/merge')->status_is(200)->content_like(qr/Merged 3 pairs of the sure tier; skipped 1 pair: Pat Trio Three into Pat Trio Two: one card already \(merged earlier in this run\)\./, 'the pairs in the list\'s order: Three into One, Two into One, then Three into Two is one card already'); is head($ann), 'Merge & fix (0)';
+$ann->get_ok('/merge')->status_is(200)->content_like(qr/Merged 3 pairs of the sure tier; skipped 1 pair: Patricia Trio into Pat Trio: one card already \(merged earlier in this run\)\./, 'the pairs in the list\'s order: Patricia into P., P. into Pat, then Patricia into Pat is one card already'); is head($ann), 'Merge & fix (0)';
 is_deeply [ $dav->files('ann@home.test', 'contacts') ], [qw(ann.vcf lone.vcf pat1.vcf pat2.vcf trio1.vcf will.vcf zoe1.vcf zoe2.vcf)], 'ann2, trio2 and trio3 folded away';
 is_deeply [ $dav->files('ann@home.test', 'trash') ], [qw(ann2.vcf bill.vcf trio2.vcf trio3.vcf)], 'and in the trash';
 like $dav->item('ann@home.test', 'contacts', 'trio1.vcf')->{vcf}, qr/\r\nORG:Trio Ltd\r\n/, 'the third card\'s company reached the survivor (merged into trio1 after trio2 had)'; like $dav->item('ann@home.test', 'contacts', 'trio1.vcf')->{vcf}, qr/TEL:\+1 555 0177/;
 like $dav->item('ann@home.test', 'contacts', 'ann.vcf')->{vcf}, qr/\r\nNOTE:secret note\r\n/, 'the kept card keeps its note';
 # the JSON form of merge all, with a pair whose card changes under it
-$dav->add('ann@home.test', 'contacts', 'dup1.vcf', vcf('VERSION:3.0', 'UID:dup1', 'FN:Dup One', 'EMAIL:dup@example.com', 'REV:2020-01-01T00:00:00Z'));
-$dav->add('ann@home.test', 'contacts', 'dup2.vcf', vcf('VERSION:3.0', 'UID:dup2', 'FN:Dup Two', 'EMAIL:dup@example.com', 'REV:2021-01-01T00:00:00Z'));
-$dav->add('ann@home.test', 'contacts', 'oth1.vcf', vcf('VERSION:3.0', 'UID:oth1', 'FN:Oth One', 'TEL:+1 555 0188', 'REV:2020-01-01T00:00:00Z'));
-$dav->add('ann@home.test', 'contacts', 'oth2.vcf', vcf('VERSION:3.0', 'UID:oth2', 'FN:Oth Two', 'TEL:+1 555 0188', 'REV:2021-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'dup1.vcf', vcf('VERSION:3.0', 'UID:dup1', 'FN:Dana Dup', 'EMAIL:dup@example.com', 'REV:2021-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'dup2.vcf', vcf('VERSION:3.0', 'UID:dup2', 'FN:Dana Dup', 'EMAIL:dup@example.com', 'REV:2020-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'oth1.vcf', vcf('VERSION:3.0', 'UID:oth1', 'FN:Oth One', 'EMAIL:oth@example.com', 'TEL:+1 555 0188', 'REV:2021-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'oth2.vcf', vcf('VERSION:3.0', 'UID:oth2', 'FN:O. One', 'EMAIL:oth@example.com', 'TEL:+1 555 0188', 'REV:2020-01-01T00:00:00Z'));
 {
     # a phone writes oth1 while the run is on (right after the first merge ends): the second merge's PUT with If-Match fails, the
     # pair is skipped with its reason, the rest goes on
@@ -363,12 +363,12 @@ $dav->add('ann@home.test', 'contacts', 'oth2.vcf', vcf('VERSION:3.0', 'UID:oth2'
     my $orig = \&FakeDAV::delete;
     local *FakeDAV::delete = sub ($self, $email, $href, %o) { my $r = $orig->($self, $email, $href, %o); $self->{acct}{'ann@home.test'}{contacts}{items}{'oth1.vcf'}{etag} = '"phone"' if $href =~ m{/contacts/dup2\.vcf$}; return $r };
     $ann->post_ok('/api/merge/all' => \%bearer => json => {})->status_is(200)->json_is('/tier' => 'sure')->json_is('/merged' => 1)->json_is('/skipped' => 1)
-        ->json_like('/reasons/0' => qr/^Oth Two into Oth One: Oth One was changed somewhere else meanwhile/)->json_is('/pairs/0' => { keep => 'dup1', drop => 'dup2', result => 'merged', why => 'the same email address, dup@example.com' })->json_is('/pairs/1/result' => 'skipped');
+        ->json_like('/reasons/0' => qr/^O\. One into Oth One: Oth One was changed somewhere else meanwhile/)->json_is('/pairs/0' => { keep => 'dup1', drop => 'dup2', result => 'merged', why => 'the same name; the same email address, dup@example.com' })->json_is('/pairs/1/result' => 'skipped');
 }
 ok $dav->item('ann@home.test', 'trash', 'dup2.vcf'); ok $dav->item('ann@home.test', 'contacts', 'oth2.vcf'), 'the skipped pair\'s cards are both still there';
 
 # the page's merge and not-duplicates still work as before (the forms the tiers render)
-$ann->post_ok('/merge' => \%origin => form => { keep => 'oth1', drop => 'oth2' })->status_is(302); $ann->get_ok('/merge')->content_like(qr/Merged Oth Two into Oth One; Oth Two is in the trash\./);
+$ann->post_ok('/merge' => \%origin => form => { keep => 'oth1', drop => 'oth2' })->status_is(302); $ann->get_ok('/merge')->content_like(qr/Merged O\. One into Oth One; O\. One is in the trash\./);
 $ann->post_ok('/merge' => \%origin => form => { keep => 'oth1', drop => 'oth1' })->status_is(400);
 # withdraw on the page: the notice is back, the AI refused again
 $ann->post_ok('/ai/consent' => \%origin => form => { action => 'withdraw' })->status_is(302); ok !exists $db->{rows}{7}, 'the agreement is gone';

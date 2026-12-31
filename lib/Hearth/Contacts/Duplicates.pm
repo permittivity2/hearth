@@ -6,14 +6,24 @@ use Hearth::Contacts::VCard qw(normal_phone normal_email);
 
 # Which cards of an address book may be one person, by rules -- the engine behind Merge & fix (Hearth::Contacts::App)
 # and the API's contacts-duplicates. Pure: rows in, pairs out, no I/O. Every pair is { a, b, tier, why, confidence }:
-# `a` the card to keep (the older by REV, as the page has always done; a card without a REV counts as older), `b` the
-# one to fold into it, `tier` sure or likely, `why` a list of short sentences a person understands, `confidence` the
-# strongest rule's number (0 to 1). The `ai` tier is not made here: Hearth::Contacts::AI asks the model and the app
-# checks its answer against these rows.
+# `a` the card to keep (the one updated most recently: the later REV; a card without a REV counts as the older; the same
+# REV: the card with more lines, then the lower UID), `b` the one to fold into it, `tier` sure or likely, `why` a list of
+# short sentences a person understands, `confidence` the strongest rule's number (0 to 1). The `ai` tier is not made
+# here: Hearth::Contacts::AI asks the model and the app checks its answer against these rows.
 #
-#   sure    the page's rule since the first day: the same email address, the same phone number (its last ten digits:
-#           a country code or a trunk prefix in front is tolerated), or exactly the same name (case and punctuation aside)
-#   likely  the rules below, each with its sentence:
+#   sure    ONLY the same email address with names that agree (names_agree below: the same name once case, accents,
+#           punctuation and the order of the words are set aside, one card without a name, one name the other with a
+#           middle name or an initial more ("José Bronté" / "José Q. Bronté"), or the same last name with
+#           first names that are one name written two ways -- an initial, a shorter spelling, a short form of the table).
+#           Merge all merges this tier and nothing else, so nothing that can be two people is in it: a shared phone
+#           number is a household's or an office's line as often as one person's, a shared name is two people as often
+#           as one, and an email address under two different names (Dad and Mom at family@) is a shared mailbox.
+#           (Two cards with the same vCard UID are one contact copied into two address books: not paired at all --
+#           the merge engine works by UID.)
+#   likely  everything else, each with its sentence:
+#             the same email address, though the names differ
+#             the same phone number (its last ten digits: a country code or a trunk prefix in front is tolerated)
+#             the same name (case and punctuation aside)
 #             the same name once accents and punctuation are set aside ("Zoë Example" / "Zoe Example")
 #             the same words of the name in another order ("Kelly Kristine" / "Kristine Kelly")
 #             an initial against a full first name, with the same last name ("A. Becker" / "Aaron Becker")
@@ -32,6 +42,9 @@ use Hearth::Contacts::VCard qw(normal_phone normal_email);
 #   my @pairs = Hearth::Contacts::Duplicates::pairs(\@rows);                 # the app's rows (Hearth::Contacts::App::_row)
 #   my @sure  = Hearth::Contacts::Duplicates::pairs(\@rows, tiers => ['sure']);
 #   my @all   = Hearth::Contacts::Duplicates::pairs(\@rows, stats => \my %st);   # $st{crowded}{phone}: buckets left out
+#   Hearth::Contacts::Duplicates::names_agree($row_x, $row_y) -> 1 | 0      # may these two names be one person's
+#   Hearth::Contacts::Duplicates::keep_first($row_x, $row_y) -> ($keep, $drop)   # the card to keep: updated most recently
+#   Hearth::Contacts::Duplicates::sure_pair($row_x, $row_y) -> 1 | 0       # the sure rule for one pair (Merge all checks each again)
 #   Hearth::Contacts::Duplicates::nickname_root('Bill')   -> 'william'  (undef when the table has no such short form)
 #   Hearth::Contacts::Duplicates::same_root('Bill', 'William') -> 1
 #
@@ -121,16 +134,68 @@ sub names ($r) {
 }
 sub _initial ($given) { return $given =~ /^(\p{L})$/ ? $1 : undef }     # one letter: an initial (the dot is gone with fold)
 
+# may two cards' names belong to one person: one card has no name; the names are the same once case, accents, punctuation
+# and the order of the words are set aside ("Kelly Kristine" / "Kristine Kelly"); or the last names agree (the same, or one
+# card has none) and the first names are one name written two ways -- the same, one missing, an initial against the name it
+# starts ("A." / "Aaron"), a shorter spelling that begins the longer ("Chris" / "Christopher"), a short form of the table
+# ("Bill" / "William"). Different last names, or two first names under one last name ("Dad Example" / "Mom Example"), say
+# two people -- whatever else the cards share.
+# a card's own name, folded: its FN, else its N's parts -- never the email address or the number a nameless card is shown by
+sub _own_name ($r) {
+    my $c = $r->{card} or return fold($r->{named} ? $r->{name} : '') // '';
+    my $fn = fold(eval { $c->fn } // '') // '';
+    return $fn if length $fn;
+    my $n = eval { $c->n } // {};
+    return fold(join ' ', grep { defined && length } @$n{qw(given additional family)}) // '';
+}
+sub names_agree ($x, $y) {
+    my ($fx, $fy) = map { _own_name($_) } $x, $y;
+    return 1 unless length $fx && length $fy;      # a card without a name of its own
+    return 1 if $fx eq $fy || join(' ', sort split ' ', $fx) eq join(' ', sort split ' ', $fy);
+    # one name is the other with a middle name or an initial more ("José Bronté" / "José Q. Bronté"): the first and the last
+    # words the same, every word of the shorter in the longer in order -- two words at least
+    {
+        my ($s, $l) = map { [ split ' ', $_ ] } sort { length $a <=> length $b } $fx, $fy;
+        if (@$s >= 2 && @$l > @$s && $s->[0] eq $l->[0] && $s->[-1] eq $l->[-1]) {
+            my $i = 0; for my $w (@$l) { $i++ if $i < @$s && $w eq $s->[$i] }
+            return 1 if $i == @$s;
+        }
+    }
+    my ($gx, $famx) = names($x);
+    my ($gy, $famy) = names($y);
+    return 0 if length $famx && length $famy && $famx ne $famy;
+    return 1 if !length $gx || !length $gy || $gx eq $gy;
+    return 1 if (defined _initial($gx) && substr($gy, 0, 1) eq $gx) || (defined _initial($gy) && substr($gx, 0, 1) eq $gy);
+    return 1 if length $gx >= 2 && length $gy >= 2 && (index($gx, $gy) == 0 || index($gy, $gx) == 0);
+    return 1 if same_root($gx, $gy);
+    return 0;
+}
+# the card to keep of two: the one updated most recently -- the later REV (a vCard 3.0 stamp 2020-01-01T00:00:00Z and a 4.0
+# stamp 20200101T000000Z compared by their digits; a card without one counts as the older), the same REV: the card with more
+# lines (it has more to lose), then the lower UID so the choice is steady
+sub _rev_key ($r) { my $v = eval { $r->{card}->rev } // ''; $v =~ s/\D//g; return $v }
+sub _size ($r) { my $p = eval { $r->{card}->props }; return ref $p eq 'ARRAY' ? scalar @$p : 0 }
+sub keep_first ($x, $y) { return sort { _rev_key($b) cmp _rev_key($a) || _size($b) <=> _size($a) || $a->{uid} cmp $b->{uid} } $x, $y }
+# is this pair sure by today's rule: an email address on both cards and names that agree (a run of Merge all checks every pair
+# again before it merges it, so a plan made by an older, looser rule never fuses two people)
+sub sure_pair ($x, $y) {
+    return 0 if $x->{not_dup}{ $y->{uid} } || $y->{not_dup}{ $x->{uid} };
+    my %em = map { normal_email($_->{value}) => 1 } grep { length $_->{value} } @{ $x->{emails} // [] };
+    return 0 unless grep { $em{ normal_email($_->{value}) } } grep { length $_->{value} } @{ $y->{emails} // [] };
+    return names_agree($x, $y);
+}
+
 # ---- the rules -------------------------------------------------------------------------------------------------------------
-# each rule: ($x, $y) -> a reason { why, confidence } or nothing. The sure rules are indexed (one bucket per key, as the
-# page did); the likely ones are indexed too where a key exists (names, phones, email names, family+birthday, org+given) and
-# compared pairwise where not (the initial, the short form: within the bucket of the folded family name).
+# each rule: ($x, $y) -> a reason { why, confidence } or nothing. The one-key rules are indexed (one bucket per key: emails,
+# phones, names, email names, family+birthday, org+given); the initial and the short form are compared pairwise within the
+# bucket of the folded family name. Only the email rule makes a pair sure, and only when the names agree (names_agree).
 use constant CROWD => 8;      # more cards than this under one key: the key is not evidence (above)
 use constant BLOCK => 200;    # the last-name bucket compared pair by pair: at most this many cards
-my %CONF = (email => 1, phone => 1, name => 0.9, folded => 0.8, swapped => 0.7, nickname => 0.7, initial => 0.6, local_phone => 0.6, email_name => 0.5, family_bday => 0.7, org_given => 0.5);
+my %CONF = (email => 1, email_differ => 0.8, phone => 0.9, phone_differ => 0.6, name => 0.9, folded => 0.8, swapped => 0.7, nickname => 0.7, initial => 0.6, local_phone => 0.6, email_name => 0.5, family_bday => 0.7, org_given => 0.5);
+my $DIFFER = ', though the names differ';     # a shared key under two names: two people share a line or a mailbox as often as one has two cards
 
 # pairs(\@rows, tiers => ['sure', 'likely']) -> the pairs of those tiers, in a steady order (the kept card's sort key, then the
-# other's). Every rule runs whatever is asked for, so a pair the sure rules find is sure even when only `likely` is wanted
+# other's). Every rule runs whatever is asked for, so a pair the sure rule finds is sure even when only `likely` is wanted
 # (and then left out), and its `why` carries every reason that applies.
 sub pairs ($rows, %o) {
     my %want = map { $_ => 1 } @{ $o{tiers} // [ 'sure', 'likely' ] };
@@ -139,12 +204,12 @@ sub pairs ($rows, %o) {
         return if $x->{uid} eq $y->{uid};
         # a pair someone said is not one person: either card naming the other is enough (one write may have failed)
         return if $x->{not_dup}{ $y->{uid} } || $y->{not_dup}{ $x->{uid} };
-        my ($keep, $drop) = sort { (eval { $a->{card}->rev } // '') cmp (eval { $b->{card}->rev } // '') || $a->{uid} cmp $b->{uid} } $x, $y;
+        my ($keep, $drop) = keep_first($x, $y);
         my $p = $pair{"$keep->{uid}\0$drop->{uid}"} //= { a => $keep, b => $drop, why => [], seen => {}, confidence => 0, tier => 'likely' };
         return if $p->{seen}{$why}++;
         push @{ $p->{why} }, $why;
         $p->{confidence} = $CONF{$rule} if $CONF{$rule} > $p->{confidence};
-        $p->{tier} = 'sure' if $rule =~ /^(?:email|phone|name)$/;
+        $p->{tier} = 'sure' if $rule eq 'email';     # the email rule is told apart from email_differ by names_agree below
     };
     my %key;    # per rule: key -> [ rows ]
     for my $r (@$rows) {
@@ -189,12 +254,13 @@ sub pairs ($rows, %o) {
     };
     {
         $each->(name  => sub ($x, $y, $k) { $add->($x, $y, name => 'the same name') });
-        $each->(email => sub ($x, $y, $k) { $add->($x, $y, email => "the same email address, $k") });
+        $each->(email => sub ($x, $y, $k) { names_agree($x, $y) ? $add->($x, $y, email => "the same email address, $k") : $add->($x, $y, email_differ => "the same email address, $k$DIFFER") });
         $each->(phone => sub ($x, $y, $k) {
             # written the same way on both cards: "the same phone number"; else the dashes, spaces or a country code differ
             my %raw = map { ($_->{value} =~ s/\D//gr) => 1 } grep { normal_phone($_->{value}) eq $k } @{ $x->{tels} };
             my $alike = grep { $raw{ $_->{value} =~ s/\D//gr } } grep { normal_phone($_->{value}) eq $k } @{ $y->{tels} };
-            $add->($x, $y, phone => $alike ? 'the same phone number' : 'the same phone number once the punctuation and a country code are set aside');
+            my $why = $alike ? 'the same phone number' : 'the same phone number once the punctuation and a country code are set aside';
+            names_agree($x, $y) ? $add->($x, $y, phone => $why) : $add->($x, $y, phone_differ => $why . $DIFFER);
         });
     }
     {

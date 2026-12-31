@@ -11,6 +11,8 @@ use parent 'Hearth::Calendar::DAV';
 #   my $dav = Hearth::Contacts::DAV->new(base => 'http://127.0.0.1:5232');
 #   $dav->addressbooks($email)                      [ { href, slug, name } ]
 #   $dav->cards($email, $href)                      [ { href, etag, vcf } ]   (an addressbook-query REPORT, every card)
+#   $dav->hrefs($email, $href)                      [ href, ... ]  every card Radicale lists in the book, by href alone (a PROPFIND of the
+#                                                   ETags, Depth 1): what the import's verify and `hearth contacts verify` compare the files with
 #   $dav->get($email, $href)                        { etag, ics } or undef -- the card's text is in `ics` (the parent's name)
 #   $dav->put($email, $href, $vcf, create => 1 | etag => $e)   { status, etag, stale }
 #   $dav->delete($email, $href, etag => $e)         { status, stale, gone }
@@ -59,6 +61,16 @@ XML
         push @c, { href => $xpc->findvalue('D:href', $resp), etag => $xpc->findvalue('.//D:getetag', $resp), vcf => $vcf };
     }
     return \@c;
+}
+
+# every card of an address book by its href alone: a PROPFIND of the ETags, Depth 1 -- the collection's own response left
+# out. Light where cards() is heavy (no address-data): a book of thousands answers in well under a second once Radicale has
+# read it, and a card Radicale skipped as broken is simply not in the answer.
+sub hrefs ($self, $email, $href) {
+    my $r = $self->request($email, 'PROPFIND', $href, depth => 1, body => qq{<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>});
+    Hearth::Calendar::DAV::_fail('PROPFIND', $r) unless $r->{status} == 207;
+    my $xpc = Hearth::Calendar::DAV::_xpc($r->{content});
+    return [ grep { length && !m{/$} } map { $xpc->findvalue('D:href', $_) } $xpc->findnodes('/D:multistatus/D:response') ];
 }
 
 # ---- what changed: a sync-collection REPORT (RFC 6578) -------------------------------------------------------------------

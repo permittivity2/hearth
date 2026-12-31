@@ -145,13 +145,18 @@ sub _csv_row ($self, $r) {
 }
 
 # ---- Markdown --------------------------------------------------------------------------------------------------------
-# a cell: one line (line breaks as <br>), | escaped, < and > as entities (a name is never markup in a rendered note)
+# a cell: one line (line breaks as <br>), | escaped, < and > as entities, and nothing of a note can become a link or an
+# image when the table is rendered: [ and ] are escaped (a link and an image both need them, so `[click](javascript:...)`
+# and `![x](https://tracker)` read as the text they are; a phone number's parentheses stay as they are), < and > are
+# entities (no autolink), and the schemes a renderer might run -- javascript:, data:, vbscript: -- lose their colon to an
+# entity (a name is never markup in a rendered note)
 sub md_cell ($v) {
     $v //= '';
     $v =~ s/&(?=[#A-Za-z0-9]+;)/&amp;/g;
     $v =~ s/</&lt;/g; $v =~ s/>/&gt;/g;
     $v =~ s/\\/\\\\/g;
-    $v =~ s/\|/\\|/g;
+    $v =~ s/([|\[\]])/\\$1/g;
+    $v =~ s/\b(javascript|data|vbscript)\s*:/$1&#58;/gi;
     $v =~ s/\r\n?|\n/<br>/g;
     $v =~ s/[\x00-\x08\x0b-\x1f\x7f]//g;
     return $v;

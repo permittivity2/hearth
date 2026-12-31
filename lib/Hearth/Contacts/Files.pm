@@ -1,6 +1,6 @@
 package Hearth::Contacts::Files;
 use v5.36;
-use Fcntl qw(:flock O_WRONLY O_CREAT O_EXCL);
+use Fcntl qw(:flock O_WRONLY O_CREAT O_EXCL O_APPEND);
 use JSON::PP ();
 use POSIX ();
 use Hearth::Util qw(errmsg);
@@ -18,8 +18,21 @@ use Hearth::Util qw(errmsg);
 #
 #   my $f = Hearth::Contacts::Files->new(dir => $collections, user => 'radicale');
 #   $f->usable($email)                         1 when the account's directory is there (the address book is made over CardDAV first)
-#   my $u = $f->uids($email);                  { uids => [ ... ], books => [ { slug, name } ] }: every card's UID of every address book, the trash's too
+#   my $u = $f->uids($email);                  { uids => [ ... ], hashes => [ ... ], books => [ { slug, name } ] }: every card's UID of every
+#                                              address book, the trash's too -- every file Radicale would list, whatever its name (a client may
+#                                              PUT a card at an href without .vcf) -- and, for the cards Hearth's import named (hearth-...), the
+#                                              derived UID their content gets today (Hearth::Contacts::Import::content_uid)
 #   my $r = $f->write($email, $slug, [ [ $file, $bytes ], ... ]);    [ 'ok' | 'exists' | 'error: why' ] in the same order
+#   my $h = $f->hide($email, $slug, [ $file, ... ]);               each renamed to .hearth-broken-<file> (Radicale ignores it); { file => its bytes }
+#   my $l = $f->listing($email, $slug);                            { files => [ every file Radicale would list ], broken => [ the hidden .hearth-broken-* ] }
+#   $f->sweep($email, max_age => 3600)                             temporary files an import left behind (.hearth-import-<pid>-<n>) older than that, and
+#                                                                  manifests older than a day, removed from every book; how many
+#   $f->sweep_all(max_age => 3600)                                 the same over every account (the minute's housekeeping), in one pass
+#   $f->manifest_add($email, $slug, $id, \@files); ->manifest_read(...) -> [ files ]; ->manifest_remove(...)
+#                                                                  the files an import wrote across its batches, in .hearth-import-<id>.list of the book
+
+use constant TEMP_AGE     => 3600;      # a .hearth-import-<pid>-<n> older than this is a leftover (a write takes milliseconds)
+use constant MANIFEST_AGE => 86400;     # a manifest older than this: its import is long over or given up on
 
 sub new ($class, %o) {
     return bless { dir => $o{dir} // do { require Hearth::Calendar; Hearth::Calendar::collections_dir() }, user => $o{user} // 'radicale',
@@ -28,6 +41,7 @@ sub new ($class, %o) {
 sub dir ($self) { return $self->{dir} }
 sub user_dir ($self, $email) { my $e = lc $email; die "not an address: $email\n" unless $e =~ m{^[^/.][^/]*\@[^/.][^/]*$}; return "$self->{dir}/collection-root/$e" }
 sub _slug_ok ($slug) { return defined $slug && length $slug && $slug !~ m{/} && $slug !~ /^\./ ? 1 : 0 }
+sub _id_ok ($id) { return defined $id && $id =~ /^\d{1,18}$/ ? 1 : 0 }
 
 # run $code as the store's owner: a child that drops to it when this process is root, else here; the answer travels as JSON
 sub as_owner ($self, $code) {
@@ -63,32 +77,56 @@ sub usable ($self, $email) {
     return eval { $self->as_owner(sub { (-d $udir && -w $udir) ? 1 : 0 }) } ? 1 : 0;
 }
 
-# every address book of the account (by its .Radicale.props) and every UID in it: the UID line of each .vcf, read
-# line by line (a card with a photo is not read past its UID when the UID comes first)
+# the address books of an account's directory: [ [ slug, name ], ... ] by their .Radicale.props (the trash among them)
+sub _books ($udir) {
+    opendir my $dh, $udir or return ();
+    my @b;
+    for my $c (sort grep { !/^\./ && -d "$udir/$_" } readdir $dh) {
+        my $props = do { open my $pf, '<', "$udir/$c/.Radicale.props" or next; local $/; my $t = <$pf>; eval { JSON::PP->new->decode($t) } } // next;
+        next unless ($props->{tag} // '') eq 'VADDRESSBOOK';
+        push @b, [ $c, $props->{'D:displayname'} // $c ];
+    }
+    return @b;
+}
+# the files of a book Radicale would list: every regular file whose name does not start with a dot (Radicale's _list skips
+# those and nothing else; a client may PUT a card under any safe name, .vcf or not)
+sub _card_files ($cdir) { opendir my $ih, $cdir or return (); return sort grep { !/^\./ && -f "$cdir/$_" } readdir $ih }
+
+# every address book of the account and every UID in it: the UID line of each file, read line by line (a card with a photo
+# is not read past its UID when the UID comes first); a card Hearth's import named is read whole for the UID its content
+# gets today (a 0.138 import's cards are found by that when their export comes again with a new REV)
 sub uids ($self, $email) {
     my $udir = $self->user_dir($email);
     return $self->as_owner(sub {
-        my (%u, @books);
-        opendir my $dh, $udir or return { uids => [], books => [] };
-        for my $c (sort grep { !/^\./ && -d "$udir/$_" } readdir $dh) {
-            my $props = do { open my $pf, '<', "$udir/$c/.Radicale.props" or next; local $/; my $t = <$pf>; eval { JSON::PP->new->decode($t) } } // next;
-            next unless ($props->{tag} // '') eq 'VADDRESSBOOK';
-            push @books, { slug => $c, name => $props->{'D:displayname'} // $c };
-            opendir my $ih, "$udir/$c" or next;
-            for my $f (grep { !/^\./ && /\.vcf$/i } readdir $ih) {
+        my (%u, %h, @books);
+        for my $b (_books($udir)) {
+            my ($c, $name) = @$b;
+            push @books, { slug => $c, name => $name };
+            for my $f (_card_files("$udir/$c")) {
                 open my $fh, '<:raw', "$udir/$c/$f" or next;
-                my $prev;
+                my ($prev, $uid);
                 while (my $l = <$fh>) {
                     $l =~ s/\r?\n\z//;
                     if (defined $prev && $l =~ /^[ \t](.*)$/) { $prev .= $1; next }
-                    if (defined $prev) { last }
+                    if (defined $prev) { $uid = $prev; undef $prev; last unless $uid =~ /^\s*hearth-/ }
                     if ($l =~ /^(?:[A-Za-z0-9-]+\.)?UID(?:;[^:]*)?:(.*)$/i) { $prev = $1; next }
                     last if $l =~ /^END:VCARD/i;
                 }
-                if (defined $prev) { $prev =~ s/\s+$//; utf8::decode($prev); $u{$prev} = 1 if length $prev }
+                $uid //= $prev;
+                next unless defined $uid;
+                $uid =~ s/\s+$//; $uid =~ s/^\s+//; utf8::decode($uid);
+                next unless length $uid;
+                $u{$uid} = 1;
+                if ($uid =~ /^hearth-/) {
+                    seek $fh, 0, 0;
+                    my $raw = do { local $/; <$fh> };
+                    require Hearth::Contacts::Import;
+                    my $card = eval { Hearth::Contacts::VCard->parse(Hearth::Contacts::Import::decode_text($raw)) };
+                    $h{ Hearth::Contacts::Import::content_uid($card) } = 1 if $card;
+                }
             }
         }
-        return { uids => [ sort keys %u ], books => \@books };
+        return { uids => [ sort keys %u ], hashes => [ sort keys %h ], books => \@books };
     });
 }
 
@@ -127,6 +165,108 @@ sub write ($self, $email, $slug, $items) {
         close $lock;
         return \@r;
     });
+}
+
+# cards Radicale will not read, out of its sight: each file renamed to .hearth-broken-<file> under the lock (a name that
+# starts with a dot is nothing to Radicale, so the card is gone from every listing it never had it in, and its UID is free
+# for a corrected card); the bytes of each, for the download of the failed cards. A file that is not there is passed over.
+sub hide ($self, $email, $slug, $files) {
+    die "not an address book: $slug\n" unless _slug_ok($slug);
+    my $cdir = $self->user_dir($email) . "/$slug";
+    for (@$files) { die "not a card's file name: $_\n" unless _slug_ok($_) }
+    my $lockf = "$self->{dir}/.Radicale.lock";
+    return $self->as_owner(sub {
+        open my $lock, '>>', $lockf or die "cannot open $lockf: $!\n";
+        flock($lock, LOCK_EX) or die "cannot lock $lockf: $!\n";
+        my %out;
+        for my $f (@$files) {
+            my $path = "$cdir/$f";
+            next unless -f $path;
+            my $raw = do { open my $fh, '<:raw', $path or next; local $/; <$fh> } // '';
+            my $to = "$cdir/.hearth-broken-$f";
+            unlink $to if -e $to;
+            rename($path, $to) or die "cannot hide $f: $!\n";
+            $out{$f} = $raw;
+        }
+        close $lock;
+        return \%out;
+    });
+}
+# what is in a book's directory: the files Radicale would list, and the hidden broken ones (hearth contacts verify)
+sub listing ($self, $email, $slug) {
+    die "not an address book: $slug\n" unless _slug_ok($slug);
+    my $cdir = $self->user_dir($email) . "/$slug";
+    return $self->as_owner(sub {
+        opendir my $dh, $cdir or return { files => [], broken => [] };
+        my @all = readdir $dh;
+        return { files => [ sort grep { !/^\./ && -f "$cdir/$_" } @all ], broken => [ sort grep { /^\.hearth-broken-(.+)$/ && -f "$cdir/$_" } @all ] };
+    });
+}
+
+# the leftovers of imports that stopped between a write and its link (.hearth-import-<pid>-<n>: a kill at the wrong
+# moment) older than max_age seconds, and manifests older than a day, out of every book of the account; how many went
+sub sweep ($self, $email, %o) {
+    my $udir = $self->user_dir($email);
+    return $self->as_owner(sub { return _sweep_dir($udir, %o) });
+}
+# the same over every account of the store, in one pass as the store's owner (the minute's housekeeping: root may not read an
+# NFS store that squashes it, so the store is never listed as root)
+sub sweep_all ($self, %o) {
+    my $root = "$self->{dir}/collection-root";
+    return $self->as_owner(sub {
+        opendir my $dh, $root or return 0;
+        my $n = 0;
+        $n += _sweep_dir("$root/$_", %o) for grep { !/^\./ && -d "$root/$_" } readdir $dh;
+        return $n;
+    });
+}
+sub _sweep_dir ($udir, %o) {
+    my ($temp_age, $man_age) = ($o{max_age} // TEMP_AGE, $o{manifest_age} // MANIFEST_AGE);
+    my $n = 0;
+    my $now = time;
+    for my $b (_books($udir)) {
+        my $cdir = "$udir/$b->[0]";
+        opendir my $dh, $cdir or next;
+        for my $f (grep { /^\.hearth-import-/ } readdir $dh) {
+            my @st = lstat "$cdir/$f" or next;
+            next unless -f _;
+            my $age = $now - $st[9];
+            next unless $f =~ /\.list$/ ? $age > $man_age : $age > $temp_age;
+            $n++ if unlink "$cdir/$f";
+        }
+    }
+    return $n;
+}
+
+# the manifest of an import: the files it wrote, one per line, appended batch by batch (hidden to Radicale by its name)
+sub _manifest ($self, $email, $slug, $id) {
+    die "not an address book: $slug\n" unless _slug_ok($slug);
+    die "not an import id: " . ($id // 'none') . "\n" unless _id_ok($id);
+    return $self->user_dir($email) . "/$slug/.hearth-import-$id.list";
+}
+sub manifest_add ($self, $email, $slug, $id, $files) {
+    my $path = $self->_manifest($email, $slug, $id);
+    for (@$files) { die "not a card's file name: $_\n" unless _slug_ok($_) }
+    return 1 unless @$files;
+    return $self->as_owner(sub {
+        sysopen(my $fh, $path, O_WRONLY | O_CREAT | O_APPEND, 0640) or die "cannot write the import's list: $!\n";
+        print {$fh} map { "$_\n" } @$files;
+        close $fh or die "cannot write the import's list: $!\n";
+        return 1;
+    });
+}
+sub manifest_read ($self, $email, $slug, $id) {
+    my $path = $self->_manifest($email, $slug, $id);
+    return $self->as_owner(sub {
+        open my $fh, '<:raw', $path or return [];
+        my %seen;
+        my @f = grep { length && _slug_ok($_) && !$seen{$_}++ } map { s/\r?\n\z//r } <$fh>;
+        return \@f;
+    });
+}
+sub manifest_remove ($self, $email, $slug, $id) {
+    my $path = $self->_manifest($email, $slug, $id);
+    return $self->as_owner(sub { unlink $path; 1 });
 }
 
 1;

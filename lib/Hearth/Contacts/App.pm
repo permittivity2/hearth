@@ -141,13 +141,15 @@ sub consent ($self) { return $self->store_for('contacts_ai', 'Hearth::Contacts::
 sub imports ($self) { require Hearth::Contacts::Imports; return $self->store_for('contacts_imports', 'Hearth::Contacts::Imports') }
 sub merges ($self) { require Hearth::Contacts::Merges; return $self->store_for('contacts_merges', 'Hearth::Contacts::Merges') }
 # what the daemon keeps of the books it showed (Hearth::Contacts::Cache): every view asks Radicale what changed and parses only
-# that; features.contacts.cache_cards bounds it (30,000 cards over every account, the least recently used leave first)
+# that; features.contacts.cache_cards bounds it (30,000 cards over every account) and cache_bytes the text they hold (256M), the least recently used leave first
 sub cache ($self, @set) {
     if (@set) { $self->{contacts_cache} = $set[0]; return $self }
     return $self->{contacts_cache} //= do {
         require Hearth::Contacts::Cache;
         my $n = $self->fcfg->{cache_cards};
-        Hearth::Contacts::Cache->new(max_cards => (defined $n && $n =~ /^\d+$/ && $n >= 100 ? $n + 0 : 30000));
+        my $b = Hearth::Contacts::Cache::bytes_of($self->fcfg->{cache_bytes});     # features.contacts.cache_bytes: the card text held (256M; 16M at least)
+        Hearth::Contacts::Cache->new(max_cards => (defined $n && $n =~ /^\d+$/ && $n >= 100 ? $n + 0 : 30000),
+                                     max_bytes => (defined $b && $b >= 16 * 1024 * 1024 ? $b : Hearth::Contacts::Cache::MAX_BYTES()));
     };
 }
 sub requests ($self) { require Hearth::Fleet::Requests; return $self->store_for('requests', 'Hearth::Fleet::Requests') }
@@ -318,7 +320,7 @@ sub label_counts ($c) {
     return [ map { { name => $_, count => $n{$_} } } sort { lc $a cmp lc $b } keys %n ];
 }
 # the pairs of cards that look like one person, by the rules (Hearth::Contacts::Duplicates): sure and likely, the not-duplicates
-# memory applied, in a steady order; each { a (the card to keep: the older), b, tier, why => [...], confidence }
+# memory applied, in a steady order; each { a (the card to keep: the one updated most recently), b, tier, why => [...], confidence }
 # (worked out once per change of the books, in the cache; a key shared by more than a handful of cards is left out: crowded)
 sub duplicates ($c, @tiers) {
     $c->rows;
@@ -656,18 +658,9 @@ sub _trash_card ($c) {
 sub restore ($c) {
     return $c->_page(sub {
         my $r = $c->_trash_card or return;
-        my $ok = eval {
-            my $book = $c->default_book;
-            $r->{card}->set_trashed(undef);
-            my $file = $r->{file};
-            my $res = $c->app->dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1);
-            if ($res->{stale}) { $file = ($file =~ s/\.vcf$//r) . '-' . random_token(8, 'hex') . '.vcf'; $res = $c->app->dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1) }
-            die "the address book would not take the card back\n" if $res->{stale};
-            $c->app->dav->delete($c->me, $r->{href}, etag => $r->{etag});
-            1;
-        };
-        $c->flash($ok ? (notice => "$r->{name} is back.") : (error => 'Could not restore it: ' . _clean($@)));
-        return $c->redirect_to($ok ? $c->card_url($r) : '/trash');
+        my $back = eval { $c->_from_trash($r) };
+        $c->flash($back ? (notice => "$r->{name} is back." . ($back->{already} ? ' (It was back already; the copy in the trash is gone.)' : '')) : (error => 'Could not restore it: ' . _clean($@)));
+        return $c->redirect_to($back ? $c->card_url($r) : '/trash');
     });
 }
 sub destroy ($c) {
@@ -764,7 +757,7 @@ sub _merge_all_p ($c, $tier) {
     my $plan = Hearth::Contacts::Merge::plan(undef, $tier, pairs => $c->duplicates($tier));
     if ($c->_merge_inline_ok(scalar @$plan)) {
         my $m = $c->_merge_engine;
-        my $st = $m->start(plan => $plan, rows => $c->rows);
+        my $st = $m->start(plan => $plan, rows => $c->rows, tier => $tier);
         my $p = Mojo::Promise->new;
         my $tick; $tick = sub {
             my $ok = eval { $m->step($st); 1 };
@@ -922,14 +915,23 @@ sub imports ($c) { return $c->app->imports }
 # what a CardDAV PUT costs Radicale: ~10 ms, and a look at every card of the collection for a clash of UIDs (~0.18 ms a
 # card, measured on Radicale 3.6): 200 cards into an empty book ~2 s, into one of 3,000 cards ~110 s -- queued then
 sub _inline_ok ($cards, $existing) { return $cards <= Hearth::Contacts::Import::INLINE_MAX && $cards * (10 + 0.18 * $existing) <= INLINE_MS ? 1 : 0 }
-# the bytes, the file's name and the book's slug -> ({ row, inline, result }, undef) or (undef, $status, 'why')
-sub _import_take ($c, $bytes, $name, %o) {
-    my $id = $c->my_id // return (undef, 403, 'No account for this request.');
-    return (undef, 400, 'Choose a .vcf or .csv file first.') unless defined $bytes && length $bytes;
-    return (undef, 400, 'The file is too big (50 MB at most).') if length $bytes > Hearth::Contacts::Import::MAX_BYTES;
+# the bytes, the file's name and the book's slug -> a promise of { row, inline, result, scan }, rejected with [ $status, 'why' ].
+# The scan runs on the event loop a slice at a time (Hearth::Contacts::Import::scan_p), so a 50 MB upload -- or a hostile one
+# of nothing but broken blocks -- never holds the daemon for more than a few dozen milliseconds at a time. The bytes are read
+# as they are (no decoded copy): the request holds the upload once, and the database row's copy while it is written.
+sub _import_take_p ($c, $bytes, $name, %o) {
+    require Mojo::Promise;
+    my $id = $c->my_id // return Mojo::Promise->reject([ 403, 'No account for this request.' ]);
+    return Mojo::Promise->reject([ 400, 'Choose a .vcf or .csv file first.' ]) unless defined $bytes && length $bytes;
+    return Mojo::Promise->reject([ 400, 'The file is too big (50 MB at most).' ]) if length $bytes > Hearth::Contacts::Import::MAX_BYTES;
     $name = ($name // '') =~ s{.*[\\/]}{}r; $name =~ s/^\s+|\s+$//g; $name = substr($name, 0, 200) if length $name > 200;
-    my $scan = eval { Hearth::Contacts::Import::scan(bytes => $bytes, name => $name) };
-    unless ($scan) { my $e = _clean(Hearth::Util::errmsg($@)); return (undef, 400, ucfirst($e) =~ s/\.?$/./r) }
+    return Hearth::Contacts::Import::scan_p(bytes => $bytes, name => $name)->then(
+        sub ($scan) { my ($t, $status, $err) = $c->_import_take($bytes, $name, $scan, %o); return $err ? Mojo::Promise->reject([ $status, $err ]) : $t },
+        sub ($e) { my $m = _clean(Hearth::Util::errmsg($e)); return Mojo::Promise->reject([ 400, ucfirst($m) =~ s/\.?$/./r ]) });
+}
+# the scanned upload taken in: ({ row, inline, result, scan }, undef) or (undef, $status, 'why')
+sub _import_take ($c, $bytes, $name, $scan, %o) {
+    my $id = $c->my_id // return (undef, 403, 'No account for this request.');
     $name = $scan->{kind} eq 'csv' ? 'contacts.csv' : 'contacts.vcf' unless length $name;
     my $slug = defined $o{book} && length $o{book} ? $o{book} : undef;
     my $books = eval { $c->books } or return (undef, 503, 'The contacts server did not answer: ' . _clean($@));
@@ -1015,16 +1017,24 @@ sub import_status ($c) {
 sub do_import ($c) {
     my $up = $c->req->upload('file');
     my ($bytes, $name) = $up && $up->size ? ($up->slurp, $up->filename) : (undef, undef);
-    my ($t, $status, $err) = $c->_import_take($bytes, $name, book => $c->param('book'));
-    if ($err) { $c->flash(error => $err); return $c->redirect_to('/import') }
-    if ($t->{inline}) {
-        my $r = $t->{result};
-        $c->flash(notice => sprintf('Imported %d contact%s into %s%s%s.', $r->{added}, $r->{added} == 1 ? '' : 's', $r->{book}{name}, $r->{existed} ? " ($r->{existed} already there)" : '', $r->{failed} ? ", $r->{failed} refused by the server" : ''));
-        return $c->redirect_to($r->{failed} && $t->{row} ? '/import/' . $t->{row}{import_id} : '/');
-    }
-    my $row = $t->{row};
-    $c->flash(notice => sprintf('%d contact%s found in %s (%s): importing in the background. This page follows it; you can leave it.', $row->{cards_found}, $row->{cards_found} == 1 ? '' : 's', $row->{file_name}, Hearth::App::human_size($row->{size})));
-    return $c->redirect_to('/import/' . $row->{import_id});
+    $c->render_later;
+    $c->_import_take_p($bytes, $name, book => $c->param('book'))->then(sub ($t) {
+        return if $c->_gone;
+        if ($t->{inline}) {
+            my $r = $t->{result};
+            $c->flash(notice => sprintf('Imported %d contact%s into %s%s%s.', $r->{added}, $r->{added} == 1 ? '' : 's', $r->{book}{name}, $r->{existed} ? " ($r->{existed} already there)" : '', $r->{failed} ? ", $r->{failed} refused by the server" : ''));
+            return $c->redirect_to($r->{failed} && $t->{row} ? '/import/' . $t->{row}{import_id} : '/');
+        }
+        my $row = $t->{row};
+        $c->flash(notice => sprintf('%d contact%s found in %s (%s): importing in the background. This page follows it; you can leave it.', $row->{cards_found}, $row->{cards_found} == 1 ? '' : 's', $row->{file_name}, Hearth::App::human_size($row->{size})));
+        return $c->redirect_to('/import/' . $row->{import_id});
+    }, sub ($e) {
+        return if $c->_gone;
+        my (undef, $err) = ref $e eq 'ARRAY' ? @$e : (500, 'Something went wrong: ' . _clean($e));
+        $c->flash(error => $err);
+        return $c->redirect_to('/import');
+    })->catch(sub ($e) { return if $c->_gone; $c->app->log->error('contacts import: ' . _clean($e)); $c->reply->exception($e) unless $c->res->code });
+    return undef;
 }
 sub import_cancel ($c) {
     my $id = $c->my_id;
@@ -1210,16 +1220,31 @@ sub photo_from_json ($v) {
     $v =~ tr{-_}{+/};
     return photo_check(MIME::Base64::decode_base64($v));
 }
-# the trash and back, as the page does it (restore): a card of the trash goes into the first address book again
+# The trash and back (the page's Restore, the API's contacts-restore): a card of the trash goes into the first address book
+# again, then leaves the trash. Done so that a second press never makes a second copy: a card of the same UID already in a
+# live book (an earlier restore whose delete from the trash failed and was reported as a failure) is the restored card --
+# only the copy in the trash is deleted, and the answer says so (already => 1); and once the card is in its book, a delete
+# from the trash that finds the copy changed or gone (412, 404) is no failure: the contact is back, which is what was asked.
 sub _from_trash ($c, $r) {
     my $book = $c->default_book;
     $r = Hearth::Contacts::Rows::own($r);
+    my $dav = $c->app->dav;
+    if (length $r->{uid} and my ($live) = grep { $_->{uid} eq $r->{uid} } @{ $c->rows }) {
+        my $d = eval { $dav->delete($c->me, $r->{href}, etag => $r->{etag}) };
+        $c->app->log->info('contacts: the trash copy of a restored card stays (' . _clean($@) . ')') unless $d;
+        return { %{ Hearth::Contacts::Rows::own($live) }, already => 1 };
+    }
     $r->{card}->set_trashed(undef);
     my $file = $r->{file};
-    my $res = $c->app->dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1);
-    if ($res->{stale}) { $file = ($file =~ s/\.vcf$//r) . '-' . random_token(8, 'hex') . '.vcf'; $res = $c->app->dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1) }
+    my $res = $dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1);
+    if ($res->{stale}) { $file = ($file =~ s/\.vcf$//r) . '-' . random_token(8, 'hex') . '.vcf'; $res = $dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1) }
     die "the address book would not take the card back\n" if $res->{stale};
-    $c->app->dav->delete($c->me, $r->{href}, etag => $r->{etag});
+    my $d = eval { $dav->delete($c->me, $r->{href}, etag => $r->{etag}) };
+    if (!$d || $d->{stale}) {
+        # the card is back: a stale or missing copy in the trash is cleaned up without If-Match, and a copy that will not go is logged, not reported
+        my $again = eval { $dav->delete($c->me, $r->{href}) };
+        $c->app->log->info("contacts: $r->{name} is restored, its copy in the trash could not be deleted (" . _clean($@) . ')') unless $again;
+    }
     return { %$r, book => $book, file => $file, href => $book->{href} . Hearth::Calendar::DAV::esc($file), etag => $res->{etag} };
 }
 # one change to a stored card written with If-Match; answers the 503 or 409 itself and returns nothing then, else the row with its new etag
@@ -1392,20 +1417,25 @@ sub api_import ($c) {
     else { $raw = $c->req->body // ''; $name = $c->param('name') // ''; $slug = $c->param('book') }
     return $c->_jerr(400, 'The body is too big (50 MB at most).') if length $raw > Hearth::Contacts::Import::MAX_BYTES;
     return $c->_jerr(400, 'Nothing to import: send a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export.') unless $raw =~ /\S/;
-    my ($t, $status, $err) = $c->_import_take($raw, $name, book => $slug);
-    if ($err) {
+    $c->render_later;
+    $c->_import_take_p($raw, $name, book => $slug)->then(sub ($t) {
+        return if $c->_gone;
+        my $row = $t->{row};
+        if ($t->{inline}) {
+            my $r = $t->{result};
+            return $c->render(json => { ok => \1, cards => $r->{cards} + 0, added => $r->{added} + 0, existed => $r->{existed} + 0, failed => $r->{failed} + 0, book => $r->{book},
+                                        import_id => ($row ? $row->{import_id} + 0 : undef), state => 'done', cards_found => $t->{scan}{cards} + 0,
+                                        status_path => ($row ? "/api/v1/contacts/imports/$row->{import_id}" : undef) });
+        }
+        my $j = $c->_import_json($row);
+        return $c->render(json => { ok => \1, cards => $j->{cards_found}, %$j }, status => 202);
+    }, sub ($e) {
+        return if $c->_gone;
+        my ($status, $err) = ref $e eq 'ARRAY' ? @$e : (500, 'Something went wrong: ' . _clean($e));
         $err = 'Nothing to import: the text holds no vCard and is not a Google Contacts CSV export.' if $status == 400 && $err =~ /^Nothing to import: the file holds no vCard/;
         return $c->_jerr($status, $err);
-    }
-    my $row = $t->{row};
-    if ($t->{inline}) {
-        my $r = $t->{result};
-        return $c->render(json => { ok => \1, cards => $r->{cards} + 0, added => $r->{added} + 0, existed => $r->{existed} + 0, failed => $r->{failed} + 0, book => $r->{book},
-                                    import_id => ($row ? $row->{import_id} + 0 : undef), state => 'done', cards_found => $t->{scan}{cards} + 0,
-                                    status_path => ($row ? "/api/v1/contacts/imports/$row->{import_id}" : undef) });
-    }
-    my $j = $c->_import_json($row);
-    return $c->render(json => { ok => \1, cards => $j->{cards_found}, %$j }, status => 202);
+    })->catch(sub ($e) { return if $c->_gone; $c->app->log->error('contacts import: ' . _clean($e)); $c->_jerr(500, 'Something went wrong: ' . _clean($e)) unless $c->res->code });
+    return undef;
 }
 sub api_imports ($c) {
     $c->res->headers->cache_control('no-store');
@@ -2001,7 +2031,7 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 <main class="app__main">
 %= include '_toolbar'
 <h2 class="hd">Merge &amp; fix <small>(<%= scalar @$pairs %>)</small></h2>
-<p class="meta">Contacts that may be one person, in three tiers. Merge keeps the older card and adds the other's emails, phones, addresses, labels and notes to it; the other goes to the trash. Not duplicates remembers that on both cards, and the pair is not proposed again in any tier.</p>
+<p class="meta">Contacts that may be one person, in three tiers. Merge keeps the card updated most recently, every line of it as it is, and adds the other card's emails, phones, addresses, websites, labels, notes and everything else it lacks; the other goes to the trash. Not duplicates remembers that on both cards, and the pair is not proposed again in any tier.</p>
 % if ($run) {
 <p class="banner banner--info merge-running">A Merge all of the <%= $run->{tier} %> tier is <%= $run->{state} eq 'queued' ? 'waiting to start' : 'running' %>: <%= $run->{summary} %>. <a href="/merge/runs/<%= $run->{merge_id} %>">Follow it</a>.</p>
 % }
@@ -2009,15 +2039,15 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 %   my $groups = 0; $groups += $_ for values %$crowded;
 <p class="hint crowded"><%= $groups %> group<%= $groups == 1 ? '' : 's' %> of more than <%= Hearth::Contacts::Duplicates::CROWD() %> contacts sharing one phone number, email address, name or company detail <%= $groups == 1 ? 'is' : 'are' %> left out: something that many contacts share (a switchboard, a team address) says nothing about one person.</p>
 % }
-% my %intro = (sure => 'They share an email address, a phone number or a name.', likely => 'A rule of thumb says they look like one person; read why before merging.');
+% my %intro = (sure => 'They share an email address and their names agree (the same name, or one a short form or an initial of the other).', likely => 'They share a phone number or a name, or a rule of thumb says they look like one person -- two people share a home line, an office number or a name as often as one person has two cards; read why before merging.');
 % for my $tier (qw(sure likely)) {
 % my $list = $tier eq 'sure' ? $sure : $likely;
 % my $bg = !$merge_inline->{$tier};
 <section class="tier" id="<%= $tier %>" aria-labelledby="tier-<%= $tier %>">
 <h3 id="tier-<%= $tier %>"><%= ucfirst $tier %> <small>(<%= scalar @$list %>)</small></h3>
-<p class="hint"><%= $intro{$tier} %><%= $tier eq 'sure' && @$list > 1 ? ' Merge all sure pairs does every one of them in order, the older card kept each time' . ($bg ? ', in the background: this page follows it and you may leave it.' : '.') : '' %></p>
+<p class="hint"><%= $intro{$tier} %><%= $tier eq 'sure' && @$list > 1 ? ' Merge all sure pairs does every one of them in order, the card updated most recently kept each time' . ($bg ? ', in the background: this page follows it and you may leave it.' : '.') : '' %></p>
 % if ($tier eq 'sure' && @$list > 1 && !$run) {
-<form method="post" action="/merge/all" class="all" onsubmit="return confirm('Merge all <%= scalar @$list %> sure pairs? The older card of each pair is kept; the other goes to the trash.')"><input type="hidden" name="tier" value="sure"><input type="hidden" name="confirm" value="yes"><button type="submit" class="btn btn-sm">Merge all <%= scalar @$list %> sure pairs</button></form>
+<form method="post" action="/merge/all" class="all" onsubmit="return confirm('Merge all <%= scalar @$list %> sure pairs? The card updated most recently is kept in each pair; the other goes to the trash.')"><input type="hidden" name="tier" value="sure"><input type="hidden" name="confirm" value="yes"><button type="submit" class="btn btn-sm">Merge all <%= scalar @$list %> sure pairs</button></form>
 % }
 % if (@$list) {
 <ul class="pairs">

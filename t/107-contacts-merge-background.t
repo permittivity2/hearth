@@ -101,10 +101,10 @@ sub book (%o) {
     my $dav = FileDAV->new(file => "$dir/" . ($o{name} // 'store') . '.st', ($o{kill_after} ? (kill_after => $o{kill_after}) : ()));
     $dav->add_book($E, 'contacts', name => 'Contacts');
     for my $i (1 .. ($o{pairs} // 3)) {
-        $dav->add($E, 'contacts', "k$i.vcf", vcf("UID:k$i", "FN:Person $i", "EMAIL:p$i\@example.com", 'REV:2020-01-01T00:00:00Z'));
-        $dav->add($E, 'contacts', "d$i.vcf", vcf("UID:d$i", "FN:Person $i Again", "EMAIL:P$i\@Example.com", sprintf('TEL:+1 555 01%02d', $i), 'REV:2021-01-01T00:00:00Z'));
+        $dav->add($E, 'contacts', "k$i.vcf", vcf("UID:k$i", "FN:Kim Person$i", "EMAIL:p$i\@example.com", 'REV:2021-01-01T00:00:00Z'));
+        $dav->add($E, 'contacts', "d$i.vcf", vcf("UID:d$i", "FN:K. Person$i", "EMAIL:P$i\@Example.com", sprintf('TEL:+1 555 01%02d', $i), 'REV:2020-01-01T00:00:00Z'));
     }
-    if ($o{trio}) { $dav->add($E, 'contacts', "t$_.vcf", vcf("UID:t$_", "FN:Trio $_", 'EMAIL:trio@example.com', "REV:202$_-01-01T00:00:00Z")) for 1 .. 3 }
+    if ($o{trio}) { $dav->add($E, 'contacts', "t$_.vcf", vcf("UID:t$_", "FN:" . ('', 'Terry Trio', 'T. Trio', 'Terry Q. Trio')[$_], 'EMAIL:trio@example.com', 'REV:202' . (4 - $_) . '-01-01T00:00:00Z')) for 1 .. 3 }
     return $dav;
 }
 sub rows_of ($dav, $slug = 'contacts') { my $b = Hearth::Contacts::Book::books($dav, $E); my ($bk) = grep { $_->{slug} eq $slug } @{ $b->{live} }, ($b->{trash} // ()); return [] unless $bk; return [ map { Hearth::Contacts::Rows::row($_) } @{ Hearth::Contacts::Book::entries($dav, $E, [$bk]) } ] }
@@ -117,24 +117,24 @@ sub uids ($dav, $slug) { return [ sort map { $_->{uid} } @{ rows_of($dav, $slug)
     my $dav = book(name => 'one', pairs => 2, trio => 1);
     my $rows = rows_of($dav);
     my $plan = Hearth::Contacts::Merge::plan($rows, 'sure');
-    is_deeply [ map { "$_->{keep}>$_->{drop}" } @$plan ], [ 'k1>d1', 'k2>d2', 't1>t2', 't1>t3', 't2>t3' ], 'the plan: the sure pairs in the page\'s order, the older card kept';
+    is_deeply [ map { "$_->{keep}>$_->{drop}" } @$plan ], [ 'k1>d1', 'k2>d2', 't2>t3', 't1>t2', 't1>t3' ], 'the plan: the sure pairs in the page\'s order (by the kept card\'s name: T. Trio before Terry Trio), the card updated most recently kept';
     my $m = Hearth::Contacts::Merge->new(dav => $dav, email => $E);
     my $before = Storable::dclone($rows);
     my $st = $m->run(plan => $plan, rows => $rows);
     is_deeply $rows, $before, 'the rows handed in are not changed (the page\'s cache shares them)';
-    is_deeply [ @$st{qw(merged skipped finished)} ], [ 4, 1, 1 ], 'four merged; t2>t3 skipped: t3 went into t1 with t2 already';
+    is_deeply [ @$st{qw(merged skipped finished)} ], [ 4, 1, 1 ], 'four merged; t1>t3 skipped: t3 went into t2, then t2 into t1';
     is_deeply $st->{results}[4], { keep => 't1', drop => 't1', result => 'skipped', why => 'one card already' }, 'a survivor: both fold into t1';
     is_deeply [ map { $_->[0] } grep { $_->[1] =~ /k1|d1/ } @{ $dav->{calls} } ], [qw(PUT PUT DELETE)], 'one merge: the kept card written, the copy into the trash, the other deleted last';
     like $dav->{calls}[0][1], qr{/contacts/k1\.vcf$}; like $dav->{calls}[1][1], qr{/trash/d1\.vcf$}; like $dav->{calls}[2][1], qr{/contacts/d1\.vcf$};
     is_deeply uids($dav, 'contacts'), [qw(k1 k2 t1)], 'the kept cards are left'; is_deeply uids($dav, 'trash'), [qw(d1 d2 t2 t3)], 'the others are in the trash, once each';
     my ($k1) = grep { $_->{uid} eq 'k1' } @{ rows_of($dav) };
     is_deeply [ map { $_->{value} } @{ $k1->{tels} } ], [ '+1 555 0101' ], 'the kept card has the other\'s phone';
-    is_deeply Hearth::Contacts::Merge::answer($st, 'sure'), { tier => 'sure', merged => 4, skipped => 1, reasons => [ 'Trio 3 into Trio 2: one card already (merged earlier in this run)' ], pairs => $st->{results} }, 'the answer contacts-merge-all has always given';
+    is_deeply Hearth::Contacts::Merge::answer($st, 'sure'), { tier => 'sure', merged => 4, skipped => 1, reasons => [ 'Terry Q. Trio into Terry Trio: one card already (merged earlier in this run)' ], pairs => $st->{results} }, 'the answer contacts-merge-all has always given';
     # a copy already in the trash (an earlier run stopped after it): no second copy
     my $d2 = book(name => 'two', pairs => 1);
     $d2->add_book($E, 'trash', name => 'Trash');
     my ($drop) = grep { $_->{uid} eq 'd1' } @{ rows_of($d2) };
-    $d2->add($E, 'trash', 'd1.vcf', vcf('UID:d1', 'FN:Person 1 Again', 'X-HEARTH-TRASHED:2026-12-31T00:00:00Z'));
+    $d2->add($E, 'trash', 'd1.vcf', vcf('UID:d1', 'FN:K. Person1', 'X-HEARTH-TRASHED:2026-12-31T00:00:00Z'));
     Hearth::Contacts::Merge->new(dav => $d2, email => $E)->to_trash($drop);
     is_deeply uids($d2, 'trash'), ['d1'], 'the copy in the trash is that copy'; is_deeply uids($d2, 'contacts'), ['k1'], 'and the card leaves its book';
     # a card of the same file name but another UID in the trash: a file of its own
@@ -149,7 +149,7 @@ sub uids ($dav, $slug) { return [ sort map { $_->{uid} } @{ rows_of($dav, $slug)
     my $r4 = rows_of($d4);
     $d4->_tx(sub ($s) { $s->{acct}{$E}{contacts}{items}{'k2.vcf'}{etag} = '"phone"' });
     my $s4 = Hearth::Contacts::Merge->new(dav => $d4, email => $E)->run(plan => Hearth::Contacts::Merge::plan($r4, 'sure'), rows => $r4);
-    is_deeply [ @$s4{qw(merged skipped)} ], [ 1, 1 ]; like $s4->{reasons}[0], qr/^Person 2 Again into Person 2: Person 2 was changed somewhere else meanwhile/;
+    is_deeply [ @$s4{qw(merged skipped)} ], [ 1, 1 ]; like $s4->{reasons}[0], qr/^K\. Person2 into Kim Person2: Kim Person2 was changed somewhere else meanwhile/;
     is_deeply uids($d4, 'contacts'), [qw(d2 k1 k2)], 'the skipped pair\'s cards both stay';
     # a budget: stops with finished 0, goes on from its position with the results so far
     my $d5 = book(name => 'five', pairs => 4);
@@ -301,7 +301,7 @@ $ann->get_ok('/api/merges')->status_is(200)->json_is('/total' => 1)->json_is('/i
 app_as('bob@home.test', $adav)->get_ok("/api/merges/$mid")->status_is(404, 'not bob\'s');
 # the worker merges it; the status then carries every pair's result, in the shape of the answer at once
 worker($adav)->request_merge({ merge_id => $mid });
-$ann->get_ok("/api/merges/$mid")->json_is('/state' => 'done')->json_is('/merged' => 30)->json_is('/skipped' => 0)->json_is('/pairs/0' => { keep => 'k1', drop => 'd1', result => 'merged', why => 'the same email address, p1@example.com' })
+$ann->get_ok("/api/merges/$mid")->json_is('/state' => 'done')->json_is('/merged' => 30)->json_is('/skipped' => 0)->json_is('/pairs/0' => { keep => 'k1', drop => 'd1', result => 'merged', why => 'the same email address, p1@example.com; the initial K. Person1 could stand for Kim, with the same last name' })
     ->json_is('/summary' => '30 merged, 0 skipped');
 $ann->post_ok("/api/merges/$mid/cancel" => \%bearer)->status_is(409)->json_is('/state' => 'done');
 $ann->get_ok("/merge/runs/$mid")->text_is('.merge-state' => 'done')->content_unlike(qr/location\.reload/, 'a run that ended stays still');
@@ -309,7 +309,7 @@ $ann->get_ok("/merge/runs/$mid")->text_is('.merge-state' => 'done')->content_unl
 my $sdav = book(name => 'small', pairs => 3, trio => 1);
 my $sm = app_as($E, $sdav);
 $sm->post_ok('/api/merge/all' => \%bearer => json => {})->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/tier' => 'sure')->json_is('/merged' => 5)->json_is('/skipped' => 1)
-    ->json_is('/pairs/0' => { keep => 'k1', drop => 'd1', result => 'merged', why => 'the same email address, p1@example.com' })->json_hasnt('/merge_id');
+    ->json_is('/pairs/0' => { keep => 'k1', drop => 'd1', result => 'merged', why => 'the same email address, p1@example.com; the initial K. Person1 could stand for Kim, with the same last name' })->json_hasnt('/merge_id');
 is scalar @{ uids($sdav, 'trash') }, 5;
 $sm->get_ok('/api/duplicates')->json_is('/total' => 0, 'the cache saw the merges at the next look');
 # cancel over the API
