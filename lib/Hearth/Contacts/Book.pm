@@ -35,8 +35,9 @@ sub card_file ($uid) {
 }
 sub is_trash ($b) { return lc($b->{name} // '') eq 'trash' || lc($b->{slug} // '') eq 'trash' ? 1 : 0 }
 
-sub books ($dav, $email) {
-    my $all = $dav->addressbooks($email);
+sub books ($dav, $email) { return split_books($dav->addressbooks($email)) }
+# the account's books as addressbooks() lists them -> { live => [...], trash => the Trash book or undef }
+sub split_books ($all) {
     my ($trash) = grep { is_trash($_) } @$all;
     return { live => [ grep { !is_trash($_) } @$all ], trash => $trash };
 }

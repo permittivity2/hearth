@@ -257,7 +257,7 @@ sub queue ($email, $bytes, $name, %o) {
     return ($id, $rid);
 }
 my $w = worker();
-is_deeply [ sort keys %{ { $w->admin_requests } } ], [ 'contacts.import' ], 'the kind contacts.import'; is $w->admin_requests->{code} // { $w->admin_requests }->{'contacts.import'}{code}, 'request_import';
+is_deeply [ sort keys %{ { $w->admin_requests } } ], [ 'contacts.import', 'contacts.merge' ], 'the kinds contacts.import and contacts.merge (t/107)'; is { $w->admin_requests }->{'contacts.import'}{code}, 'request_import';
 is { $w->admin_requests }->{'contacts.import'}{serves}, 'serves_import', 'served where the calendar\'s Radicale is live'; is $w->serves_import, 1, 'a node of its own: here';
 # ann's 5000 cards: four batches of 1250, each queueing the next
 my ($id1, $rid1) = queue('ann@home.test', $V5000, 'contacts.vcf');

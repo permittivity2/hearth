@@ -113,6 +113,26 @@ def test_merge_all_yes_skips_the_question_and_tier_likely_is_sent(signed_in, run
     assert code == 0 and json.loads(out)["merged"] == 1
 
 
+def test_merge_all_in_the_background_says_the_run_and_wait_follows_it(signed_in, run, answers, monkeypatch):
+    signed_in.merge_background = True
+    code, out, err = run("contacts", "merge-all", "--yes")
+    assert code == 0, err
+    assert "in the background as run 12" in out and "contacts merge-status 12" in out
+    assert signed_in.merged == [], "nothing merged by the answer itself"
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    code, out, err = run("contacts", "merge-all", "--yes", "--wait")
+    assert code == 0, err
+    assert [e[1] for e in signed_in.log if e[1].startswith("/api/v1/contacts/merges/")] == ["/api/v1/contacts/merges/12", "/api/v1/contacts/merges/12"], "polled until done"
+    assert out.splitlines()[-1] == "merged 1 pair of the sure tier"
+    assert "0 of 1 pairs done" in err
+
+
+def test_merge_status_and_cancel_are_generated(signed_in, run):
+    code, out, err = run("contacts", "merge-status", "12")
+    assert code == 0, err
+    assert signed_in.log[-1][:2] == ("GET", "/api/v1/contacts/merges/12")
+
+
 def test_merge_all_refuses_the_ai_tier_on_the_command_line(signed_in, run, capsys):
     with pytest.raises(SystemExit) as e:
         run("contacts", "merge-all", "--tier", "ai")

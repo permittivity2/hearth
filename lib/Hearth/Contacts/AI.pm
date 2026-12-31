@@ -44,6 +44,50 @@ sub model ($self) { return $self->{model} }
 sub configured ($self) { return ($self->{client} && eval { $self->{client}->configured }) ? 1 : 0 }
 sub _clamp ($n, $lo, $hi) { $n = $lo unless defined $n && $n =~ /^\d+$/; return $n < $lo ? $lo : $n > $hi ? $hi : $n + 0 }
 
+# ---- is it set up here, and if not, why ------------------------------------------------------------------------------------
+# What the contacts' AI needs on the node that serves the page, in sentences an administrator acts on: the tier is on unless
+# features.contacts.ai.enabled says false; the realm's AI service must be known (fleet.ai, or the ai feature on this node);
+# the realm's token (/etc/hearth/secrets/ai.token) must be here and readable by the daemon (0640 root:hearth -- the daemon
+# runs as hearth-contacts in group hearth). Run as root (the doctor, `hearth contacts ai`), "readable" means by that group.
+#   my $d = Hearth::Contacts::AI::diagnose(cfg => $cfg, client => $client);
+#   -> { enabled, configured, model, nodes => [ urls ], token => readable|missing|unreadable, why => [ ... ], fix => [ ... ] }
+sub diagnose (%o) {
+    my $cfg = $o{cfg} // {};
+    my $f = ref $cfg->{features} eq 'HASH' ? $cfg->{features} : {};
+    my $ai = ref $f->{contacts} eq 'HASH' && ref $f->{contacts}{ai} eq 'HASH' ? $f->{contacts}{ai} : {};
+    my $enabled = (defined $ai->{enabled} && "$ai->{enabled}" =~ /^(?:false|no|off|0)$/i) ? 0 : 1;
+    my $client = $o{client} // eval { require Hearth::AI::Client; Hearth::AI::Client->new(cfg => $cfg) };
+    my @nodes = $client ? (eval { $client->nodes }) : ();
+    my $file = ($client && $client->can('secrets_dir') ? $client->secrets_dir : '/etc/hearth/secrets') . '/ai.token';
+    my $token;
+    if ($o{token_state}) { $token = $o{token_state} }
+    elsif (!-e $file) { $token = ($client && defined eval { $client->{token} }) ? 'readable' : 'missing' }
+    elsif ($> == 0) {
+        my @st = stat $file;
+        my $gid = getgrnam('hearth');
+        $token = (@st && defined $gid && $st[5] == $gid && ($st[2] & 040)) || (@st && ($st[2] & 04)) ? 'readable' : 'unreadable';
+    }
+    else { $token = ($client && defined eval { $client->token }) ? 'readable' : 'unreadable' }
+    my (@why, @fix);
+    if (!$enabled) { push @why, 'features.contacts.ai.enabled is false on this node' }
+    else {
+        unless (@nodes) {
+            push @why, 'this node knows no AI service: fleet.ai is not set and the ai feature is not enabled here';
+            push @fix, 'list the nodes that run the ai feature in fleet.ai (their fleet addresses), in a drop-in such as /etc/hearth/config.d/contacts-ai.yml, then sudo hearth apply';
+        }
+        if ($token eq 'missing') {
+            push @why, "there is no AI token on this node ($file)";
+            push @fix, 'bring the realm\'s secrets from a node that runs the ai feature: sudo hearth export there, sudo hearth import here';
+        }
+        elsif ($token eq 'unreadable') {
+            push @why, "the contacts daemon cannot read the AI token ($file must be 0640 root:hearth)";
+            push @fix, "sudo chown root:hearth $file && sudo chmod 0640 $file";
+        }
+    }
+    my $model = defined $ai->{model} && $ai->{model} =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ ? $ai->{model} : 'claude-sonnet-5-5';
+    return { enabled => $enabled, configured => ($enabled && @nodes && $token eq 'readable' ? 1 : 0), model => $model, nodes => \@nodes, token => $token, why => \@why, fix => \@fix };
+}
+
 sub canonical_json ($req) { return JSON::PP->new->canonical(1)->utf8(1)->encode($req) }
 
 my $PAIRS_SYSTEM = <<'PROMPT';

@@ -4044,8 +4044,59 @@
       ],
       "path" : "/api/v1/contacts/merge/all",
       "scope" : "write",
-      "summary" : "Best effort: every pair of the sure tier (or the likely tier, when named) merged in order, the older card kept each time.",
+      "summary" : "Best effort: every pair of the sure tier (or the likely tier, when named) merged in order, the older card kept each time; a few now, many in the background.",
       "title" : "Merge every pair of a tier",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-merges",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "How many, 20 by default, 200 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/contacts/merges",
+      "scope" : "read",
+      "summary" : "Your background Merge all runs, newest first: queued, running (how far), done with the counts, failed with why, or cancelled.",
+      "title" : "List my Merge all runs",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-merge-status",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The run's id, from contacts-merge-all (202) or contacts-merges.",
+          "in" : "path",
+          "name" : "merge_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/merges/{merge_id}",
+      "scope" : "read",
+      "summary" : "One background Merge all of yours: its state, how far it is, its counts, and every pair's result.",
+      "title" : "Show a Merge all run",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-merge-cancel",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The run's id.",
+          "in" : "path",
+          "name" : "merge_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/merges/{merge_id}/cancel",
+      "scope" : "write",
+      "summary" : "Stop a background Merge all that waits or runs; the pairs merged so far stay merged.",
+      "title" : "Stop a Merge all run",
       "who" : "signed-in"
     },
     {

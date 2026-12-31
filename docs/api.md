@@ -585,7 +585,10 @@ verdict on the rules' pairs -- 409 `{"error": "consent needed ...", "consent_req
 the account agreed, 503 on a realm without an AI, 502 when the AI did not answer), `POST /contacts/merge {keep, drop}`
 (the kept card absorbs the other, which goes to the trash), `POST /contacts/merge/all {tier}` (every pair of the sure
 tier -- or the likely tier, by name -- merged in order with the counts and the reasons for what was skipped; never
-the AI's), `POST /contacts/not-duplicates {a, b}` (both cards remember), `POST /contacts/merge/suggest {a, b}` (the
+the AI's; a few pairs at once with 200 as always, many in the background: 202 with the run's `merge_id`/`job_id`,
+`state` and `status_path`), `GET /contacts/merges` and `GET /contacts/merges/{merge_id}` (contacts-merges,
+contacts-merge-status: a background run, its progress, then every pair's result), `POST /contacts/merges/{merge_id}/cancel`
+(contacts-merge-cancel), `POST /contacts/not-duplicates {a, b}` (both cards remember), `POST /contacts/merge/suggest {a, b}` (the
 AI's merged card, shown and never applied), `GET /contacts/ai-consent` (the notice, its sha, whether the account
 agreed), `POST /contacts/ai-consent {sha}` (agree to the words read), `DELETE /contacts/ai-consent` (withdraw).
 `/contacts/books`, `trash`, `labels`, `import`, `duplicates`, `merge`, `not-duplicates` and `ai-consent` are routed
@@ -1259,7 +1262,7 @@ are in; `cal import family.ics --calendar family --replace`; `cal imports` is th
 `contacts import-status` every two seconds; `@contacts.vcf` still works); `contacts imports`, `contacts import-cancel <id>`,
 `contacts import-failed <id> -o failed.vcf`;
 `contacts vcard <uid> -o ann.vcf`), Merge & fix as `contacts dups [--tier sure|likely|ai|all]` (a table: keep, drop, tier, why), `contacts merge <keep> <drop>`,
-`contacts merge-all [--tier sure|likely] [--yes]` (a built-in: shows the pairs and asks first), `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
+`contacts merge-all [--tier sure|likely] [--yes] [--wait]` (a built-in: shows the pairs and asks first; `--wait` follows a background run), `contacts merges`, `contacts merge-status <id>`, `contacts merge-cancel <id>`, `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
 `contacts ai-consent [--agree|--withdraw]` (a built-in: prints the notice and asks before agreeing); and for an administrator `admin accounts
 list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
 show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains ls [--state <s>] [--owner <address|none>]`, `admin domains status <domain> [--fresh]`, `admin domains mail [--check 1]` (the mail domains' counts and DKIM; it was `admin domains` before the realm's domains came), `admin domain <domain>`, `admin 2fa-lifetime show|set [<minutes>] [--default]`; `account domains` lists the domains an account owns; `billing show|invoices|buy <product> [--blocks N] [--monthly]` (buy prints a link to Stripe's page, never a charge) and for an administrator `admin billing customers [--q <text>]`.

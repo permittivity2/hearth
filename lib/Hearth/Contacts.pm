@@ -7,6 +7,7 @@ use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Contacts::DAV;
 use Hearth::Contacts::Book;
+use Hearth::Contacts::Rows ();
 use Hearth::VIP;
 use Hearth::Util qw(slurp spew_atomic table errmsg);
 use Hearth::Contacts::Import ();
@@ -42,12 +43,16 @@ use Sys::Hostname ();
 #       enabled: true
 #       listen: http://127.0.0.1:8086   # where the daemon listens (loopback; nginx proxies to it)
 #       trash_days: 30                  # a contact in the trash is dropped after this many days
+#       import_budget: 45               # seconds of a background import's batch
+#       merge_budget: 45                # seconds of a background Merge all's batch (request_merge)
+#       cache_cards: 30000              # cards the daemon keeps parsed over every account (Hearth::Contacts::Cache)
 #
 #   hearth contacts status | url
 #   hearth contacts accounts [--json]           who has an address book: books, cards, in the trash -- never a name
 #   hearth contacts import <email> <file>       a .vcf (vCard 3.0 or 4.0) or Google's CSV export into the account's address book
 #   hearth contacts export <email> [<file>]     every contact of the account as one .vcf (to stdout without a file)
 #   hearth contacts purge                       drop what has sat in the trash longer than trash_days (the timer)
+#   hearth contacts ai [--json]                 is Merge & fix's AI tier set up here, and if not, why (the doctor notes it too)
 #
 #   features:
 #     contacts:
@@ -60,7 +65,8 @@ use Hearth::DB::Schema;
 use constant IMPORT_LEASE  => 120;      # seconds a worker holds an import before another may take it (renewed every 50 cards)
 use constant IMPORT_BUDGET => 45;       # seconds of writing a batch (features.contacts.import_budget); then the next batch is a request of its own
 use constant IMPORT_KEEP_DAYS => 30;    # finished imports stay this long (hearth contacts purge)
-use constant IMPORT_WARM   => 600;      # seconds Radicale may take to read a book of thousands of new cards (Hearth::Contacts::DAV::warm)
+use constant IMPORT_WARM   => 600;
+use constant MERGE_BUDGET  => 45;       # seconds of merging a batch (features.contacts.merge_budget); then the next batch is a request of its own      # seconds Radicale may take to read a book of thousands of new cards (Hearth::Contacts::DAV::warm)
 
 sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{dav} = $o{dav}; $self->{migrate} = $o{migrate} }
 sub default_port ($self) { return 8086 }
@@ -80,6 +86,7 @@ sub verbs ($self) {
         { name => 'import', args => '<email> <file.vcf|file.csv> [--book <name>] [--dry-run]', summary => 'contacts from another system: a .vcf (vCard 3.0 or 4.0) or Google\'s CSV export; a card already there (by UID) is left alone', code => 'cmd_import', root => 1 },
         { name => 'export', args => '<email> [<file.vcf>]', summary => 'every contact of the account as one .vcf (to stdout without a file)', code => 'cmd_export', root => 1, read => 1 },
         { name => 'purge', summary => 'drop the contacts that have sat in the trash longer than trash_days (what the timer runs)', code => 'cmd_purge', root => 1 },
+        { name => 'ai', args => '[--json]', summary => 'is Merge & fix\'s AI tier set up on this node: the AI service it would ask, the realm\'s token, and if not, why and what to do', code => 'cmd_ai', root => 1, read => 1 },
     );
 }
 
@@ -134,7 +141,41 @@ sub check ($self) {
     push @problems, 'the contacts daemon answers but Radicale does not (hearth calendar status)' if $h->{answers} && !$h->{up};
     my @notes;
     push @notes, "the contacts schema is not migrated ($self->{migrate_error}; hearth apply tries again): Merge & fix's AI tier needs it" if $self->{migrate_error};
+    push @notes, $self->ai_note // ();
     return { problems => \@problems, notes => \@notes };
+}
+# Merge & fix's AI tier (Hearth::Contacts::AI::diagnose): a note when the realm has an AI -- fleet.ai, the ai feature here, the
+# calendar's AI turned on, or the realm's token on this node -- and the contacts here cannot reach it, saying why and what to do;
+# nothing on a realm without one, nothing when features.contacts.ai.enabled is false
+sub ai_diagnosis ($self) { require Hearth::Contacts::AI; return Hearth::Contacts::AI::diagnose(cfg => $self->config->load, ($self->{ai_client} ? (client => $self->{ai_client}) : ())) }
+sub ai_wanted ($self) {
+    my $cfg = $self->config->load;
+    my $fl = ref $cfg->{fleet} eq 'HASH' ? $cfg->{fleet}{ai} : undef;
+    my $f = ref $cfg->{features} eq 'HASH' ? $cfg->{features} : {};
+    return 1 if (ref $fl eq 'ARRAY' && @$fl) || (defined $fl && !ref $fl && length $fl);
+    return 1 if ref $f->{ai} eq 'HASH' && Hearth::Util::bool($f->{ai}{enabled});
+    return 1 if ref $f->{calendar} eq 'HASH' && ref $f->{calendar}{ai} eq 'HASH' && Hearth::Util::bool($f->{calendar}{ai}{enabled});
+    return 1 if -e (($ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets') . '/ai.token');
+    return 0;
+}
+sub ai_note ($self) {
+    my $d = eval { $self->ai_diagnosis } or return undef;
+    return undef if !$d->{enabled} || $d->{configured} || !$self->ai_wanted;
+    return "Merge & fix's AI tier is off on this node: " . join('; ', @{ $d->{why} }) . (@{ $d->{fix} } ? ' -- ' . join('; ', @{ $d->{fix} }) : '') . ' (hearth contacts ai)';
+}
+sub cmd_ai ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth contacts ai [--json]\n" if @args;
+    my $d = $self->ai_diagnosis;
+    if ($self->opt('json')) { $self->json($d); return $d->{configured} || !$d->{enabled} ? 0 : 1 }
+    $self->say('contacts AI (Merge & fix\'s third tier): ' . (!$d->{enabled} ? 'off (features.contacts.ai.enabled: false)' : $d->{configured} ? 'set up' : 'NOT set up'));
+    $self->say('  model:     ' . $d->{model});
+    $self->say('  service:   ' . (@{ $d->{nodes} } ? join(', ', @{ $d->{nodes} }) : 'none known (fleet.ai unset, no ai feature here)'));
+    $self->say('  token:     ' . { readable => 'here, readable by the hearth group', missing => 'missing', unreadable => 'here, NOT readable by the hearth group' }->{ $d->{token} });
+    $self->say("  why:       $_") for @{ $d->{why} };
+    $self->say("  to fix:    $_") for @{ $d->{fix} };
+    $self->say('  the account still agrees to the notice on the Merge & fix page before anything is sent') if $d->{configured};
+    return $d->{configured} || !$d->{enabled} ? 0 : 1;
 }
 # /healthz says {"ok":true,"hearthd":"...","radicale":"ok"}: up when both are
 sub health ($self) {
@@ -263,7 +304,8 @@ sub imports ($self) { return $self->{imports} //= do { require Hearth::Contacts:
 sub requests ($self) { return $self->{requests} //= do { require Hearth::Fleet::Requests; Hearth::Fleet::Requests->new(dbh => $self->dbh) } }
 sub import_budget ($self) { my $b = $self->fcfg->{import_budget}; return (defined $b && $b =~ /^\d+$/ && $b >= 5) ? $b + 0 : IMPORT_BUDGET }
 sub admin_requests ($self) {
-    return ('contacts.import' => { summary => "a person's contact import (.vcf or Google CSV) queued from the contacts page, the API or hearth-cli: written into the account's address book on the node whose Radicale is live", code => 'request_import', serves => 'serves_import' });
+    return ('contacts.import' => { summary => "a person's contact import (.vcf or Google CSV) queued from the contacts page, the API or hearth-cli: written into the account's address book on the node whose Radicale is live", code => 'request_import', serves => 'serves_import' },
+            'contacts.merge'  => { summary => "a person's Merge all (Merge & fix, a whole tier of pairs) too big for the request: merged pair by pair over CardDAV as the account on the node whose Radicale is live", code => 'request_merge', serves => 'serves_import' });
 }
 sub serves_import ($self) { return $self->calendar_held ? 1 : 0 }
 sub _hostname ($self) { return eval { $self->cli->node->hostname } // Sys::Hostname::hostname() }
@@ -304,25 +346,71 @@ sub request_import ($self, $args = {}) {
     $store->set_request($id, $rid);
     return ($line . sprintf('%d of %d cards so far (%s); goes on as request #%d', $r->{position}, $row->{cards_found}, Hearth::Contacts::Import::summary($r), $rid));
 }
+# ---- a person's Merge all, in the background: the kind contacts.merge (docs/contacts.md "Merge & fix") --------------------
+# The page or the API keeps a tier too big for its request as a row of contacts.merges with its plan (the pairs, in the order
+# the person saw them) and a request of this kind. The node whose Radicale is live takes it: the cards read fresh, then the
+# plan pair by pair from `position` (Hearth::Contacts::Merge: the kept card written first, the other's copy into the trash,
+# only then the other deleted), the place and the results saved after every pair; merge_budget seconds (45) a batch, then
+# the next batch is a request of its own. A worker that stops lets its lease run out and minutely() queues the run again;
+# the pair it was on is merged again harmlessly. A cancel stops it after the pair it is on.
+sub merges ($self) { return $self->{merges} //= do { require Hearth::Contacts::Merges; Hearth::Contacts::Merges->new(dbh => $self->dbh) } }
+sub merge_budget ($self) { my $b = $self->fcfg->{merge_budget}; return (defined $b && $b =~ /^\d+$/ && $b >= 5) ? $b + 0 : MERGE_BUDGET }
+sub request_merge ($self, $args = {}) {
+    my $id = ref $args eq 'HASH' ? $args->{merge_id} : undef;
+    die "contacts.merge: merge_id is required (a row of contacts.merges)\n" unless defined $id && $id =~ /^\d+$/;
+    my $store = $self->merges;
+    my $row = $store->get_any($id) or die "contacts.merge: no merge #$id (purged, or never made)\n";
+    return ("merge #$id for $row->{email} is $row->{state} already") if $row->{state} =~ /^(?:done|failed|cancelled)$/;
+    $row = $store->take($id, node => $self->_hostname, lease => IMPORT_LEASE) or return ("merge #$id for $row->{email}: another worker holds it");
+    my $t0 = time;
+    my $st = eval {
+        require Hearth::Contacts::Merge;
+        my $dav = $self->dav;
+        my $books = Hearth::Contacts::Book::books($dav, $row->{email});
+        my $rows = [ map { Hearth::Contacts::Rows::row($_) } @{ Hearth::Contacts::Book::entries($dav, $row->{email}, $books->{live}) } ];
+        my %trash = $books->{trash} ? (map { $_->{uid} => 1 } grep { length $_->{uid} } @{ Hearth::Contacts::Book::entries($dav, $row->{email}, [ $books->{trash} ]) }) : ();
+        my $m = Hearth::Contacts::Merge->new(dav => $dav, email => $row->{email}, books => $books, trash_uids => \%trash);
+        my $save = sub ($st) { return $store->save($id, (map { $_ => $st->{$_} } qw(position merged skipped results reasons)), lease => IMPORT_LEASE) };
+        $m->run(plan => $row->{plan}, rows => $rows, (map { $_ => $row->{$_} } qw(position merged skipped results reasons)), budget => $self->merge_budget, save => $save);
+    };
+    if (my $e = $@) {
+        my $why = errmsg($e);
+        $store->finish($id, ok => 0, error => $why);
+        die "merge #$id for $row->{email} ($row->{tier}): $why\n";
+    }
+    my $line = sprintf('merge #%d for %s (%s tier): ', $id, $row->{email}, $row->{tier});
+    my $sum = sprintf('%d merged, %d skipped', $st->{merged}, $st->{skipped});
+    return ($line . "cancelled at pair $st->{position} of $row->{pairs_found}: $sum") if $st->{stopped};
+    if ($st->{finished}) { $store->finish($id, ok => 1); return ($line . sprintf('%s (%d pairs in %d s)', $sum, $row->{pairs_found}, time - $t0)) }
+    $store->release($id);
+    my $rid = $self->requests->add(kind => 'contacts.merge', args => { merge_id => $id + 0, account_id => $row->{account_id} + 0 }, asked_by => $row->{email});
+    $store->set_request($id, $rid);
+    return ($line . sprintf('%d of %d pairs so far (%s); goes on as request #%d', $st->{position}, $row->{pairs_found}, $sum, $rid));
+}
+
 # the minute's housekeeping (Hearth::Fleet's requests run): an import whose worker stopped is queued again -- one node
 # takes each (FOR UPDATE SKIP LOCKED), the request the stopped worker left running is closed as failed
 sub minutely ($self) {
-    my $store = eval { $self->imports } or return ();
-    return () unless $store->tables_ok;
-    my $dbh = $self->dbh;
     my @l;
-    $dbh->begin_work;
-    my $ok = eval {
-        for my $id ($store->stalled(minutes => 2)) {
-            my $row = $store->get_any($id) or next;
-            $self->requests->finish($row->{request_id}, ok => 0, result => "contacts.import: the worker stopped during import #$id; queued again") if $row->{request_id};
-            my $rid = $self->requests->add(kind => 'contacts.import', args => { import_id => $id + 0, account_id => $row->{account_id} + 0 }, asked_by => $row->{email});
-            $store->requeued($id, $rid);
-            push @l, sprintf('import #%d for %s stopped at card %d of %d: queued again as request #%d', $id, $row->{email}, $row->{position}, $row->{cards_found}, $rid);
-        }
-        1;
-    };
-    if ($ok) { $dbh->commit } else { my $e = errmsg($@); eval { $dbh->rollback }; push @l, "the stalled imports could not be queued again: $e" }
+    for my $k ([ imports => 'contacts.import', 'import_id', 'import' ], [ merges => 'contacts.merge', 'merge_id', 'merge' ]) {
+        my ($what, $kind, $key, $word) = @$k;
+        my $store = eval { $self->$what } or next;
+        next unless $store->tables_ok;
+        my $dbh = $self->dbh;
+        $dbh->begin_work;
+        my $ok = eval {
+            for my $id ($store->stalled(minutes => 2)) {
+                my $row = $store->get_any($id) or next;
+                $self->requests->finish($row->{request_id}, ok => 0, result => "$kind: the worker stopped during $word #$id; queued again") if $row->{request_id};
+                my $rid = $self->requests->add(kind => $kind, args => { $key => $id + 0, account_id => $row->{account_id} + 0 }, asked_by => $row->{email});
+                $store->requeued($id, $rid);
+                push @l, $word eq 'import' ? sprintf('import #%d for %s stopped at card %d of %d: queued again as request #%d', $id, $row->{email}, $row->{position}, $row->{cards_found}, $rid)
+                                           : sprintf('merge #%d for %s stopped at pair %d of %d: queued again as request #%d', $id, $row->{email}, $row->{position}, $row->{pairs_found}, $rid);
+            }
+            1;
+        };
+        if ($ok) { $dbh->commit } else { my $e = errmsg($@); eval { $dbh->rollback }; push @l, "the stalled ${word}s could not be queued again: $e" }
+    }
     return @l;
 }
 
@@ -370,6 +458,8 @@ sub cmd_purge ($self, @args) {
     # the imports that ended more than IMPORT_KEEP_DAYS ago, with the cards that failed in them
     my $gone = $self->dry_run ? 0 : eval { $self->imports->tables_ok ? $self->imports->purge(days => IMPORT_KEEP_DAYS) : 0 } // 0;
     $self->say(sprintf('dropped %d finished import%s (older than %d days)', $gone, $gone == 1 ? '' : 's', IMPORT_KEEP_DAYS)) if $gone;
+    my $mgone = $self->dry_run ? 0 : eval { $self->merges->tables_ok ? $self->merges->purge(days => IMPORT_KEEP_DAYS) : 0 } // 0;
+    $self->say(sprintf('dropped %d finished merge run%s (older than %d days)', $mgone, $mgone == 1 ? '' : 's', IMPORT_KEEP_DAYS)) if $mgone;
     return 0;
 }
 sub now_stamp () { my @t = gmtime; return sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1], $t[0]) }

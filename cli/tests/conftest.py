@@ -188,6 +188,8 @@ class FakeApi:
         self.consent = set()
         self.ai_agreed = set()      # BEGIN/END pim-contacts-identities: (email, use) agreed through ai-consent-agree
         self.merged = []
+        self.merge_background = False     # merge-all answers 202 with a run (many pairs); the run's status: queued, then done
+        self.merge_polls = 0
         self.not_dups = []
         self.imports = []     # the calendar imports: rows as the server answers them, with _email for whose they are
         self.contact_imports = []     # the contact imports, the same way
@@ -743,8 +745,18 @@ class Handler(BaseHTTPRequestHandler):
             if tier not in ("sure", "likely"):
                 return self.answer(400, {"error": "tier is sure (the default) or likely; the AI's pairs are never merged in bulk"})
             done = [p for p in rules if p["tier"] == tier]
+            if api.merge_background:
+                return self.answer(202, {"ok": True, "merge_id": 12, "job_id": 12, "state": "queued", "tier": tier, "pairs_found": len(done), "progress": {"done": 0, "total": len(done)},
+                                         "merged": 0, "skipped": 0, "reasons": [], "error": None, "status_path": "/api/v1/contacts/merges/12", "summary": f"0 of {len(done)} pairs so far"})
             api.merged += [(p["keep"], p["drop"]) for p in done]
             return self.answer(200, {"ok": True, "tier": tier, "merged": len(done), "skipped": 0, "reasons": [], "pairs": [{"keep": p["keep"], "drop": p["drop"], "result": "merged", "why": "; ".join(p["why"])} for p in done]})
+        if path == "/api/v1/contacts/merges/12" and method == "GET":
+            api.merge_polls += 1
+            if api.merge_polls < 2:
+                return self.answer(200, {"merge_id": 12, "job_id": 12, "state": "running", "tier": "sure", "pairs_found": 1, "progress": {"done": 0, "total": 1}, "merged": 0, "skipped": 0, "reasons": [], "pairs": [], "summary": "0 of 1 pairs so far"})
+            api.merged.append(("8d2e1f", "9a7b3c"))
+            return self.answer(200, {"merge_id": 12, "job_id": 12, "state": "done", "tier": "sure", "pairs_found": 1, "progress": {"done": 1, "total": 1}, "merged": 1, "skipped": 0, "reasons": [],
+                                     "pairs": [{"keep": "8d2e1f", "drop": "9a7b3c", "result": "merged", "why": "the same email address, ann@example.com"}], "summary": "1 merged, 0 skipped"})
         if path == "/api/v1/contacts/not-duplicates" and method == "POST":
             api.not_dups.append((body.get("a"), body.get("b")))
             return self.answer(200, {"ok": True, "a": body.get("a"), "b": body.get("b")})

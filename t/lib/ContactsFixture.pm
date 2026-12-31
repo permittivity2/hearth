@@ -57,7 +57,33 @@ sub vcf (%o) {
     my $n = $o{cards} // 100;
     my $every = ($o{photos} // 0) ? int($n / $o{photos}) || 1 : 0;
     my $t = join '', map { card($_, uids => $o{uids}, photo => ($every && $_ % $every == 0)) } 0 .. $n - 1;
+    $t .= dups(%o) if $o{dups};
     utf8::encode($t);
+    return $t;
+}
+
+# real duplicates, as a person's phone and an old export leave them: for one card in every 1/$o{dups} (0.05: one in twenty)
+# a second card of the same person -- the same email address under a name written another way (a short form, upper case, a
+# middle initial, the words swapped), or the same phone number with no email; a UID of its own when uids is asked for.
+# Returns the text (not encoded); `vcf(dups => 0.05)` appends it, so 5,000 cards come with 250 duplicates more.
+my %SHORT = (Bob => 'Robert', Anna => 'Ann', Carlos => 'Charles', Dana => 'Danielle');
+sub dups (%o) {
+    my $n = $o{cards} // 100;
+    my $step = int(1 / $o{dups}) || 1;
+    my $t = '';
+    for (my $i = 0; $i < $n; $i += $step) {
+        my ($g, $f) = name_of($i);
+        my $local = lc(($g =~ s/[^A-Za-z]//gr || 'p') . '.' . ($f =~ s/[^A-Za-z]//gr || 'x')) . $i;
+        my $v = ($i / $step) % 4;
+        my $fn = $v == 0 ? uc("$g $f") : $v == 1 ? "$g Q. $f" : $v == 2 ? "$f $g" : "$g $f";
+        my @l = ('BEGIN:VCARD', 'VERSION:3.0');
+        push @l, "UID:fixture-dup-$i" if $o{uids};
+        push @l, "FN:$fn";
+        if ($i % 5 == 4 || $v == 3) { push @l, sprintf('TEL;TYPE=CELL:+1 (555) %03d-%04d', $i % 1000, $i % 10000) unless $i % 4 == 3; push @l, "EMAIL;TYPE=INTERNET:$local\@example.org" if $i % 4 == 3 && $i % 5 != 4 }
+        else { push @l, "EMAIL;TYPE=INTERNET:\U$local\E\@example.org" }
+        push @l, 'NOTE:a second card of the same person', 'CATEGORIES:myContacts', 'END:VCARD';
+        $t .= join '', map { _fold($_) . "\r\n" } @l;
+    }
     return $t;
 }
 

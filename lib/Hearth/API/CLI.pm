@@ -85,6 +85,7 @@ my %NAMES = (
     # ---- contacts-merge: Merge & fix (docs/contacts.md); merge-all and ai-consent are built-ins of hearth-cli (a confirm, the notice read first) ----
     'contacts-duplicates' => [qw(contacts dups)], 'contacts-merge' => [qw(contacts merge)], 'contacts-not-duplicates' => [qw(contacts not-dups)],
     'contacts-merge-suggestion' => [qw(contacts merge-suggest)],
+    'contacts-merges' => [qw(contacts merges)], 'contacts-merge-status' => [qw(contacts merge-status)], 'contacts-merge-cancel' => [qw(contacts merge-cancel)],
     'contacts-merge-all' => undef, 'contacts-ai-consent' => undef, 'contacts-ai-agree' => undef, 'contacts-ai-withdraw' => undef,
     # ---- end contacts-merge ----
     # BEGIN pim-contacts-identities: the trash for good, the photo; the identities (the webmail's From lines); the AI approvals
@@ -232,7 +233,7 @@ my %BUILTIN = (
     'admin-token' => '(no command: hearth-cli asks for the authenticator code by itself when an admin command needs the token; `hearth-cli admin status` says how long it has left)',
     'second-factor' => 'hearth-cli 2fa status', 'enrol-totp' => 'hearth-cli 2fa enrol', 'confirm-totp' => 'hearth-cli 2fa confirm', 'remove-totp' => 'hearth-cli 2fa disable',
     # ---- contacts-merge ----
-    'contacts-merge-all' => 'hearth-cli contacts merge-all [--tier sure|likely] [--yes]   # says how many pairs and asks first, unless --yes',
+    'contacts-merge-all' => 'hearth-cli contacts merge-all [--tier sure|likely] [--yes] [--wait]   # says how many pairs and asks first, unless --yes; many pairs: in the background, --wait follows it',
     'contacts-ai-consent' => 'hearth-cli contacts ai-consent', 'contacts-ai-agree' => 'hearth-cli contacts ai-consent --agree   # prints the notice and asks before agreeing',
     'contacts-ai-withdraw' => 'hearth-cli contacts ai-consent --withdraw',
     # ---- end contacts-merge ----

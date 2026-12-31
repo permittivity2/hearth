@@ -106,9 +106,33 @@ each of the two.
 **Sure** -- the rule the page has always had: the same email address, the same phone number (its last ten digits,
 so a country code or a trunk prefix in front is tolerated and `(816) 204-5705` is `+1 816 204 5705`), or the same
 name once case and punctuation are set aside. **Merge all sure pairs** (behind a confirm) does every pair of the
-tier in order, re-reading the cards as it goes: a card that is in two pairs is merged into whichever card survives
-(a card folded away points at the one it went into), a pair whose two cards became one card already is skipped, so
-is one a card of which is gone or was changed meanwhile -- the banner counts and explains every one.
+tier in order: a card that is in two pairs is merged into whichever card survives (a card folded away points at the
+one it went into), a pair whose two cards became one card already is skipped, so is one a card of which is gone or
+was changed meanwhile -- the banner counts and explains every one.
+
+**Many pairs go to the background.** A few pairs that can be written in about five seconds (25 at most; a merge costs
+Radicale ~0.3 s in a book of 5,000) are merged in the request, a pair per turn of the daemon's event loop, and the
+banner says what happened as before. More -- the hundreds of pairs an import from Google leaves -- are merged in the
+background, the way a big import is ("Importing"): the pairs as the page listed them are kept in `contacts.merges`
+(`schema/contacts/003`) with a fleet request of kind `contacts.merge`; the node whose Radicale is live (the calendar's
+vip holder) merges them pair by pair within the minute, `merge_budget` seconds (45) a batch, its place and every pair's
+result saved after each pair; the page goes to `/merge/runs/<id>`, a status card that repaints itself (Stop: the run
+ends after the pair it is on, what was merged stays merged). One run per account at a time; finished runs are kept 30
+days (`hearth contacts purge`). A worker that stops -- a restart, a crash, a kill -- lets its lease run out and the
+minute's housekeeping queues the run again from where it was (five times at most).
+
+**No contact is ever lost by a merge.** A merge is three writes over CardDAV as the account, in this order: the kept
+card with the other's fields added (`If-Match`: a card changed meanwhile is left alone and the pair skipped), a copy of
+the other card into the Trash book, and only then the other card deleted (`If-Match`). Stopped between any two, every
+contact is still somewhere; run again, the same pair is merged again harmlessly -- the kept card absorbs what it has
+already, a copy of the same UID already in the trash is that copy, and a card already gone from its book while its
+copy sits in the trash counts as merged (`t/107-contacts-merge-background.t` kills the worker after each write).
+
+**A key many cards share is not evidence.** A phone number on 40 cards is a switchboard, an email address on a dozen
+is a team's, ten "John Smith"s are ten people, "Anna" at a company of hundreds is a colleague: a key shared by more than
+8 cards (`Hearth::Contacts::Duplicates::CROWD`) pairs nothing in any rule, and the page says how many such groups it
+left out. That also keeps the work near-linear: 10,000 cards are paired in about half a second ("Thousands of
+contacts" below).
 
 **Likely** -- rules of thumb (`Hearth::Contacts::Duplicates`), one sentence each:
 
@@ -157,13 +181,55 @@ features:
 ```
 
 Through the API (`docs/api.md`, "Contacts"): `contacts-duplicates` (`GET /api/v1/contacts/duplicates?tier=sure|likely|ai|all`),
-`contacts-merge` (`POST /contacts/merge {keep, drop}`), `contacts-merge-all` (`POST /contacts/merge/all {tier}`),
+`contacts-merge` (`POST /contacts/merge {keep, drop}`), `contacts-merge-all` (`POST /contacts/merge/all {tier}`: 200 with
+`{ok, tier, merged, skipped, reasons, pairs}` when merged at once, as always; 202 with the run -- `merge_id` (also as
+`job_id`), `state`, `pairs_found`, `progress`, `status_path` -- when it goes to the background; 409 while a run of the
+account waits or runs), `contacts-merges` (`GET /contacts/merges`), `contacts-merge-status` (`GET /contacts/merges/<id>`:
+the run, with `pairs` -- every pair's result -- once done), `contacts-merge-cancel` (`POST /contacts/merges/<id>/cancel`),
 `contacts-not-duplicates` (`POST /contacts/not-duplicates {a, b}`), `contacts-merge-suggestion` (`POST
 /contacts/merge/suggest {a, b}`), `contacts-ai-consent` / `contacts-ai-agree` / `contacts-ai-withdraw` (`GET`,
 `POST {sha}`, `DELETE /contacts/ai-consent`); every one an MCP tool too. hearth-cli: `contacts dups [--tier
 sure|likely|ai|all]` (a table: keep, drop, tier, why), `contacts merge <keep> <drop>`, `contacts merge-all [--tier
-sure|likely] [--yes]` (shows the pairs and asks first), `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
+sure|likely] [--yes] [--wait]` (shows the pairs and asks first; `--wait` follows a background run to its end), `contacts
+merges`, `contacts merge-status <id>`, `contacts merge-cancel <id>`, `contacts not-dups <a> <b>`, `contacts merge-suggest <a> <b>`,
 `contacts ai-consent [--agree|--withdraw]` (prints the notice and asks before agreeing).
+
+### The AI tier on a node
+
+The tier is on wherever the contacts daemon can reach the realm's AI service unless `features.contacts.ai.enabled` is
+false. Reaching it takes two things on the node that serves the page -- every contacts node of a pool, since the edges
+share the page among them: **the service's address** (`fleet.ai`: the fleet addresses of the nodes that run the `ai`
+feature; a node that runs `ai` itself needs none) and **the realm's token** `/etc/hearth/secrets/ai.token`, 0640
+root:hearth (the daemon runs as `hearth-contacts` in group `hearth`), which `hearth export | hearth import` carries from
+a node with the `ai` feature. When either is missing the page says "The AI is not set up on this server" -- to an
+administrator with why and what to do -- `GET /api/v1/contacts/ai-consent` answers `mode: unconfigured` (with `why` and
+`fix` for an administrator), and the doctor notes it on a realm that has an AI (fleet.ai, the ai feature, the calendar's
+AI or the token on the node). `sudo hearth contacts ai` says it all on one node:
+
+```
+sudo hearth contacts ai
+contacts AI (Merge & fix's third tier): NOT set up
+  model:     claude-sonnet-5-5
+  service:   none known (fleet.ai unset, no ai feature here)
+  token:     here, readable by the hearth group
+  why:       this node knows no AI service: fleet.ai is not set and the ai feature is not enabled here
+  to fix:    list the nodes that run the ai feature in fleet.ai (their fleet addresses), in a drop-in such as /etc/hearth/config.d/contacts-ai.yml, then sudo hearth apply
+```
+
+The settings, as the calendar's AI has them in `calendar-ai.yml` -- a drop-in `/etc/hearth/config.d/contacts-ai.yml` on
+every contacts node (the account still agrees to the notice before anything of its contacts is sent):
+
+```
+features:
+  contacts:
+    ai:
+      enabled: true
+      model: claude-sonnet-5-5      # the model of the pairs and the merged card
+      batch: 120                    # cards per call (10-300)
+      max_cards: 600                # cards per Ask the AI (10-3000)
+fleet:
+  ai: [10.0.0.67, 10.0.0.68]        # only where the node runs no ai feature itself: the fleet addresses of those that do
+```
 
 ## Importing
 
@@ -229,6 +295,26 @@ new cards took 2 min 40 s on that node (the warm-up's wait), then 1.4 s.
 `features.contacts.import_writer: dav` keeps every import on CardDAV PUTs (slow for big files, as described);
 `features.contacts.import_budget` sets the seconds of a batch (45, 5 at least).
 
+## Thousands of contacts
+
+An export from Google brings thousands of cards; the page stays quick with them:
+
+- **The daemon keeps what it read** (`Hearth::Contacts::Cache`): per account and book every card parsed into the row the
+  list shows, with its etag and the book's sync token. Every view asks Radicale only **what changed** since that token
+  (a `sync-collection` REPORT, RFC 6578) and parses only those cards; the list's order and the Merge & fix pairs are
+  worked out once per change. Radicale stays the one truth -- a phone's change, another node of the pool, the page's own
+  write all come back through the next sync, and a token Radicale forgot starts the book over. Measured with 5,250
+  cards on Radicale 3.6: every card 2.0 s, nothing changed 0.5 s (Radicale's own time).
+- **Nothing blocks the daemon.** The requests to Radicale are made on the daemon's event loop and the changed cards are
+  parsed 250 at a time with a turn of the loop between, so `/healthz`, the metrics (`/_hearth/metrics/contacts/`) and
+  everyone else's pages are answered while a big book is read; a Merge all of more than a few pairs runs on the worker
+  (above), a small one a pair per turn of the loop.
+- **Bounded**: 30,000 cards over every account in a daemon (`features.contacts.cache_cards`), the account used longest
+  ago leaving first; an account not looked at for half an hour leaves.
+- The pairs are near-linear (a crowded key pairs nothing, above): 500 / 3,000 / 10,000 cards in 0.02 / 0.15 / 0.6 s,
+  where the old rules took 0.04 / 1.4 / 20 s and, on a book with a few big companies, ran a daemon out of memory.
+- Merge & fix lists the first 200 pairs of a tier; Merge all takes them all.
+
 ## The JSON routes
 
 Beside its pages the app answers a JSON family under `/api/` -- the same CardDAV reads and writes as the account,
@@ -247,7 +333,8 @@ CSV as a multipart `file`, as JSON `{text, book, name}`, or as the raw body with
 "Importing" above), `GET /api/imports`, `GET /api/imports/<id>`, `POST /api/imports/<id>/cancel`, `GET
 /api/imports/<id>/failed`; Merge & fix: `GET
 /api/duplicates?tier=sure|likely|ai|all` (sure and likely when left out; `ai` asks the model: 409 with the notice and
-its `sha` before the account agreed, 503 without an AI), `POST /api/merge {keep, drop}`, `POST /api/merge/all {tier}`,
+its `sha` before the account agreed, 503 without an AI), `POST /api/merge {keep, drop}`, `POST /api/merge/all {tier}` (200 merged now, or 202 with
+the run), `GET /api/merges`, `GET /api/merges/<id>`, `POST /api/merges/<id>/cancel`,
 `POST /api/not-duplicates {a, b}`, `POST /api/merge/suggest {a, b}`, `GET|POST|DELETE /api/ai/consent`; for good: `POST
 /api/trash/empty {confirm: true}` (every card in the trash deleted from the server: `{ok, deleted, failed}`) and `DELETE
 /api/trash/<uid>?confirm=true` (one card of the trash; a live card is 404 -- the trash first), each 400 without `confirm`;
@@ -304,7 +391,8 @@ hearth contacts url                    where it is served
 hearth contacts accounts [--json]      per account: address books, contacts, in the trash -- never a name
 hearth contacts import <email> <file.vcf|file.csv> [--book <name>] [--dry-run]   a file already on the server: into the store's files on the node whose Radicale is live, else over CardDAV as the account
 hearth contacts export <email> [<file.vcf>]   every contact of the account as one .vcf (to stdout without a file)
-hearth contacts purge                  drop what has sat in the trash longer than trash_days, and imports finished over 30 days ago (what the timer runs)
+hearth contacts purge                  drop what has sat in the trash longer than trash_days, and imports and merge runs finished over 30 days ago (what the timer runs)
+hearth contacts ai [--json]            is Merge & fix's AI tier set up on this node: the service it would ask, the token, and if not, why and what to do
 ```
 
 ```

@@ -23,9 +23,15 @@ use Hearth::Contacts::VCard qw(normal_phone normal_email);
 #             the same last name and the same birthday
 #             the same first name at the same company
 #   A pair someone marked Not duplicates (X-HEARTH-NOT-DUP on either card) is left out of every tier.
+#   A key shared by too many cards says nothing about one person: a phone number on 40 cards is a switchboard, "Anna" at
+#   one company of hundreds is a colleague, ten "John Smith"s are ten people. A bucket of more than CROWD cards (8) is
+#   left out of every rule that would pair its cards (the counts in stats => \%s: crowded => { rule => buckets }); the
+#   last-name bucket the initial and short-form rules look inside is only a place to look and holds up to BLOCK (200).
+#   So the work grows with the number of cards, not with its square: 10,000 cards in well under a second.
 #
 #   my @pairs = Hearth::Contacts::Duplicates::pairs(\@rows);                 # the app's rows (Hearth::Contacts::App::_row)
 #   my @sure  = Hearth::Contacts::Duplicates::pairs(\@rows, tiers => ['sure']);
+#   my @all   = Hearth::Contacts::Duplicates::pairs(\@rows, stats => \my %st);   # $st{crowded}{phone}: buckets left out
 #   Hearth::Contacts::Duplicates::nickname_root('Bill')   -> 'william'  (undef when the table has no such short form)
 #   Hearth::Contacts::Duplicates::same_root('Bill', 'William') -> 1
 #
@@ -119,6 +125,8 @@ sub _initial ($given) { return $given =~ /^(\p{L})$/ ? $1 : undef }     # one le
 # each rule: ($x, $y) -> a reason { why, confidence } or nothing. The sure rules are indexed (one bucket per key, as the
 # page did); the likely ones are indexed too where a key exists (names, phones, email names, family+birthday, org+given) and
 # compared pairwise where not (the initial, the short form: within the bucket of the folded family name).
+use constant CROWD => 8;      # more cards than this under one key: the key is not evidence (above)
+use constant BLOCK => 200;    # the last-name bucket compared pair by pair: at most this many cards
 my %CONF = (email => 1, phone => 1, name => 0.9, folded => 0.8, swapped => 0.7, nickname => 0.7, initial => 0.6, local_phone => 0.6, email_name => 0.5, family_bday => 0.7, org_given => 0.5);
 
 # pairs(\@rows, tiers => ['sure', 'likely']) -> the pairs of those tiers, in a steady order (the kept card's sort key, then the
@@ -175,6 +183,7 @@ sub pairs ($rows, %o) {
         for my $k (sort keys %{ $by{$rule} // {} }) {
             my %seen; my @g = grep { !$seen{ $_->{uid} }++ } @{ $by{$rule}{$k} };
             next if @g < 2;
+            if (@g > ($rule eq 'family' ? BLOCK : CROWD)) { $o{stats}{crowded}{$rule}++ if ref $o{stats} eq 'HASH'; next }
             for my $i (0 .. $#g) { for my $j ($i + 1 .. $#g) { $code->($g[$i], $g[$j], $k) } }
         }
     };

@@ -357,11 +357,11 @@ $dav->add('ann@home.test', 'contacts', 'dup2.vcf', vcf('VERSION:3.0', 'UID:dup2'
 $dav->add('ann@home.test', 'contacts', 'oth1.vcf', vcf('VERSION:3.0', 'UID:oth1', 'FN:Oth One', 'TEL:+1 555 0188', 'REV:2020-01-01T00:00:00Z'));
 $dav->add('ann@home.test', 'contacts', 'oth2.vcf', vcf('VERSION:3.0', 'UID:oth2', 'FN:Oth Two', 'TEL:+1 555 0188', 'REV:2021-01-01T00:00:00Z'));
 {
-    # a phone writes oth1 between the re-read after the first merge and the second merge: the PUT's If-Match fails, the pair is
-    # skipped with its reason, the rest goes on (the store's etag changes right after the second read hands out the old one)
+    # a phone writes oth1 while the run is on (right after the first merge ends): the second merge's PUT with If-Match fails, the
+    # pair is skipped with its reason, the rest goes on
     no warnings 'redefine';
-    my $orig = \&FakeDAV::cards; my $reads = 0;
-    local *FakeDAV::cards = sub ($self, $email, $href) { my $r = $orig->($self, $email, $href); if ((grep { $_->{href} =~ /oth1/ } @$r) && ++$reads == 2) { $self->{acct}{'ann@home.test'}{contacts}{items}{'oth1.vcf'}{etag} = '"phone"' } return $r };
+    my $orig = \&FakeDAV::delete;
+    local *FakeDAV::delete = sub ($self, $email, $href, %o) { my $r = $orig->($self, $email, $href, %o); $self->{acct}{'ann@home.test'}{contacts}{items}{'oth1.vcf'}{etag} = '"phone"' if $href =~ m{/contacts/dup2\.vcf$}; return $r };
     $ann->post_ok('/api/merge/all' => \%bearer => json => {})->status_is(200)->json_is('/tier' => 'sure')->json_is('/merged' => 1)->json_is('/skipped' => 1)
         ->json_like('/reasons/0' => qr/^Oth Two into Oth One: Oth One was changed somewhere else meanwhile/)->json_is('/pairs/0' => { keep => 'dup1', drop => 'dup2', result => 'merged', why => 'the same email address, dup@example.com' })->json_is('/pairs/1/result' => 'skipped');
 }

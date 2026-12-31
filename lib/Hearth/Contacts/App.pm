@@ -4,6 +4,7 @@ use Hearth;
 use Hearth::Contacts::DAV;
 use Hearth::Contacts::AI;
 use Hearth::Contacts::AI::Consent;
+use Hearth::Contacts::Cache;
 
 # The contacts app: the signed-in account's address book on a page shaped like contacts.google.com --
 # Favorites first, then everyone alphabetically, a search box, labels down the side with counts,
@@ -35,7 +36,9 @@ use Hearth::Contacts::AI::Consent;
 #                              name at another domain, a last name with a birthday, a first name at a company), The AI thinks
 #                              (Hearth::Contacts::AI, behind the account's consent) -- each with why; keep=<uid>&drop=<uid>
 #                              joins the second into the first and moves it to the trash
-#   POST /merge/all            tier=sure|likely&confirm=yes: every pair of the tier merged in order, re-reading as it goes
+#   POST /merge/all            tier=sure|likely&confirm=yes: every pair of the tier merged in order -- a few in the request, more
+#                              in the background (the kind contacts.merge): GET /merge/runs/<id> follows it (repainted every few
+#                              seconds, Cancel: POST /merge/runs/<id>/cancel)
 #   POST /merge/not            a=<uid>&b=<uid>: not duplicates -- each card remembers the other (X-HEARTH-NOT-DUP), the
 #                              pair is not proposed again, in every tier
 #   POST /ai/consent           sha=<the notice's sha256> records the agreement to the contacts' AI notice (action=withdraw takes
@@ -76,7 +79,11 @@ use Hearth::Contacts::AI::Consent;
 #                                            tier is left out (several: tier=sure,likely); `ai` asks the model -- 409 { error, consent_required,
 #                                            notice, sha } before the account agreed, 503 when this server has no AI
 #   POST   /api/merge {keep, drop}           the kept card gains the other's fields, the other goes to the trash: { ok, kept: card, dropped, trashed }
-#   POST   /api/merge/all {tier}             sure (the default) or likely: { ok, tier, merged, skipped, reasons: [...], pairs: [ { keep, drop, result, why } ] }
+#   POST   /api/merge/all {tier}             sure (the default) or likely: a few pairs merged now, 200 { ok, tier, merged, skipped, reasons: [...],
+#                                            pairs: [ { keep, drop, result, why } ] }; more queued, 202 { ok, merge_id, job_id, state, tier, pairs_found,
+#                                            progress: { done, total }, merged, skipped, reasons, error, asked_at, started_at, ended_at, status_path, summary }
+#   GET    /api/merges[?limit=]              { items: [ run ], total };  GET /api/merges/<id>  the run with `pairs` (every pair's result)
+#   POST   /api/merges/<id>/cancel           a queued or running run stops after the pair it is on (409 once it ended): the run
 #   POST   /api/not-duplicates {a, b}        both cards remember: { ok, a, b }
 #   POST   /api/merge/suggest {a, b}         the AI's merged card for one pair, shown and never applied: { ok, a, b, suggestion: { name, nickname,
 #                                            emails, tels, org, birthday, why } } (409 / 503 as /api/duplicates?tier=ai)
@@ -126,6 +133,17 @@ sub ai ($self, @set) {
 sub consent ($self) { return $self->store_for('contacts_ai', 'Hearth::Contacts::AI::Consent') }
 # a person's imports (contacts.imports) and the fleet's requests, where a big import is queued (docs/contacts.md "Importing")
 sub imports ($self) { require Hearth::Contacts::Imports; return $self->store_for('contacts_imports', 'Hearth::Contacts::Imports') }
+sub merges ($self) { require Hearth::Contacts::Merges; return $self->store_for('contacts_merges', 'Hearth::Contacts::Merges') }
+# what the daemon keeps of the books it showed (Hearth::Contacts::Cache): every view asks Radicale what changed and parses only
+# that; features.contacts.cache_cards bounds it (30,000 cards over every account, the least recently used leave first)
+sub cache ($self, @set) {
+    if (@set) { $self->{contacts_cache} = $set[0]; return $self }
+    return $self->{contacts_cache} //= do {
+        require Hearth::Contacts::Cache;
+        my $n = $self->fcfg->{cache_cards};
+        Hearth::Contacts::Cache->new(max_cards => (defined $n && $n =~ /^\d+$/ && $n >= 100 ? $n + 0 : 30000));
+    };
+}
 sub requests ($self) { require Hearth::Fleet::Requests; return $self->store_for('requests', 'Hearth::Fleet::Requests') }
 
 sub startup ($self) {
@@ -171,6 +189,8 @@ sub startup ($self) {
     $act->post('/merge')->to('main#merge');
     $act->post('/merge/all')->to('main#merge_all');
     $act->post('/merge/not')->to('main#not_duplicates');
+    $me->get('/merge/runs/:id' => [ id => qr/\d+/ ])->to('main#merge_run');
+    $act->post('/merge/runs/:id/cancel' => [ id => qr/\d+/ ])->to('main#merge_run_cancel');
     $act->post('/ai/consent')->to('main#ai_consent');
     $act->post("/import")->to("main#do_import");
     $act->post('/import/:id/cancel' => [ id => qr/\d+/ ])->to('main#import_cancel');
@@ -202,6 +222,9 @@ sub startup ($self) {
     $me->get('/api/duplicates')->to('main#api_duplicates');
     $act->post('/api/merge')->to('main#api_merge');
     $act->post('/api/merge/all')->to('main#api_merge_all');
+    $me->get('/api/merges')->to('main#api_merges');
+    $me->get('/api/merges/:id' => [ id => qr/\d+/ ])->to('main#api_merge_status');
+    $act->post('/api/merges/:id/cancel' => [ id => qr/\d+/ ])->to('main#api_merge_cancel');
     $act->post('/api/merge/suggest')->to('main#api_merge_suggest');
     $act->post('/api/not-duplicates')->to('main#api_not_duplicates');
     $me->get('/api/ai/consent')->to('main#api_ai_consent');
@@ -220,10 +243,10 @@ use Hearth::Calendar::ICal qw(days_from_ymd ymd_from_days days_in_month epoch_lo
 use Hearth::Contacts::Book;
 use Hearth::Contacts::VCard qw(parse_vcards from_google_csv normal_phone normal_email);
 use Hearth::Contacts::Duplicates ();
+use Hearth::Contacts::Rows ();
 use Hearth::Contacts::Import ();
 use Hearth::Util qw(random_token);
 
-my @COLORS = ('#2F6DB5', '#2E8B57', '#C0392B', '#8E44AD', '#D35400', '#16A085', '#7F8C8D', '#B7950B');
 my @MONTHS = qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec);
 my @EMAIL_TYPES = ([ home => 'Home' ], [ work => 'Work' ], [ other => 'Other' ]);
 my @TEL_TYPES = ([ cell => 'Mobile' ], [ home => 'Home' ], [ work => 'Work' ], [ main => 'Main' ], [ fax => 'Fax' ], [ pager => 'Pager' ], [ other => 'Other' ]);
@@ -234,6 +257,7 @@ sub healthz ($c) {
     return $c->render(json => { ok => \1, hearthd => $Hearth::VERSION, radicale => ($ok ? 'ok' : 'error') });
 }
 sub me ($c) { return $c->current->{email} }
+sub is_admin ($c) { return (($c->current // {})->{roles} // '') =~ /(?:^|[\s,])admin(?:$|[\s,])/ ? 1 : 0 }
 sub _trim ($s) { $s //= ''; $s =~ s/\s+/ /g; $s =~ s/^\s+|\s+$//g; return $s }
 sub _clean ($e) { $e = "$e"; $e =~ s/\s+/ /g; $e =~ s/\s*at \S+ line \d+\.?\s*$//; return $e }
 sub _back ($c, $default = '/') { my $b = $c->param('back') // ''; return $b =~ m{^/[^\s]*$} && $b !~ m{^//} ? $b : $default }
@@ -241,33 +265,45 @@ sub now_stamp () { my @t = gmtime; return sprintf('%04d-%02d-%02dT%02d:%02d:%02d
 
 # ---- what the account has --------------------------------------------------------------------------
 sub books ($c) { return $c->stash->{books} //= Hearth::Contacts::Book::books($c->app->dav, $c->me) }
-# every live card as a row for the page: the display fields next to the entry
+# every live card as a row for the page: the display fields next to the entry, from the daemon's cache (Hearth::Contacts::Cache)
+# brought up to date first -- by the page's prelude without blocking (_load_p), else here (a request outside _page)
 sub rows ($c) {
     return $c->stash->{rows} if $c->stash->{rows};
-    my $entries = Hearth::Contacts::Book::entries($c->app->dav, $c->me, $c->books->{live});
-    return $c->stash->{rows} = [ sort { $a->{sort} cmp $b->{sort} || $a->{uid} cmp $b->{uid} } map { _row($_) } @$entries ];
+    my $cache = $c->app->cache;
+    $cache->refresh($c->app->dav, $c->me, $_) for @{ $c->books->{live} };
+    return $c->stash->{rows} = $cache->rows($c->me, $c->books->{live});
 }
 sub trash_rows ($c) {
     my $t = $c->books->{trash} or return [];
-    return [ sort { ($b->{card}->trashed // '') cmp ($a->{card}->trashed // '') || $a->{sort} cmp $b->{sort} } map { _row($_) } @{ Hearth::Contacts::Book::entries($c->app->dav, $c->me, [$t]) } ];
+    my $cache = $c->app->cache;
+    $cache->refresh($c->app->dav, $c->me, $t) unless $c->stash->{trash_fresh}++;
+    return [ sort { ($b->{card}->trashed // '') cmp ($a->{card}->trashed // '') || $a->{sort} cmp $b->{sort} } @{ $cache->book_rows($c->me, $t) } ];
 }
-sub _row ($e) {
-    my $card = $e->{card};
-    my $name = $card->display_name;
-    my @em = $card->emails; my @tel = $card->tels;
-    my ($org, $title) = ($card->org, $card->title);
-    my $photo = $card->photo;
-    my $sum = 0; $sum += ord for split //, lc $name;
-    return { %$e, name => (length $name ? $name : '(no name)'), named => (length $name ? 1 : 0), sort => lc($name), initial => $card->initial, color => $COLORS[ $sum % @COLORS ],
-             photo => ($photo && $photo->{data} ? 1 : 0), photo_uri => _photo_link($photo), emails => \@em, tels => \@tel, email => ($em[0] ? $em[0]{value} : ''), tel => ($tel[0] ? $tel[0]{value} : ''),
-             org => $org, title => $title, job => join(', ', grep { length } $title, $org), starred => $card->starred, labels => [ $card->labels ], nickname => $card->nickname,
-             bday => $card->bday, not_dup => { map { $_ => 1 } $card->not_dups } };
+# the books and their cards brought up to date without blocking the daemon: Radicale is asked what changed on the event loop
+# and the changed cards are parsed a slice at a time (Hearth::Contacts::Cache::refresh_p), so the metrics, /healthz and every
+# other request are answered meanwhile; trash => 1 brings the trash too. A promise; the rows are in the stash after it.
+sub _load_p ($c, %o) {
+    require Mojo::Promise;
+    my ($app, $me) = ($c->app, $c->me);
+    my $dav = $app->dav;
+    my $books_p = $c->stash->{books} ? Mojo::Promise->resolve($c->stash->{books})
+                : $dav->can('books_p') ? $dav->books_p($me)->then(sub ($all) { return $c->stash->{books} = Hearth::Contacts::Book::split_books($all) })
+                : do { my $b = eval { $c->books }; $b ? Mojo::Promise->resolve($b) : Mojo::Promise->reject($@) };
+    return $books_p->then(sub ($books) {
+        my @want = (@{ $books->{live} }, ($o{trash} && $books->{trash} ? $books->{trash} : ()));
+        return Mojo::Promise->resolve(1) unless @want;
+        return Mojo::Promise->all(map { $app->cache->refresh_p($dav, $me, $_) } @want);
+    })->then(sub (@) {
+        $c->stash->{trash_fresh} = 1 if $o{trash};
+        $c->stash->{rows} = $app->cache->rows($me, $c->stash->{books}{live});
+        return 1;
+    });
 }
-# a PHOTO that is a link goes into an <img src> only as http(s), the one kind of link a browser may be sent to fetch
-# as a picture: a javascript:, data:, file: or other scheme gets the initials instead. Decided here, where the HTML is
-# made, whatever the parser lets through. Hearth never fetches the link itself (no proxying: the browser loads it).
-sub _photo_link ($photo) { return $photo && defined $photo->{uri} && $photo->{uri} =~ m{^https?://}i ? $photo->{uri} : undef }
-sub _find ($c, $uid, $rows = undef) { my ($r) = grep { $_->{uid} eq $uid } @{ $rows // $c->rows }; return $r }
+# a card as the page lists it (Hearth::Contacts::Rows): one definition for the page, its cache and the merge worker
+sub _row ($e) { return Hearth::Contacts::Rows::row($e) }
+sub _photo_link ($photo) { return Hearth::Contacts::Rows::photo_link($photo) }
+# one card by uid, as a copy of its own to change (the cache's rows are shared by every request and never changed in place)
+sub _find ($c, $uid, $rows = undef) { my ($r) = grep { $_->{uid} eq $uid } @{ $rows // $c->rows }; return $r ? Hearth::Contacts::Rows::own($r) : undef }
 # the labels in use, with counts, alphabetical; Starred is the Favorites group and not a label
 sub label_counts ($c) {
     my %n; for my $r (@{ $c->rows }) { $n{$_}++ for @{ $r->{labels} } }
@@ -275,7 +311,15 @@ sub label_counts ($c) {
 }
 # the pairs of cards that look like one person, by the rules (Hearth::Contacts::Duplicates): sure and likely, the not-duplicates
 # memory applied, in a steady order; each { a (the card to keep: the older), b, tier, why => [...], confidence }
-sub duplicates ($c, @tiers) { return [ Hearth::Contacts::Duplicates::pairs($c->rows, (@tiers ? (tiers => \@tiers) : ())) ] }
+# (worked out once per change of the books, in the cache; a key shared by more than a handful of cards is left out: crowded)
+sub duplicates ($c, @tiers) {
+    $c->rows;
+    my $all = $c->app->cache->pairs($c->me, $c->books->{live});
+    return $all unless @tiers;
+    my %t = map { $_ => 1 } @tiers;
+    return [ grep { $t{ $_->{tier} } } @$all ];
+}
+sub crowded ($c) { $c->rows; my $s = $c->app->cache->stats($c->me, $c->books->{live}); return $s->{crowded} // {} }
 sub _common ($c) {
     $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), count => scalar @{ $c->rows }, labels => $c->label_counts, dups => scalar @{ $c->duplicates },
               bdays => scalar(grep { $_->{in} <= 30 } @{ $c->birthdays }), label => undef, q => undef);
@@ -320,12 +364,13 @@ sub birthdays_page ($c) {
         return $c->render('birthdays');
     });
 }
-# every page starts with the address books: a Radicale that will not answer is an error page
-sub _page ($c, $code) {
-    my $ok = eval { $c->rows; 1 };
-    return $c->_fail($@) unless $ok;
-    $c->_common;
-    return $code->();
+# every page starts with the address books, brought up to date without blocking (_load_p): a Radicale that will not answer is
+# an error page. The page's own code runs once the rows are there; what it returns may be a promise (Merge all's small run).
+sub _page ($c, $code, %o) {
+    $c->render_later;
+    $c->_load_p(%o)->then(sub (@) { $c->_common; return $code->() }, sub ($e) { return $c->_fail($e) })
+      ->catch(sub ($e) { $c->app->log->error('contacts: ' . _clean($e)); $c->reply->exception($e) unless $c->res->code });
+    return undef;
 }
 sub _fail ($c, $e) {
     $c->stash(notice => undef, error => 'The contacts server did not answer: ' . _clean($e), count => 0, labels => [], dups => 0, bdays => 0, label => undef, q => undef);
@@ -520,8 +565,7 @@ sub save ($c) {
         if (!$res) { $c->_editor($c->_form_stash(%f), %keep, error => 'The contacts server refused the change: ' . _clean($@)); return $c->render('edit', status => 503) }
         if ($res->{stale}) {
             # changed on a phone or in another window since the form was opened: nothing is overwritten; what is saved now is shown
-            my $cur = $c->_find($r->{uid}, Hearth::Contacts::Book::entries($c->app->dav, $c->me, [ $r->{book} ]) ) ;
-            $cur = $cur ? _row($cur) : $r;
+            my $cur = $c->_current($r) // $r;
             $c->_editor($c->_form_stash(%f), %keep, etag => $cur->{etag}, conflict => $cur, error => 'This contact was changed somewhere else after you opened it. Your entries are below, unsaved; the saved version is further down. Save again to keep yours.');
             return $c->render('edit', status => 409);
         }
@@ -529,8 +573,15 @@ sub save ($c) {
         return $c->redirect_to($c->card_url($r));
     });
 }
+# the card as it is stored now (one GET, not the whole book): its row, or undef when it is gone
+sub _current ($c, $r) {
+    my $it = eval { $c->app->dav->get($c->me, $r->{href}) } or return undef;
+    my $card = Hearth::Contacts::VCard->parse($it->{ics}) or return undef;
+    return _row({ (map { $_ => $r->{$_} } qw(href file book)), etag => $it->{etag}, card => $card, uid => ($card->uid // '') });
+}
 # one change to a stored card -- the star, the labels, a merge -- written with If-Match; stale: a banner, nothing overwritten
 sub _rewrite ($c, $r, $etag, $code, $what) {
+    $r = Hearth::Contacts::Rows::own($r);
     $code->($r->{card});
     $r->{card}->touch;
     my $res = eval { $c->app->dav->put($c->me, $r->{href}, $r->{card}->to_string, (length $etag ? (etag => $etag) : ())) };
@@ -558,6 +609,7 @@ sub card_labels ($c) {
 # to the trash: the card goes into the Trash address book (stamped with when), then leaves its own
 sub _to_trash ($c, $r) {
     my $trash = $c->trash_book;
+    $r = Hearth::Contacts::Rows::own($r);
     $r->{card}->set_trashed(now_stamp());
     my $file = $r->{file};
     my $res = $c->app->dav->put($c->me, $trash->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1);
@@ -582,7 +634,7 @@ sub trash_list ($c) {
         return $c->_fail($@) unless $rows;
         $c->stash(rows => $rows, days => $c->app->trash_days);
         return $c->render('trash');
-    });
+    }, trash => 1);
 }
 sub _trash_card ($c) {
     my $uid = $c->param('uid') // '';
@@ -650,25 +702,27 @@ sub labels_act ($c) {
 # account agreed to the notice (the box, the consent, Ask the AI); Merge / Not duplicates on every pair; Merge all sure pairs
 # behind a confirm. The AI parts of the page talk to the JSON routes below (fetch with the session cookie), as the
 # calendar's propose box does: nothing is sent to the model before the person presses the button.
+use constant MERGE_INLINE_MAX => 25;     # pairs a request may merge itself
+use constant MERGE_INLINE_MS  => 5000;   # and the time they may take (estimated, below)
+use constant MERGES_IN_FLIGHT => 1;      # one background run per account at a time
+use constant PAIRS_SHOWN      => 200;    # pairs a tier lists on the page (Merge all takes them all)
 sub merge_page ($c) {
     return $c->_page(sub {
         my $pairs = $c->duplicates;
         my %by; push @{ $by{ $_->{tier} } }, $_ for @$pairs;
-        $c->stash(pairs => $pairs, sure => $by{sure} // [], likely => $by{likely} // [], marked => scalar(grep { %{ $_->{not_dup} } } @{ $c->rows }), ai => $c->ai_state);
+        my $id = $c->my_id;
+        my ($run) = defined $id ? (eval { grep { $_->{state} =~ /^(?:queued|running)$/ } $c->app->merges->list($id, limit => 5) }) : ();
+        my %est = map { $_ => $c->_merge_inline_ok(scalar @{ $by{$_} // [] }) } qw(sure likely);
+        $c->stash(pairs => $pairs, sure => $by{sure} // [], likely => $by{likely} // [], marked => scalar(grep { %{ $_->{not_dup} } } @{ $c->rows }), ai => $c->ai_state,
+                  shown_max => PAIRS_SHOWN, crowded => $c->crowded, run => ($run ? $c->_merge_json($run) : undef), merge_inline => \%est);
         return $c->render('merge');
     });
 }
-# the kept card gains the other's fields (If-Match), the other goes to the trash; dies with a sentence, returns 1
-sub _absorb_and_trash ($c, $keep, $drop) {
-    $keep->{card}->absorb($drop->{card});
-    $keep->{card}->touch;
-    my $res = eval { $c->app->dav->put($c->me, $keep->{href}, $keep->{card}->to_string, etag => $keep->{etag}) };
-    die 'The contacts server refused the change: ' . _clean($@) . "\n" unless $res;
-    die "$keep->{name} was changed somewhere else meanwhile; look at it again first.\n" if $res->{stale};
-    $keep->{etag} = $res->{etag};
-    $c->_to_trash($drop);
-    return 1;
-}
+# the kept card gains the other's fields (If-Match), the other goes to the trash (Hearth::Contacts::Merge: the kept card is
+# written first, the other's copy into the trash next, the other deleted last); dies with a sentence, returns the kept card's
+# new row. The rows given are not changed.
+sub _merge_engine ($c) { require Hearth::Contacts::Merge; return Hearth::Contacts::Merge->new(dav => $c->app->dav, email => $c->me, books => $c->books) }
+sub _absorb_and_trash ($c, $keep, $drop) { return $c->_merge_engine->merge_one($keep, $drop) }
 sub merge ($c) {
     return $c->_page(sub {
         my ($keep, $drop) = map { $c->_find($c->param($_) // '') } qw(keep drop);
@@ -678,41 +732,98 @@ sub merge ($c) {
         return $c->redirect_to('/merge');
     });
 }
-# Every pair of one tier merged in order (sure, or likely when asked for by name), re-reading the cards as it goes: a card
-# in two pairs is merged into whichever card survives (a card folded away points at the one it went into); a pair whose
-# two cards are one card already is skipped, so is one a card of which is gone or was changed meanwhile. Nothing of the AI
-# tier is ever merged here. Returns { tier, merged, skipped, reasons => [ sentences ], pairs => [ { keep, drop, result, why } ] }.
-sub _merge_all ($c, $tier) {
-    my @pairs = @{ $c->duplicates($tier) };
-    my ($merged, $skipped, @reasons, @done, %into, $dirty) = (0, 0);
-    my $survivor = sub ($uid) { my %seen; $uid = $into{$uid} while $into{$uid} && !$seen{$uid}++; return $uid };
-    for my $p (@pairs) {
-        my ($ua, $ub) = map { $survivor->($_->{uid}) } @$p{qw(a b)};
-        my $names = "$p->{b}{name} into $p->{a}{name}";
-        if ($ua eq $ub) { $skipped++; push @reasons, "$names: one card already (merged earlier in this run)"; push @done, { keep => $ua, drop => $ub, result => 'skipped', why => 'one card already' }; next }
-        if ($dirty) { delete $c->stash->{rows}; my $ok = eval { $c->rows; 1 }; die 'The contacts server did not answer: ' . _clean($@) . "\n" unless $ok; $dirty = 0 }
-        # the pair's older card (or the card it was folded into) is kept: a merge stamps the kept card's REV with now, so the
-        # REVs are not compared again here -- the order the list was made in stands
-        my ($keep, $drop) = map { $c->_find($_) } $ua, $ub;
-        if (!$keep || !$drop) { $skipped++; push @reasons, "$names: a card is gone"; push @done, { keep => $ua, drop => $ub, result => 'skipped', why => 'a card is gone' }; next }
-        my $ok = eval { $c->_absorb_and_trash($keep, $drop) };
-        $dirty = 1;
-        if ($ok) { $merged++; $into{ $drop->{uid} } = $keep->{uid}; push @done, { keep => $keep->{uid}, drop => $drop->{uid}, result => 'merged', why => join('; ', @{ $p->{why} }) } }
-        else { $skipped++; my $why = _clean($@); push @reasons, "$drop->{name} into $keep->{name}: $why"; push @done, { keep => $keep->{uid}, drop => $drop->{uid}, result => 'skipped', why => $why } }
+# ---- Merge all: every pair of one tier, now or in the background ------------------------------------------------------------
+# The pairs of the tier as the page lists them (sure, or likely when asked for by name; nothing of the AI's) are merged in
+# order by Hearth::Contacts::Merge. A few pairs that can be written in about five seconds are merged in the request -- a pair
+# per turn of the event loop, so the daemon answers everyone else meanwhile -- and answered as always: { tier, merged, skipped,
+# reasons, pairs }. More go to the background as the import does (docs/contacts.md "Merge & fix"): a row of contacts.merges
+# with the plan, a fleet request of kind contacts.merge for the node whose Radicale is live, the answer at once with the run's
+# id and where to follow it; the page's status card repaints itself, Cancel stops it after the pair it is on.
+# what a merge costs Radicale (measured on 3.6 with 5,250 cards): the kept card's PUT ~0.1 s and the DELETE ~0.1 s grow a
+# little with the book; the trash's PUT looks at every card of the trash for a clash of UIDs (~0.18 ms a card)
+sub _merge_ms ($live, $trash) { return 60 + 0.06 * $live + 0.18 * $trash }
+sub _merge_inline_ok ($c, $n) {
+    my $live = scalar @{ $c->rows };
+    my $trash = $c->books->{trash} ? scalar @{ $c->app->cache->book_rows($c->me, $c->books->{trash}) } : 0;
+    return $n <= MERGE_INLINE_MAX && $n * _merge_ms($live, $trash) <= MERGE_INLINE_MS ? 1 : 0;
+}
+# -> a promise of { inline => 1, answer => {...} } or { inline => 0, row => {...} }; rejected with [ status, sentence ]
+sub _merge_all_p ($c, $tier) {
+    require Mojo::Promise; require Mojo::IOLoop; require Hearth::Contacts::Merge;
+    my $plan = Hearth::Contacts::Merge::plan(undef, $tier, pairs => $c->duplicates($tier));
+    if ($c->_merge_inline_ok(scalar @$plan)) {
+        my $m = $c->_merge_engine;
+        my $st = $m->start(plan => $plan, rows => $c->rows);
+        my $p = Mojo::Promise->new;
+        my $tick; $tick = sub {
+            my $ok = eval { $m->step($st); 1 };
+            if (!$ok) { undef $tick; return $p->reject([ 503, _clean($@) ]) }
+            return Mojo::IOLoop->timer(0 => $tick) unless $st->{finished};
+            undef $tick;
+            delete $c->stash->{rows};
+            return $p->resolve({ inline => 1, answer => Hearth::Contacts::Merge::answer($st, $tier) });
+        };
+        Mojo::IOLoop->timer(0 => $tick);
+        return $p;
     }
-    return { tier => $tier, merged => $merged, skipped => $skipped, reasons => \@reasons, pairs => \@done };
+    my $id = $c->my_id // return Mojo::Promise->reject([ 403, 'No account for this request.' ]);
+    my $store = eval { $c->app->merges } or return Mojo::Promise->reject([ 503, 'The merge could not be queued (the database did not answer).' ]);
+    my ($open) = eval { grep { $_->{state} =~ /^(?:queued|running)$/ } $store->list($id, limit => 5) };
+    return Mojo::Promise->reject([ 409, "A Merge all of yours is $open->{state} already (merge $open->{merge_id}); wait for it to finish.", merge_id => $open->{merge_id} + 0, status_path => "/api/v1/contacts/merges/$open->{merge_id}" ]) if $open;
+    my $mid = eval { $store->add(account_id => $id, email => $c->me, tier => $tier, plan => $plan) } or return Mojo::Promise->reject([ 503, 'The merge could not be queued (the database did not answer): ' . _clean($@) ]);
+    my $rid = eval { $c->app->requests->add(kind => 'contacts.merge', args => { merge_id => $mid + 0, account_id => $id + 0 }, asked_by => $c->me) };
+    unless ($rid) { my $why = _clean($@); eval { $store->finish($mid, ok => 0, error => "could not queue the merge: $why") }; return Mojo::Promise->reject([ 503, "The merge could not be queued: $why" ]) }
+    eval { $store->set_request($mid, $rid) };
+    return Mojo::Promise->resolve({ inline => 0, row => $store->get($mid, $id) });
 }
 sub _tier_param ($v) { return (defined $v && lc($v) =~ /^(sure|likely)$/) ? $1 : undef }
 sub merge_all ($c) {
     return $c->_page(sub {
         my $tier = _tier_param($c->param('tier')) // 'sure';
         return $c->render(text => "Confirm the merge first.\n", status => 400) unless ($c->param('confirm') // '') eq 'yes';
-        my $r = eval { $c->_merge_all($tier) };
-        unless ($r) { $c->flash(error => _clean($@)); return $c->redirect_to('/merge') }
-        my $n = sub ($k, $w) { "$r->{$k} $w" . ($r->{$k} == 1 ? '' : 's') };
-        $c->flash(notice => "Merged " . $n->(merged => 'pair') . " of the $tier tier" . ($r->{skipped} ? '; skipped ' . $n->(skipped => 'pair') . ': ' . join('; ', @{ $r->{reasons} }) : '') . '.');
-        return $c->redirect_to('/merge');
+        return $c->_merge_all_p($tier)->then(sub ($t) {
+            if (!$t->{inline}) {
+                my $r = $t->{row};
+                $c->flash(notice => sprintf('Merging %d %s pair%s in the background. This page follows it; you can leave it.', $r->{pairs_found}, $tier, $r->{pairs_found} == 1 ? '' : 's'));
+                return $c->redirect_to('/merge/runs/' . $r->{merge_id});
+            }
+            my $r = $t->{answer};
+            my $n = sub ($k, $w) { "$r->{$k} $w" . ($r->{$k} == 1 ? '' : 's') };
+            $c->flash(notice => "Merged " . $n->(merged => 'pair') . " of the $tier tier" . ($r->{skipped} ? '; skipped ' . $n->(skipped => 'pair') . ': ' . join('; ', @{ $r->{reasons} }) : '') . '.');
+            return $c->redirect_to('/merge');
+        }, sub ($e) {
+            $c->flash(error => ref $e eq 'ARRAY' ? $e->[1] : _clean($e));
+            return $c->redirect_to(ref $e eq 'ARRAY' && $e->[3] ? '/merge/runs/' . $e->[3] : '/merge');
+        });
     });
+}
+# a run as JSON (the API's contacts-merge-status; the page's status card reads the same): `pairs` and `reasons` say what
+# became of each pair -- the same keys the answer of a run done in the request has
+sub _merge_json ($c, $row, $full = 0) {
+    my $id = $row->{merge_id} + 0;
+    my $open = ($row->{state} // '') =~ /^(?:queued|running)$/;
+    my %n = map { $_ => ($row->{$_} // 0) + 0 } qw(pairs_found position merged skipped);
+    return { merge_id => $id, job_id => $id, state => $row->{state}, tier => $row->{tier}, pairs_found => $n{pairs_found},
+             progress => { done => $n{position}, total => $n{pairs_found} }, merged => $n{merged}, skipped => $n{skipped},
+             reasons => $row->{reasons} // [], ($full ? (pairs => $row->{results} // []) : ()), error => $row->{error},
+             asked_at => _iso($row->{asked_at}), started_at => _iso($row->{started_at}), ended_at => _iso($row->{ended_at}),
+             status_path => "/api/v1/contacts/merges/$id",
+             summary => ($open ? sprintf('%d of %d pairs so far (%d merged, %d skipped)', $n{position}, $n{pairs_found}, $n{merged}, $n{skipped})
+                               : sprintf('%d merged, %d skipped', $n{merged}, $n{skipped}) . ($row->{state} eq 'cancelled' ? sprintf(' (cancelled after %d of %d pairs)', $n{position}, $n{pairs_found}) : '')) };
+}
+sub merge_run ($c) {
+    return $c->_page(sub {
+        my $row = defined $c->my_id ? eval { $c->app->merges->get($c->param('id'), $c->my_id) } : undef;
+        return $c->render(text => "No such merge.\n", status => 404) unless $row;
+        $c->stash(run => $c->_merge_json($row, 1));
+        return $c->render('merge_run');
+    });
+}
+sub merge_run_cancel ($c) {
+    my $id = $c->my_id;
+    my $ok = defined $id ? eval { $c->app->merges->cancel($c->param('id'), $id) } : 0;
+    $c->flash($ok ? (notice => 'Merge all stopped: the pairs merged so far stay merged.') : (error => 'That merge is not running any more.'));
+    return $c->redirect_to('/merge/runs/' . $c->param('id'));
 }
 # not one person: each card remembers the other's UID (X-HEARTH-NOT-DUP), so the pair stays apart whichever of the
 # two is edited, exported or synced later -- the page keeps nothing of its own. Both writes carry If-Match; one
@@ -733,7 +844,11 @@ sub not_duplicates ($c) {
 sub ai_state ($c) {
     return { mode => 'off' } unless $c->app->ai_enabled;
     my $ai = $c->app->ai;
-    return { mode => 'unconfigured' } unless $ai->configured;
+    unless ($ai->configured) {
+        # why, for an administrator (the page says it to them; everyone else gets the short sentence)
+        my $d = Hearth::Contacts::AI::diagnose(cfg => $c->app->hearth, client => $ai->client);
+        return { mode => 'unconfigured', ($c->is_admin ? (why => $d->{why}, fix => $d->{fix}) : ()) };
+    }
     my $id = $c->current->{account_id};
     return { mode => 'unavailable' } unless defined $id && $id =~ /^\d+$/;
     my $st = eval { $c->app->consent->state($id) } or return { mode => 'unavailable' };
@@ -939,11 +1054,11 @@ sub _jbody ($c) {
     return $c->_jerr(400, 'the body must be a JSON object');
 }
 # the cards first, as the page has it: a Radicale that will not answer is a 503 in words
-sub _api_page ($c, $code) {
-    my $ok = eval { $c->rows; 1 };
-    return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($@)) unless $ok;
-    $c->res->headers->cache_control('no-store');
-    return $code->();
+sub _api_page ($c, $code, %o) {
+    $c->render_later;
+    $c->_load_p(%o)->then(sub (@) { $c->res->headers->cache_control('no-store'); return $code->() }, sub ($e) { return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($e)) })
+      ->catch(sub ($e) { $c->app->log->error('contacts: ' . _clean($e)); $c->_jerr(500, 'Something went wrong: ' . _clean($e)) unless $c->res->code });
+    return undef;
 }
 sub _typed_json ($e) { return { value => $e->{value}, type => $e->{type}, pref => _b($e->{pref}), (length($e->{label} // '') ? (label => $e->{label}) : ()) } }
 # a row of the list as the API's summary: the fields the list shows, the first email and phone on their own for a table
@@ -1043,6 +1158,7 @@ sub photo_from_json ($v) {
 # the trash and back, as the page does it (restore): a card of the trash goes into the first address book again
 sub _from_trash ($c, $r) {
     my $book = $c->default_book;
+    $r = Hearth::Contacts::Rows::own($r);
     $r->{card}->set_trashed(undef);
     my $file = $r->{file};
     my $res = $c->app->dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1);
@@ -1053,6 +1169,7 @@ sub _from_trash ($c, $r) {
 }
 # one change to a stored card written with If-Match; answers the 503 or 409 itself and returns nothing then, else the row with its new etag
 sub _json_rewrite ($c, $r, $code) {
+    $r = Hearth::Contacts::Rows::own($r);
     $code->($r->{card});
     $r->{card}->touch;
     my $res = eval { $c->app->dav->put($c->me, $r->{href}, $r->{card}->to_string, etag => $r->{etag}) };
@@ -1143,8 +1260,8 @@ sub api_update ($c) {
         my $res = eval { $c->app->dav->put($c->me, $r->{href}, $card->to_string, etag => $etag) };
         return $c->_jerr(503, 'The contacts server refused the change: ' . _clean($@)) unless $res;
         if ($res->{stale}) {
-            my $cur = $c->_find($r->{uid}, Hearth::Contacts::Book::entries($c->app->dav, $c->me, [ $r->{book} ]));
-            return $c->_jerr(409, 'This contact was changed somewhere else after you read it; read it again before changing it.', current => ($cur ? _card_json(_row($cur)) : undef));
+            my $cur = $c->_current($r);
+            return $c->_jerr(409, 'This contact was changed somewhere else after you read it; read it again before changing it.', current => ($cur ? _card_json($cur) : undef));
         }
         return $c->render(json => _card_json(_row({ %$r, etag => $res->{etag} })));
     });
@@ -1162,7 +1279,7 @@ sub api_trash ($c) {
         my $rows = eval { $c->trash_rows };
         return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($@)) unless $rows;
         return $c->render(json => { items => [ map { { %{ _card_summary($_) }, trashed => ($_->{card}->trashed // '') } } @$rows ], total => scalar @$rows, days => $c->app->trash_days });
-    });
+    }, trash => 1);
 }
 sub api_restore ($c) {
     return $c->_api_page(sub {
@@ -1277,7 +1394,7 @@ sub _tiers_param ($c) {
 sub api_duplicates ($c) {
     return $c->_api_page(sub {
         my $want = $c->_tiers_param // return $c->_jerr(400, 'tier is sure, likely, ai or all (several with commas); sure and likely when left out');
-        my @rules = @{ $c->duplicates };
+        my @rules = map { +{ %$_ } } @{ $c->duplicates };      # copies: the AI's verdicts go on these, not on the cache's pairs
         my $answer = sub ($ai_pairs = undef, $meta = undef) {
             my @items = ((grep { $want->{ $_->{tier} } } @rules), @{ $ai_pairs // [] });
             my %n; $n{ $_->{tier} }++ for @items;
@@ -1321,19 +1438,47 @@ sub api_merge ($c) {
     return $c->_api_page(sub {
         my $b = $c->_jbody // return;
         my ($keep, $drop) = $c->_two_cards($b, 'keep', 'drop') or return;
-        my $ok = eval { $c->_absorb_and_trash($keep, $drop) };
-        return $c->_jerr(($@ =~ /changed somewhere else/ ? 409 : 503), _clean($@)) unless $ok;
-        return $c->render(json => { ok => \1, kept => _card_json(_row({ %$keep })), dropped => $drop->{uid}, trashed => \1, days => $c->app->trash_days });
+        my $kept = eval { $c->_absorb_and_trash($keep, $drop) };
+        return $c->_jerr(($@ =~ /changed somewhere else/ ? 409 : 503), _clean($@)) unless $kept;
+        return $c->render(json => { ok => \1, kept => _card_json($kept), dropped => $drop->{uid}, trashed => \1, days => $c->app->trash_days });
     });
 }
 sub api_merge_all ($c) {
     return $c->_api_page(sub {
         my $b = $c->_jbody // return;
         my $tier = _tier_param($b->{tier} // 'sure') // return $c->_jerr(400, 'tier is sure (the default) or likely; the AI\'s pairs are never merged in bulk');
-        my $r = eval { $c->_merge_all($tier) };
-        return $c->_jerr(503, _clean($@)) unless $r;
-        return $c->render(json => { ok => \1, %$r });
+        return $c->_merge_all_p($tier)->then(sub ($t) {
+            return $c->render(json => { ok => \1, %{ $t->{answer} } }) if $t->{inline};
+            return $c->render(json => { ok => \1, %{ $c->_merge_json($t->{row}) } }, status => 202);
+        }, sub ($e) { return ref $e eq 'ARRAY' ? $c->_jerr(@$e) : $c->_jerr(503, _clean($e)) });
     });
+}
+# a person's background Merge all runs: the list, one (with every pair's result), the cancel
+sub api_merges ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $id = $c->my_id // return $c->_jerr(403, 'No account for this request.');
+    my $limit = ($c->param('limit') // '') =~ /^\d+$/ ? $c->param('limit') + 0 : 20;
+    my @rows = eval { $c->app->merges->list($id, limit => $limit) };
+    return $c->_jerr(503, 'The merge runs are not available right now (the database did not answer).') if $@;
+    return $c->render(json => { items => [ map { $c->_merge_json($_) } @rows ], total => scalar @rows });
+}
+sub api_merge_status ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $id = $c->my_id // return $c->_jerr(403, 'No account for this request.');
+    my $row = eval { $c->app->merges->get($c->param('id'), $id) };
+    return $c->_jerr(503, 'The merge runs are not available right now (the database did not answer).') if $@;
+    return $c->_jerr(404, 'No such merge.') unless $row;
+    return $c->render(json => $c->_merge_json($row, 1));
+}
+sub api_merge_cancel ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $id = $c->my_id // return $c->_jerr(403, 'No account for this request.');
+    my $row = eval { $c->app->merges->get($c->param('id'), $id) };
+    return $c->_jerr(503, 'The merge runs are not available right now (the database did not answer).') if $@;
+    return $c->_jerr(404, 'No such merge.') unless $row;
+    return $c->_jerr(409, "The merge is $row->{state} already: nothing to cancel.", state => $row->{state}) unless $row->{state} =~ /^(?:queued|running)$/;
+    eval { $c->app->merges->cancel($row->{merge_id}, $id) } or return $c->_jerr(409, 'The merge ended meanwhile: nothing to cancel.');
+    return $c->render(json => $c->_merge_json($c->app->merges->get($row->{merge_id}, $id), 1));
 }
 sub api_not_duplicates ($c) {
     return $c->_api_page(sub {
@@ -1428,7 +1573,8 @@ sub api_ai_consent ($c) {
     my $st = $c->ai_state;
     my $notice = { notice => Hearth::Contacts::AI::Consent::notice_body(), sha => Hearth::Contacts::AI::Consent::notice_sha256() };
     if ($m eq 'GET') {
-        return $c->render(json => { available => (($st->{mode} eq 'on' || $st->{mode} eq 'consent') ? \1 : \0), agreed => ($st->{mode} eq 'on' ? \1 : \0), mode => $st->{mode}, %$notice });
+        return $c->render(json => { available => (($st->{mode} eq 'on' || $st->{mode} eq 'consent') ? \1 : \0), agreed => ($st->{mode} eq 'on' ? \1 : \0), mode => $st->{mode}, %$notice,
+                                    ($st->{why} ? (why => $st->{why}, fix => $st->{fix}) : ()) });
     }
     return $c->_jerr(503, 'no AI here: this server has no AI service for the contacts') if $st->{mode} eq 'off' || $st->{mode} eq 'unconfigured';
     my $id = $c->current->{account_id};
@@ -1796,18 +1942,26 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 %= include '_toolbar'
 <h2 class="hd">Merge &amp; fix <small>(<%= scalar @$pairs %>)</small></h2>
 <p class="meta">Contacts that may be one person, in three tiers. Merge keeps the older card and adds the other's emails, phones, addresses, labels and notes to it; the other goes to the trash. Not duplicates remembers that on both cards, and the pair is not proposed again in any tier.</p>
+% if ($run) {
+<p class="banner banner--info merge-running">A Merge all of the <%= $run->{tier} %> tier is <%= $run->{state} eq 'queued' ? 'waiting to start' : 'running' %>: <%= $run->{summary} %>. <a href="/merge/runs/<%= $run->{merge_id} %>">Follow it</a>.</p>
+% }
+% if (my $nc = 0 + grep { $_ } values %$crowded) {
+%   my $groups = 0; $groups += $_ for values %$crowded;
+<p class="hint crowded"><%= $groups %> group<%= $groups == 1 ? '' : 's' %> of more than <%= Hearth::Contacts::Duplicates::CROWD() %> contacts sharing one phone number, email address, name or company detail <%= $groups == 1 ? 'is' : 'are' %> left out: something that many contacts share (a switchboard, a team address) says nothing about one person.</p>
+% }
 % my %intro = (sure => 'They share an email address, a phone number or a name.', likely => 'A rule of thumb says they look like one person; read why before merging.');
 % for my $tier (qw(sure likely)) {
 % my $list = $tier eq 'sure' ? $sure : $likely;
+% my $bg = !$merge_inline->{$tier};
 <section class="tier" id="<%= $tier %>" aria-labelledby="tier-<%= $tier %>">
 <h3 id="tier-<%= $tier %>"><%= ucfirst $tier %> <small>(<%= scalar @$list %>)</small></h3>
-<p class="hint"><%= $intro{$tier} %><%= $tier eq 'sure' && @$list > 1 ? ' Merge all sure pairs does every one of them in order, the older card kept each time.' : '' %></p>
-% if ($tier eq 'sure' && @$list > 1) {
+<p class="hint"><%= $intro{$tier} %><%= $tier eq 'sure' && @$list > 1 ? ' Merge all sure pairs does every one of them in order, the older card kept each time' . ($bg ? ', in the background: this page follows it and you may leave it.' : '.') : '' %></p>
+% if ($tier eq 'sure' && @$list > 1 && !$run) {
 <form method="post" action="/merge/all" class="all" onsubmit="return confirm('Merge all <%= scalar @$list %> sure pairs? The older card of each pair is kept; the other goes to the trash.')"><input type="hidden" name="tier" value="sure"><input type="hidden" name="confirm" value="yes"><button type="submit" class="btn btn-sm">Merge all <%= scalar @$list %> sure pairs</button></form>
 % }
 % if (@$list) {
 <ul class="pairs">
-% for my $p (@$list) {
+% for my $p (@$list > $shown_max ? @$list[ 0 .. $shown_max - 1 ] : @$list) {
 <li data-a="<%= $p->{a}{uid} %>" data-b="<%= $p->{b}{uid} %>"><div class="two">
 % for my $r ($p->{a}, $p->{b}) {
 <div><%= include '_avatar', r => $r %><div><a href="<%= card_url($r) %>?back=/merge"><%= $r->{name} %></a><%= $r eq $p->{a} ? ' (kept)' : '' %><div class="d"><%= join ' · ', grep { length } (map { $_->{value} } @{ $r->{emails} }, @{ $r->{tels} }), $r->{job} %></div></div></div>
@@ -1823,6 +1977,9 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 </div><div class="sugg" hidden></div></li>
 % }
 </ul>
+% if (@$list > $shown_max) {
+<p class="hint more-pairs">And <%= @$list - $shown_max %> more <%= $tier %> pair<%= @$list - $shown_max == 1 ? '' : 's' %>: the first <%= $shown_max %> are shown<%= $tier eq 'sure' ? '; Merge all takes every one' : '' %>.</p>
+% }
 % } else {
 <p class="hint empty-tier">Nothing in this tier<%= $tier eq 'sure' && $marked ? ' (pairs marked Not duplicates are left alone)' : '' %>.</p>
 % }
@@ -1833,6 +1990,13 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 <h3 id="tier-ai">The AI thinks <small id="ai-count"></small></h3>
 % if ($ai->{mode} eq 'unconfigured') {
 <p class="hint ai-off">The AI is not set up on this server, so there is no third tier here: the two above are the rules' work.</p>
+%   if ($ai->{why} && @{ $ai->{why} }) {
+<div class="hint ai-why"><p>For you as an administrator -- why: <%= join('; ', @{ $ai->{why} }) %>.</p>
+%     if (@{ $ai->{fix} // [] }) {
+<p>To turn it on: <%= join('; ', @{ $ai->{fix} }) %>. <code>sudo hearth contacts ai</code> on the node says the same; docs/contacts.md "The AI tier" has the settings.</p>
+%     }
+</div>
+%   }
 % } elsif ($ai->{mode} eq 'unavailable') {
 <p class="hint ai-off">The AI is not available right now (the database that keeps your agreement did not answer).</p>
 % } elsif ($ai->{mode} eq 'consent') {
@@ -1943,6 +2107,47 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 <div class="empty"><p class="empty__title">No birthdays yet.</p><p>Open a contact, <strong>Edit</strong>, and fill in the birthday (<code>YYYY-MM-DD</code>, or <code>--MM-DD</code> without the year); the ones a phone keeps come along on their own.</p></div>
 % }
 </main>
+
+@@ merge_run.html.ep
+% layout 'contacts', title => 'Merge all', where => 'merge';
+% my $r = $run;
+% my $open = $r->{state} eq 'queued' || $r->{state} eq 'running';
+% my $pill = $r->{state} eq 'done' ? 'pill--ok' : $r->{state} eq 'failed' ? 'pill--error' : $r->{state} eq 'cancelled' ? 'pill--warn' : 'pill--info';
+% my %word = (done => 'done', running => 'merging', queued => 'waiting to start', failed => 'failed', cancelled => 'cancelled');
+<main class="app__main">
+%= include '_toolbar'
+<h2 class="hd">Merge all <small>(<%= $r->{tier} %>)</small></h2>
+<div class="panel import-card merge-run" id="merge-<%= $r->{merge_id} %>" data-merge="<%= $r->{merge_id} %>" data-state="<%= $r->{state} %>">
+<div class="panel__body">
+<p><strong><%= $r->{pairs_found} %> <%= $r->{tier} %> pair<%= $r->{pairs_found} == 1 ? '' : 's' %></strong> <small class="meta">(<%= ($r->{asked_at} // '') =~ s/T/ /r =~ s/:\d\dZ$//r %>)</small> <span class="pill <%= $pill %> merge-state"><%= $word{ $r->{state} } // $r->{state} %></span></p>
+% if ($open) {
+%   my $p = $r->{progress};
+<div class="progress" aria-hidden="true"><div class="progress__bar merge-bar" style="width:<%= $p->{total} ? int(100 * $p->{done} / $p->{total}) : 0 %>%"></div></div>
+<p class="hint merge-progress"><%= $r->{state} eq 'queued' ? 'Merging in the background: it starts within the minute.' : "Merging in the background: $p->{done} of $p->{total} pairs done ($r->{merged} merged, $r->{skipped} skipped)." %></p>
+<form method="post" action="/merge/runs/<%= $r->{merge_id} %>/cancel"><button type="submit" class="btn btn-ghost btn-sm">Stop</button></form>
+<p class="hint">Each merge writes the kept card first and moves the other to the trash only after it: stopping at any point loses no contact. The pairs merged so far stay merged.</p>
+% } elsif ($r->{state} eq 'failed') {
+<p class="banner banner--error"><%= $r->{error} // 'The merge failed.' %></p>
+<p class="meta merge-summary"><%= $r->{summary} %> before it stopped.</p>
+% } else {
+<p class="merge-summary"><%= $r->{summary} %>.</p>
+% }
+% if (@{ $r->{reasons} // [] }) {
+<details<%= $open ? '' : ' open' %>><summary class="hint">Skipped (<%= scalar @{ $r->{reasons} } %><%= $r->{skipped} > @{ $r->{reasons} } ? ' of ' . $r->{skipped} : '' %>)</summary><ul class="import-errors">
+%   for my $why (@{ $r->{reasons} }) {
+<li><%= $why %></li>
+%   }
+</ul></details>
+% }
+</div></div>
+<div class="bar"><a class="btn btn-ghost" href="/merge">Back to Merge &amp; fix</a><a class="btn btn-ghost" href="/">The contacts</a></div>
+</main>
+% if ($open) {
+<script>
+// repainted every few seconds while it runs: the page again, as the import's card does
+setTimeout(function () { location.reload(); }, 3000);
+</script>
+% }
 
 @@ import.html.ep
 % layout 'contacts', title => ($one ? 'Import ' . $one->{file} : 'Import'), where => 'import';

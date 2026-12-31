@@ -16,14 +16,20 @@ use parent 'Hearth::Calendar::DAV';
 #   $dav->delete($email, $href, etag => $e)         { status, stale, gone }
 #   $dav->mkaddressbook($email, $href, $name)       { status } or { exists => 1 }   (an extended MKCOL, RFC 5689)
 #   $dav->warm($email, $href, timeout => 600)       Radicale reads (and caches) every card of the book: the seconds it took
+#   $dav->sync($email, $href, $token)               what changed in the book since $token (RFC 6578 sync-collection):
+#                                                   { token, full => 0|1, changed => [ { href, etag, vcf } ], removed => [ href ] };
+#                                                   no token, or one Radicale no longer knows: every card, full => 1
+#   $dav->sync_p($email, $href, $token)             the same as a Mojo::Promise, over a non-blocking request (the page's daemon)
+#   $dav->books_p($email)                           addressbooks() as a promise
 
 my %NS = (D => 'DAV:', CR => 'urn:ietf:params:xml:ns:carddav');
+sub new ($class, %o) { my $self = $class->SUPER::new(%o); $self->{http_p} = $o{http_p} if $o{http_p}; return $self }
 
 # the account's address books: href is the collection's path (/ann%40example.com/contacts/), slug its last segment
 sub addressbooks ($self, $email) {
-    my $r = $self->request($email, 'PROPFIND', Hearth::Calendar::DAV::user_path($email), depth => 1, body => <<'XML');
-<D:propfind xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav"><D:prop><D:resourcetype/><D:displayname/></D:prop></D:propfind>
-XML
+    return _books_answer($self->request($email, 'PROPFIND', Hearth::Calendar::DAV::user_path($email), depth => 1, body => _books_body()));
+}
+sub _books_answer ($r) {
     return [] if $r->{status} == 404;
     Hearth::Calendar::DAV::_fail('PROPFIND', $r) unless $r->{status} == 207;
     my $xpc = Hearth::Calendar::DAV::_xpc($r->{content});
@@ -54,6 +60,78 @@ XML
     }
     return \@c;
 }
+
+# ---- what changed: a sync-collection REPORT (RFC 6578) -------------------------------------------------------------------
+# Radicale answers a token-less sync with every card and a token; with the token, only the cards written since (address-data
+# and etag) and the ones gone (a response with a 404 status); a token it no longer knows is refused with 403 valid-sync-token,
+# and the sync starts over from nothing. Measured on Radicale 3.6 with 5,250 cards: every card 2.0 s (the addressbook-query
+# REPORT: 2.5 s), nothing changed 0.5 s.
+sub _sync_body ($token) {
+    my $t = defined $token && length $token ? '<D:sync-token>' . ($token =~ s/&/&amp;/gr =~ s/</&lt;/gr) . '</D:sync-token>' : '<D:sync-token/>';
+    return qq{<?xml version="1.0" encoding="utf-8"?><D:sync-collection xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav">$t<D:sync-level>1</D:sync-level><D:prop><D:getetag/><CR:address-data/></D:prop></D:sync-collection>};
+}
+# the 207's content -> { token, changed, removed }
+sub parse_sync ($content) {
+    my $xpc = Hearth::Calendar::DAV::_xpc($content);
+    my (@changed, @removed);
+    for my $resp ($xpc->findnodes('/D:multistatus/D:response')) {
+        my $href = $xpc->findvalue('D:href', $resp);
+        next unless length $href && $href !~ m{/$};
+        my $st = $xpc->findvalue('D:status', $resp);
+        if ($st =~ /\b404\b/) { push @removed, $href; next }
+        my $vcf = $xpc->findvalue('D:propstat/D:prop/CR:address-data', $resp);
+        next unless length $vcf;
+        push @changed, { href => $href, etag => $xpc->findvalue('D:propstat/D:prop/D:getetag', $resp), vcf => $vcf };
+    }
+    return { token => $xpc->findvalue('/D:multistatus/D:sync-token'), changed => \@changed, removed => \@removed };
+}
+sub _sync_answer ($r, $had_token) {
+    return undef if $had_token && ($r->{status} == 403 || $r->{status} == 409);       # valid-sync-token: start over
+    Hearth::Calendar::DAV::_fail('REPORT sync-collection', $r) unless $r->{status} == 207;
+    my $s = parse_sync($r->{content});
+    $s->{full} = $had_token ? 0 : 1;
+    return $s;
+}
+sub sync ($self, $email, $href, $token = undef) {
+    my $had = defined $token && length $token;
+    my $r = $self->request($email, 'REPORT', $href, depth => 0, body => _sync_body($had ? $token : undef));
+    return _sync_answer($r, $had) // $self->sync($email, $href, undef);
+}
+
+# ---- the same, without blocking: a request on the daemon's own event loop (Mojo::UserAgent), so a page that waits for
+# Radicale leaves the loop free for every other request (the metrics, /healthz, another person's page). Radicale may take
+# a minute to read a book of thousands of cards the first time: the timeout is long, the page shows what it has meanwhile.
+# http_p: ($method, $url, \%headers, $body) -> a promise of { status, headers, content }, a fake in tests.
+sub ua ($self) {
+    return $self->{ua} //= do { require Mojo::UserAgent; Mojo::UserAgent->new(max_redirects => 0, connect_timeout => 5, inactivity_timeout => 300, request_timeout => 300) };
+}
+sub _http_p ($self, $method, $url, $headers, $body) {
+    return $self->{http_p}->($method, $url, $headers, $body) if $self->{http_p};
+    return $self->ua->start_p($self->ua->build_tx($method => $url => $headers => (defined $body ? $body : ())))->then(sub ($tx) {
+        my $res = $tx->result;
+        my %h = map { lc($_) => $res->headers->header($_) } @{ $res->headers->names };
+        return { status => $res->code, headers => \%h, content => $res->body };
+    });
+}
+sub request_p ($self, $email, $method, $path, %o) {
+    my %h = ('X-Remote-User' => lc $email, %{ $o{headers} // {} });
+    $h{Depth} = $o{depth} if defined $o{depth};
+    $h{'Content-Type'} = $o{type} // 'application/xml; charset=utf-8' if defined $o{body};
+    my $body = $o{body};
+    utf8::encode($body) if defined $body && utf8::is_utf8($body);
+    return $self->_http_p($method, $self->{base} . $path, \%h, $body)->then(sub ($r) { $r->{headers} //= {}; return $r });
+}
+sub sync_p ($self, $email, $href, $token = undef) {
+    my $had = defined $token && length $token;
+    return $self->request_p($email, 'REPORT', $href, depth => 0, body => _sync_body($had ? $token : undef))->then(sub ($r) {
+        my $s = _sync_answer($r, $had);
+        return $s // $self->sync_p($email, $href, undef);
+    });
+}
+sub books_p ($self, $email) {
+    return $self->request_p($email, 'PROPFIND', Hearth::Calendar::DAV::user_path($email), depth => 1, body => _books_body())->then(sub ($r) { return _books_answer($r) });
+}
+sub _books_body () { return qq{<D:propfind xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav"><D:prop><D:resourcetype/><D:displayname/></D:prop></D:propfind>\n} }
 
 # a card is text/vcard, not text/calendar: the parent's put with the other type
 sub put ($self, $email, $href, $vcf, %o) {

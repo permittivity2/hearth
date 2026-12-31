@@ -10,7 +10,7 @@
     hearth-cli 2fa status | enrol | confirm [<code>] | disable              the second factor: the authenticator app
     hearth-cli 2fa mail on | off | send | recovery-codes | confirm-address  the code by mail, a mailed code for this session, new recovery codes
     hearth-cli 2fa browsers | forget <id> | forget --all                    the trusted browsers
-    hearth-cli contacts merge-all [--tier sure|likely] [--yes]              Merge & fix: every pair of a tier, after a confirm
+    hearth-cli contacts merge-all [--tier sure|likely] [--yes] [--wait]     Merge & fix: every pair of a tier, after a confirm
     hearth-cli contacts ai-consent [--agree|--withdraw]                      the contacts' AI notice: read it, agree, withdraw
     hearth-cli ai consent <use> [--agree|--withdraw]                          one use of the AI (search, calendar, calendar-auto, contacts):
                                                                             its notice read, agreed to after a yes, or withdrawn
@@ -478,7 +478,25 @@ def cmd_contacts_merge_all(args, ctx):
         if not confirmed(f"Merge these {len(pairs)} {tier} pair{'s' if len(pairs) != 1 else ''}? The older card of each is kept, the other goes to the trash [y/N] "):
             ctx.say("nothing merged", {"ok": True, "tier": tier, "merged": 0, "skipped": 0, "reasons": [], "pairs": [], "cancelled": True})
             return 0
-    _, body, _ = session.call("POST", "/api/v1/contacts/merge/all", json={"tier": tier})
+    status, body, _ = session.call("POST", "/api/v1/contacts/merge/all", json={"tier": tier})
+    # many pairs: the server merges them in the background (202 with the run); --wait follows it to the end
+    if status == 202 and isinstance(body, dict) and body.get("merge_id") is not None:
+        if not getattr(args, "wait", False):
+            ctx.say(f"merging {body.get('pairs_found')} {tier} pair{'s' if body.get('pairs_found') != 1 else ''} in the background as run {body.get('merge_id')}; "
+                    f"{PROG} contacts merge-status {body.get('merge_id')} follows it (or --wait next time)", body)
+            return 0
+        where = body.get("status_path") or f"/api/v1/contacts/merges/{body['merge_id']}"
+        if not ctx.json:
+            print(f"merging in the background as run {body['merge_id']}; waiting ...", file=sys.stderr)
+        while isinstance(body, dict) and body.get("state") in ("queued", "running"):
+            time.sleep(2)
+            _, body, _ = session.call("GET", where)
+            p = (body or {}).get("progress") or {}
+            if not ctx.json and p.get("total"):
+                print(f"  {p.get('done', 0)} of {p['total']} pairs done", file=sys.stderr)
+        if isinstance(body, dict) and body.get("state") in ("failed", "cancelled"):
+            ctx.say(f"the merge {'failed: ' + (body.get('error') or 'no reason given') if body.get('state') == 'failed' else 'was cancelled'} ({body.get('summary')})", body)
+            return 1
     if ctx.json:
         ctx.emit(body)
         return 0
@@ -1292,6 +1310,7 @@ def build_parser(index=None, profile_names=None):
         p = parsers[("contacts",)].add_parser("merge-all", help="merge every pair of a tier (sure by default), after showing them and asking", description="Merge & fix's best effort: every pair of the tier merged in order, the older card kept each time. The pairs are shown and a yes asked for, unless --yes.")
         p.add_argument("--tier", choices=["sure", "likely"], default="sure", help="sure (the default) or likely; the AI's pairs are never merged in bulk")
         p.add_argument("--yes", action="store_true", help="do not ask")
+        p.add_argument("--wait", action="store_true", help="when the server merges in the background (many pairs), follow the run to its end and print the counts")
         p.set_defaults(func=cmd_contacts_merge_all)
     if ("contacts",) in parsers and "contacts-ai-consent" in ids:
         p = parsers[("contacts",)].add_parser("ai-consent", help="the contacts' AI notice: print it and ask to agree; --agree, --withdraw", description="The notice that says what the contacts' AI sends and to whom. Printed, then a yes asked for (--agree skips the question); --withdraw takes the agreement back.")

@@ -105,6 +105,7 @@ NAMES = {
     # ---- contacts-merge: Merge & fix (docs/contacts.md); merge-all and ai-consent are built-ins (cli.py: a confirm, the notice read first) ----
     "contacts-duplicates": ("contacts", "dups"), "contacts-merge": ("contacts", "merge"), "contacts-not-duplicates": ("contacts", "not-dups"),
     "contacts-merge-suggestion": ("contacts", "merge-suggest"),
+    "contacts-merges": ("contacts", "merges"), "contacts-merge-status": ("contacts", "merge-status"), "contacts-merge-cancel": ("contacts", "merge-cancel"),
     "contacts-merge-all": None, "contacts-ai-consent": None, "contacts-ai-agree": None, "contacts-ai-withdraw": None,
     # ---- end contacts-merge ----
     # BEGIN pim-contacts-identities: the trash for good, the photo; the identities (the webmail's From lines); the AI approvals

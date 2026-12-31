@@ -21,7 +21,10 @@ use Hearth::API::Abilities ();
 #   GET    /api/v1/contacts/imports/<id>/failed      contacts-import-failed  -> GET  /api/imports/<id>/failed   (text/vcard)
 #   GET    /api/v1/contacts/duplicates?tier=         contacts-duplicates      -> GET  /api/duplicates   (tier=ai: the AI's answer may take a while -- the long timeout)
 #   POST   /api/v1/contacts/merge {keep, drop}       contacts-merge           -> POST /api/merge
-#   POST   /api/v1/contacts/merge/all {tier}         contacts-merge-all       -> POST /api/merge/all
+#   POST   /api/v1/contacts/merge/all {tier}         contacts-merge-all       -> POST /api/merge/all   (200 done now, or 202: a run in the background)
+#   GET    /api/v1/contacts/merges?limit=            contacts-merges          -> GET  /api/merges
+#   GET    /api/v1/contacts/merges/<id>              contacts-merge-status    -> GET  /api/merges/<id>
+#   POST   /api/v1/contacts/merges/<id>/cancel       contacts-merge-cancel    -> POST /api/merges/<id>/cancel
 #   POST   /api/v1/contacts/merge/suggest {a, b}     contacts-merge-suggestion -> POST /api/merge/suggest   (the long timeout)
 #   POST   /api/v1/contacts/not-duplicates {a, b}    contacts-not-duplicates  -> POST /api/not-duplicates
 #   GET|POST|DELETE /api/v1/contacts/ai-consent      contacts-ai-consent | contacts-ai-agree | contacts-ai-withdraw -> /api/ai/consent
@@ -79,6 +82,10 @@ sub contacts_import_failed ($c) { my $id = import_id($c) // return; return relay
 sub contacts_duplicates ($c) { my $q = query($c); return relay($c, path => '/api/duplicates', query => $q, ($q =~ /\b(?:ai|all)\b/ ? (stream => 1) : ())) }
 sub contacts_merge ($c) { return relay($c, path => '/api/merge', method => 'POST', body => 1) }
 sub contacts_merge_all ($c) { return relay($c, path => '/api/merge/all', method => 'POST', body => 1) }
+sub merge_id ($c) { my $id = $c->param('merge_id') // ''; return $id if $id =~ /^\d{1,18}$/; $c->api_error(404, 'No such merge.'); return undef }
+sub contacts_merges ($c) { return relay($c, path => '/api/merges', query => query($c)) }
+sub contacts_merge_status ($c) { my $id = merge_id($c) // return; return relay($c, path => "/api/merges/$id") }
+sub contacts_merge_cancel ($c) { my $id = merge_id($c) // return; return relay($c, path => "/api/merges/$id/cancel", method => 'POST') }
 sub contacts_not_duplicates ($c) { return relay($c, path => '/api/not-duplicates', method => 'POST', body => 1) }
 sub contacts_merge_suggestion ($c) { return relay($c, path => '/api/merge/suggest', method => 'POST', body => 1, stream => 1) }
 sub contacts_ai_consent ($c) { return relay($c, path => '/api/ai/consent') }

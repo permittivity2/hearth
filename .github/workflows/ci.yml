@@ -838,6 +838,15 @@ jobs:
           curl -sS -b /tmp/jar -o /tmp/bulk.json -w "%{http_code}\n" -H "Host: contacts.example.com" -H "Origin: http://contacts.example.com" -F "file=@/tmp/bulk.vcf;type=text/vcard" http://127.0.0.1/api/import | grep -x 202 >/dev/null
           sudo hearth fleet requests run --quiet
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" "http://127.0.0.1/api/imports/$(python3 -c "import json; print(json.load(open('/tmp/bulk.json'))['import_id'])")" | python3 -c "import json, sys; d = json.load(sys.stdin); assert d['state'] == 'done' and d['added'] == 0 and d['skipped'] == 300, d"
+          # Merge all in the background (docs/contacts.md "Merge & fix"): 30 second cards of the bulk people (the same emails) make
+          # 30 sure pairs, more than a request merges itself: 202 with the run, the requests worker merges them, the run says done
+          for i in $(seq 1 30); do printf 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bulk Again %d\r\nEMAIL:bulk%d@example.org\r\nREV:2030-01-01T00:00:00Z\r\nEND:VCARD\r\n' $i $i; done > /tmp/again.vcf
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" -H "Origin: http://contacts.example.com" -F "file=@/tmp/again.vcf;type=text/vcard" http://127.0.0.1/api/import | python3 -c "import json, sys; d = json.load(sys.stdin); assert d['added'] == 30, d"
+          curl -sS -b /tmp/jar -o /tmp/merge.json -w "%{http_code}\n" -H "Host: contacts.example.com" -H "Origin: http://contacts.example.com" -H "Content-Type: application/json" -d '{"tier":"sure"}' http://127.0.0.1/api/merge/all | grep -x 202 >/dev/null
+          MID=$(python3 -c "import json; d = json.load(open('/tmp/merge.json')); assert d['state'] == 'queued' and d['pairs_found'] == 30 and d['job_id'] == d['merge_id'], d; print(d['merge_id'])")
+          sudo hearth fleet requests run --quiet
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/api/merges/$MID | python3 -c "import json, sys; d = json.load(sys.stdin); assert d['state'] == 'done' and d['merged'] == 30 and len(d['pairs']) == 30, d"
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/api/duplicates | python3 -c "import json, sys; d = json.load(sys.stdin); assert d['tiers']['sure'] == 0, d"
           # DNS-01 through the listener (docs/fleet.md): the box asks its own listener to publish a proof -- what the certbot
           # hook's `hearth dns challenge` does on a node without the dns feature (fleet.dns) -- the TXT record answers, clear
           # removes it, a name outside the realm is refused with 400 before anything runs

@@ -63,6 +63,10 @@ sub parse_vcards ($raw) {
     return @cards;
 }
 sub parse ($class, $text) { my ($c) = parse_vcards($text); return $c }
+# a copy to change: every property its own hash, its parameters their own lists (the original is left as it was)
+sub clone ($self) {
+    return bless { %$self, props => [ map { my $p = $_; +{ %$p, params => { map { $_ => [ @{ $p->{params}{$_} // [] } ] } keys %{ $p->{params} // {} } } } } @{ $self->{props} } ] }, ref $self;
+}
 sub new ($class, %o) {
     my $self = bless { version => $o{version} // '3.0', props => [] }, $class;
     $self->add('UID', $o{uid}) if defined $o{uid};
