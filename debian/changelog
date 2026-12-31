@@ -1,3 +1,34 @@
+hearthd (0.142.0) unstable; urgency=medium
+
+  * contacts, thousands of cards: the daemon keeps each account's parsed
+    cards in a cache fed by Radicale's sync-collection (only changes are
+    read, parsed in slices so the event loop is never held for seconds),
+    the duplicate search is near-linear (a name, number or address shared by
+    more than 8 cards no longer makes pairs; the page says how many groups
+    were left out), the Merge & fix page lists the first 200 pairs of a tier.
+    The list page of a 5,000-card book went from 15 s to about 1 s; the
+    Merge & fix page no longer runs the service out of memory.
+  * contacts: Merge all runs in the background when it is big (a job row,
+    saved place after every pair, resumable, Cancel, a status page);
+    `contacts-merge-all` answers 202 with {merge_id, status_path} for more
+    than 25 pairs (the small case answers as before); new abilities
+    contacts-merges, contacts-merge-status, contacts-merge-cancel;
+    hearth-cli contacts merge-all|merges|merge-status|merge-cancel.
+    Each merge writes the kept card first, then the other copy goes to the
+    Trash, then the card is deleted: a crash loses nothing. schema contacts/003.
+  * contacts: export as vCard (default), CSV (Google's columns plus UID; the
+    importer reads it back byte for byte) or a Markdown table:
+    /export/choose, ?format=vcf|csv|md with book, label, q, starred and bom;
+    contacts-export (API), hearth-cli contacts export.
+  * contacts AI: `hearth contacts ai` says why the AI tier is off on a node
+    and how to fix it; the Merge & fix page tells an administrator; the
+    doctor notes a realm that has an AI but a contacts node that cannot use
+    it.
+  * the import's warm-up now builds Radicale's sync history, so the first
+    view after a big import no longer waits (the import job takes a little
+    longer).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 31 Dec 2026 10:35:09 -0600
 hearthd (0.141.0) unstable; urgency=medium
 
   * chat: `deprovision --purge` (and the admin page's Delete) removes the
