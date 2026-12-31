@@ -12,9 +12,13 @@ JSON. -j prints the JSON the server sent, pretty, and nothing else, for jq or an
 """
 
 import json
+import re
 import sys
 
 SIZE_COLUMNS = ("size", "bytes")
+# control characters and escape sequences have no place on a terminal that prints what another person typed (a chat abuse
+# report's comment, a note's title): every C0 and C1 control but newline and tab becomes U+FFFD before it is printed
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # the names an envelope's list goes by when it is not `items` (the apps' own answers, relayed as they are)
 ENVELOPE_KEYS = ("notes", "versions", "notebooks", "mailboxes", "messages", "hits", "folders", "attachments", "shares", "links", "people")
 
@@ -82,10 +86,10 @@ def scalar(v):
     if isinstance(v, (int, float)):
         return str(v)
     if isinstance(v, str):
-        return v
+        return _CONTROL.sub("�", v)
     if isinstance(v, list) and all(isinstance(x, (str, int, float)) or x is None for x in v):
         return ", ".join(scalar(x) for x in v) if v else "-"
-    return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+    return _CONTROL.sub("�", json.dumps(v, ensure_ascii=False, separators=(",", ":")))
 
 
 def human_size(n):

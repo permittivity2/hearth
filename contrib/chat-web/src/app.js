@@ -59,7 +59,7 @@ function startWorker() {
     const p = waiting.get(d.id);
     if (!p) return;
     waiting.delete(d.id);
-    if (d.ok) p[0](d.value); else { const e = new Error(d.error.message); e.status = d.error.status; p[1](e); }
+    if (d.ok) p[0](d.value); else { const e = new Error(d.error.message); e.status = d.error.status; e.needs = d.error.needs; e.reason = d.error.reason; p[1](e); }
   };
   worker.onerror = () => fatal('The chat module stopped. Reload the page.');
 }
@@ -86,11 +86,12 @@ async function browserSession() {
   return id;
 }
 
+// the default name of this device: the browser's family only. The label travels in the signed device list, which the
+// relay hands to ANY signed-in account of the realm that looks the address up (not only the people one chats with), so
+// the default says nothing about the computer (no operating system, never the user-agent string).
 function browserLabel() {
   const ua = navigator.userAgent;
-  const b = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'A browser';
-  const o = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : '';
-  return o ? `${b} on ${o}` : b;
+  return /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'A browser';
 }
 
 // ---- start ------------------------------------------------------------------------------------------------------------
@@ -339,11 +340,16 @@ function animalPicker({ legend, onChange }) {
   const lid = nid('hc-animals');
   const wrap = h('div', { class: 'hc-animals', role: 'group', 'aria-labelledby': lid });
   const say = h('p', { class: 'sr-only', 'aria-live': 'polite' });
-  const chips = h('ol', { class: 'hc-picks', 'aria-label': 'Your animals, in order' });
+  const chips = h('ol', { class: 'hc-picks', 'aria-label': 'Your picks, in order' });
   const grid = h('div', { class: 'hc-grid' });
   const veil = h('div', { class: 'hc-veil', 'aria-hidden': 'true' }, 'Hidden while this page is in the background');
-  const undo = h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onclick: () => { picks.pop(); draw(); say.textContent = 'Removed the last animal'; } }, 'Undo last');
+  const undo = h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onclick: () => { picks.pop(); draw(); say.textContent = 'Removed the last pick'; } }, 'Undo last');
   const clr = h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onclick: () => { picks.length = 0; draw(); say.textContent = 'Cleared'; } }, 'Clear');
+  // the picked animals are masked by default, as a PIN is: the chips show their count and positions only, a picked
+  // button on the grid says "picked" without the name, the live region says "3 of 9"; "Show my picks" shows the names
+  const showId = nid('hc-show-picks');
+  let shown = false;
+  const showPicks = h('label', { class: 'check hc-picks-show', for: showId }, h('input', { id: showId, type: 'checkbox', onchange: (e) => { shown = e.target.checked; draw(); } }), ' Show my picks');
   let order = shuffle(ANIMALS.length);
   function drawGrid() {
     clear(grid);
@@ -352,13 +358,13 @@ function animalPicker({ legend, onChange }) {
       const taken = picks.includes(name);
       grid.appendChild(h('button', {
         type: 'button', class: ['hc-animal', taken && 'is-picked'], dataset: { animal: name }, disabled: taken || picks.length >= WEB_RULES.maxAnimals,
-        'aria-label': taken ? `${animalLabel(name)}, picked` : animalLabel(name),
+        'aria-label': taken ? (shown ? `${animalLabel(name)}, picked` : 'picked') : animalLabel(name),
         onclick: () => {
           if (picks.includes(name) || picks.length >= WEB_RULES.maxAnimals) return;
           picks.push(name);
           const at = [...grid.children].findIndex((b) => b.dataset.animal === name);
           draw();
-          say.textContent = `${animalLabel(name)}, ${picks.length} of ${WEB_RULES.minAnimals} to ${WEB_RULES.maxAnimals}`;
+          say.textContent = `${shown ? `${animalLabel(name)}, ` : ''}${picks.length} of ${WEB_RULES.minAnimals} to ${WEB_RULES.maxAnimals}`;
           const next = [...grid.children].slice(at).find((b) => !b.disabled) || [...grid.children].find((b) => !b.disabled);
           (next || undo).focus();
         },
@@ -367,8 +373,9 @@ function animalPicker({ legend, onChange }) {
   }
   function drawChips() {
     clear(chips);
-    picks.forEach((a, i) => chips.appendChild(h('li', { class: 'hc-chip' }, h('span', { class: 'hc-chip__n', 'aria-hidden': 'true' }, String(i + 1)), animalLabel(a))));
-    if (!picks.length) chips.appendChild(h('li', { class: 'hc-chip hc-chip--empty' }, 'No animals picked yet'));
+    picks.forEach((a, i) => chips.appendChild(h('li', { class: ['hc-chip', !shown && 'hc-chip--masked'] }, h('span', { class: 'hc-chip__n', 'aria-hidden': 'true' }, String(i + 1)),
+      shown ? animalLabel(a) : h('span', { class: 'hc-chip__dot', 'aria-label': `pick ${i + 1}` }, '●'))));
+    if (!picks.length) chips.appendChild(h('li', { class: 'hc-chip hc-chip--empty' }, 'Nothing picked yet'));
     undo.disabled = !picks.length; clr.disabled = !picks.length;
   }
   function draw() { drawChips(); drawGrid(); onChange && onChange(picks.slice()); }
@@ -392,7 +399,7 @@ function animalPicker({ legend, onChange }) {
   window.addEventListener('focus', show);
   onCleanup(() => { document.removeEventListener('visibilitychange', vis); window.removeEventListener('blur', hide); window.removeEventListener('focus', show); });
   append(wrap, h('p', { id: lid, class: 'hc-animals__legend' }, legend),
-    h('div', { class: 'hc-picks-row' }, chips, h('div', { class: 'hc-picks-actions' }, undo, clr)), say, h('div', { class: 'hc-grid-wrap' }, grid, veil));
+    h('div', { class: 'hc-picks-row' }, chips, h('div', { class: 'hc-picks-actions' }, undo, clr, showPicks)), say, h('div', { class: 'hc-grid-wrap' }, grid, veil));
   draw();
   return { el: wrap, value: () => picks.slice(), reset() { picks.length = 0; order = shuffle(ANIMALS.length); draw(); } };
 }
@@ -528,20 +535,38 @@ function setupScreen() {
   const existId = nid('hc-exist');
   const exist = S.existing ? h('input', { id: existId, type: 'checkbox', required: true }) : null;
   const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Set the passcode and start chat');
+  // replacing the account's chat identity when it has a second factor: the relay answers 403 {needs: "code"} and the page
+  // asks for a fresh code (the authenticator app, a mailed code or a recovery code), then publishes again with it
+  const codeId = nid('hc-code');
+  const code = h('input', { id: codeId, class: 'form-input', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 64 });
+  const codeRow = h('div', { class: 'form-row hc-code', hidden: true },
+    h('label', { class: 'form-label', for: codeId }, 'A fresh code from your second factor (your account has one: replacing your chat identity needs it)'), code,
+    h('p', { class: 'form-hint' }, 'Six digits from the authenticator app, a code mailed to you for this sign-in, or one of your recovery codes.'));
+  let created = false;     // the store on this browser is made; only the publication is left (register)
   const form = h('form', { class: 'hc-card hc-setup', 'aria-labelledby': 'hc-setup-title', novalidate: true, onsubmit: async (e) => {
     e.preventDefault();
     err.textContent = '';
-    const v = chooser.read();
-    if (v.error) { err.textContent = v.error; if (v.again) chooser.reset(); return; }
+    const v = created ? null : chooser.read();
+    if (v && v.error) { err.textContent = v.error; if (v.again) chooser.reset(); return; }
     if (!ack.checked) { err.textContent = 'Tick the box to say you understand that a forgotten passcode cannot be recovered.'; ack.focus(); return; }
     if (exist && !exist.checked) { err.textContent = 'Tick the box about your other chat device first.'; exist.focus(); return; }
+    if (!codeRow.hidden && !code.value.trim()) { err.textContent = 'Type the code from your second factor.'; code.focus(); return; }
     btn.disabled = true; btn.classList.add('is-loading'); btn.textContent = 'Setting up (a few seconds)…';
     try {
-      const info = await call('create', { kind: v.kind, text: v.text, window: v.window, wipeAfter: v.wipeAfter, label: label.value.trim() || browserLabel() });
+      const typed = codeRow.hidden ? undefined : code.value.trim();
+      let info;
+      if (created) info = await call('register', { code: typed });
+      else info = await call('create', { kind: v.kind, text: v.text, window: v.window, wipeAfter: v.wipeAfter, label: label.value.trim() || browserLabel(), code: typed });
       await arrive(info);
     } catch (e2) {
-      err.textContent = e2.message;
-      btn.disabled = false; btn.classList.remove('is-loading'); btn.textContent = 'Set the passcode and start chat';
+      // the relay answered (a status, 0 = unreachable): the store on this browser is made, only the publication is left
+      if (!created && e2.status !== undefined) created = true;
+      if (e2.needs === 'code') {
+        codeRow.hidden = false;
+        err.textContent = e2.reason === 'missing' ? 'Your account has a second factor: type a fresh code to replace your chat identity.' : e2.message;
+        code.value = ''; code.focus();
+      } else err.textContent = e2.message;
+      btn.disabled = false; btn.classList.remove('is-loading'); btn.textContent = created ? 'Publish my chat identity' : 'Set the passcode and start chat';
     }
   } },
   h('h1', { id: 'hc-setup-title' }, 'Set up chat on this browser'),
@@ -556,7 +581,9 @@ function setupScreen() {
   h('div', { class: 'banner banner--warn hc-warn' }, icon('warn', 18), h('div', null,
     h('p', null, h('strong', null, 'If you forget this passcode, the messages on this browser are gone.'), ' Hearth cannot recover them: the realm never has your passcode or your messages. A password reset does not bring them back.'),
     h('label', { class: 'check', for: ackId }, ack, ' I understand'))),
-  h('div', { class: 'form-row' }, h('label', { class: 'form-label', for: labelId }, 'Name of this browser (the people you chat with see it as one of your devices)'), label),
+  h('div', { class: 'form-row' }, h('label', { class: 'form-label', for: labelId }, 'Name of this browser'), label,
+    h('p', { class: 'form-hint' }, 'Anyone on this realm who looks your address up for chat can see this name (it is in your published device list), as can the realm. Keep it plain: a browser\'s name, not what the computer is.')),
+  codeRow,
   h('div', { class: 'form-actions' }, btn), err);
   return form;
 }
@@ -1024,7 +1051,8 @@ function verifyPageView() {
   const page = h('div', { class: 'hc-page' }, paneHead('Verify this page'));
   const body = h('div', { class: 'hc-section' },
     h('p', null, 'Chat’s encryption runs in this page, and ', h('strong', null, cfg.realm), ' serves the page every time you open it. Whoever runs the realm could serve a changed page that reads what you see. That risk is real for any web chat; the apps do not have it.'),
-    h('p', null, 'What you can check: the fingerprints (sha256) of the files this browser loaded, computed here, against the list the realm publishes and against the signed hashes of the hearth-chat-core release (', h('a', { href: 'https://github.com/permittivity2/hearth-chat-core', rel: 'noreferrer' }, 'its repository'), ').'),
+    h('p', null, 'What this page can check, and what it cannot: it computes the fingerprints (sha256) of the files this browser loaded and compares them with the list ', h('strong', null, 'this same realm'), ' publishes. That catches a file changed by accident or served broken. It is ', h('strong', null, 'not'), ' independent proof: a realm that served a changed page could also serve a matching list, and this check runs inside the page it checks.'),
+    h('p', null, 'The real check is from outside: note the list’s fingerprint below, then compare it with the one printed in the hearthd release notes for this web client version (', h('a', { href: 'https://github.com/permittivity2/hearth', rel: 'noreferrer' }, 'the hearth repository'), '), and the WebAssembly file’s with the signed SHA256SUMS of the hearth-chat-core release (', h('a', { href: 'https://github.com/permittivity2/hearth-chat-core', rel: 'noreferrer' }, 'its repository'), '). From a terminal: curl -s https://chat.', cfg.realm, '/app/version, then sha256sum each file.'),
     h('div', { class: 'spinner', role: 'status', 'aria-label': 'Computing' }));
   page.appendChild(body);
   (async () => {
@@ -1052,11 +1080,11 @@ function verifyPageView() {
     const commit = (/core_commit (\w+)/.exec(core) || [])[1] || '';
     clear(body);
     append(body,
-      h('div', { class: ['banner', allOk ? 'banner--ok' : 'banner--error'] }, allOk ? 'Every file this browser loaded matches the list the realm publishes.' : 'A file does not match the realm’s own list: do not trust this page. Reload; if it stays, tell the realm’s administrator.'),
+      h('div', { class: ['banner', allOk ? 'banner--ok' : 'banner--error'] }, allOk ? 'The files this browser loaded match the list this realm serves. That is all this page can prove: compare the list’s fingerprint below with the published one yourself.' : 'A file does not match the realm’s own list: do not trust this page. Reload; if it stays, tell the realm’s administrator.'),
       h('dl', { class: 'kv' },
         h('dt', null, 'Web client version'), h('dd', { class: 'mono' }, cfg.version || v.version || 'unknown'),
         h('dt', null, 'Chat core in this page'), h('dd', { class: 'mono' }, `${S.core || '?'}${commit ? ` (commit ${commit.slice(0, 12)})` : ''}`),
-        h('dt', null, 'The list’s sha256 (as the footer shows it)'), h('dd', { class: 'mono hc-hash' }, v.manifest_sha256 || '?', listSha === v.manifest_sha256 ? ' ✓ recomputed here' : ' (could not be recomputed here)'),
+        h('dt', null, 'The list’s sha256 — compare it with the hearthd release notes'), h('dd', { class: 'mono hc-hash' }, h('code', { class: 'hc-hash-full' }, v.manifest_sha256 || '?'), listSha === v.manifest_sha256 ? ' ✓ recomputed here from the list' : ' (could not be recomputed here)'),
         h('dt', null, 'hearthd on the realm'), h('dd', { class: 'mono' }, v.hearthd || '?')),
       h('div', { class: 'table-wrap' }, h('table', { class: 'table table--compact' }, h('thead', null, h('tr', null, h('th', null, 'File'), h('th', null, 'sha256 the realm lists'), h('th', null, 'This browser'))), h('tbody', null, rows))),
       h('p', { class: 'form-hint' }, 'The WebAssembly file’s fingerprint is of the very bytes the chat module was started from. To compare with the core release, look for these sha256 values in its SHA256SUMS.'));

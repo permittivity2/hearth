@@ -20,3 +20,14 @@ def test_facts_flatten_one_level_and_show_json_for_the_rest():
 
 def test_scalars():
     assert render.scalar(None) == "-" and render.scalar(True) == "yes" and render.scalar(3.5) == "3.5" and render.scalar([]) == "-"
+
+
+def test_control_characters_never_reach_the_terminal():
+    # a chat abuse report's comment (or any text another person typed) is printed in table mode: escape sequences that
+    # would retitle the terminal, move the cursor or write the clipboard become U+FFFD; newline and tab stay
+    nasty = "links\x1b]0;owned\x07 \x1b[2J\x9b31m here\ttab\nline"
+    assert render.scalar(nasty) == "links�]0;owned� �[2J�31m here\ttab\nline"
+    text = render.table([{"report_id": 1, "comment": "\x1b[31mred\x1b[0m"}])
+    assert "\x1b" not in text and "�[31mred�[0m" in text
+    assert "\x1b" not in render.render({"items": [{"comment": "\x1b]52;c;ZXZpbA==\x07"}], "total": 1})
+    assert "\x1b" not in render.facts({"comment": "\x1b[1m", "deep": {"x": "\x1b[2m"}})

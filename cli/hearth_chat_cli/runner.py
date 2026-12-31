@@ -127,8 +127,10 @@ class Chat:
             a += ["--new-passcode-fd", str(self.new_passcode_fd)]
         if self.new_passcode_file:
             a += ["--new-passcode-file", self.new_passcode_file]
-        # tests only (the sandbox proof): a resolver override, the minimum key derivation, another data directory
-        extra = os.environ.get("HEARTH_CHAT_EXTRA_ARGS")
+        # tests only (the sandbox proof): a resolver override, the minimum key derivation, another data directory -- read
+        # only when HEARTH_CHAT_TEST=1 says this is a test, so nothing in a person's environment can add arguments to the
+        # program that holds their keys
+        extra = os.environ.get("HEARTH_CHAT_EXTRA_ARGS") if os.environ.get("HEARTH_CHAT_TEST") == "1" else None
         if extra:
             a += extra.split()
         return a

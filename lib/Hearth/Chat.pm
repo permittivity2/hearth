@@ -24,16 +24,19 @@ use Time::HiRes ();
 #       balance: hash                   # how the edges share chat.<bd> over the chat nodes (default hash: sticky per client address)
 #       preview: false                  # true: the relay answers (stage M0 of the chat plan: sandboxes only)
 #       epoch_lag: 5                    # how many epochs back a message may be made and still be accepted
-#       max_body_kb: 1024               # the largest commit, Welcome or message the relay stores
+#       max_body_kb: 1024               # the largest commit or Welcome the relay stores
+#       max_message_kb: 256             # the largest application message (the core's padded envelope of a 64 KiB text fits)
+#       max_undelivered_mb: 64          # bytes of one account's posts kept for devices that have not fetched them; past it 429
 #       retention_days: 30              # a post every device has not acked is deleted after this many days (DECIDE 8)
 #       attachment_days: 45             # an attachment's ciphertext (stage M3) after this many
 #       max_members: 50                 # people in one conversation
-#       limits: { conversations_per_day: 50, messages_per_minute: 120, lookups_per_hour: 200, reports_per_day: 20 }   # per account; 0 = none
+#       limits: { conversations_per_day: 50, messages_per_minute: 120, lookups_per_hour: 200, reports_per_day: 20,   # per account; 0 = none
+#                 claims_per_person_hour: 6, claims_per_person_day: 20, identity_replacements_per_hour: 1 }
 #       max_connections: 2000           # live connections (long polls + WebSockets) one chat daemon holds
 #       max_connections_per_account: 30
 #       notify: true                    # a content-free `chat` notification to the other accounts' devices on a post
 #       web_dir: /usr/share/hearth/chat-web   # the web client's files and their manifest (Hearth::Chat::Web)
-#       max_schema_mb: 2048             # the doctor notes a chat schema larger than this
+#       max_schema_mb: 2048             # the doctor notes a chat schema past 70 % of this and calls one past 90 % a problem
 #
 #   hearth chat status | url | prune
 #
@@ -83,7 +86,7 @@ sub prepare ($self) {
 }
 sub reconcile ($self) { return ((delete $self->{migrated} ? () : $self->migrate), $self->SUPER::reconcile) }
 
-use constant NUMBERS => qw(epoch_lag max_body_kb retention_days attachment_days max_members max_connections max_connections_per_account wake_fallback_seconds max_schema_mb);
+use constant NUMBERS => qw(epoch_lag max_body_kb max_message_kb max_undelivered_mb retention_days attachment_days max_members max_connections max_connections_per_account wake_fallback_seconds max_schema_mb);
 use constant SLOW_DB_MS => 500;       # the doctor's note: one round trip to the realm's database slower than this
 sub check ($self) {
     my $r = $self->SUPER::check;
@@ -91,7 +94,7 @@ sub check ($self) {
     push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $f->{$_} && $f->{$_} !~ /^\d+$/ } NUMBERS;
     push @{ $r->{problems} }, 'preview must be true or false' if defined $f->{preview} && "$f->{preview}" !~ /^(?:true|false|yes|no|on|off|1|0)$/i;
     if (defined $f->{limits}) {
-        if (ref $f->{limits} ne 'HASH') { push @{ $r->{problems} }, 'limits is a map: conversations_per_day, messages_per_minute, lookups_per_hour, reports_per_day' }
+        if (ref $f->{limits} ne 'HASH') { push @{ $r->{problems} }, 'limits is a map: ' . join(', ', sort keys %{ +Hearth::Chat::Store::LIMITS }) }
         else {
             my %ok = map { $_ => 1 } keys %{ +Hearth::Chat::Store::LIMITS };
             push @{ $r->{problems} }, "limits.$_ is no limit (" . join(', ', sort keys %ok) . ')' for grep { !$ok{$_} } sort keys %{ $f->{limits} };
@@ -122,8 +125,15 @@ sub check ($self) {
     # older than retention + a day: the minute's clean-up is not running (it deletes those); a week: someone's device is away
     if ($age > ($days + 1) * 86400) { push @{ $r->{problems} }, sprintf('the oldest stored chat post is %d days old, past the retention of %d days: the minute\'s clean-up is not running (hearth fleet requests run)', $age / 86400, $days) }
     elsif ($age > 7 * 86400) { push @{ $r->{notes} }, sprintf('the oldest undelivered chat post is %d days old (%d posts wait for a device that has not come back; they go after %d days)', $age / 86400, $st->{undelivered}, $days) }
+    # the schema's size against max_schema_mb: a problem from 90 % (one account's posts can fill the realm's shared database;
+    # features.chat.max_undelivered_mb caps each account), a note from 70 %
     my $mb = defined $f->{max_schema_mb} && $f->{max_schema_mb} =~ /^\d+$/ ? $f->{max_schema_mb} : 2048;
-    push @{ $r->{notes} }, sprintf('the chat schema takes %d MB (more than max_schema_mb %d)', $st->{table_bytes} / 1048576, $mb) if $mb && $st->{table_bytes} > $mb * 1048576;
+    if ($mb && $st->{table_bytes} >= $mb * 1048576 * 0.9) {
+        push @{ $r->{problems} }, sprintf('the chat schema takes %d MB, %d %% of max_schema_mb %d: raise it, or find who stores so much (hearth-cli admin chat status; features.chat.max_undelivered_mb caps one account)', $st->{table_bytes} / 1048576, 100 * $st->{table_bytes} / ($mb * 1048576), $mb);
+    }
+    elsif ($mb && $st->{table_bytes} >= $mb * 1048576 * 0.7) {
+        push @{ $r->{notes} }, sprintf('the chat schema takes %d MB, %d %% of max_schema_mb %d', $st->{table_bytes} / 1048576, 100 * $st->{table_bytes} / ($mb * 1048576), $mb);
+    }
     push @{ $r->{notes} }, "$st->{open_reports} chat abuse report" . ($st->{open_reports} == 1 ? '' : 's') . ' wait for an administrator (admin-chat-reports)' if $st->{open_reports};
     return $r;
 }

@@ -23,7 +23,7 @@ set -u
 D=$(cd "$(dirname "$0")" && pwd)
 W=$D/w
 CA=/etc/hearth/tls/ca.crt
-export PYTHONPATH="$D/cli" HEARTH_CHAT_EXTRA_ARGS="--kdf-min" HEARTH_CHAT_NO_ALPHA_NOTICE=1
+export PYTHONPATH="$D/cli" HEARTH_CHAT_TEST=1 HEARTH_CHAT_EXTRA_ARGS="--kdf-min" HEARTH_CHAT_NO_ALPHA_NOTICE=1
 unset HEARTH_CHAT_BIN
 cmd=${1:?command}; shift
 

@@ -12,7 +12,7 @@ use Hearth::Chat::Store;
 
 my $pg = Pg::start(modules => [qw(identity chat)]) or plan skip_all => $Pg::why;
 my $dbh = $pg->{dbh};
-my $s = Hearth::Chat::Store->new(dbh => $dbh, epoch_lag => 2, max_body => 4096);
+my $s = Hearth::Chat::Store->new(dbh => $dbh, epoch_lag => 2, max_body => 4096, max_message => 4096);
 my $mk = sub ($email) { my ($id) = $dbh->selectrow_array('INSERT INTO identity.accounts (email) VALUES (?) RETURNING account_id', undef, $email); $id };
 my ($ann, $bob, $cat, $dan) = map { $mk->($_) } qw(ann@example.com bob@example.com cat@example.com dan@example.com);
 sub refused :prototype(&$$) ($code, $status, $what) { my $r = eval { $code->(); 1 } ? undef : $@; is ref $r eq 'HASH' ? $r->{status} : "lived ($r)", $status, $what; return $r }
@@ -43,9 +43,16 @@ is scalar @{ $claim->{key_packages} }, 2, 'one per device of bob';
 is_deeply [ sort map { $_->{device_id} } @{ $claim->{key_packages} } ], [ sort $b1->{device_id}, $b2->{device_id} ], 'both of bob\'s devices';
 is_deeply $claim->{missing}, ['nobody@example.com'], 'an unknown address is missing, nothing more said';
 is $s->kp_count($b1)->{count}, 2, 'handed out once';
-$s->kp_claim($a1, ['bob@example.com']) for 1 .. 2;
 my $lr = $s->kp_claim($a1, ['bob@example.com']);
-ok((grep { $_->{device_id} eq $b2->{device_id} && $_->{last_resort} } @{ $lr->{key_packages} }), 'none left: the last resort, again and again');
+ok((grep { $_->{device_id} eq $b2->{device_id} && $_->{last_resort} } @{ $lr->{key_packages} }), 'b2 has none left: its last resort');
+ok((grep { $_->{device_id} eq $b1->{device_id} && !$_->{last_resort} } @{ $lr->{key_packages} }), '...b1 still a fresh one');
+# the last resort goes to one claimer once an hour (chat 003; the review's finding 4: it went again and again)
+my $e = refused { $s->kp_claim($a1, ['bob@example.com']) } 429, 'bob\'s last resort again within the hour: refused';
+like $e->{error}, qr/had their last one this hour/, '...in words'; ok $e->{retry_after} >= 1, '...with the seconds to wait';
+is $s->kp_count($b1)->{count}, 1, 'and nothing of that call was handed out (b1 keeps its one)';
+$dbh->do(q{DELETE FROM chat.claims WHERE what = 'last_resort'});
+ok((grep { $_->{last_resort} } @{ $s->kp_claim($a1, ['bob@example.com'])->{key_packages} }), 'the next hour: the last resort again');
+is $s->kp_count($b1)->{count}, 0, 'b1\'s last fresh one went with it';
 my $own = $s->kp_claim($a1, ['ann@example.com']);
 is_deeply $own->{missing}, ['ann@example.com'], 'the claiming device never gets its own';
 
@@ -74,7 +81,15 @@ is $again->{seq}, $m1->{seq}, 'the same client_id again: the first post\'s numbe
 ok $again->{duplicate}, 'said to be a repeat';
 refused { $s->send_message($c1, $gid, epoch => 1, body => ct(), client_id => 'cid-0000009') } 404, 'a non-member may not post';
 refused { $s->send_message($a1, $gid, epoch => 2, body => ct(), client_id => 'cid-0000002') } 409, 'an epoch the conversation has not reached';
-refused { $s->send_message($a1, $gid, epoch => 1, body => 'x' x 5000, client_id => 'cid-0000003') } 413, 'over max_body';
+refused { $s->send_message($a1, $gid, epoch => 1, body => 'x' x 5000, client_id => 'cid-0000003') } 413, 'over max_message';
+{
+    # an application message's own cap (max_message, 256 KiB by default) is smaller than a commit's or a Welcome's (max_body)
+    my $t = Hearth::Chat::Store->new(dbh => $dbh, max_body => 8192, max_message => 2048);
+    refused { $t->send_message($a1, $gid, epoch => 1, body => 'x' x 3000, client_id => 'cid-0000003') } 413, 'a 3000-byte message over max_message 2048';
+    like +(refused { $t->commit($a1, $gid, epoch => 1, body => ct(9000)) } 413, 'a 9000-byte commit over max_body 8192')->{error}, qr/limit of 8192/, '...a commit is held to max_body';
+    $t = Hearth::Chat::Store->new(dbh => $dbh, max_body => 1000);
+    refused { $t->send_message($a1, $gid, epoch => 1, body => 'x' x 1500, client_id => 'cid-0000003') } 413, 'max_message is never more than max_body';
+}
 $s->send_message($b1, $gid, epoch => 1, body => ct(256), client_id => 'cid-b100001');
 $ch = $s->changes($b2, 0);
 is_deeply [ map { $_->{kind} } @{ $ch->{items} } ], [ qw(welcome app app) ], 'b2: the Welcome, ann\'s message, b1\'s';

@@ -23,7 +23,10 @@ export class Api {
     this.base = base; this.f = f; this.headers = headers; this.device = null;
   }
   async call(method, path, body, { signal } = {}) {
-    const headers = { accept: 'application/json', ...this.headers };
+    // x-hearth-chat on every call: the relay's browser door (the realm cookie) takes a write only with this custom header
+    // and this site's exact Origin -- a form post or fetch from any other origin, a sibling site of the realm included,
+    // cannot carry it without a CORS preflight the chat site never answers (docs/chat.md "The browser's door")
+    const headers = { accept: 'application/json', 'x-hearth-chat': '1', ...this.headers };
     if (body !== undefined) headers['content-type'] = 'application/json';
     if (this.device) headers['x-hearth-device'] = this.device;
     let res;
@@ -118,7 +121,7 @@ export class Engine {
       throw e;
     }
   }
-  async create({ kind, text, window, wipeAfter = 0 }) {
+  async create({ kind, text, window, wipeAfter = 0, code }) {
     if (this.store.exists()) throw new Error('a chat store exists on this browser already');
     if (!this.key) {
       this.key = await this.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -128,11 +131,14 @@ export class Engine {
     this.store.finish_create(await this.mix(ch), this.now(), this.boot);
     await this.persist();
     await this.cacheUnlock();
-    await this.register();
+    await this.register({ code });
     return this.info();
   }
-  // the server half of first use (again after a failure: the store knows whether it is done)
-  async register() {
+  // the server half of first use (again after a failure: the store knows whether it is done). `code`: when this browser
+  // REPLACES the account's chat identity (set up again) and the account has a second factor, the relay asks for a fresh
+  // code -- 403 {needs: "code"} -- and the page asks the person, then calls register({code}) (docs/chat.md "Setting chat
+  // up again"); a first identity, or a new device list under the same key, needs none
+  async register({ code } = {}) {
     let me = this.getJ('state', 'me');
     if (!me) {
       const d = await this.api.call('POST', '/devices', { label: this.label, kind: 'web' });
@@ -152,7 +158,7 @@ export class Engine {
         this.putJ('state', 'me', me);
         await this.persist();
       }
-      await this.api.call('PUT', '/identity', me.identity);
+      await this.api.call('PUT', '/identity', code ? { ...me.identity, code: String(code) } : me.identity);
       await this.api.call('POST', '/keypackages', JSON.parse(this.client.key_packages_body(KEY_PACKAGES)));
       me.published = true;
       delete me.identity;

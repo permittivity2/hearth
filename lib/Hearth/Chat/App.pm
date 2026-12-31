@@ -46,6 +46,12 @@ use Hearth::DB::Client;
 # base64 (bodies: standard with padding; conversation ids: base64url without padding, in paths too). Cursors are
 # opaque strings.
 #
+# The browser's door (the realm cookie, no bearer): a write must carry `Origin: https://chat.<bd>` EXACTLY (this site
+# itself; a page on notes.<bd> or any other sibling of the realm is refused, though the cookie is shared by them all) and
+# the header `X-Hearth-Chat: 1` (a browser sends a custom header across origins only after a CORS preflight, which this
+# site never answers, so a blind form post or fetch from elsewhere cannot carry it); the WebSocket's handshake checks the
+# Origin the same way. A bearer token is no browser's: nothing of this is asked of an app or hearth-cli.
+#
 #   GET /healthz   {"ok":true,"hearthd":"...","db":"ok","preview":false}
 
 use constant SOON => 'Coming end of Q1 2027 or before';
@@ -58,6 +64,8 @@ sub store ($self) {
     if (ref $s eq 'Hearth::Chat::Store') {
         $s->{epoch_lag} = $f->{epoch_lag} + 0 if defined $f->{epoch_lag} && $f->{epoch_lag} =~ /^\d+$/;
         $s->{max_body} = $f->{max_body_kb} * 1024 if defined $f->{max_body_kb} && $f->{max_body_kb} =~ /^\d+$/;
+        $s->{max_message} = $f->{max_message_kb} * 1024 if defined $f->{max_message_kb} && $f->{max_message_kb} =~ /^\d+$/;
+        $s->{max_undelivered} = $f->{max_undelivered_mb} * 1048576 if defined $f->{max_undelivered_mb} && $f->{max_undelivered_mb} =~ /^\d+$/;
         $s->{max_members} = $f->{max_members} + 0 if defined $f->{max_members} && $f->{max_members} =~ /^\d+$/;
         $s->{notify} = bool($f->{notify}) ? 1 : 0 if defined $f->{notify};
         if (ref $f->{limits} eq 'HASH') { for my $k (keys %{ +Hearth::Chat::Store::LIMITS }) { $s->{limits}{$k} = $f->{limits}{$k} + 0 if defined $f->{limits}{$k} && $f->{limits}{$k} =~ /^\d+$/ } }
@@ -219,6 +227,28 @@ sub web_file ($c) {
 
 sub fail ($c, $status, $error, %more) { $c->res->headers->cache_control('no-store'); $c->render(json => { error => $error, %more }, status => $status); return undef }
 sub no_such ($c) { return $c->fail(404, 'no such chat call') }
+
+# the browser's door, for a write (the class's rule in Hearth::App::Controller takes any page under the base domain; here it
+# is this site exactly, plus the custom header: docs/chat.md "The browser's door"). A bearer token: no browser, nothing asked.
+sub same_origin ($c) {
+    return 1 if ($c->req->headers->authorization // '') =~ /^Bearer\s/;
+    return $c->fail(403, 'this request did not come from the chat page itself (its Origin is not chat.' . ($c->app->base_domain // '') . ')') unless $c->from_this_site;
+    return $c->fail(403, 'a write from the chat page carries the header X-Hearth-Chat: 1') unless defined $c->req->headers->header('X-Hearth-Chat');
+    return 1;
+}
+# did the request come from a page of THIS site: its Origin is https://chat.<bd> exactly, or this request's own host (a
+# node answering under another name, a test); no Origin, another scheme, any other host -- a sibling site of the realm
+# included -- is no. (Every browser sends Origin on a POST, PUT or DELETE and on a WebSocket handshake.)
+sub from_this_site ($c) {
+    my $o = $c->req->headers->origin // '';
+    my ($scheme, $host) = $o =~ m{^(https?)://([^/\s]+)$} ? (lc $1, lc $2) : return 0;
+    my $url = $c->req->url->to_abs;
+    my $own = lc($url->host_port // '');
+    my $bd = lc($c->app->base_domain // '');
+    return 0 unless length $host && (($bd && $host eq "chat.$bd") || (length $own && $host eq $own));
+    return 0 if $scheme ne 'https' && lc($url->scheme // 'http') eq 'https';      # a plain-http Origin on an https site is no page of ours
+    return 1;
+}
 
 # /api/...: only where features.chat.preview is on
 sub gate ($c) {
@@ -489,12 +519,10 @@ sub long_poll ($c) {
 # handshake (over a cap) is an HTTP 429/503 with Retry-After. Backoff on a drop: 1, 2, 4 ... 60 s, with jitter.
 sub live ($c) {
     $c->stash(device_from_query => 1);
-    # a browser sends the realm cookie and an Origin: it must be a page of the realm (a bearer token is no browser's)
+    # a browser sends the realm cookie and an Origin: it must be THIS site's page exactly (a sibling site of the realm shares
+    # the cookie and could otherwise open the stream and ack it blind; a bearer token is no browser's)
     if (($c->req->headers->authorization // '') !~ /^Bearer\s/) {
-        my $o = $c->req->headers->origin // '';
-        my ($host) = $o =~ m{^https?://([^/:]+)} ? lc $1 : ('');
-        my $bd = $c->app->base_domain;
-        return $c->fail(403, "this connection did not come from a page of $bd") unless length $host && ($host eq $bd || $host =~ /\.\Q$bd\E$/);
+        return $c->fail(403, 'this connection did not come from the chat page itself (its Origin is not chat.' . ($c->app->base_domain // '') . ')') unless $c->from_this_site;
     }
     my $dev = $c->device or return;
     my $since = $c->cursor_in($c->param('since')) // return;
@@ -503,15 +531,24 @@ sub live ($c) {
     my ($w, $sent, $busy, $hb, $closed) = (undef, $since, 0, undef, 0);
     my $send = sub ($h) { $c->send({ text => Mojo::JSON::encode_json($h) }) unless $closed };
     my $close = sub ($code, $error, %more) { return if $closed; $send->({ type => 'error', error => $error, %more }); $closed = 1; $c->finish($code) };
+    # one page in flight at a time: the next page (or a wake-up that came meanwhile) is read only once the socket has
+    # written this one (the transaction's drain), so a device with a large backlog costs the daemon one page of memory,
+    # never the whole backlog buffered at once
+    my ($inflight, $again) = (0, 0);
     my $push; $push = sub {
-        return if $closed || !($c->tx && $c->tx->established) || $busy++;
-        my $p = eval { $store->changes($dev, $sent, 100) };
+        return if $closed || !($c->tx && $c->tx->established);
+        if ($inflight) { $again = 1; return }
+        return if $busy++;
+        my $p = eval { $store->changes($dev, $sent) };
         $busy = 0;
         unless ($p) { $c->app->log->error('chat: live: ' . errmsg($@)); return $close->(4500, 'something went wrong on the server', retry_after => 5) }
         return unless @{ $p->{items} };
         $sent = $p->{cursor};
-        $send->({ type => 'items', items => [ map { item_out($_) } @{ $p->{items} } ], cursor => cursor_out($p->{cursor}), more => ($p->{more} ? \1 : \0) });
-        Mojo::IOLoop->next_tick($push) if $p->{more};
+        $inflight = 1;
+        $again = 1 if $p->{more};
+        return if $closed;
+        $c->send({ text => Mojo::JSON::encode_json({ type => 'items', items => [ map { item_out($_) } @{ $p->{items} } ], cursor => cursor_out($p->{cursor}), more => ($p->{more} ? \1 : \0) }) },
+                 sub { $inflight = 0; return if $closed; if ($again) { $again = 0; Mojo::IOLoop->next_tick($push) } });     # the drain: this page is written
     };
     my $status;
     ($w, $status, my $why) = $live->add(device => $dev, socket => 1, wake => sub { Mojo::IOLoop->next_tick($push) });
@@ -557,16 +594,70 @@ sub live ($c) {
 
 # ---- the identity key and signed device list, proposals (the relay contract of hearth-chat-core M1) ---------------------
 
+# PUT /api/identity. The first publication, and a new signed list under the SAME key (a device approved or removed), are
+# the device's to make. REPLACING the key -- a person who lost every device sets chat up again; also what a stolen
+# bearer token would do to take the account's chat over (the mobile review's finding 9) -- asks more:
+#   - an account WITH a second factor: a fresh code (`code`: six digits from the authenticator app, a code mailed for the
+#     session, or a recovery code; Hearth::Identity::StepUp, purpose chat.identity-replace). Without one, or a wrong one:
+#     403 {error, reason: missing|wrong|reused|expired, needs: "code"} -- the app asks the person and sends the same body
+#     again with `code`; too many wrong codes: 429 with retry_after.
+#   - an account WITHOUT one: once an hour (identity_replacements_per_hour; 429 past it), and the owner is told -- a
+#     security notice mail with the Lock link (Hearth::Security::Notice, kind chat_identity_changed, at once) and a
+#     `security` notification to the account's other devices.
+# Everything audited without the bytes (chat.identity.set: key_changed, first, confirmed).
 sub identity_set ($c) {
     my $dev = $c->device or return;
     my $j = $c->body or return;
     my $key = $c->unb64($j->{identity_key}, 'identity_key') // return;
     my $list = $c->unb64($j->{device_list}, 'device_list') // return;
-    my ($r) = $c->attempt(sub { $c->app->store->identity_set($dev->{account_id}, $key, $list) });
+    my $store = $c->app->store;
+    my $acct = $dev->{account_id};
+    # the shapes first: a malformed key is a 400, never a replacement that spends the hour's one
+    my ($cur) = $c->attempt(sub { $store->identity_check($key, $list); $store->identity_current($acct) });
+    return if $c->res->code;
+    my $replacing = ($cur && $cur->{identity_key} ne $key) ? 1 : 0;
+    my $confirmed;
+    if ($replacing) {
+        my $ids = $c->app->identity;
+        my $factor = eval { $ids->can('has_factor') ? $ids->has_factor($acct) : 0 } ? 1 : 0;
+        if ($factor) {
+            require Hearth::Identity::StepUp;
+            my $me = $c->current;
+            my ($ok, $words, $reason) = Hearth::Identity::StepUp::confirm($ids, $acct, Hearth::Identity::StepUp::typed($j->{code}), purpose => 'chat.identity-replace',
+                                                                           session_id => $me->{session_id}, client => $c->tx->remote_address, via => 'chat');
+            unless ($ok) {
+                if ($reason eq 'too_many') { $c->res->headers->header('Retry-After' => 600); return $c->fail(429, "replacing the chat identity: $words", reason => $reason, retry_after => 600) }
+                return $c->fail(403, 'replacing the chat identity needs a fresh code from your second factor' . ($reason eq 'missing' ? '' : ": $words"), reason => $reason, needs => 'code');
+            }
+            $confirmed = $words;      # how: totp | mail | recovery
+        }
+        else {
+            my ($ok) = $c->attempt(sub { $store->_rate($acct, 'identity') });
+            return unless $ok;
+        }
+    }
+    my ($r) = $c->attempt(sub { $store->identity_set($acct, $key, $list) });
     return unless $r;
-    # audited without the bytes: whether the key changed
-    eval { $c->app->identity->_audit($dev->{account_id}, 'chat.identity.set', { device => $dev->{device_id}, key_changed => $r->{key_changed}, first => $r->{first} }) };
+    # audited without the bytes: whether the key changed, and how it was allowed (the audit row queues the owner's notice:
+    # Hearth::Security::Notice::from_audit, kind chat_identity_changed)
+    eval { $c->app->identity->_audit($acct, 'chat.identity.set', { device => $dev->{device_id}, key_changed => $r->{key_changed}, first => $r->{first},
+                                                                     (defined $confirmed ? (confirmed => $confirmed) : ()), client => $c->tx->remote_address, via => 'chat' }) };
+    $c->notify_identity_changed($acct, $dev) if $r->{key_changed};
     return $c->render(json => { updated_at => iso($r->{updated_at}) });
+}
+# the content-free `security` notification to the account's other devices (identity 029; best effort): the chat identity was
+# replaced -- a phone that still holds the old one learns it was not it
+sub notify_identity_changed ($c, $acct, $dev) {
+    eval {
+        require Hearth::Notifications;
+        my $dbh = $c->app->store->dbh;
+        return 0 unless Hearth::Notifications::ready($dbh);
+        Hearth::Notifications::notify($dbh, $acct, kind => 'security', payload => { event => 'chat_identity_changed', title => 'Your chat identity was replaced',
+                                                                                    body => 'A device set chat up again for your account with a new identity key. If it was not you, lock your account from the account page or the notice mail.',
+                                                                                    at => iso(time), (defined $c->tx->remote_address ? (client => $c->tx->remote_address) : ()) });
+        1;
+    };
+    return 1;
 }
 sub identity ($c) {
     my $me = $c->current;

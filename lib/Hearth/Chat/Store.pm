@@ -2,6 +2,7 @@ package Hearth::Chat::Store;
 use v5.36;
 use Hearth::Util ();
 use JSON::PP ();
+use List::Util ();
 
 # The SQL behind Hearth Chat's relay (schema chat, docs/chat.md "What the server stores"). The server orders and
 # stores bytes it cannot read: MLS key packages, commits, Welcomes and application messages that the people's own
@@ -39,15 +40,26 @@ use constant LOCK => 'hearth.chat.log';
 use constant CHANNEL => 'hearth_chat';     # NOTIFY hearth_chat, 'g.<conversation id, base64url>.<seq>' on every post: the daemons' live connections wake
 use constant MAX_CONTACTS => 5000;         # an account's own list of addresses that may always start a chat with it
 use constant STATES => qw(member request declined blocked);
-# the per-account limits (features.chat.limits; 0: none) and the window each one counts in
-use constant LIMITS => { conversations_per_day => 50, messages_per_minute => 120, lookups_per_hour => 200, reports_per_day => 20 };
-my %RATE = (conversation => [ conversations_per_day => 'day' ], message => [ messages_per_minute => 'minute' ], lookup => [ lookups_per_hour => 'hour' ], report => [ reports_per_day => 'day' ]);
+# the per-account limits (features.chat.limits; 0: none) and the window each one counts in. claims_per_person_*: how often
+# one account may claim another one's key packages (chat 003); identity_replacements_per_hour: how often an account
+# WITHOUT a second factor may replace its chat identity key (one with a second factor types a code instead)
+use constant LIMITS => { conversations_per_day => 50, messages_per_minute => 120, lookups_per_hour => 200, reports_per_day => 20,
+                         claims_per_person_hour => 6, claims_per_person_day => 20, identity_replacements_per_hour => 1 };
+my %RATE = (conversation => [ conversations_per_day => 'day' ], message => [ messages_per_minute => 'minute' ], lookup => [ lookups_per_hour => 'hour' ], report => [ reports_per_day => 'day' ],
+            identity => [ identity_replacements_per_hour => 'hour' ]);
 use constant MAX_KEY_PACKAGES => 200;      # free ones a device may keep in the directory
 use constant MAX_UPLOAD => 100;            # per call, plus one last resort
 use constant KINDS => qw(web android ios cli);
+use constant MAX_PAGE => 100;              # items a page of chat-changes holds at most (the live connection pushes the same pages)
+use constant PAGE_BYTES => 4 * 1048576;    # ...and bytes of ciphertext at most (the first item always goes, whatever its size)
 
+# max_body: the largest commit or Welcome; max_message: the largest application message (the core pads a message to
+# buckets of up to 1 MiB, but a text message is 64 KiB of text at most and pictures are attachments: 256 KiB leaves room);
+# max_undelivered: the bytes of an account's posts the realm keeps for devices that have not fetched them yet (past it,
+# the account's posts are refused 429 until they are fetched or pruned -- one account cannot fill the realm's database)
 sub new ($class, %o) {
-    return bless { dbh => $o{dbh}, epoch_lag => $o{epoch_lag} // 5, max_body => $o{max_body} // 1048576, max_members => $o{max_members} // 50,
+    return bless { dbh => $o{dbh}, epoch_lag => $o{epoch_lag} // 5, max_body => $o{max_body} // 1048576, max_message => $o{max_message} // 262144,
+                   max_undelivered => $o{max_undelivered} // 64 * 1048576, max_members => $o{max_members} // 50,
                    limits => { %{ +LIMITS }, %{ $o{limits} // {} } }, notify => $o{notify} // 1 }, $class;
 }
 sub dbh ($self) { $self->{dbh} }
@@ -92,10 +104,29 @@ sub _random_id () {
     return MIME::Base64::encode_base64url($b);      # 22 characters
 }
 
-sub _body ($self, $b, $what) {
+# an application message's cap: max_message, never more than max_body
+sub _max_message ($self) { my ($m, $b) = ($self->{max_message} // 262144, $self->{max_body} // 1048576); return $m < $b ? $m : $b }
+sub _body ($self, $b, $what, $max = undef) {
+    $max //= $self->{max_body};
     refuse(400, "$what is missing") unless defined $b && length $b;
-    refuse(413, "$what is " . length($b) . " bytes, more than the realm's limit of $self->{max_body}") if length($b) > $self->{max_body};
+    refuse(413, "$what is " . length($b) . " bytes, more than the realm's limit of $max") if length($b) > $max;
     return $b;
+}
+
+# the bytes of the account's posts and Welcomes still stored (some member device has not fetched them, or the clean-up has
+# not run): past max_undelivered the account posts nothing more until they are fetched or pruned (429, a minute to wait).
+# One account can otherwise fill the realm's shared database by posting to a device of its own that never acks.
+sub undelivered_bytes ($self, $acct) {
+    my ($m) = $self->{dbh}->selectrow_array('SELECT coalesce(sum(length(m.body)), 0) FROM chat.messages m JOIN chat.devices d ON d.device_id = m.sender_device WHERE d.account_id = ?', undef, $acct);
+    my ($w) = $self->m1 ? $self->{dbh}->selectrow_array('SELECT coalesce(sum(length(w.body)), 0) FROM chat.welcomes w JOIN chat.devices d ON d.device_id = w.sender_device WHERE d.account_id = ?', undef, $acct) : (0);
+    return $m + $w;
+}
+sub _room ($self, $acct, $adding = 0) {
+    my $max = $self->{max_undelivered} or return 1;
+    my $have = $self->undelivered_bytes($acct);
+    refuse(429, sprintf('this account has %d MB of chat posts stored that their recipients\' devices have not fetched yet (the realm keeps %d MB per account): wait until they fetch them, or until the clean-up frees them',
+                        $have / 1048576, $max / 1048576), retry_after => 60) if $have + $adding > $max && $have > 0;
+    return 1;
 }
 
 # ---- devices -------------------------------------------------------------------------------------------------------
@@ -177,6 +208,12 @@ sub kp_count ($self, $dev) {
 # one key package per device of each address (the caller's own device left out): a free one, handed out once, or the
 # device's last resort when none is left. An address with no active account, no device or no key package is in
 # `missing`. Who claimed whose is recorded (it is who started a chat with whom: the plan's "Hearth does see").
+#
+# How often one account may claim another one's (chat 003, chat.claims; the review's finding 4: a claim drained a whole
+# directory at the lookup limit's pace and then the last resort again and again): claims_per_person_hour (6) and
+# claims_per_person_day (20) per (claimer, target) -- a claim call counts once per target whatever the number of
+# devices -- and a target's LAST RESORT goes to one claimer once an hour (a fresh key package once the owner refills).
+# Past either: 429 with the seconds to wait, nothing of this call handed out.
 sub kp_claim ($self, $dev, $addresses) {
     refuse(400, 'addresses is a list of 1 to 50 addresses') unless ref $addresses eq 'ARRAY' && @$addresses && @$addresses <= 50;
     refuse(400, 'an address is a string') if grep { ref } @$addresses;
@@ -184,12 +221,14 @@ sub kp_claim ($self, $dev, $addresses) {
     my $mine = lc($self->_email_of($dev->{account_id}) // '');
     $self->_rate($dev->{account_id}, 'lookup', scalar(grep { $_ ne $mine } keys %uniq));
     my (@out, @missing, @refused, %seen);
+    my $m3 = $self->m3;
     $self->{dbh}->begin_work;
     eval {
         for my $addr (@$addresses) {
             my $a = lc($addr // '');
             next if $seen{$a}++;
             my $acct = $self->{dbh}->selectrow_hashref("SELECT account_id, email FROM identity.accounts WHERE lower(email) = ? AND status = 'active' AND archived_at IS NULL", undef, $a);
+            $self->_claim_rate($dev->{account_id}, $acct->{account_id}, $a) if $m3 && $acct && $acct->{account_id} != $dev->{account_id};
             # an account that does not take chats from the caller (a block, "contacts or chatted" only) is missing like one
             # the realm does not have: the caller learns nothing more
             if ($acct && $acct->{account_id} != $dev->{account_id} && $self->_disposition($acct->{account_id}, $dev->{account_id}) eq 'refused') {
@@ -198,11 +237,14 @@ sub kp_claim ($self, $dev, $addresses) {
                 $acct = undef;
             }
             my @devs = $acct ? @{ $self->{dbh}->selectall_arrayref('SELECT device_id FROM chat.devices WHERE account_id = ? AND revoked_at IS NULL AND device_id <> ? ORDER BY device_id', { Slice => {} }, $acct->{account_id}, $dev->{device_id}) } : ();
-            my $got = 0;
+            my ($got, $lr_ok) = (0, undef);
             for my $d (@devs) {
-                my $kp = $self->_row('SELECT key_package_id, body, last_resort FROM chat.key_packages WHERE device_id = ? AND claimed_at IS NULL AND NOT last_resort ORDER BY key_package_id LIMIT 1 FOR UPDATE SKIP LOCKED', $d->{device_id})
-                      // $self->_row('SELECT key_package_id, body, last_resort FROM chat.key_packages WHERE device_id = ? AND last_resort LIMIT 1', $d->{device_id});
-                next unless $kp;
+                my $kp = $self->_row('SELECT key_package_id, body, last_resort FROM chat.key_packages WHERE device_id = ? AND claimed_at IS NULL AND NOT last_resort ORDER BY key_package_id LIMIT 1 FOR UPDATE SKIP LOCKED', $d->{device_id});
+                unless ($kp) {
+                    $kp = $self->_row('SELECT key_package_id, body, last_resort FROM chat.key_packages WHERE device_id = ? AND last_resort LIMIT 1', $d->{device_id}) or next;
+                    # the last resort: once an hour per claimer and target (the first device that needs it in this call marks the hour)
+                    $lr_ok //= !$m3 || $acct->{account_id} == $dev->{account_id} || $self->_claim_last_resort($dev->{account_id}, $acct->{account_id}, $a);
+                }
                 $self->{dbh}->do('UPDATE chat.key_packages SET claimed_at = now(), claimed_by_device = ? WHERE key_package_id = ?', undef, $dev->{device_id}, $kp->{key_package_id});
                 push @out, { address => lc $acct->{email}, device_id => $d->{device_id}, key_package => $kp->{body}, last_resort => ($kp->{last_resort} ? 1 : 0) };
                 $got++;
@@ -213,6 +255,26 @@ sub kp_claim ($self, $dev, $addresses) {
         1;
     } or do { my $e = $@; eval { $self->{dbh}->rollback }; die $e };
     return { key_packages => \@out, missing => \@missing, refused => \@refused };
+}
+# one more claim of $target's key packages by $acct in this hour and this day (chat.claims); 429 past the limits
+sub _claim_rate ($self, $acct, $target, $address) {
+    for my $w ([ hour => 'claims_per_person_hour' ], [ day => 'claims_per_person_day' ]) {
+        my ($unit, $key) = @$w;
+        my $limit = $self->{limits}{$key} or next;
+        my ($n, $left) = $self->{dbh}->selectrow_array(q{INSERT INTO chat.claims (account_id, target_account_id, what, window_start, n) VALUES (?, ?, ?, date_trunc(?, now()), 1)
+            ON CONFLICT (account_id, target_account_id, what, window_start) DO UPDATE SET n = chat.claims.n + 1
+            RETURNING n, ceil(extract(epoch FROM date_trunc(?, now()) + make_interval(hours => ?, days => ?) - now()))}, undef, $acct, $target, $unit, $unit, $unit, ($unit eq 'hour' ? 1 : 0), ($unit eq 'day' ? 1 : 0));
+        refuse(429, "too many key package claims for $address ($limit " . ($unit eq 'hour' ? 'an hour' : 'a day') . '): wait a little', retry_after => ($left > 0 ? $left + 0 : 1)) if $n > $limit;
+    }
+    return 1;
+}
+# may $acct take $target's last-resort key package now: not when it had one this hour already (429 with the minutes left)
+sub _claim_last_resort ($self, $acct, $target, $address) {
+    my ($n, $left) = $self->{dbh}->selectrow_array(q{INSERT INTO chat.claims (account_id, target_account_id, what, window_start, n) VALUES (?, ?, 'last_resort', date_trunc('hour', now()), 1)
+        ON CONFLICT (account_id, target_account_id, what, window_start) DO UPDATE SET n = chat.claims.n + 1
+        RETURNING n, ceil(extract(epoch FROM date_trunc('hour', now()) + interval '1 hour' - now()))}, undef, $acct, $target);
+    refuse(429, "$address has no fresh key package left and you had their last one this hour already: try again later", retry_after => ($left > 0 ? $left + 0 : 1)) if $n > 1;
+    return 1;
 }
 
 # ---- conversations -------------------------------------------------------------------------------------------------
@@ -257,6 +319,7 @@ sub create ($self, $dev, $gid, %o) {
     refuse(400, 'the creating device is a member already: do not list it in devices') if grep { $_ eq $dev->{device_id} } @devices;
     $self->_welcomes($o{welcomes}, @devices);
     $self->may_send($dev->{account_id});
+    $self->_room($dev->{account_id}, List::Util::sum0(map { length } values %{ $o{welcomes} }));
     my $acct_of = $self->_accounts_of(@devices);
     my %accts = map { $_ => 1 } ($dev->{account_id}, values %$acct_of);
     refuse(400, "a conversation holds $self->{max_members} people") if $self->{max_members} && keys(%accts) > $self->{max_members};
@@ -381,6 +444,7 @@ sub commit ($self, $dev, $gid, %o) {
     refuse(400, 'a commit removes the poster with a proposal (leave), never itself') if grep { ($_ // '') eq $dev->{device_id} } @$removed;
     $self->_welcomes($o{welcomes} // {}, @added);
     $self->may_send($dev->{account_id});
+    $self->_room($dev->{account_id}, length($body) + List::Util::sum0(map { length } values %{ $o{welcomes} // {} }));
     my $acct_of = $self->_accounts_of(@added);
     $self->_rate($dev->{account_id}, 'message');
     my $r = $self->_posting(sub {
@@ -422,7 +486,7 @@ sub send_message ($self, $dev, $gid, %o) {
     _group_ok($gid);
     my $epoch = $o{epoch};
     refuse(400, 'epoch is a whole number') unless defined $epoch && $epoch =~ /^\d{1,18}$/;
-    my $body = $self->_body($o{body}, 'the message');
+    my $body = $self->_body($o{body}, 'the message', $self->_max_message);
     my $cid = $o{client_id};
     refuse(400, 'client_id is 8 to 64 characters of base64url') unless defined $cid && $cid =~ /^[A-Za-z0-9_-]{8,64}$/;
     my $exp = $o{expires_at};
@@ -430,6 +494,7 @@ sub send_message ($self, $dev, $gid, %o) {
     $self->may_send($dev->{account_id});
     # a retry of a post that went through is answered before the limit counts it again
     if (my $dup = $self->_row('SELECT seq FROM chat.messages WHERE sender_device = ? AND client_id = ?', $dev->{device_id}, $cid)) { return { seq => $dup->{seq} + 0, duplicate => 1 } }
+    $self->_room($dev->{account_id}, length $body);
     $self->_rate($dev->{account_id}, 'message');
     my $r = $self->_posting(sub {
         my $g = $self->_row('SELECT epoch FROM chat.groups WHERE group_id = ?', \$gid);
@@ -452,16 +517,20 @@ sub send_message ($self, $dev, $gid, %o) {
 # ---- delivery --------------------------------------------------------------------------------------------------------
 
 # everything after the device's cursor in every conversation it is (or was, up to its removal) in, and its Welcomes,
-# in order: up to $limit items, `more` when there are others after them. Never the device's own posts.
-sub changes ($self, $dev, $since = 0, $limit = 100) {
+# in order: up to $limit items (MAX_PAGE at most) and PAGE_BYTES of ciphertext at most (the first item always goes), `more`
+# when there are others after them. Never the device's own posts. The page is cut in the database: a page never carries,
+# and the daemon never holds, more than that.
+sub changes ($self, $dev, $since = 0, $limit = MAX_PAGE) {
     $since = 0 unless defined $since && $since =~ /^\d{1,18}$/;
-    $limit = 100 unless defined $limit && $limit =~ /^\d+$/ && $limit >= 1;
-    $limit = 500 if $limit > 500;
+    $limit = MAX_PAGE unless defined $limit && $limit =~ /^\d+$/ && $limit >= 1;
+    $limit = MAX_PAGE if $limit > MAX_PAGE;
     my $id = $dev->{device_id};
     # a message (not a commit: those every member needs to keep the keys) from an account the device's account blocked is
     # not delivered to it; a Welcome says whether the conversation waits in the account's Requests
     my $m1 = $self->m1;
     my $rows = $self->_all(q{
+        SELECT z.seq, z.kind, z.group_id, z.body, z.sender_device, z.epoch, z.added_devices, z.removed_devices, z.created_at, z.request, z.total FROM (
+          SELECT q.*, count(*) OVER () AS total, coalesce(sum(length(q.body)) OVER (ORDER BY q.seq ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS before_bytes FROM (
         SELECT m.seq, m.kind, m.group_id, m.body, m.sender_device, m.epoch, m.added_devices, m.removed_devices, m.created_at, NULL::boolean AS request
           FROM chat.messages m JOIN } . ($m1 ? q{(SELECT group_id, joined_seq, left_seq FROM chat.group_members WHERE device_id = ?
                                       UNION ALL SELECT group_id, joined_seq, left_seq FROM chat.member_spans WHERE device_id = ?)} : q{(SELECT group_id, joined_seq, left_seq FROM chat.group_members WHERE device_id = ?)})
@@ -474,9 +543,11 @@ sub changes ($self, $dev, $since = 0, $limit = 100) {
         SELECT w.seq, 'welcome', w.group_id, w.body, } . ($m1 ? 'w.sender_device' : 'NULL') . q{, NULL, NULL, NULL, w.created_at, }
         . ($m1 ? q{coalesce((SELECT ga.state = 'request' FROM chat.group_accounts ga WHERE ga.group_id = w.group_id AND ga.account_id = ?), false)} : q{(?::bigint IS NULL)})
         . q{ FROM chat.welcomes w WHERE w.device_id = ? AND w.seq > ?
-        ORDER BY 1 LIMIT ?}, ($m1 ? ($id, $id) : ($id)), $since, $id, $dev->{account_id}, $dev->{account_id}, $id, $since, $limit + 1);
-    my $more = @$rows > $limit ? 1 : 0;
-    splice @$rows, $limit if $more;
+        ORDER BY 1 LIMIT ?) q) z WHERE z.before_bytes < ? ORDER BY z.seq}, ($m1 ? ($id, $id) : ($id)), $since, $id, $dev->{account_id}, $dev->{account_id}, $id, $since, $limit + 1, PAGE_BYTES);
+    my $total = @$rows ? $rows->[0]{total} : 0;            # rows the limit allowed before the bytes cut any
+    my $more = ($total > $limit || @$rows < ($total < $limit ? $total : $limit)) ? 1 : 0;
+    splice @$rows, $limit if @$rows > $limit;
+    delete $_->{total} for @$rows;
     my $cursor = @$rows ? $rows->[-1]{seq} : $since;
     return { items => $rows, cursor => $cursor + 0, more => $more };
 }
@@ -512,6 +583,7 @@ sub prune ($self, %o) {
     return { acked => $acked + 0, old => $old + 0, welcomes => $w + 0, %{ $self->leftovers(retention_days => $days, attachment_gone => $o{attachment_gone}) } } unless $self->m1;
     # stage M1: the rate counters' old windows; attachments past their day (M3 stores them: the hook deletes the blob)
     my $rate = $dbh->do("DELETE FROM chat.rate WHERE window_start < now() - interval '2 days'");
+    $dbh->do("DELETE FROM chat.claims WHERE window_start < now() - interval '2 days'") if $self->m3;
     $dbh->do(q{DELETE FROM chat.member_spans s USING chat.cursors c WHERE c.device_id = s.device_id AND c.acked_seq >= s.left_seq});
     $dbh->do(q{DELETE FROM chat.member_spans WHERE created_at < now() - make_interval(days => ?)}, undef, $days);
     my $adays = $o{attachment_days} // 45;
@@ -567,6 +639,10 @@ sub leftovers ($self, %o) {
 sub m1 ($self) {
     return $self->{m1} //= (eval { $self->{dbh}->selectrow_array(q{SELECT to_regclass('chat.group_accounts') IS NOT NULL}) } ? 1 : 0);
 }
+# chat 003 there? (the claim counters and the identity replacement's window; without it those limits are not counted)
+sub m3 ($self) {
+    return $self->{m3} //= (eval { $self->{dbh}->selectrow_array(q{SELECT to_regclass('chat.claims') IS NOT NULL}) } ? 1 : 0);
+}
 
 # counts only, for `hearth chat status` and the doctor: never a body, never who talks to whom
 sub counts ($self) {
@@ -619,6 +695,7 @@ sub may_send ($self, $acct) {
 # count one more of $what for the account in its window; past the realm's limit 429 with the seconds to wait
 sub _rate ($self, $acct, $what, $n = 1) {
     return 1 unless $n && $self->m1;
+    return 1 if $what eq 'identity' && !$self->m3;       # chat 003 lets chat.rate count identity replacements
     my ($key, $unit) = @{ $RATE{$what} or die "no such limit: $what\n" };
     my $limit = $self->{limits}{$key};
     return 1 unless $limit;
@@ -626,7 +703,8 @@ sub _rate ($self, $acct, $what, $n = 1) {
         ON CONFLICT (account_id, what, window_start) DO UPDATE SET n = chat.rate.n + EXCLUDED.n
         RETURNING n, ceil(extract(epoch FROM date_trunc(?, now()) + make_interval(mins => ?, hours => ?, days => ?) - now()))},
         undef, $acct, $what, $unit, $n, $unit, ($unit eq 'minute' ? 1 : 0), ($unit eq 'hour' ? 1 : 0), ($unit eq 'day' ? 1 : 0));
-    my $words = { conversation => "new conversations a day ($limit)", message => "posts a minute ($limit)", lookup => "addresses looked up an hour ($limit)", report => "reports a day ($limit)" }->{$what};
+    my $words = { conversation => "new conversations a day ($limit)", message => "posts a minute ($limit)", lookup => "addresses looked up an hour ($limit)", report => "reports a day ($limit)",
+                  identity => "chat identity replacements an hour ($limit) for an account without a second factor" }->{$what};
     refuse(429, "too many $words: wait a little", retry_after => ($left > 0 ? $left + 0 : 1)) if $count > $limit;
     return 1;
 }
@@ -635,12 +713,15 @@ sub _settings_row ($self, $acct) {
     return $self->_row('SELECT who_may_start, message_requests, updated_at FROM chat.settings WHERE account_id = ?', $acct) // { who_may_start => 'anyone', message_requests => 1, updated_at => undef };
 }
 sub _blocks ($self, $a, $b) { my ($x) = $self->{dbh}->selectrow_array('SELECT 1 FROM chat.blocks WHERE account_id = ? AND blocked_account_id = ?', undef, $a, $b); return $x ? 1 : 0 }
-# does $a know $b: they have, or had, a conversation together (both its members or asked -- not one that was declined or
-# never delivered), or $a keeps $b on its chat contacts list, or the server wrote it (a conversation one started with the other)
+# does $a know $b: $a keeps $b on its chat contacts list, or the server wrote it (chat.known: a conversation $a started
+# with $b, or took from $b), or they share a conversation $a is a MEMBER of (started it, accepted it, or posted in it) that
+# $b is in or was asked into. A conversation $b started that $a has NOT answered counts for nothing: $a's own state there
+# is `request`, and one unanswered request must never let the stranger skip Requests, or the `known`-only setting (the
+# review's finding 1: before this, any shared row of state request made the two "known" to each other).
 sub _known ($self, $a, $b) {
     my ($x) = $self->{dbh}->selectrow_array(q{SELECT 1 FROM chat.known WHERE account_id = ? AND other_account_id = ?
         UNION ALL SELECT 1 FROM chat.group_accounts x JOIN chat.group_accounts y ON y.group_id = x.group_id
-         WHERE x.account_id = ? AND y.account_id = ? AND x.state IN ('member', 'request') AND y.state IN ('member', 'request') LIMIT 1}, undef, $a, $b, $a, $b);
+         WHERE x.account_id = ? AND y.account_id = ? AND x.state = 'member' AND y.state IN ('member', 'request') LIMIT 1}, undef, $a, $b, $a, $b);
     return $x ? 1 : 0;
 }
 
@@ -710,42 +791,55 @@ sub settings_set ($self, $acct, %o) {
 }
 
 # an exact address (the relay contract's chat-lookup): { address, exists, accepts, has_identity, available }. exists: an
-# active account of the realm; accepts: the caller may start a conversation with it (its who_may_start); has_identity: it
-# published a chat identity; available: all that, and a chat device with a key package left (another account than the
-# caller's). An account that BLOCKED the caller answers exactly as an address the realm does not have. Counted against
-# lookups_per_hour.
+# active account of the realm THAT HAS A CHAT IDENTITY (an address that is an account but never set chat up answers as one
+# the realm does not have: the lookup is no oracle for the realm's roster, the review's finding 5); accepts: the caller
+# may start a conversation with it (its who_may_start); has_identity: the same as exists (kept for the apps); available:
+# all that, and a chat device with a key package left (another account than the caller's). An account that BLOCKED the
+# caller answers exactly as an address the realm does not have. Counted against lookups_per_hour.
 sub lookup ($self, $dev, $address) {
     refuse(400, 'address is one address') unless defined $address && !ref $address && length $address && length $address <= 320;
     my $addr = lc $address;
     $self->_rate($dev->{account_id}, 'lookup');
     my $a = $self->_acct_by_address($addr);
-    $a = undef if $a && (($a->{status} // '') ne 'active' || defined $a->{archived_at} || $self->_blocks($a->{account_id}, $dev->{account_id}));
-    return { address => $addr, exists => 0, accepts => 0, has_identity => 0, available => 0 } unless $a;
+    $a = undef if $a && (($a->{status} // '') ne 'active' || defined $a->{archived_at} || defined $a->{locked_at} || $self->_blocks($a->{account_id}, $dev->{account_id}));
+    my ($ident) = $a ? $self->{dbh}->selectrow_array('SELECT 1 FROM chat.identities WHERE account_id = ?', undef, $a->{account_id}) : ();
+    return { address => $addr, exists => 0, accepts => 0, has_identity => 0, available => 0 } unless $a && $ident;
     my $own = $a->{account_id} == $dev->{account_id};
     my $accepts = $own || $self->_disposition($a->{account_id}, $dev->{account_id}) ne 'refused';
-    my ($ident) = $self->{dbh}->selectrow_array('SELECT 1 FROM chat.identities WHERE account_id = ?', undef, $a->{account_id});
     my $ok = !$own && $accepts
           && scalar $self->{dbh}->selectrow_array(q{SELECT 1 FROM chat.devices d WHERE d.account_id = ? AND d.revoked_at IS NULL
                                                     AND EXISTS (SELECT 1 FROM chat.key_packages k WHERE k.device_id = d.device_id AND (k.claimed_at IS NULL OR k.last_resort)) LIMIT 1}, undef, $a->{account_id});
-    return { address => $addr, exists => 1, accepts => ($accepts ? 1 : 0), has_identity => ($ident ? 1 : 0), available => ($ok ? 1 : 0) };
+    return { address => $addr, exists => 1, accepts => ($accepts ? 1 : 0), has_identity => 1, available => ($ok ? 1 : 0) };
 }
 
 # ---- the account's identity key and signed device list (the relay contract's chat-identity, chat-identity-set) -------
 # Shapes only: the key is 32 bytes, the list 1..65536 bytes; the server never parses the list (every client checks it
-# against the key). A new key replaces the old one like any change (a person who lost every device starts again).
-sub identity_set ($self, $acct, $key, $list) {
+# against the key). A new key replaces the old one like any change (a person who lost every device starts again) -- the
+# daemon decides first whether the caller may (Hearth::Chat::App::identity_set: a code, or once an hour and the owner told).
+sub identity_current ($self, $acct) { return $self->_row('SELECT identity_key, updated_at FROM chat.identities WHERE account_id = ?', $acct) }
+sub identity_check ($self, $key, $list) {
     refuse(400, 'identity_key is 32 bytes, base64') unless defined $key && length($key) == 32;
     refuse(400, 'device_list is 1 to 65536 bytes, base64') unless defined $list && length($list) >= 1 && length($list) <= 65536;
+    return 1;
+}
+sub identity_set ($self, $acct, $key, $list) {
+    $self->identity_check($key, $list);
     my $old = $self->_row('SELECT identity_key FROM chat.identities WHERE account_id = ?', $acct);
     my $row = $self->_row(q{INSERT INTO chat.identities (account_id, identity_key, device_list) VALUES (?, ?, ?)
                             ON CONFLICT (account_id) DO UPDATE SET identity_key = EXCLUDED.identity_key, device_list = EXCLUDED.device_list, updated_at = now()
                             RETURNING updated_at}, $acct, \$key, \$list);
     return { updated_at => $row->{updated_at}, key_changed => ($old && $old->{identity_key} ne $key ? 1 : 0), first => ($old ? 0 : 1) };
 }
-# an address's identity, or undef -- the same for no identity, no such account, and an account that blocked the caller
+# an address's identity, or undef -- the same for no identity, no such account, a suspended, archived or locked one, and
+# an account that blocked the caller. Counted against the caller's lookups an hour (as chat-lookup is: the review's
+# finding 5 found it unlimited).
 sub identity_of ($self, $caller, $address) {
-    my $a = $self->_acct_by_address($address) or return undef;
-    return undef if ($a->{status} // '') ne 'active' || ($self->m1 && $a->{account_id} != $caller && $self->_blocks($a->{account_id}, $caller));
+    my $a = $self->_acct_by_address($address);
+    # the account's own identity is no lookup (every client reads it at start and after setting chat up again)
+    $self->_rate($caller, 'lookup') unless $a && $a->{account_id} == $caller;
+    return undef unless $a;
+    return undef if ($a->{status} // '') ne 'active' || defined $a->{archived_at} || defined $a->{locked_at};
+    return undef if $self->m1 && $a->{account_id} != $caller && $self->_blocks($a->{account_id}, $caller);
     my $r = $self->_row('SELECT identity_key, device_list, updated_at FROM chat.identities WHERE account_id = ?', $a->{account_id}) or return undef;
     return { address => $a->{email}, %$r };
 }
@@ -755,8 +849,9 @@ sub proposal ($self, $dev, $gid, %o) {
     _group_ok($gid);
     my $epoch = $o{epoch};
     refuse(400, 'epoch is a whole number') unless defined $epoch && $epoch =~ /^\d{1,18}$/;
-    my $body = $self->_body($o{body}, 'the proposal');
+    my $body = $self->_body($o{body}, 'the proposal', $self->_max_message);
     $self->may_send($dev->{account_id});
+    $self->_room($dev->{account_id}, length $body);
     $self->_rate($dev->{account_id}, 'message');
     my $r = $self->_posting(sub {
         my $g = $self->_row('SELECT epoch FROM chat.groups WHERE group_id = ?', \$gid);

@@ -122,6 +122,18 @@ def test_no_passcode_argument_exists():
         parser().parse_args(["chat", "unlock", "--passcode", "123456"])
 
 
+def test_extra_arguments_from_the_environment_count_only_in_a_test(fake, monkeypatch):
+    # HEARTH_CHAT_EXTRA_ARGS is the sandbox proof's (--kdf-min, another data directory): nothing in a person's environment
+    # may add arguments to the program that holds their keys unless HEARTH_CHAT_TEST=1 says this is a test
+    monkeypatch.setenv("HEARTH_CHAT_EXTRA_ARGS", "--kdf-min")
+    monkeypatch.delenv("HEARTH_CHAT_TEST", raising=False)
+    run(["status"], ctx_for())
+    assert "--kdf-min" not in calls(fake)[-1]["argv"]
+    monkeypatch.setenv("HEARTH_CHAT_TEST", "1")
+    run(["status"], ctx_for())
+    assert "--kdf-min" in calls(fake)[-1]["argv"]
+
+
 # ---- how things travel -------------------------------------------------------------------------------------------------
 
 def test_send_hands_the_token_on_a_pipe_and_the_text_on_stdin(fake, capsys):

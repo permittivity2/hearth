@@ -42,7 +42,7 @@ my $og = ct(16);
 $old->create($oa, $og, epoch => 1, devices => [ $ob->{device_id} ], welcomes => { $ob->{device_id} => ct(200) });
 $dbh->do(q{INSERT INTO chat.settings (account_id, who_may_start) VALUES (?, 'known')}, undef, $gus);
 my @done = Hearth::DB::Schema->new(dbh => $dbh, dir => "$FindBin::Bin/../schema")->apply('chat');
-is_deeply [ map { $_->{version} } @done ], [2], 'chat 002 applied over the populated 001';
+is_deeply [ map { $_->{version} } @done ], [2, 3], 'chat 002 and 003 applied over the populated 001';
 is $dbh->selectrow_array('SELECT who_may_start FROM chat.settings WHERE account_id = ?', undef, $gus), 'known', '001\'s settings row kept as it was';
 is_deeply $dbh->selectall_arrayref(q{SELECT account_id, state FROM chat.group_accounts ORDER BY account_id}), [ [ $ann, 'member' ], [ $bob, 'member' ] ], 'the conversation\'s accounts are members';
 is $dbh->selectrow_array('SELECT count(*) FROM chat.known'), 2, 'and have chatted with each other, both ways';
@@ -54,6 +54,7 @@ for my $who (qw(ann bob cat dan eve fay gus)) {
     my $id = { ann => $ann, bob => $bob, cat => $cat, dan => $dan, eve => $eve, fay => $fay, gus => $gus }->{$who};
     $dev{$who} = $s->device_add($id, kind => 'cli', label => $who);
     $s->kp_upload($dev{$who}, [ map { ct(279) } 1 .. 5 ], ct(279));
+    $s->identity_set($id, substr($who x 32, 0, 32), ct(200)) unless $who eq 'ann';     # everyone but ann has a chat identity (hers is made below)
 }
 my %acct = (ann => $ann, bob => $bob, cat => $cat, dan => $dan, eve => $eve, fay => $fay, gus => $gus);
 my $conv = sub ($from, @to) {
@@ -75,13 +76,15 @@ is $s->settings_set($cat, message_requests => 'false')->{message_requests}, 0, '
 is $s->settings_set($cat, message_requests => JSON::PP::true)->{message_requests}, 1, 'and on again (a JSON true)';
 $s->settings_set($cat, contacts_remove => ['ann@example.com']);
 
-# ---- the lookup: the same answer for unknown, refused, without a device, and one's own
-is_deeply $s->lookup($dev{ann}, 'Bob@Example.com'), { address => 'bob@example.com', exists => 1, accepts => 1, has_identity => 0, available => 1 }, 'bob takes chats from ann';
+# ---- the lookup: the same answer for unknown, refused, without a chat identity, and one's own
+is_deeply $s->lookup($dev{ann}, 'Bob@Example.com'), { address => 'bob@example.com', exists => 1, accepts => 1, has_identity => 1, available => 1 }, 'bob takes chats from ann';
 is_deeply $s->lookup($dev{ann}, 'nobody@example.com'), { address => 'nobody@example.com', exists => 0, accepts => 0, has_identity => 0, available => 0 }, 'an unknown address: nothing';
 is $s->lookup($dev{ann}, 'ann@example.com')->{available}, 0, 'one\'s own: not available';
 my $hal = $mk->('hal@example.com');
-is $s->lookup($dev{ann}, 'hal@example.com')->{available}, 0, 'an account without a chat device: the same answer';
-is_deeply $s->lookup($dev{ann}, 'gus@example.com'), { address => 'gus@example.com', exists => 1, accepts => 0, has_identity => 0, available => 0 }, 'gus takes chats only from people he knows: exists, does not accept (the relay contract)';
+is_deeply $s->lookup($dev{ann}, 'hal@example.com'), { address => 'hal@example.com', exists => 0, accepts => 0, has_identity => 0, available => 0 },
+    'an account that never set chat up answers exactly as an address the realm does not have (no roster oracle)';
+is_deeply $s->lookup($dev{bob}, 'ann@example.com'), { address => 'ann@example.com', exists => 0, accepts => 0, has_identity => 0, available => 0 }, '...a chat device alone is not enough: the identity makes the chat user';
+is_deeply $s->lookup($dev{ann}, 'gus@example.com'), { address => 'gus@example.com', exists => 1, accepts => 0, has_identity => 1, available => 0 }, 'gus takes chats only from people he knows: exists, does not accept (the relay contract)';
 is_deeply $s->kp_claim($dev{ann}, ['gus@example.com']), { key_packages => [], missing => [], refused => ['gus@example.com'] }, '...and his key packages are refused, none handed out';
 $s->settings_set($gus, contacts_add => ['ann@example.com']);
 is $s->lookup($dev{ann}, 'gus@example.com')->{available}, 1, '...until he puts ann on his contacts list';
@@ -100,6 +103,38 @@ is_deeply $s->requests($dan), [], 'nothing waits any more';
 my $g1b = $conv->(cat => 'dan');
 is $s->conversation($dev{dan}, $g1b)->{state}, 'member', 'now they have chatted: cat\'s next conversation is no request';
 
+# ---- one UNANSWERED request must not make the stranger known (the review's PoC: it did, until this)
+{
+    my ($ida, $joe, $kim) = map { $mk->("$_\@example.com") } qw(ida joe kim);
+    my %d = map { $_->[0] => $s->device_add($_->[1], kind => 'cli', label => $_->[0]) } ([ ida => $ida ], [ joe => $joe ], [ kim => $kim ]);
+    $s->kp_upload($d{$_}, [ map { ct(279) } 1 .. 3 ], ct(279)) for keys %d;
+    my $mkc = sub ($from, $to) { my $g = ct(16); $s->create($d{$from}, $g, epoch => 1, devices => [ $d{$to}{device_id} ], welcomes => { $d{$to}{device_id} => ct(300) }); $g };
+    my $state = sub ($g, $acct) { sq('SELECT state FROM chat.group_accounts WHERE group_id = ? AND account_id = ?', \$g, $acct)->fetchrow_array };
+    my $c1 = $mkc->(ida => 'joe');
+    is $state->($c1, $joe), 'request', 'ida, a stranger, writes to joe: a request';
+    my $c2 = $mkc->(ida => 'joe');
+    is $state->($c2, $joe), 'request', 'her SECOND conversation, the first unanswered: still a request (not a member)';
+    is scalar @{ $s->requests($joe) }, 2, 'both wait in joe\'s Requests';
+    is $s->conversation($d{joe}, $c2)->{state}, 'request', 'and the list says so';
+    $s->settings_set($joe, who_may_start => 'known');
+    is $s->lookup($d{ida}, 'joe@example.com')->{accepts}, 0, 'joe takes chats only from people he knows: ida, who only asked, is not one';
+    my $c3 = $mkc->(ida => 'joe');
+    is $state->($c3, $joe), 'blocked', 'her third conversation under that setting is made for nobody (never delivered)';
+    ok !$s->conversation($d{joe}, $c3), 'joe never sees it';
+    $s->request_answer($joe, $c1, 'decline');
+    my $c4 = $mkc->(ida => 'joe');
+    is $state->($c4, $joe), 'blocked', 'one declined, one pending: still not known';
+    $s->settings_set($joe, who_may_start => 'anyone');
+    my $c5 = $mkc->(ida => 'joe');
+    is $state->($c5, $joe), 'request', 'back to anyone: a request again, not a conversation';
+    my $k1 = $mkc->(kim => 'joe');
+    is $state->($k1, $joe), 'request', 'a fresh stranger: a request (the control)';
+    $s->request_answer($joe, $c2, 'accept');
+    my $c6 = $mkc->(ida => 'joe');
+    is $state->($c6, $joe), 'member', 'once joe accepted one, ida is known: her next conversation lands as a conversation';
+    is $state->($mkc->(joe => 'ida'), $ida), 'member', 'and joe\'s to her does too (she asked)';
+}
+
 # accept, decline, block
 my $g2 = $conv->(ann => 'eve');
 is $s->request_answer($eve, $g2, 'accept')->{state}, 'member', 'eve accepts';
@@ -117,6 +152,7 @@ is $s->request_answer($fay, $g4, 'block')->{state}, 'blocked', 'fay blocks eve\'
 is_deeply $s->settings($fay)->{blocked}, ['eve@example.com'], 'eve is on fay\'s blocks';
 is_deeply $s->kp_claim($dev{eve}, ['fay@example.com']), { key_packages => [], missing => ['fay@example.com'], refused => [] }, 'eve claims fay\'s key packages: missing, as for an unknown address';
 is_deeply $s->lookup($dev{eve}, 'fay@example.com'), { address => 'fay@example.com', exists => 0, accepts => 0, has_identity => 0, available => 0 }, 'and the lookup answers as for an address the realm does not have';
+is $s->identity_of($eve, 'fay@example.com'), undef, '...and so does her identity';
 # a blocked sender who names the device anyway: taken without a word, never delivered
 my $g5 = ct(16);
 my $r5 = $s->create($dev{eve}, $g5, epoch => 1, devices => [ $dev{fay}{device_id} ], welcomes => { $dev{fay}{device_id} => ct(300) });
@@ -295,6 +331,108 @@ is_deeply [ sort @gone ], [ 'a' x 22, 'b' x 22 ], 'and the hook is told each one
 my $st = $s->stats;
 ok exists $st->{$_}, "stats: $_" for qw(devices conversations posts undelivered oldest_undelivered_seconds stored_bytes table_bytes open_reports requests active_devices welcomes key_packages);
 ok !(grep { ref } values %$st), 'numbers only';
+
+# ---- the hardening after the review (chat 003): the identity's limits, the storage quota, the page caps, the claim caps
+{
+    $dbh->do(q{DELETE FROM chat.rate}); $dbh->do(q{DELETE FROM chat.claims});
+    # chat-identity counts as a lookup (it was unlimited) and serves no suspended, archived or locked account
+    my $l = Hearth::Chat::Store->new(dbh => $dbh, limits => { lookups_per_hour => 2 });
+    ok $l->identity_of($cat, 'bob@example.com'), 'cat reads bob\'s identity';
+    ok $l->identity_of($cat, 'dan@example.com'), '...and dan\'s';
+    my $e = refused { $l->identity_of($cat, 'eve@example.com') } 429, 'the third identity read in an hour under a limit of 2: 429';
+    like $e->{error}, qr/looked up an hour/, '...the lookup limit\'s words';
+    $e = refused { $l->identity_of($cat, 'nobody@example.com') } 429, '...an address the realm does not have counts too';
+    ok defined eval { $l->identity_of($cat, 'cat@example.com'); 1 }, 'the account\'s OWN identity is no lookup: read past the limit';
+    $dbh->do(q{DELETE FROM chat.rate});
+    $dbh->do(q{UPDATE identity.accounts SET archived_at = now() WHERE account_id = ?}, undef, $dan);
+    is $s->identity_of($cat, 'dan@example.com'), undef, 'an archived account\'s identity: nothing (as for no account)';
+    $dbh->do(q{UPDATE identity.accounts SET archived_at = NULL, locked_at = now() WHERE account_id = ?}, undef, $dan);
+    is $s->identity_of($cat, 'dan@example.com'), undef, 'a locked account\'s: nothing';
+    is $s->lookup($dev{cat}, 'dan@example.com')->{exists}, 0, '...and the lookup says it is not there';
+    $dbh->do(q{UPDATE identity.accounts SET locked_at = NULL WHERE account_id = ?}, undef, $dan);
+    ok $s->identity_of($cat, 'dan@example.com'), 'active again: served';
+    # an account without a second factor replaces its identity KEY once an hour (the daemon asks this before the write)
+    ok $s->_rate($dan, 'identity'), 'the first replacement in the hour';
+    $e = refused { $s->_rate($dan, 'identity') } 429, 'the second: 429';
+    like $e->{error}, qr/identity replacements an hour \(1\)/, '...in words';
+
+    # the storage quota: an account's posts nobody has fetched yet are capped (max_undelivered); fetched or pruned, it posts again
+    my $q = Hearth::Chat::Store->new(dbh => $dbh, max_body => 4096, max_message => 4096, max_undelivered => 3000, limits => { messages_per_minute => 0, conversations_per_day => 0 });
+    my $qa = $s->device_add($mk->('quo@example.com'), kind => 'cli'); my $qb = $s->device_add($mk->('rec@example.com'), kind => 'cli');
+    my $qg = ct(16);
+    $q->create($qa, $qg, epoch => 1, devices => [ $qb->{device_id} ], welcomes => { $qb->{device_id} => ct(1000) });
+    is $q->undelivered_bytes($qa->{account_id}), 1000, 'the Welcome counts';
+    $q->send_message($qa, $qg, epoch => 1, body => ct(1000), client_id => 'quota-00001');
+    $q->send_message($qa, $qg, epoch => 1, body => ct(1000), client_id => 'quota-00002');
+    is $q->undelivered_bytes($qa->{account_id}), 3000, '3000 bytes stored, nothing fetched';
+    $e = refused { $q->send_message($qa, $qg, epoch => 1, body => ct(100), client_id => 'quota-00003') } 429, 'at the quota: the next post is refused';
+    like $e->{error}, qr/has 0 MB of chat posts stored.*keeps 0 MB per account/, '...saying how much and the limit'; is $e->{retry_after}, 60, '...a minute to wait';
+    refused { $q->commit($qa, $qg, epoch => 1, body => ct(100)) } 429, 'a commit too';
+    refused { $q->proposal($qa, $qg, epoch => 1, body => ct(100)) } 429, 'a proposal too';
+    is $q->send_message($qa, $qg, epoch => 1, body => ct(100), client_id => 'quota-00001')->{duplicate}, 1, 'a retry of a post that went through is still answered';
+    ok $q->send_message($qb, $qg, epoch => 1, body => ct(100), client_id => 'other-00001')->{seq}, 'the other account is not held by it';
+    my $all = $q->changes($qb, 0);
+    $q->ack($qb, $all->{cursor});
+    $q->prune(retention_days => 30);
+    is $q->undelivered_bytes($qa->{account_id}), 0, 'fetched and acked by the recipient, pruned: the account\'s store is empty';
+    ok $q->send_message($qa, $qg, epoch => 1, body => ct(100), client_id => 'quota-00004')->{seq}, '...and it posts again';
+    my $wide = Hearth::Chat::Store->new(dbh => $dbh, max_body => 4096, max_undelivered => 0);
+    ok $wide->send_message($qa, $qg, epoch => 1, body => ct(1000), client_id => 'quota-00005')->{seq}, 'max_undelivered 0: no quota';
+
+    # a page of chat-changes: 100 items at most whatever is asked, and 4 MiB of ciphertext at most (the first item always goes)
+    my $big = Hearth::Chat::Store->new(dbh => $dbh, max_body => 2 * 1048576, max_message => 2 * 1048576, max_undelivered => 0, limits => { messages_per_minute => 0, conversations_per_day => 0 });
+    my $pa = $s->device_add($mk->('pager@example.com'), kind => 'cli'); my $pb = $s->device_add($mk->('reader@example.com'), kind => 'cli');
+    my $pg2 = ct(16);
+    $big->create($pa, $pg2, epoch => 1, devices => [ $pb->{device_id} ], welcomes => { $pb->{device_id} => ct(300) });
+    my $w0 = $big->changes($pb, 0); is scalar @{ $w0->{items} }, 1, 'the Welcome first';
+    $big->send_message($pa, $pg2, epoch => 1, body => ct(64), client_id => sprintf('page-%06d', $_)) for 1 .. 120;
+    my $pg1 = $big->changes($pb, $w0->{cursor}, 500);
+    is scalar @{ $pg1->{items} }, 100, 'asked for 500: 100'; ok $pg1->{more}, '...and more';
+    my $pgx = $big->changes($pb, $pg1->{cursor}, 500);
+    is scalar @{ $pgx->{items} }, 20, 'the rest'; ok !$pgx->{more}, '...no more';
+    my $c0 = $pgx->{cursor};
+    $big->send_message($pa, $pg2, epoch => 1, body => ct(1572864), client_id => sprintf('huge-%06d', $_)) for 1 .. 4;     # 4 x 1.5 MiB
+    my $pgb = $big->changes($pb, $c0, 100);
+    is scalar @{ $pgb->{items} }, 3, 'four 1.5 MiB posts: three fit under 4 MiB'; ok $pgb->{more}, '...and more';
+    my $pgc = $big->changes($pb, $pgb->{cursor}, 100);
+    is scalar @{ $pgc->{items} }, 1, 'the fourth alone'; ok !$pgc->{more}, '...and that is all';
+    is length($pgc->{items}[0]{body}), 1572864, 'whole';
+    $dbh->do(q{DELETE FROM chat.messages WHERE sender_device = ?}, undef, $pa->{device_id});
+
+    # claims of one person's key packages: so many an hour and a day per (claimer, target); 429 past them, nothing handed out
+    my $cl = Hearth::Chat::Store->new(dbh => $dbh, limits => { lookups_per_hour => 0, claims_per_person_hour => 2, claims_per_person_day => 3 });
+    my $tgt = $s->device_add($mk->('target@example.com'), kind => 'cli');
+    $s->kp_upload($tgt, [ map { ct(279) } 1 .. 10 ], ct(279)); $s->identity_set($tgt->{account_id}, 't' x 32, ct(100));
+    is scalar @{ $cl->kp_claim($dev{cat}, ['target@example.com'])->{key_packages} }, 1, 'claim one';
+    is scalar @{ $cl->kp_claim($dev{cat}, ['target@example.com'])->{key_packages} }, 1, 'claim two';
+    $e = refused { $cl->kp_claim($dev{cat}, ['target@example.com']) } 429, 'the third claim of target\'s in an hour (limit 2): 429';
+    like $e->{error}, qr/too many key package claims for target\@example.com \(2 an hour\)/, '...naming the address and the limit'; ok $e->{retry_after} >= 1;
+    is $s->kp_count($tgt)->{count}, 8, 'nothing more handed out';
+    ok scalar @{ $cl->kp_claim($dev{eve}, ['target@example.com'])->{key_packages} }, 'another claimer is not held by cat\'s count';
+    $dbh->do(q{DELETE FROM chat.claims WHERE what = 'hour'});
+    ok scalar @{ $cl->kp_claim($dev{cat}, ['target@example.com'])->{key_packages} }, 'the next hour: once more (the day\'s third)';
+    $dbh->do(q{DELETE FROM chat.claims WHERE what = 'hour'});
+    like +(refused { $cl->kp_claim($dev{cat}, ['target@example.com']) } 429, 'the fourth in a day (limit 3): 429')->{error}, qr/\(3 a day\)/;
+    is_deeply $cl->kp_claim($dev{cat}, ['nobody@example.com'])->{missing}, ['nobody@example.com'], 'an unknown address is not counted and answers as before';
+    $dbh->do(q{DELETE FROM chat.claims});
+    # the last resort: once an hour per (claimer, target), the PoC's drain ends there
+    my $lr = $s->device_add($mk->('lastone@example.com'), kind => 'cli');
+    $s->kp_upload($lr, [ ct(279) ], ct(279)); $s->identity_set($lr->{account_id}, 'l' x 32, ct(100));
+    my $big_cl = Hearth::Chat::Store->new(dbh => $dbh, limits => { lookups_per_hour => 0 });
+    is $big_cl->kp_claim($dev{cat}, ['lastone@example.com'])->{key_packages}[0]{last_resort}, 0, 'the one fresh key package';
+    is $big_cl->kp_claim($dev{cat}, ['lastone@example.com'])->{key_packages}[0]{last_resort}, 1, 'then the last resort';
+    $e = refused { $big_cl->kp_claim($dev{cat}, ['lastone@example.com']) } 429, 'the last resort again in the same hour: 429';
+    like $e->{error}, qr/last one this hour/, '...in words'; ok $e->{retry_after} >= 1, '...with the wait';
+    is $big_cl->kp_claim($dev{eve}, ['lastone@example.com'])->{key_packages}[0]{last_resort}, 1, 'another claimer still gets it (a conversation can always start)';
+    $dbh->do(q{DELETE FROM chat.claims WHERE what = 'last_resort'});
+    is $big_cl->kp_claim($dev{cat}, ['lastone@example.com'])->{key_packages}[0]{last_resort}, 1, 'the next hour: cat again';
+    $dbh->do(q{DELETE FROM chat.claims});
+    my $p3 = $s->prune(retention_days => 30);
+    $dbh->do(q{INSERT INTO chat.claims (account_id, target_account_id, what, window_start, n) VALUES (?, ?, 'hour', now() - interval '3 days', 1)}, undef, $cat, $tgt->{account_id});
+    $s->prune(retention_days => 30);
+    is $dbh->selectrow_array('SELECT count(*) FROM chat.claims'), 0, 'old claim windows go with the clean-up';
+    $dbh->do(q{DELETE FROM chat.rate});
+}
 
 # ---- nothing readable in the new tables
 my $canary = 'HEARTH-PLAINTEXT-CANARY-' . join('', map { ('a' .. 'z')[rand 26] } 1 .. 12);

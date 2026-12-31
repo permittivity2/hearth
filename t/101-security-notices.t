@@ -34,7 +34,19 @@ my $run = sub (%o) { @sent = (); return Hearth::Security::Notice::run(dbh => $db
 my $to = sub ($m) { return $m->{to} };
 
 ok Hearth::Security::Notice::ready($store), 'identity 030: ready'; ok $store->lock_cols, 'the lock column';
-is_deeply [ Hearth::Security::Notice::kinds() ], [ sort qw(reset_requested reset_completed password_changed recovery_changed twofa_enrolled twofa_removed recovery_codes app_connected token_created new_place new_device locked unlocked unlock_denied suspended unsuspended app_password_created app_password_revoked app_password_needed) ], 'the kinds';
+is_deeply [ Hearth::Security::Notice::kinds() ], [ sort qw(reset_requested reset_completed password_changed recovery_changed twofa_enrolled twofa_removed recovery_codes app_connected token_created new_place new_device locked unlocked unlock_denied suspended unsuspended app_password_created app_password_revoked app_password_needed chat_identity_changed) ], 'the kinds';
+# the chat identity's replacement (Hearth::Chat::App::identity_set audits chat.identity.set) is a notice -- urgent, with its own words -- only when the key changed
+{
+    my ($cid) = $dbh->selectrow_array('INSERT INTO identity.accounts (email) VALUES (?) RETURNING account_id', undef, 'chatty@example.com');
+    is Hearth::Security::Notice::from_audit($store, $cid, 'chat.identity.set', { key_changed => 0, first => 1, device => 'd1' }), undef, 'the first identity, or a new list under the same key: no notice';
+    is Hearth::Security::Notice::from_audit($store, $cid, 'chat.identity.set', { key_changed => 1, first => 0, device => 'd1', client => '203.0.113.9', via => 'chat' }), 'chat_identity_changed', 'a replaced key: the notice';
+    is Hearth::Security::Notice::from_audit($store, $cid, 'chat.identity.set', { key_changed => 1, confirmed => 'totp', via => 'chat' }), 'chat_identity_changed', '...confirmed with a code too (so the owner has the record)';
+    ok Hearth::Security::Notice::urgent('chat_identity_changed'), 'it goes at once';
+    my $ev = $dbh->selectall_arrayref(q{SELECT info::text FROM identity.security_events WHERE account_id = ? ORDER BY id}, undef, $cid);
+    is scalar @$ev, 2, 'two events queued';
+    like Hearth::Security::Notice::words({ kind => 'chat_identity_changed', info => JSON::PP::decode_json($ev->[0][0]) }), qr/^The chat identity was replaced: a device set chat up again with a new identity key\. The people you chat with will see your safety number change\. If this was not you, lock the account with the link below, from 203\.0\.113\.9$/, 'the words, with where from';
+    like Hearth::Security::Notice::words({ kind => 'chat_identity_changed', info => JSON::PP::decode_json($ev->[1][0]) }), qr/\(confirmed with the authenticator app\)$/, '...and how it was confirmed';
+}
 
 # ---- the places ----------------------------------------------------------------------------------------------------------
 is Hearth::Security::Notice::place_of('192.0.2.77'), '192.0.2.0/24', 'IPv4: the /24';

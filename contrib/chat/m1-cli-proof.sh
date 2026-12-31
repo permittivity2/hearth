@@ -25,7 +25,7 @@ ok() { log "ok - $1"; PASS=$((PASS+1)); }
 bad() { log "NOT OK - $1"; FAIL=$((FAIL+1)); }
 log "== chat M1 CLI proof on $(hostname), $("$D/hearth-chat" --version), start $START, canary $CANARY"
 
-export PYTHONPATH="$D/cli" HEARTH_CHAT_BIN="$D/hearth-chat" HEARTH_CHAT_EXTRA_ARGS="--kdf-min" HEARTH_CHAT_NO_ALPHA_NOTICE=1
+export PYTHONPATH="$D/cli" HEARTH_CHAT_BIN="$D/hearth-chat" HEARTH_CHAT_TEST=1 HEARTH_CHAT_EXTRA_ARGS="--kdf-min" HEARTH_CHAT_NO_ALPHA_NOTICE=1
 
 sudo tcpdump -i lo -s 0 -U -w "$W/lo.pcap" 'tcp port 8087 or tcp port 8089 or tcp port 8081 or tcp port 5432' > "$W/tcpdump.out" 2>&1 &
 TCPDUMP=$!

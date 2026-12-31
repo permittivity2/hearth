@@ -34,7 +34,7 @@ const OPS = {
   info: () => engine.run(() => engine.info()),
   existingIdentity: () => engine.run(() => engine.existingIdentity()),
   create: (a) => engine.run(() => engine.create(a)),
-  register: () => engine.run(() => engine.register().then(() => engine.info())),
+  register: (a) => engine.run(() => engine.register(a).then(() => engine.info())),
   unlock: (a) => engine.run(() => engine.unlock(a.kind, a.text)),
   resume: () => engine.run(() => engine.resume()),
   lock: () => { live?.stop(); return engine.run(() => engine.lock()); },
@@ -80,6 +80,8 @@ self.onmessage = async (m) => {
   } catch (e) {
     const message = typeof e === 'string' ? e : (e && e.message) || String(e);
     if (e && e.status === 401) emit('signed-out', {});
-    self.postMessage({ id, ok: false, error: { message, status: e && e.status } });
+    // the relay's words only (its `needs` and `reason`, for the page to ask for a code): never a body of a message
+    const b = e && e.body && typeof e.body === 'object' ? e.body : {};
+    self.postMessage({ id, ok: false, error: { message, status: e && e.status, needs: typeof b.needs === 'string' ? b.needs : undefined, reason: typeof b.reason === 'string' ? b.reason : undefined } });
   }
 };

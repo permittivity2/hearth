@@ -69,6 +69,8 @@ my %KIND = (
     app_password_revoked => { words => 'An app password was revoked' },
     app_password_needed  => { words => 'The main password was used by a mail, calendar or file program' },
     unsuspended      => { words => 'The account is active again' },
+    # the chat identity KEY replaced (Hearth::Chat::App::identity_set): a device set chat up again -- or a stolen token did
+    chat_identity_changed => { words => 'The chat identity was replaced: a device set chat up again with a new identity key', urgent => 1 },
 );
 sub kinds () { return sort keys %KIND }
 sub known ($kind) { return exists $KIND{ $kind // '' } ? 1 : 0 }
@@ -147,6 +149,7 @@ sub from_audit ($store, $id, $event, $d) {
     elsif ($event eq 'account.unlocked')        { $kind = 'unlocked'; %info = (map { defined $d->{$_} ? ($_ => $d->{$_}) : () } qw(how)) }
     elsif ($event eq 'unlock.answered')         { return undef unless ($d->{answer} // '') eq 'deny'; $kind = 'unlock_denied' }
     elsif ($event eq 'login.ok')                { return new_place($store, $id, client => $d->{client}, via => $d->{via}) ? 'new_place' : undef }
+    elsif ($event eq 'chat.identity.set')       { return undef unless $d->{key_changed}; $kind = 'chat_identity_changed'; %info = (@via, (defined $d->{confirmed} ? (how => $d->{confirmed}) : ())) }
     else { return undef }
     %info = (%info, @by, (defined $d->{client} ? (client => $d->{client}) : ()));
     return event($store, $id, $kind, %info) ? $kind : undef;
@@ -228,6 +231,10 @@ sub words ($e) {
     elsif ($k eq 'password_changed' && ($i->{via} // '') eq 'webmail') { $w .= ' in the webmail\'s settings' }
     elsif ($k eq 'locked') { $w .= { link => ' from the link in a notice mail', page => ' from the account page', api => ' over the API', admin => ' by an administrator', cli => ' by an operator' }->{ $i->{how} // '' } // ''; $w .= " ($i->{why})" if defined $i->{why} && length $i->{why} }
     elsif ($k eq 'unlocked') { $w .= { code => ' with a code mailed to the recovery address', admin => ' by an administrator', request => ' by an administrator, at your request', cli => ' by an operator' }->{ $i->{how} // '' } // '' }
+    elsif ($k eq 'chat_identity_changed') {
+        $w .= defined $i->{how} ? ' (confirmed with ' . ({ totp => 'the authenticator app', mail => 'a mailed code', recovery => 'a recovery code' }->{ $i->{how} } // 'a code') . ')'
+                                : '. The people you chat with will see your safety number change. If this was not you, lock the account with the link below';
+    }
     $w .= " (by $i->{by})" if defined $i->{by} && length $i->{by};
     $w .= ' (by an operator on the server)' if !defined $i->{by} && !defined $i->{client} && ($i->{via} // '') eq 'cli' && $k !~ /^(?:locked|unlocked)$/;
     my @from = grep { defined && length } $i->{client}, $i->{browser};

@@ -50,8 +50,13 @@ my %acct = map { $_ => $mk->("$_\@example.com") } qw(ann bob cat dan);
     # a browser's session cookie for bob
     sub session ($self, $id) { return $id eq ('c' x 48) ? { session_id => $id, account_id => $acct{bob}, email => 'bob@example.com', roles => 'user', status => 'active' } : undef }
     sub touch_session ($self, $id) { 1 }
-    sub _audit ($self, $id, $event, $d) { push @{ $self->{audit} }, $event; 1 }
+    sub _audit ($self, $id, $event, $d) { push @{ $self->{audit} }, $event; push @{ $self->{audit_rows} }, [ $id, $event, $d ]; 1 }
+    sub audit ($self, $id, $event, $d) { $self->_audit($id, $event, $d) }
     sub count_sessions ($self) { 1 }
+    # the second factor (Hearth::Identity::StepUp asks these): cat has one, the code is 123456, good once
+    sub has_factor ($self, $id) { return $id == $acct{cat} ? 1 : 0 }
+    sub second_factor_tries ($self, $id, $minutes = 10) { return 0 }
+    sub second_factor_ok ($self, $id, $code, %o) { return undef unless $id == $acct{cat} && $code eq '123456' && !$self->{spent}{$code}++; return 'totp' }
 }
 my $ids = FakeIds->new(\%acct, $dbh);
 my %tok = map { $_ => 'Bearer ' . ($_ x 16) } keys %acct;
@@ -60,7 +65,7 @@ sub free_port () { my $s = IO::Socket::IP->new(LocalHost => '127.0.0.1', LocalPo
 my $port = free_port();
 my $chat = Hearth::Chat::App->new;
 my $cfg = { base_domain => 'example.com', features => { chat => { enabled => 1, preview => 1, wake_fallback_seconds => 30, max_connections_per_account => 2,
-                                                                  limits => { lookups_per_hour => 5 } }, api => {}, identity => {}, web => {}, login => { enabled => 1 } } };
+                                                                  limits => { lookups_per_hour => 5, messages_per_minute => 0 } }, api => {}, identity => {}, web => {}, login => { enabled => 1 } } };
 $chat->hearth($cfg);
 $chat->identity($ids);
 $chat->store_for('chat', 'Hearth::Chat::Store', Hearth::Chat::Store->new(dbh => $dbh));
@@ -84,13 +89,15 @@ sub rnd ($n) { open my $fh, '<:raw', '/dev/urandom' or die; my $b; read $fh, $b,
 sub b64 ($b) { encode_base64($b, '') }
 sub H ($who, $dev = undef) { return { Authorization => ($tok{$who} // "Bearer $who"), (defined $dev ? ('X-Hearth-Device' => $dev) : ()) } }
 
-# devices and key packages for everyone
+# devices, key packages and a chat identity for everyone
 my %dev;
 for my $who (qw(ann bob cat dan)) {
     $t->post_ok('/api/v1/chat/devices' => H($who) => json => { kind => 'cli', label => $who })->status_is(201);
     $dev{$who} = $t->tx->res->json->{device_id};
     $t->post_ok('/api/v1/chat/keypackages' => H($who, $dev{$who}) => json => { key_packages => [ map { b64(rnd(279)) } 1 .. 4 ], last_resort => b64(rnd(279)) })->status_is(201);
+    $t->put_ok('/api/v1/chat/identity' => H($who, $dev{$who}) => json => { identity_key => b64(substr($who x 32, 0, 32)), device_list => b64(rnd(300)) })->status_is(200, "$who\'s first identity");
 }
+my $hal = $mk->('hal@example.com');     # an account that never set chat up
 
 # ---- settings and the lookup through the API
 $t->get_ok('/api/v1/chat/settings' => H('cat'))->status_is(200)->json_is('/who_may_start' => 'anyone')->json_is('/message_requests' => 1)->json_is('/blocked' => []);
@@ -101,6 +108,9 @@ $t->put_ok('/api/v1/chat/settings' => { Authorization => 'Bearer ' . ('r' x 48) 
 $t->get_ok('/api/v1/chat/lookup?address=cat@example.com' => H('bob'))->status_is(200)->json_is('/exists' => 1)->json_is('/accepts' => 0, 'cat takes chats from people she knows: bob is told she does not accept him')->json_is('/available' => 0);
 my $unknown = $t->get_ok('/api/v1/chat/lookup?address=nobody@example.com' => H('bob'))->status_is(200)->tx->res->json;
 is_deeply $unknown, { address => 'nobody@example.com', exists => 0, accepts => 0, has_identity => 0, available => 0 }, 'an unknown address: everything false';
+is_deeply $t->get_ok('/api/v1/chat/lookup?address=hal@example.com' => H('bob'))->tx->res->json, { address => 'hal@example.com', exists => 0, accepts => 0, has_identity => 0, available => 0 },
+    'an account of the realm that never set chat up: the same answer (no roster oracle)';
+$t->get_ok('/api/v1/chat/identity/hal@example.com' => H('bob'))->status_is(404);
 $t->get_ok('/api/v1/chat/lookup?address=cat@example.com' => H('ann'))->json_is('/available' => 1, 'ann is on her list');
 $t->get_ok('/api/v1/chat/lookup?address=bob@example.com' => H('ann'))->json_is('/available' => 1);
 $t->get_ok('/api/v1/chat/lookup?address=bob@example.com' => H('ann'))->json_is('/available' => 1);
@@ -111,12 +121,33 @@ $t->get_ok('/api/v1/chat/lookup?address=bob@example.com' => H('ann'))->status_is
 $t->put_ok('/api/v1/chat/settings' => H('cat') => json => { who_may_start => 'anyone' })->status_is(200);
 
 # ---- the identity and a proposal through the API (the relay contract of hearth-chat-core M1)
+$dbh->do(q{DELETE FROM chat.rate});
 $t->put_ok('/api/v1/chat/identity' => H('ann', $dev{ann}) => json => { identity_key => b64('k' x 31), device_list => b64('x') })->status_is(400);
+$t->put_ok('/api/v1/chat/identity' => H('ann', $dev{ann}) => json => { identity_key => b64(substr('ann' x 32, 0, 32)), device_list => b64(rnd(300)) })->status_is(200, 'a new signed list under the SAME key: free (a device approved)');
+# replacing the KEY (set up again) by an account WITHOUT a second factor: once an hour, audited, the owner told
 $t->put_ok('/api/v1/chat/identity' => H('ann', $dev{ann}) => json => { identity_key => b64('k' x 32), device_list => b64(rnd(300)) })->status_is(200)->json_like('/updated_at' => qr/^\d{4}-/);
-ok((grep { $_ eq 'chat.identity.set' } @{ $ids->{audit} }), 'audited');
-$t->get_ok('/api/v1/chat/identity/ann@example.com' => H('bob'))->status_is(200)->json_is('/address' => 'ann@example.com')->json_is('/identity_key' => b64('k' x 32));
+is $dbh->selectrow_array(q{SELECT coalesce(sum(n), 0) FROM chat.rate WHERE account_id = ? AND what = 'identity'}, undef, $acct{ann}), 1, 'the malformed key (400) and the same-key list did not spend the hour\'s one';
+my ($row) = grep { $_->[1] eq 'chat.identity.set' && $_->[2]{key_changed} } @{ $ids->{audit_rows} };
+ok $row, 'the replacement is audited as a key change'; is $row->[2]{via}, 'chat'; ok !defined $row->[2]{confirmed}, '...with no code (no second factor)';
+$t->put_ok('/api/v1/chat/identity' => H('ann', $dev{ann}) => json => { identity_key => b64('K' x 32), device_list => b64(rnd(300)) })->status_is(429, 'a second replacement in the hour: 429')
+  ->header_like('Retry-After' => qr/^\d+$/)->json_like('/error' => qr/identity replacements an hour/);
+$t->get_ok('/api/v1/chat/identity/ann@example.com' => H('bob'))->status_is(200)->json_is('/address' => 'ann@example.com')->json_is('/identity_key' => b64('k' x 32), 'the first replacement stands, the refused one did not');
+# ...by an account WITH a second factor (cat): a fresh code, or 403 saying what is needed
+$t->put_ok('/api/v1/chat/identity' => H('cat', $dev{cat}) => json => { identity_key => b64('c' x 32), device_list => b64(rnd(300)) })->status_is(403, 'cat replaces her key without a code: refused')
+  ->json_is('/needs' => 'code')->json_is('/reason' => 'missing')->json_like('/error' => qr/needs a fresh code/);
+$t->put_ok('/api/v1/chat/identity' => H('cat', $dev{cat}) => json => { identity_key => b64('c' x 32), device_list => b64(rnd(300)), code => '000000' })->status_is(403, 'a wrong code')
+  ->json_is('/needs' => 'code')->json_is('/reason' => 'wrong');
+$t->get_ok('/api/v1/chat/identity/cat@example.com' => H('bob'))->json_is('/identity_key' => b64(substr('cat' x 32, 0, 32)), 'her old key stands');
+$dbh->do(q{DELETE FROM chat.rate});
+$t->put_ok('/api/v1/chat/identity' => H('cat', $dev{cat}) => json => { identity_key => b64('c' x 32), device_list => b64(rnd(300)), code => '123456' })->status_is(200, 'the right code: replaced');
+($row) = grep { $_->[1] eq 'chat.identity.set' && $_->[2]{key_changed} && $_->[0] == $acct{cat} } @{ $ids->{audit_rows} };
+is $row->[2]{confirmed}, 'totp', '...audited with how it was confirmed';
+ok((grep { $_ eq 'step_up.confirmed' } @{ $ids->{audit} }), 'the step-up audited too');
+$t->get_ok('/api/v1/chat/identity/cat@example.com' => H('bob'))->json_is('/identity_key' => b64('c' x 32));
+$t->put_ok('/api/v1/chat/identity' => H('cat', $dev{cat}) => json => { identity_key => b64('c' x 32), device_list => b64(rnd(300)) })->status_is(200, 'the same key again, a new list: no code needed');
 $t->get_ok('/api/v1/chat/identity/nobody@example.com' => H('bob'))->status_is(404)->json_is('/error' => 'no chat identity for that address');
 $t->get_ok('/api/v1/chat/lookup?address=ann@example.com' => H('bob'))->json_is('/has_identity' => 1);
+$dbh->do(q{DELETE FROM chat.rate});
 
 # ---- a message request: dan (a stranger) starts a conversation with bob
 my $gid = encode_base64url(rnd(16));
@@ -132,6 +163,39 @@ $t->get_ok('/api/v1/chat/requests' => H('bob'))->json_is('/requests' => []);
 $t->post_ok("/api/v1/chat/requests/$gid/decline" => H('bob'))->status_is(409, 'accepted: no longer a request to decline');
 $t->post_ok("/api/v1/chat/requests/$gid/maybe" => H('bob'))->status_is(404, 'accept, decline or block only');
 $t->post_ok("/api/v1/chat/requests/$gid/accept" => H('cat'))->status_is(404, 'no request of cat\'s');
+# the block route the apps call (the mobile review's finding 10 asked whether it exists): cat's request to bob, blocked
+my $gid2 = encode_base64url(rnd(16));
+$t->post_ok('/api/v1/chat/conversations' => H('cat', $dev{cat}) => json => { group_id => $gid2, epoch => 1, devices => [ $dev{bob} ], welcomes => [ { device_id => $dev{bob}, body => b64(rnd(400)) } ] })->status_is(201);
+$t->get_ok('/api/v1/chat/requests' => H('bob'))->json_is('/requests/0/group_id' => $gid2)->json_is('/requests/0/added_by' => 'cat@example.com');
+$t->post_ok("/api/v1/chat/requests/$gid2/block" => H('bob'))->status_is(200, 'POST /chat/requests/{id}/block exists on the relay')->json_is('/state' => 'blocked');
+$t->get_ok('/api/v1/chat/settings' => H('bob'))->json_is('/blocked' => ['cat@example.com'], '...and cat is on bob\'s blocks');
+$t->get_ok('/api/v1/chat/lookup?address=bob@example.com' => H('cat'))->json_is('/exists' => 0, '...so cat finds bob nowhere any more');
+$t->put_ok('/api/v1/chat/settings' => H('bob') => json => { unblock => ['cat@example.com'] })->status_is(200);
+
+# ---- the browser's door, straight at the chat daemon: the realm cookie needs this site's exact Origin and the custom header
+# (the review's finding 2: any page under the base domain could post with the shared cookie -- a sibling site's XSS could
+# accept a request, fill the device slots, or open the live stream and ack it blind)
+{
+    my $b = Test::Mojo->new($chat);
+    my $cookie = 'hearth_session=' . ('c' x 48);
+    my %page = (Cookie => $cookie, Origin => 'https://chat.example.com', 'X-Hearth-Chat' => '1');
+    $b->post_ok('/api/devices' => { %page, Origin => 'https://notes.example.com' } => json => { kind => 'web', label => 'x' })->status_is(403, 'a sibling site of the realm: refused')
+      ->json_like('/error' => qr/did not come from the chat page itself/);
+    $b->post_ok('/api/devices' => { %page, Origin => 'https://example.com' } => json => { kind => 'web', label => 'x' })->status_is(403, 'the apex: refused');
+    $b->post_ok('/api/devices' => { %page, Origin => 'https://chat.example.com.evil.net' } => json => { kind => 'web', label => 'x' })->status_is(403, 'a look-alike: refused');
+    $b->post_ok('/api/devices' => { Cookie => $cookie, 'X-Hearth-Chat' => '1' } => json => { kind => 'web', label => 'x' })->status_is(403, 'no Origin at all: refused');
+    $b->post_ok('/api/devices' => { Cookie => $cookie, Origin => 'https://chat.example.com' } => json => { kind => 'web', label => 'x' })->status_is(403, 'the right Origin without the header (a blind form post): refused')
+      ->json_like('/error' => qr/X-Hearth-Chat/);
+    $b->post_ok('/api/devices' => { Cookie => $cookie, Origin => 'https://chat.example.com', 'Content-Type' => 'text/plain', 'X-Hearth-Chat' => '1' } => '{"kind":"web","label":"x"}')->status_is(201, 'the chat page itself: in');
+    my $junk = $b->tx->res->json->{device_id};
+    $b->post_ok("/api/requests/$gid2/accept" => { Cookie => $cookie, Origin => 'https://notes.example.com', 'X-Hearth-Chat' => '1' })->status_is(403, 'accepting a request from a sibling site: refused');
+    $b->post_ok("/api/requests/$gid2/accept" => { Cookie => $cookie, Origin => 'https://chat.example.com' })->status_is(403, '...or without the header');
+    $b->post_ok('/api/devices' => { %page, Origin => 'http://chat.example.com', 'X-Forwarded-Proto' => 'https' } => json => { kind => 'web', label => 'x' })->status_is(403, 'a plain-http Origin on the https site: refused');
+    $b->delete_ok("/api/devices/$junk" => { Cookie => $cookie, Origin => 'https://chat.example.com', 'X-Hearth-Chat' => '1' })->status_is(200, 'the page removes the device it made');
+    $b->get_ok('/api/settings' => { Cookie => $cookie })->status_is(200, 'a read with the cookie asks nothing (another origin cannot read the answer)');
+    $t->post_ok('/api/v1/chat/devices' => { %{ H('bob') }, Origin => 'https://notes.example.com' } => json => { kind => 'cli', label => 'y' })->status_is(201, 'a bearer token is no browser\'s: the Origin is not looked at');
+    $t->delete_ok('/api/v1/chat/devices/' . $t->tx->res->json->{device_id} => H('bob'))->status_is(200);
+}
 
 # ---- a report through the API, then the administrator's side
 my $secret = "proof-$canary-" . rnd(40);
@@ -201,16 +265,52 @@ my $third = ws_open("$base/api/live", H('bob', $dev{bob}));
 ($code, $retry) = ($third->res->code, $third->res->headers->header('Retry-After'));
 is $code, 429, 'a third live connection of the account: 429 at the handshake'; is $retry, 5, 'with Retry-After';
 $second->finish; Mojo::IOLoop->timer(0.2 => sub { Mojo::IOLoop->stop }); Mojo::IOLoop->start;
-# a browser: the cookie and a page of the realm as Origin (a page elsewhere is refused); the device in the query
+# a browser: the cookie and THIS site's page as Origin (a page elsewhere -- a sibling site of the realm too -- is refused);
+# the device in the query
 $code = ws_open("$base/api/live?device=$dev{bob}", { Cookie => 'hearth_session=' . ('c' x 48), Origin => 'https://evil.example.net' })->res->code;
 is $code, 403, 'a cookie from a page of another site: refused';
+$code = ws_open("$base/api/live?device=$dev{bob}", { Cookie => 'hearth_session=' . ('c' x 48), Origin => 'https://notes.example.com' })->res->code;
+is $code, 403, 'a cookie from a sibling site of the realm: refused (the cookie is shared by them all)';
+$code = ws_open("$base/api/live?device=$dev{bob}", { Cookie => 'hearth_session=' . ('c' x 48) })->res->code;
+is $code, 403, 'a cookie without an Origin: refused';
 my $browser = ws_open("$base/api/live?device=$dev{bob}", { Cookie => 'hearth_session=' . ('c' x 48), Origin => 'https://chat.example.com' });
-ok $browser->is_websocket, 'the realm\'s own page: in, the device named in the query';
+ok $browser->is_websocket, 'the chat page itself: in, the device named in the query';
 like $browser->{frames}[0] // '', qr/"type":"hello"/, '...greeted';
 $browser->finish; Mojo::IOLoop->timer(0.2 => sub { Mojo::IOLoop->stop }); Mojo::IOLoop->start;
 $code = ws_open("$base/api/live", H('bob'))->res->code;
 is $code, 400, 'no device: 400';
 $w->finish_ok;
+
+# ---- a backlog over the WebSocket comes a page at a time (100 items, 4 MiB at most), the next page after the socket has
+# written the one before (the review's finding 3: every page used to be queued at once, the whole backlog in memory)
+{
+    $dbh->do(q{DELETE FROM chat.rate});
+    $t->get_ok('/api/v1/chat/changes' => H('bob', $dev{bob}));
+    my $from = $t->tx->res->json->{cursor};
+    my $dan = $chat->store->device_for($acct{dan}, $dev{dan});
+    $chat->store->send_message($dan, decode_base64url($gid), epoch => 1, body => rnd(64), client_id => sprintf('backlog-%06d', $_)) for 1 .. 250;
+    my ($got, @frames);
+    $ua->websocket("$base/api/live?since=$from" => H('bob', $dev{bob}) => sub ($u, $tx) {
+        $got = $tx;
+        return Mojo::IOLoop->stop unless $tx->is_websocket;
+        $tx->on(message => sub ($tx, $m) { my $f = Mojo::JSON::decode_json($m); push @frames, $f; Mojo::IOLoop->stop if $f->{type} eq 'items' && !$f->{more} });
+    });
+    my $guard = Mojo::IOLoop->timer(10 => sub { Mojo::IOLoop->stop });
+    Mojo::IOLoop->start;
+    Mojo::IOLoop->remove($guard);
+    ok $got && $got->is_websocket, 'connected with a backlog of 250';
+    my @pages = grep { $_->{type} eq 'items' } @frames;
+    is_deeply [ map { scalar @{ $_->{items} } } @pages ], [ 100, 100, 50 ], 'three pages: 100, 100, 50';
+    is_deeply [ map { $_->{more} ? 1 : 0 } @pages ], [ 1, 1, 0 ], '...the first two say more, the last does not';
+    my @seqs = map { $_->{seq} } map { @{ $_->{items} } } @pages;
+    is_deeply [ sort { ($a =~ /(\d+)/)[0] <=> ($b =~ /(\d+)/)[0] } @seqs ], \@seqs, 'in order';
+    is scalar(keys %{ { map { $_ => 1 } @seqs } }), 250, 'none twice';
+    is $pages[-1]{cursor}, $seqs[-1], 'the last page\'s cursor is the last item';
+    $got->finish; Mojo::IOLoop->timer(0.2 => sub { Mojo::IOLoop->stop }); Mojo::IOLoop->start;
+    $t->get_ok('/api/v1/chat/changes?since=' . $from . '&limit=500' => H('bob', $dev{bob}))->status_is(200)->json_is('/more' => 1);
+    is scalar @{ $t->tx->res->json->{items} }, 100, 'chat-changes with limit=500: 100';
+    $chat->store->ack($chat->store->device_for($acct{bob}, $dev{bob}), ($seqs[-1] =~ /(\d+)/)[0]);
+}
 
 # ---- the metrics: the daemon's counters and gauges, no label but the app's
 my $m = Test::Mojo->new($chat);

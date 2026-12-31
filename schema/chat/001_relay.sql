@@ -148,7 +148,10 @@ CREATE TABLE chat.push (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 
--- Who may start a chat with the account (M1). NEVER: contacts or a social graph beyond this switch.
+-- Who may start a chat with the account (M1). Honest note: since 002 the schema DOES hold a social graph of a kind --
+-- who chatted with whom, who declined or blocked whom, and the contacts list an account's apps upload (chat.known,
+-- chat.group_accounts, chat.blocks): routing and choices the server needs to apply these settings, readable by the
+-- operator, listed in docs/chat.md "What the server sees". NEVER: anything of a message.
 CREATE TABLE chat.settings (
     account_id       bigint      NOT NULL REFERENCES identity.accounts (account_id) ON DELETE CASCADE,
     who_may_start    text        NOT NULL DEFAULT 'anyone' CHECK (who_may_start IN ('anyone', 'known')),
