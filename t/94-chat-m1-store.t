@@ -393,10 +393,16 @@ ok !(grep { ref } values %$st), 'numbers only';
     my $c0 = $pgx->{cursor};
     $big->send_message($pa, $pg2, epoch => 1, body => ct(1572864), client_id => sprintf('huge-%06d', $_)) for 1 .. 4;     # 4 x 1.5 MiB
     my $pgb = $big->changes($pb, $c0, 100);
-    is scalar @{ $pgb->{items} }, 3, 'four 1.5 MiB posts: three fit under 4 MiB'; ok $pgb->{more}, '...and more';
+    is scalar @{ $pgb->{items} }, 2, 'four 1.5 MiB posts: two fit in 4 MiB (a third would pass it)'; ok $pgb->{more}, '...and more';
     my $pgc = $big->changes($pb, $pgb->{cursor}, 100);
-    is scalar @{ $pgc->{items} }, 1, 'the fourth alone'; ok !$pgc->{more}, '...and that is all';
+    is scalar @{ $pgc->{items} }, 2, 'the other two'; ok !$pgc->{more}, '...and that is all';
     is length($pgc->{items}[0]{body}), 1572864, 'whole';
+    my $huge = Hearth::Chat::Store->new(dbh => $dbh, max_body => 5 * 1048576, max_message => 5 * 1048576, max_undelivered => 0, limits => { messages_per_minute => 0 });
+    $huge->send_message($pa, $pg2, epoch => 1, body => ct(4 * 1048576 + 10), client_id => 'huge-big-1') for 1;
+    $huge->send_message($pa, $pg2, epoch => 1, body => ct(64), client_id => 'huge-small-1');
+    my $pgd = $big->changes($pb, $pgc->{cursor}, 100);
+    is scalar @{ $pgd->{items} }, 1, 'a post larger than a page goes alone (the first item always)'; ok $pgd->{more}, '...the small one after it next';
+    is scalar @{ $big->changes($pb, $pgd->{cursor}, 100)->{items} }, 1, '...and it comes';
     $dbh->do(q{DELETE FROM chat.messages WHERE sender_device = ?}, undef, $pa->{device_id});
 
     # claims of one person's key packages: so many an hour and a day per (claimer, target); 429 past them, nothing handed out

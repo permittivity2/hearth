@@ -543,7 +543,7 @@ sub changes ($self, $dev, $since = 0, $limit = MAX_PAGE) {
         SELECT w.seq, 'welcome', w.group_id, w.body, } . ($m1 ? 'w.sender_device' : 'NULL') . q{, NULL, NULL, NULL, w.created_at, }
         . ($m1 ? q{coalesce((SELECT ga.state = 'request' FROM chat.group_accounts ga WHERE ga.group_id = w.group_id AND ga.account_id = ?), false)} : q{(?::bigint IS NULL)})
         . q{ FROM chat.welcomes w WHERE w.device_id = ? AND w.seq > ?
-        ORDER BY 1 LIMIT ?) q) z WHERE z.before_bytes < ? ORDER BY z.seq}, ($m1 ? ($id, $id) : ($id)), $since, $id, $dev->{account_id}, $dev->{account_id}, $id, $since, $limit + 1, PAGE_BYTES);
+        ORDER BY 1 LIMIT ?) q) z WHERE z.before_bytes = 0 OR z.before_bytes + length(z.body) <= ? ORDER BY z.seq}, ($m1 ? ($id, $id) : ($id)), $since, $id, $dev->{account_id}, $dev->{account_id}, $id, $since, $limit + 1, PAGE_BYTES);
     my $total = @$rows ? $rows->[0]{total} : 0;            # rows the limit allowed before the bytes cut any
     my $more = ($total > $limit || @$rows < ($total < $limit ? $total : $limit)) ? 1 : 0;
     splice @$rows, $limit if @$rows > $limit;
