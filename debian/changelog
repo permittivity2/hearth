@@ -1,3 +1,19 @@
+hearthd (0.141.0) unstable; urgency=medium
+
+  * chat: `deprovision --purge` (and the admin page's Delete) removes the
+    conversations nobody is left in at once; `hearth chat prune` and the
+    minute's clean-up delete conversations with no members, claimed key
+    packages of gone devices and reports whose people are gone. A
+    conversation that still has other members stays.
+  * chat: the chat site answers with exactly one of each safety header (the
+    daemon's: CSP with Trusted Types, Referrer-Policy no-referrer, nosniff,
+    COOP); nginx adds none of its own on what the daemon answers and sends
+    the same set on the answers it makes itself (the sign-in redirect, 401,
+    429, 502). A site record may say `daemon_headers`.
+  * `hearth-cli chat setup` prints the alpha explanation before its result;
+    the relay's unit description is accurate.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 31 Dec 2026 04:17:58 -0600
 hearthd (0.140.0) unstable; urgency=medium
 
   * Hearth Chat, alpha, OFF by default (`features.chat.preview: true` turns
