@@ -475,7 +475,7 @@ def cmd_contacts_merge_all(args, ctx):
         for p in pairs:
             why = p.get("why")
             print(f"  {p.get('drop_name')} -> {p.get('keep_name')} (kept): {'; '.join(why) if isinstance(why, list) else why or ''}")
-        if not confirmed(f"Merge these {len(pairs)} {tier} pair{'s' if len(pairs) != 1 else ''}? The older card of each is kept, the other goes to the trash [y/N] "):
+        if not confirmed(f"Merge these {len(pairs)} {tier} pair{'s' if len(pairs) != 1 else ''}? The card updated most recently is kept in each, the other goes to the trash [y/N] "):
             ctx.say("nothing merged", {"ok": True, "tier": tier, "merged": 0, "skipped": 0, "reasons": [], "pairs": [], "cancelled": True})
             return 0
     status, body, _ = session.call("POST", "/api/v1/contacts/merge/all", json={"tier": tier})
@@ -1311,7 +1311,7 @@ def build_parser(index=None, profile_names=None):
     # ---- contacts-merge: the built-ins of Merge & fix, where the realm has the abilities (an older hearthd has not)
     ids = {a.get("id") for a in (index or {}).get("abilities") or []}
     if ("contacts",) in parsers and "contacts-merge-all" in ids:
-        p = parsers[("contacts",)].add_parser("merge-all", help="merge every pair of a tier (sure by default), after showing them and asking", description="Merge & fix's best effort: every pair of the tier merged in order, the older card kept each time. The pairs are shown and a yes asked for, unless --yes.")
+        p = parsers[("contacts",)].add_parser("merge-all", help="merge every pair of a tier (sure by default), after showing them and asking", description="Merge & fix's best effort: every pair of the tier merged in order, the card updated most recently kept each time. The pairs are shown and a yes asked for, unless --yes.")
         p.add_argument("--tier", choices=["sure", "likely"], default="sure", help="sure (the default) or likely; the AI's pairs are never merged in bulk")
         p.add_argument("--yes", action="store_true", help="do not ask")
         p.add_argument("--wait", action="store_true", help="when the server merges in the background (many pairs), follow the run to its end and print the counts")

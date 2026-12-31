@@ -52,6 +52,8 @@ use Sys::Hostname ();
 #   hearth contacts import <email> <file>       a .vcf (vCard 3.0 or 4.0) or Google's CSV export into the account's address book
 #   hearth contacts export <email> [<file>]     every contact of the account as one .vcf (to stdout without a file)
 #   hearth contacts purge                       drop what has sat in the trash longer than trash_days (the timer)
+#   hearth contacts verify <email> [--json]     the cards on disk Radicale does not show: a file in an address book's directory it does not
+#                                               list (its parser refused it), and the ones an import already hid as .hearth-broken-*
 #   hearth contacts ai [--json]                 is Merge & fix's AI tier set up here, and if not, why (the doctor notes it too)
 #
 #   features:
@@ -86,6 +88,7 @@ sub verbs ($self) {
         { name => 'import', args => '<email> <file.vcf|file.csv> [--book <name>] [--dry-run]', summary => 'contacts from another system: a .vcf (vCard 3.0 or 4.0) or Google\'s CSV export; a card already there (by UID) is left alone', code => 'cmd_import', root => 1 },
         { name => 'export', args => '<email> [<file.vcf>]', summary => 'every contact of the account as one .vcf (to stdout without a file)', code => 'cmd_export', root => 1, read => 1 },
         { name => 'purge', summary => 'drop the contacts that have sat in the trash longer than trash_days (what the timer runs)', code => 'cmd_purge', root => 1 },
+        { name => 'verify', args => '<email> [--json]', summary => 'the cards of the account that are files on disk but not shown by Radicale (its parser refused them), and the ones an import hid as .hearth-broken-*', code => 'cmd_verify', root => 1, read => 1 },
         { name => 'ai', args => '[--json]', summary => 'is Merge & fix\'s AI tier set up on this node: the AI service it would ask, the realm\'s token, and if not, why and what to do', code => 'cmd_ai', root => 1, read => 1 },
     );
 }
@@ -142,7 +145,29 @@ sub check ($self) {
     my @notes;
     push @notes, "the contacts schema is not migrated ($self->{migrate_error}; hearth apply tries again): Merge & fix's AI tier needs it" if $self->{migrate_error};
     push @notes, $self->ai_note // ();
+    push @problems, $self->ai_token_problem // ();
+    push @notes, $self->broken_cards_note // ();
     return { problems => \@problems, notes => \@notes };
+}
+# the AI token readable by more than root and the hearth group (0644, or another group): a problem, not a note -- it is the
+# realm's key to a paid service (Hearth::Contacts::AI::diagnose says how)
+sub ai_token_problem ($self) {
+    my $d = eval { $self->ai_diagnosis } or return undef;
+    return undef unless $d->{token_loose};
+    return "the AI token $d->{token_file} is $d->{token_loose}: sudo chown root:hearth $d->{token_file} && sudo chmod 0640 $d->{token_file}";
+}
+# Radicale skipped a card it could not read in the last day (its journal: "Skip broken item"): a file is in an address
+# book's directory and shown nowhere -- an import written into the files before 0.144 may have left such cards; the node
+# whose Radicale is live notes it (hearth contacts verify <email> names the files per account)
+sub broken_cards_note ($self) {
+    return undef unless $self->calendar_held;
+    my ($rc, $out) = eval { $self->runner->('journalctl', '-u', 'radicale', '--since', '-24h', '--no-pager', '-o', 'cat', '-q') };
+    return undef unless defined $rc && $rc == 0 && defined $out;
+    my %files; $files{"$2/$1"} = 1 while $out =~ /Skip broken item '([^']+)' in '([^']+)'/g;
+    my $n = scalar keys %files or return undef;
+    my %accounts = map { (split m{/}, $_)[0] => 1 } keys %files;
+    return sprintf('Radicale skipped %d card%s it could not read in the last 24 h, in %d account%s (journalctl -u radicale | grep "Skip broken item"; sudo hearth contacts verify <email> lists the files)',
+                   $n, $n == 1 ? '' : 's', scalar keys %accounts, keys %accounts == 1 ? '' : 's');
 }
 # Merge & fix's AI tier (Hearth::Contacts::AI::diagnose): a note when the realm has an AI -- fleet.ai, the ai feature here, the
 # calendar's AI turned on, or the realm's token on this node -- and the contacts here cannot reach it, saying why and what to do;
@@ -171,7 +196,7 @@ sub cmd_ai ($self, @args) {
     $self->say('contacts AI (Merge & fix\'s third tier): ' . (!$d->{enabled} ? 'off (features.contacts.ai.enabled: false)' : $d->{configured} ? 'set up' : 'NOT set up'));
     $self->say('  model:     ' . $d->{model});
     $self->say('  service:   ' . (@{ $d->{nodes} } ? join(', ', @{ $d->{nodes} }) : 'none known (fleet.ai unset, no ai feature here)'));
-    $self->say('  token:     ' . { readable => 'here, readable by the hearth group', missing => 'missing', unreadable => 'here, NOT readable by the hearth group' }->{ $d->{token} });
+    $self->say('  token:     ' . { readable => 'here, readable by the hearth group', missing => 'missing', unreadable => 'here, NOT readable by the hearth group' }->{ $d->{token} } . ($d->{token_loose} ? " -- and $d->{token_loose}: tighten it (sudo chown root:hearth $d->{token_file} && sudo chmod 0640 $d->{token_file})" : ''));
     $self->say("  why:       $_") for @{ $d->{why} };
     $self->say("  to fix:    $_") for @{ $d->{fix} };
     $self->say('  the account still agrees to the notice on the Merge & fix page before anything is sent') if $d->{configured};
@@ -214,7 +239,8 @@ sub users ($self) {
             my $trash = Hearth::Contacts::Book::is_trash({ slug => $coll, name => $props->{'D:displayname'} });
             $r{books}++ unless $trash;
             opendir my $ih, "$root/$user/$coll" or next;
-            my $n = grep { !/^\./ && /\.vcf$/ && -f "$root/$user/$coll/$_" } readdir $ih;
+            # every file Radicale would list: a regular file whose name does not start with a dot (a client may PUT a card at an href without .vcf)
+            my $n = grep { !/^\./ && -f "$root/$user/$coll/$_" } readdir $ih;
             $trash ? ($r{trash} += $n) : ($r{cards} += $n);
         }
         push @u, \%r if $r{books} || $r{trash};
@@ -251,7 +277,8 @@ sub cmd_import ($self, @args) {
     my $kind = $scan->{kind} eq 'csv' ? 'Google CSV into address book' : 'address book';
     my $r = $self->import_cards(lc $email, $raw, name => $file, book => $o->{book}, dry_run => $self->dry_run);
     $self->say(sprintf('%s: %s "%s" (%s)', $email, $kind, $r->{book}{name}, $r->{book_new} ? ($self->dry_run ? 'would be created' : 'new') : 'exists'));
-    $self->say(sprintf('  %s %d contact%s, %d already there%s', $self->dry_run ? 'would add' : 'added', $r->{added}, $r->{added} == 1 ? '' : 's', $r->{existed}, $r->{failed} ? "; $r->{failed} refused by the server" : ''));
+    $self->say(sprintf('  %s %d contact%s, %d already there%s', $self->dry_run ? 'would add' : 'added', $r->{added}, $r->{added} == 1 ? '' : 's', $r->{existed}, $r->{failed} ? "; $r->{failed} failed" : ''));
+    $self->say("  card $_->{card}: $_->{why}") for @{ $r->{errors} // [] };     # the card's number and the reason, never its name
     return $r->{failed} ? 1 : 0;
 }
 # { added, existed, failed, book, book_new } for a file's bytes: the verb's
@@ -280,7 +307,47 @@ sub import_cards ($self, $email, $raw, %o) {
     $w->prepare;
     my $st = $w->run(next => Hearth::Contacts::Import::cards(text => \$text, kind => $kind));
     $w->warm(timeout => IMPORT_WARM);       # Radicale reads the new cards once now, not at the page's next look
-    return { added => $st->{added}, existed => $st->{skipped}, failed => $st->{failed}, book => $w->book, book_new => $new };
+    my $v = $w->verify(state => $st);       # a card Radicale would not read is no card added: hidden, counted failed
+    return { added => $st->{added}, existed => $st->{skipped}, failed => $st->{failed}, broken => $v->{broken}, errors => $st->{errors}, book => $w->book, book_new => $new };
+}
+# ---- verify: the cards on disk Radicale does not show ------------------------------------------------------------------------
+# For every address book of the account: the files in its directory (what Radicale would list: every regular file not starting
+# with a dot) against what Radicale lists over CardDAV as the account; a file on disk that Radicale leaves out is a card its
+# parser refused (its journal says "Skip broken item"), there and shown nowhere; the hidden .hearth-broken-* files are the
+# ones an import already set aside (their cards are in the import's failed-cards download). Names of files, never a contact's
+# name. Exit 1 when anything is found.
+sub cmd_verify ($self, @args) {
+    $self->getopts(\@args);
+    my ($email) = @args;
+    die "usage: hearth contacts verify <email> [--json]\n" if @args != 1 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    $email = lc $email;
+    my $files = $self->verify_files // die "this node cannot read Radicale's files as radicale (run as root on the node that runs the calendar feature)\n";
+    my $dav = $self->dav;
+    my $books = Hearth::Contacts::Book::books($dav, $email);
+    my @out;
+    for my $b (@{ $books->{live} }, ($books->{trash} // ())) {
+        my $l = $files->listing($email, $b->{slug});
+        my %listed = map { my ($f) = m{([^/]+)/?$}; (Hearth::Calendar::DAV::unesc($f // '') => 1) } @{ $dav->hrefs($email, $b->{href}) };
+        push @out, { book => $b->{slug}, name => $b->{name}, files => scalar @{ $l->{files} }, listed => scalar keys %listed,
+                     unlisted => [ grep { !$listed{$_} } @{ $l->{files} } ], hidden => [ map { s/^\.hearth-broken-//r } @{ $l->{broken} } ] };
+    }
+    my $bad = 0; $bad += @{ $_->{unlisted} } + @{ $_->{hidden} } for @out;
+    if ($self->opt('json')) { $self->json({ email => $email, books => \@out, problems => $bad }); return $bad ? 1 : 0 }
+    for my $o (@out) {
+        $self->say(sprintf('%s "%s": %d file%s on disk, %d listed by Radicale%s', $email, $o->{name}, $o->{files}, $o->{files} == 1 ? '' : 's', $o->{listed},
+                           (@{ $o->{unlisted} } || @{ $o->{hidden} }) ? '' : ' -- every card is shown'));
+        $self->say("  not shown by Radicale (its parser refused it; journalctl -u radicale says why): $_") for @{ $o->{unlisted} };
+        $self->say("  hidden by an import as .hearth-broken-* (in that import's failed-cards download): $_") for @{ $o->{hidden} };
+    }
+    $self->say('nothing is wrong') unless $bad;
+    return $bad ? 1 : 0;
+}
+# the store's files for a read as radicale (the verify verb): root becomes radicale, a process that is radicale reads itself
+sub verify_files ($self) {
+    return $self->{files} if exists $self->{files};
+    return undef unless $> == 0 || (getpwuid($>) // '') eq 'radicale';
+    require Hearth::Contacts::Files;
+    return Hearth::Contacts::Files->new(dir => collections_dir(), user => 'radicale', as_root => ($> == 0 ? 1 : 0));
 }
 # the store's files as the import's way in (Hearth::Contacts::Files), where this process may become Radicale's user;
 # features.contacts.import_writer: dav keeps every import on CardDAV PUTs; not root: undef (CardDAV)
@@ -317,34 +384,62 @@ sub request_import ($self, $args = {}) {
     return ("import #$id for $row->{email} is $row->{state} already") if $row->{state} =~ /^(?:done|failed|cancelled)$/;
     $row = $store->take($id, node => $self->_hostname, lease => IMPORT_LEASE) or return ("import #$id for $row->{email}: another worker holds it");
     my $t0 = time;
+    my $first = ($row->{position} // 0) == 0;       # the import's first batch
     my $r = eval {
-        my $bytes = $store->bytes($id) // die "the file of import #$id is gone\n";
+        my $bytes = $self->import_spool($id, $row, $store) // die "the file of import #$id is gone\n";
         my $text = Hearth::Contacts::Import::decode_text($bytes);
         undef $bytes;
-        my $w = Hearth::Contacts::Import->new(dav => $self->dav, email => $row->{email}, book => $row->{book}, files => $self->import_files, ($self->{import_clock} ? (clock => $self->{import_clock}) : ()));
+        my $w = Hearth::Contacts::Import->new(dav => $self->dav, email => $row->{email}, book => $row->{book}, files => $self->import_files, manifest => $id, ($self->{import_clock} ? (clock => $self->{import_clock}) : ()));
         $w->prepare;
         $store->save($id, book => $w->book->{slug}, book_name => $w->book->{name}, lease => IMPORT_LEASE);
         my $state = { (map { $_ => $row->{$_} } qw(position added skipped failed)), errors => $row->{errors}, failed_cards => $store->failed_cards($id, $row->{account_id}) };
         my $save = sub ($st) { return $store->save($id, (map { $_ => $st->{$_} } qw(position added skipped failed)), errors => $st->{errors}, failed_cards => $st->{failed_cards}, lease => IMPORT_LEASE) };
         my $r = $w->run(next => Hearth::Contacts::Import::cards(text => \$text, kind => $row->{kind}, skip => $row->{position}), state => $state, budget => $self->import_budget, save => $save);
-        # the cards written into the files: Radicale reads the book once now, in the background, not at the person's next look
-        if (!$r->{stopped} && $w->writes_files) { $store->save($id, lease => IMPORT_WARM + 60); $r->{warm} = $w->warm(timeout => IMPORT_WARM) }
+        # the cards written into the files: Radicale reads the book once after the first batch (so a look at the list meanwhile is
+        # quick) and once at the end, in the background, not at the person's next look; then every file this import wrote that
+        # Radicale does not list is a card it could not read: hidden, counted failed, kept for the download (Import::verify)
+        if (!$r->{stopped} && $w->writes_files && ($first || $r->{finished})) { $store->save($id, lease => IMPORT_WARM + 60); $r->{warm} = $w->warm(timeout => IMPORT_WARM) }
+        if (!$r->{stopped} && $r->{finished}) {
+            my $v = $w->verify(state => $r);
+            if ($v->{broken}) { $r->{broken} = $v->{broken}; $save->($r) }
+        }
         $r;
     };
     if (my $e = $@) {
         my $why = errmsg($e);
         $store->finish($id, ok => 0, error => $why);
+        $self->import_spool_drop($id);
         die "import #$id for $row->{email} ($row->{file_name}): $why\n";
     }
     my $line = sprintf('import #%d for %s (%s): ', $id, $row->{email}, $row->{file_name});
-    return ($line . "cancelled at card $r->{position} of $row->{cards_found}: " . Hearth::Contacts::Import::summary($r)) if $r->{stopped};
+    if ($r->{stopped}) { $self->import_spool_drop($id); return ($line . "cancelled at card $r->{position} of $row->{cards_found}: " . Hearth::Contacts::Import::summary($r)) }
     my $warm = defined $r->{warm} ? sprintf('; Radicale read the book in %.1f s', $r->{warm}) : '';
-    if ($r->{finished}) { $store->finish($id, ok => 1); return ($line . Hearth::Contacts::Import::summary($r) . sprintf(' (%d cards in %d s%s)', $row->{cards_found}, time - $t0, $warm), map { "  card $_->{card}: $_->{why}" } @{ $r->{errors} }) }
+    my $broken = $r->{broken} ? sprintf('; %d card%s Radicale could not read %s set aside', $r->{broken}, $r->{broken} == 1 ? '' : 's', $r->{broken} == 1 ? 'is' : 'are') : '';
+    if ($r->{finished}) { $store->finish($id, ok => 1); $self->import_spool_drop($id); return ($line . Hearth::Contacts::Import::summary($r) . sprintf(' (%d cards in %d s%s%s)', $row->{cards_found}, time - $t0, $warm, $broken), map { "  card $_->{card}: $_->{why}" } @{ $r->{errors} }) }
     # the budget is spent: the next batch is a request of its own (this minute's run takes it when it has room)
     $store->release($id);
     my $rid = $self->requests->add(kind => 'contacts.import', args => { import_id => $id + 0, account_id => $row->{account_id} + 0 }, asked_by => $row->{email});
     $store->set_request($id, $rid);
     return ($line . sprintf('%d of %d cards so far (%s); goes on as request #%d', $r->{position}, $row->{cards_found}, Hearth::Contacts::Import::summary($r), $rid));
+}
+# the upload's bytes for a batch: from the database the first time (the row keeps them), then from a copy kept on this
+# node's disk (0600, root's) so the next batches of a 50 MB file do not fetch 50 MB each from the database; the copy goes when
+# the import ends, and the minute's housekeeping removes one older than two days (an import given up on). Always the
+# database's bytes when the copy is not there or not the row's size.
+sub spool_dir { return $ENV{HEARTH_CONTACTS_SPOOL} // '/var/lib/hearth/contacts-imports' }
+sub import_spool ($self, $id, $row, $store) {
+    my $path = spool_dir() . "/$id.bin";
+    if (-f $path && (-s _) == ($row->{size} // -1)) { my $b = eval { slurp($path) }; return $b if defined $b && length $b == $row->{size} }
+    my $bytes = $store->bytes($id) // return undef;
+    eval { mkdir spool_dir(), 0700 unless -d spool_dir(); spew_atomic($path, $bytes, 0600) };
+    return $bytes;
+}
+sub import_spool_drop ($self, $id) { unlink spool_dir() . "/$id.bin" if defined $id && $id =~ /^\d+$/; return 1 }
+sub import_spool_sweep ($self, $age = 2 * 86400) {
+    opendir my $dh, spool_dir() or return 0;
+    my $n = 0;
+    for my $f (grep { /^\d+\.bin$/ } readdir $dh) { my @st = stat spool_dir() . "/$f" or next; $n++ if time - $st[9] > $age && unlink spool_dir() . "/$f" }
+    return $n;
 }
 # ---- a person's Merge all, in the background: the kind contacts.merge (docs/contacts.md "Merge & fix") --------------------
 # The page or the API keeps a tier too big for its request as a row of contacts.merges with its plan (the pairs, in the order
@@ -371,7 +466,7 @@ sub request_merge ($self, $args = {}) {
         my %trash = $books->{trash} ? (map { $_->{uid} => 1 } grep { length $_->{uid} } @{ Hearth::Contacts::Book::entries($dav, $row->{email}, [ $books->{trash} ]) }) : ();
         my $m = Hearth::Contacts::Merge->new(dav => $dav, email => $row->{email}, books => $books, trash_uids => \%trash);
         my $save = sub ($st) { return $store->save($id, (map { $_ => $st->{$_} } qw(position merged skipped results reasons)), lease => IMPORT_LEASE) };
-        $m->run(plan => $row->{plan}, rows => $rows, (map { $_ => $row->{$_} } qw(position merged skipped results reasons)), budget => $self->merge_budget, save => $save);
+        $m->run(plan => $row->{plan}, rows => $rows, tier => $row->{tier}, (map { $_ => $row->{$_} } qw(position merged skipped results reasons)), budget => $self->merge_budget, save => $save);
     };
     if (my $e = $@) {
         my $why = errmsg($e);
@@ -392,6 +487,14 @@ sub request_merge ($self, $args = {}) {
 # takes each (FOR UPDATE SKIP LOCKED), the request the stopped worker left running is closed as failed
 sub minutely ($self) {
     my @l;
+    # what imports leave behind on the node whose Radicale is live: a temporary file a killed write left in a book
+    # (.hearth-import-<pid>-<n>, older than an hour), the manifest of an import long over, a spool copy older than two days
+    if ($self->calendar_held) {
+        my $n = 0;
+        if (my $files = eval { $self->import_files }) { for my $u ($self->users) { $n += eval { $files->sweep($u->{email}) } // 0 } }
+        $n += $self->import_spool_sweep;
+        push @l, "swept $n leftover file" . ($n == 1 ? '' : 's') . ' of earlier imports' if $n;
+    }
     for my $k ([ imports => 'contacts.import', 'import_id', 'import' ], [ merges => 'contacts.merge', 'merge_id', 'merge' ]) {
         my ($what, $kind, $key, $word) = @$k;
         my $store = eval { $self->$what } or next;

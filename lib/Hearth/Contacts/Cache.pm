@@ -17,7 +17,7 @@ use Hearth::Contacts::Duplicates ();
 # that changes a card works on its own copy (Hearth::Contacts::Rows::own). A phone's change, a merge on another node of the
 # pool, this daemon's own write: all come back through the next sync, so nothing is ever patched in by hand.
 #
-#   my $cache = Hearth::Contacts::Cache->new(max_cards => 30000, idle => 1800);
+#   my $cache = Hearth::Contacts::Cache->new(max_cards => 30000, max_bytes => 256 * 1024 * 1024, idle => 1800);
 #   my $st = $cache->refresh($dav, $email, $book);              # blocking: the book brought up to date
 #   $cache->refresh_p($dav, $email, $book)->then(sub ($st) {...});   # the same on the event loop, the cards parsed in slices
 #   my $rows  = $cache->rows($email, \@books);                   # every card of those books, sorted as the list is
@@ -25,19 +25,25 @@ use Hearth::Contacts::Duplicates ();
 #   my $st    = $cache->stats($email, \@books);                  # { crowded => { rule => buckets } } of that working out
 #   $cache->forget($email);
 #
-# Bounded: at most max_cards cards over every account (the accounts used longest ago leave first), an account not looked
-# at for `idle` seconds leaves (a DAV without sync -- a test's fake -- is read whole on every refresh, its cards still
-# parsed only when their etag changed).
+# Bounded two ways: at most max_cards cards over every account, and at most max_bytes of card text (the size of each
+# card as Radicale sent it: a card with a photo weighs what its photo weighs, so 30,000 cards with photos cannot grow the
+# daemon by the gigabyte); the accounts used longest ago leave first; an account not looked at for `idle` seconds leaves
+# (a DAV without sync -- a test's fake -- is read whole on every refresh, its cards still parsed only when their etag
+# changed).
 
 use constant SLICE => 250;       # cards parsed between two turns of the event loop
+use constant MAX_BYTES => 256 * 1024 * 1024;
 
 sub new ($class, %o) {
-    return bless { acct => {}, max_cards => $o{max_cards} // 30000, idle => $o{idle} // 1800, slice => $o{slice} // SLICE, clock => $o{clock} // sub { time } }, $class;
+    return bless { acct => {}, max_cards => $o{max_cards} // 30000, max_bytes => $o{max_bytes} // MAX_BYTES, idle => $o{idle} // 1800, slice => $o{slice} // SLICE, clock => $o{clock} // sub { time } }, $class;
 }
 sub now ($self) { return $self->{clock}->() }
 sub forget ($self, $email) { delete $self->{acct}{ lc $email }; return 1 }
 sub accounts ($self) { return scalar keys %{ $self->{acct} } }
 sub cards ($self) { my $n = 0; for my $ac (values %{ $self->{acct} }) { $n += scalar keys %{ $_->{items} } for values %{ $ac->{books} } } return $n }
+# the bytes of card text held, over every account (what each card's vcf weighed when Radicale sent it)
+sub bytes ($self) { my $n = 0; for my $ac (values %{ $self->{acct} }) { $n += $_->{bytes} // 0 for values %{ $ac->{books} } } return $n }
+sub _acct_bytes ($self, $e) { my $n = 0; $n += $_->{bytes} // 0 for values %{ $self->{acct}{$e}{books} }; return $n }
 
 sub _acct ($self, $email) { my $ac = $self->{acct}{ lc $email } //= { books => {} }; $ac->{used} = $self->now; return $ac }
 sub _book ($self, $email, $book) {
@@ -98,32 +104,40 @@ sub _apply ($self, $st, $s, $from, $to) {
         my $have = $items->{ $it->{href} };
         next if $have && defined $have->{etag} && defined $it->{etag} && length $it->{etag} && $have->{etag} eq $it->{etag};
         my $card = Hearth::Contacts::VCard->parse($it->{vcf});
+        $st->{bytes} -= $have->{bytes} // 0 if $have;
         if (!$card) { $st->{gen}++ if delete $items->{ $it->{href} }; next }
         my ($file) = $it->{href} =~ m{([^/]+)/?$};
-        $items->{ $it->{href} } = Hearth::Contacts::Rows::row({ href => $it->{href}, file => Hearth::Calendar::DAV::unesc($file // ''), etag => $it->{etag}, book => $st->{book}, card => $card, uid => ($card->uid // '') });
+        my $row = Hearth::Contacts::Rows::row({ href => $it->{href}, file => Hearth::Calendar::DAV::unesc($file // ''), etag => $it->{etag}, book => $st->{book}, card => $card, uid => ($card->uid // '') });
+        $row->{bytes} = length($it->{vcf} // '');
+        $items->{ $it->{href} } = $row;
+        $st->{bytes} += $row->{bytes};
         $st->{gen}++;
     }
     return 1;
 }
 sub _done ($self, $st, $s) {
     my $seen = delete $st->{seen} // {};
-    if ($s->{full}) { for my $h (keys %{ $st->{items} }) { next if $seen->{$h}; delete $st->{items}{$h}; $st->{gen}++ } }
-    else { for my $h (@{ $s->{removed} // [] }) { $st->{gen}++ if delete $st->{items}{$h} } }
+    my $drop = sub ($h) { my $it = delete $st->{items}{$h} or return 0; $st->{bytes} -= $it->{bytes} // 0; $st->{gen}++; return 1 };
+    if ($s->{full}) { for my $h (keys %{ $st->{items} }) { $drop->($h) unless $seen->{$h} } }
+    else { $drop->($_) for @{ $s->{removed} // [] } }
+    $st->{bytes} = 0 if ($st->{bytes} // 0) < 0;
     $st->{token} = $s->{token} if defined $s->{token} && length $s->{token};
     $st->{synced_at} = $self->now;
     $st->{loaded} = 1;
     $self->_trim($st->{email});
     return $st;
 }
-# the bounds: idle accounts go, then the ones used longest ago until the cards fit (the one just refreshed stays whatever its size)
+# the bounds: idle accounts go, then the ones used longest ago until the cards and their bytes fit (the one just refreshed
+# stays whatever its size)
 sub _trim ($self, $keep = '') {
     my $now = $self->now;
     for my $e (keys %{ $self->{acct} }) { delete $self->{acct}{$e} if $e ne $keep && ($self->{acct}{$e}{used} // 0) < $now - $self->{idle} }
     my @by_age = sort { ($self->{acct}{$a}{used} // 0) <=> ($self->{acct}{$b}{used} // 0) || $a cmp $b } grep { $_ ne $keep } keys %{ $self->{acct} };
-    my $total = $self->cards;
-    while ($total > $self->{max_cards} && @by_age) {
+    my ($total, $bytes) = ($self->cards, $self->bytes);
+    while (($total > $self->{max_cards} || $bytes > $self->{max_bytes}) && @by_age) {
         my $e = shift @by_age;
         $total -= scalar keys %{ $_->{items} } for values %{ $self->{acct}{$e}{books} };
+        $bytes -= $self->_acct_bytes($e);
         delete $self->{acct}{$e};
     }
     return 1;

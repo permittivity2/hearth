@@ -50,7 +50,8 @@ sub _clamp ($n, $lo, $hi) { $n = $lo unless defined $n && $n =~ /^\d+$/; return 
 # the realm's token (/etc/hearth/secrets/ai.token) must be here and readable by the daemon (0640 root:hearth -- the daemon
 # runs as hearth-contacts in group hearth). Run as root (the doctor, `hearth contacts ai`), "readable" means by that group.
 #   my $d = Hearth::Contacts::AI::diagnose(cfg => $cfg, client => $client);
-#   -> { enabled, configured, model, nodes => [ urls ], token => readable|missing|unreadable, why => [ ... ], fix => [ ... ] }
+#   -> { enabled, configured, model, nodes => [ urls ], token => readable|missing|unreadable, token_file, why => [ ... ], fix => [ ... ],
+#        token_loose => 'readable by everyone (mode 0644)' }   # only when the token can be read by more than root and the hearth group
 sub diagnose (%o) {
     my $cfg = $o{cfg} // {};
     my $f = ref $cfg->{features} eq 'HASH' ? $cfg->{features} : {};
@@ -59,13 +60,18 @@ sub diagnose (%o) {
     my $client = $o{client} // eval { require Hearth::AI::Client; Hearth::AI::Client->new(cfg => $cfg) };
     my @nodes = $client ? (eval { $client->nodes }) : ();
     my $file = ($client && $client->can('secrets_dir') ? $client->secrets_dir : '/etc/hearth/secrets') . '/ai.token';
-    my $token;
-    if ($o{token_state}) { $token = $o{token_state} }
+    my ($token, $loose);
+    if ($o{token_state}) { $token = $o{token_state}; $loose = $o{token_loose} }
     elsif (!-e $file) { $token = ($client && defined eval { $client->{token} }) ? 'readable' : 'missing' }
     elsif ($> == 0) {
         my @st = stat $file;
         my $gid = getgrnam('hearth');
-        $token = (@st && defined $gid && $st[5] == $gid && ($st[2] & 040)) || (@st && ($st[2] & 04)) ? 'readable' : 'unreadable';
+        my $by_group = @st && defined $gid && $st[5] == $gid && ($st[2] & 040);
+        my $by_world = @st && ($st[2] & 04);
+        $token = ($by_group || $by_world) ? 'readable' : 'unreadable';
+        # readable, but by more than root and the hearth group: the realm's key to a paid service lies open (the doctor's problem)
+        if ($by_world) { $loose = sprintf('readable by everyone (mode %04o)', $st[2] & 07777) }
+        elsif (@st && ($st[2] & 040) && (!defined $gid || $st[5] != $gid)) { $loose = sprintf('readable by the group %s, not hearth (mode %04o)', (getgrgid($st[5]) // $st[5]), $st[2] & 07777) }
     }
     else { $token = ($client && defined eval { $client->token }) ? 'readable' : 'unreadable' }
     my (@why, @fix);
@@ -85,7 +91,8 @@ sub diagnose (%o) {
         }
     }
     my $model = defined $ai->{model} && $ai->{model} =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ ? $ai->{model} : 'claude-sonnet-5-5';
-    return { enabled => $enabled, configured => ($enabled && @nodes && $token eq 'readable' ? 1 : 0), model => $model, nodes => \@nodes, token => $token, why => \@why, fix => \@fix };
+    return { enabled => $enabled, configured => ($enabled && @nodes && $token eq 'readable' ? 1 : 0), model => $model, nodes => \@nodes, token => $token, token_file => $file,
+             (defined $loose ? (token_loose => $loose) : ()), why => \@why, fix => \@fix };
 }
 
 sub canonical_json ($req) { return JSON::PP->new->canonical(1)->utf8(1)->encode($req) }

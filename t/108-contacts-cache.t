@@ -49,7 +49,14 @@ sub fixture_rows ($n, %o) {
         my @p = Hearth::Contacts::Duplicates::pairs($rows);
         $t{$n} = Time::HiRes::time - $t0;
         my %tier; $tier{ $_->{tier} }++ for @p;
-        is $tier{sure}, $n / 20, sprintf('%d cards (+5%% duplicates): %d sure pairs, the planted ones, in %.2f s', $n, $tier{sure} // 0, $t{$n});
+        # every planted duplicate found; sure = the ones planted with the same email address (their names agree), the ones
+        # planted with only the phone number are likely (a shared number is a household's as often as one person's)
+        my @planted = grep { "$_->{a}{uid}$_->{b}{uid}" =~ /fixture-dup-/ } @p;
+        my $raw = ContactsFixture::dups(cards => $n, uids => 1, dups => 0.05);
+        my $by_email = () = $raw =~ /UID:fixture-dup-\d+\r\nFN:[^\r]*\r\n(?:TEL[^\r]*\r\n)?EMAIL/g;
+        is scalar(@planted), $n / 20, "$n cards: every planted duplicate is a pair";
+        is scalar(grep { $_->{tier} eq 'sure' } @planted), $by_email, "$n cards: the ones sharing an email address are sure";
+        is $tier{sure}, $by_email, sprintf('%d cards (+5%% duplicates): %d sure pairs, the planted ones by email, in %.2f s', $n, $tier{sure} // 0, $t{$n});
     }
     cmp_ok $t{10000}, '<', 25 * $t{1000} + 0.5, sprintf('ten times the cards, at most ~ten times the time (%.2f s / %.2f s), not a hundred', $t{10000}, $t{1000});
 }
