@@ -69,9 +69,7 @@ sub diagnose (%o) {
         my $by_group = @st && defined $gid && $st[5] == $gid && ($st[2] & 040);
         my $by_world = @st && ($st[2] & 04);
         $token = ($by_group || $by_world) ? 'readable' : 'unreadable';
-        # readable, but by more than root and the hearth group: the realm's key to a paid service lies open (the doctor's problem)
-        if ($by_world) { $loose = sprintf('readable by everyone (mode %04o)', $st[2] & 07777) }
-        elsif (@st && ($st[2] & 040) && (!defined $gid || $st[5] != $gid)) { $loose = sprintf('readable by the group %s, not hearth (mode %04o)', (getgrgid($st[5]) // $st[5]), $st[2] & 07777) }
+        $loose = token_loose($st[2], $st[5], $gid) if @st;
     }
     else { $token = ($client && defined eval { $client->token }) ? 'readable' : 'unreadable' }
     my (@why, @fix);
@@ -95,6 +93,15 @@ sub diagnose (%o) {
              (defined $loose ? (token_loose => $loose) : ()), why => \@why, fix => \@fix };
 }
 
+# the token file's mode and group -> a sentence when it is readable by more than root and the hearth group (the realm's key to
+# a paid service lies open: the doctor's problem), else undef
+#   token_loose(0100644, $gid_hearth, $gid_hearth) -> 'readable by everyone (mode 0644)'
+sub token_loose ($mode, $gid, $hearth_gid) {
+    return sprintf('readable by everyone (mode %04o)', $mode & 07777) if $mode & 04;
+    return sprintf('readable by the group %s, not hearth (mode %04o)', (scalar getgrgid($gid)) // $gid, $mode & 07777) if ($mode & 040) && $gid != 0 && (!defined $hearth_gid || $gid != $hearth_gid);     # root's own group is root
+    return sprintf('writable by others than root (mode %04o)', $mode & 07777) if $mode & 022;
+    return undef;
+}
 sub canonical_json ($req) { return JSON::PP->new->canonical(1)->utf8(1)->encode($req) }
 
 my $PAIRS_SYSTEM = <<'PROMPT';
