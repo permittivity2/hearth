@@ -35,6 +35,7 @@ override_dh_auto_install:
 # the package's version into the shipped module (the source keeps a placeholder): the User-Agent, and the sessions
 # list on the account page, then say which hearth-cli it was
 execute_after_dh_install:
+	contrib/chat-web/build.sh debian/hearthd/usr/share/hearth/chat-web
 	sed -i 's/^__version__ = .*/__version__ = "$(DEB_VERSION)"/' debian/hearth-cli/usr/lib/python3/dist-packages/hearth_cli/__init__.py
 
 override_dh_auto_clean:
