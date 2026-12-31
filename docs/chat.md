@@ -299,7 +299,7 @@ hearth-cli chat send C|ADDRESS [TEXT... | -] [--reply ID]
 hearth-cli chat read C [--since N] [--limit N] [--follow] [--offline]
 hearth-cli chat watch [--quiet]
 hearth-cli chat verify ADDRESS [--mark] [--accept-new-identity] [--no-qr]
-hearth-cli chat members|leave C | add|remove C ADDRESS... | name C NAME...
+hearth-cli chat members|leave|remove-stale C | add|remove C ADDRESS... | name C NAME...
 hearth-cli chat devices [ls | approve ID KEY [--label L] | remove ID]
 hearth-cli chat interactive
   every one: [--passcode-fd N | --passcode-file FILE]
@@ -368,6 +368,38 @@ command above, `interactive` through a pty, the canary technique of the M1 proof
 accounts on the sandbox through `contrib/chat/m1-combined-proof.sh` with the packaged `hearth-chat`): requests both
 ways, messages both ways, a group of three, a leave and a re-add, the lock on both sides, the live connection through
 nginx on both sides, the canary in no server-side place, device file or browser store.
+
+## Setting chat up again (core 0.1.1)
+
+A person who loses every device that holds their chat identity -- a cleared browser, "Forget chat on this browser",
+a reinstalled phone, a new terminal without the old one's files -- sets chat up again and gets a **new identity** (a
+new key, a signed device list naming only the new device). The relay still holds the account's old devices and would
+hand out their key packages. hearth-chat-core 0.1.1 settles it (its docs/format-v1.md section 8.5):
+
+- **The new device cleans up after itself.** Right after publishing the new identity every client runs the same four
+  steps: register the device (`chat-device-add`), publish the identity (`chat-identity-set`), ask the relay for the
+  account's devices (`GET /chat/devices`), pass that answer to the core's `stale_own_devices`, and remove each device
+  it names (`DELETE /chat/devices/{id}`). The web client does it on first use and after "Forget chat on this browser"
+  (it is retried at the next unlock when the realm cannot be reached; the page says how many old devices went);
+  `hearth-cli chat setup` (without `--join`) does it and prints one `removed device` line each; the phone apps call
+  `staleOwnDevices` the same way. An old device then gets 403 from the relay and the web page says it is no longer a
+  chat device.
+- **Until then, others skip the old devices.** A new chat or an add leaves out every claimed device its account's
+  signed list does not name -- never an error -- and says so in one line: "*<address> has an old device that was left
+  out*" (a system line in the web thread, a `skipped` line in hearth-cli). Only a person with **no** listed device at
+  all is refused: "*<address> has not set chat up again on any current device*" (exit 4 in hearth-cli). A listed
+  device with another key is still refused: that is an attack, not an old device.
+- **In existing conversations the old devices are shown apart.** People who chatted with the person first see their
+  safety number change and accept it. The member list then shows the person's current devices only (the core's
+  member view: `members`, beside `all_members` and `stale_devices` in the web client's conversation answer); the old
+  devices appear as "old devices" -- a banner and a section in "About this conversation" with **Remove old devices**
+  on the web, `stale-device` lines in `hearth-cli chat members` and a `stale_devices` count in `chat ls`. Removing them
+  is one commit any member may post (`hearth-cli chat remove-stale <conversation>`, the core's `remove_stale`); then
+  add the person again (`chat add`) so their new device is in the conversation from now on.
+
+The relay needs nothing new for this: `GET /chat/devices` answers `{"devices": [...]}` with revoked devices kept
+(`revoked_at`), and the core leaves those out. The commit and create bodies may carry `skipped_devices`
+(informative); the relay ignores keys it does not know.
 
 ## Configuration
 

@@ -196,6 +196,9 @@ function onEvent(type, data) {
     S.phase = 'signed-out'; render();
   } else if (type === 'device-removed') {
     S.phase = 'removed'; render();
+  } else if (type === 'stale-removed') {
+    S.flash = `${data.count} old ${data.count === 1 ? 'device' : 'devices'} of yours from an earlier chat setup ${data.count === 1 ? 'was' : 'were'} removed from your account.`;
+    if (S.phase === 'ready') renderReady({ keepComposer: true });
   } else if (type === 'wiped') {
     S.flash = 'Too many wrong passcodes: chat on this browser was erased, as you had asked.';
   }
@@ -546,7 +549,7 @@ function setupScreen() {
   h('p', null, 'This browser keeps your messages encrypted with a passcode you choose now, mixed with a key this browser holds and will not give out. Each browser you use is a device of its own.'),
   h('div', { class: 'banner banner--info' }, icon('info', 18), h('span', null, 'A web page is served by the realm each time you open it, so it is weaker than the app: for the strongest privacy use the app.')),
   exist ? h('div', { class: 'banner banner--warn' }, icon('warn', 18), h('div', null,
-    h('p', null, 'Your account already has chat on another browser or app. Linking a new device to it comes in a later version: setting up here makes a new chat identity, and the people you chat with will see your safety number change. Your other device keeps working.'),
+    h('p', null, 'Your account already has chat on another browser or app. Linking a new device to it comes in a later version: setting up here makes a new chat identity, and the people you chat with will see your safety number change. Your other chat devices are removed from your account (they stop getting messages); in conversations you were in, the others can remove those old devices.'),
     h('label', { class: 'check', for: existId }, exist, ' I understand: start a new chat identity here'))) : null,
   h('h2', null, 'Your passcode'),
   chooser.el,
@@ -710,6 +713,7 @@ function threadView() {
   for (const [a, id] of Object.entries(t.idents)) {
     if (id.changed) wrap.appendChild(h('div', { class: 'banner banner--warn' }, icon('warn', 18), h('span', null, `${a}'s safety number changed. They may have set up chat again, or someone may be in between. `), h('a', { href: `#/c/${t.gid}/verify/${encodeURIComponent(a)}` }, 'Review')));
   }
+  if (t.active && t.stale && t.stale.length) wrap.appendChild(staleBanner(t));
   if (t.request) {
     wrap.appendChild(h('div', { class: 'banner banner--info hc-request' }, h('div', null,
       h('p', null, h('strong', null, t.others.join(', ') || 'Someone'), ' wants to chat with you. They do not know if you read this until you answer.'),
@@ -751,6 +755,24 @@ function threadView() {
   } else wrap.appendChild(composer(t));
   queueMicrotask(() => { ol.scrollTop = ol.scrollHeight; });
   return wrap;
+}
+
+// devices of people who set chat up again since (not on their new signed list): not shown as members; any member
+// takes them out with one commit
+function staleWords(t) {
+  const who = [...new Set(t.stale.map((d) => d.address))];
+  return `${who.join(', ')} ${who.length === 1 ? 'has' : 'have'} ${t.stale.length === 1 ? 'an old device' : 'old devices'} in this conversation, from before setting chat up again. ${t.stale.length === 1 ? 'It is' : 'They are'} not shown as members. `;
+}
+function staleButton(t) {
+  const b = h('button', { class: 'btn btn-sm', type: 'button' }, 'Remove old devices');
+  b.onclick = async () => {
+    b.disabled = true; b.classList.add('is-loading');
+    try { await call('removeStale', { gid: t.gid }); await onRoute(); } catch (x) { toast(x.message); b.disabled = false; b.classList.remove('is-loading'); }
+  };
+  return b;
+}
+function staleBanner(t) {
+  return h('div', { class: 'banner banner--info hc-stale' }, icon('info', 18), h('span', null, staleWords(t)), staleButton(t));
 }
 
 function composer(t) {
@@ -815,6 +837,7 @@ function aboutView() {
       h('h3', null, 'Name'), h('p', { class: 'form-hint' }, 'Everyone in the conversation sees it. It is encrypted like the messages: the realm never sees it.'),
       h('div', { class: 'form-inline' }, h('label', { class: 'sr-only', for: nameId }, 'Conversation name'), nameIn, nameBtn)) : null,
     h('section', { class: 'hc-section' }, h('h3', null, `People (${t.people.length} of at most 50)`), people),
+    t.active && t.stale && t.stale.length ? h('section', { class: 'hc-section hc-stale' }, h('h3', null, 'Old devices'), h('p', null, staleWords(t)), staleButton(t)) : null,
     t.active ? h('form', { class: 'hc-section', onsubmit: busy(addBtn, async () => { await call('add', { gid: t.gid, addresses: addIn.value.split(/[\s,;]+/) }); addIn.value = ''; }) },
       h('h3', null, 'Add someone'), h('p', { class: 'form-hint' }, 'Their exact address. They see the conversation from now on, not what was said before.'),
       h('div', { class: 'form-inline' }, h('label', { class: 'sr-only', for: addId }, 'Address to add'), addIn, addBtn)) : null,

@@ -45,6 +45,19 @@ const msgKey = (ts, id) => `${String(Math.max(0, Math.floor(ts))).padStart(15, '
 const uniq = (a) => [...new Set(a)];
 const normAddr = (a) => String(a || '').trim().toLowerCase();
 const ADDR = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// the core's refusal of a person whose relay holds no device on their signed list (hearth-chat-core 0.1.1, NoCurrentDevice)
+const NO_CURRENT = /^(\S+@\S+) has no current chat device/;
+// (a person whose new identity this device has not accepted yet looks the same to the core: their new device is not on
+// the list it knows -- say that instead)
+export function plainError(e, changed = []) {
+  const s = typeof e === 'string' ? e : (e && e.message) || String(e);
+  const m = NO_CURRENT.exec(s);
+  if (m && changed.includes(m[1])) return new Error(`${m[1]}'s safety number changed: they may have set chat up again. Review and accept it first (in a conversation with them, or "Safety number").`);
+  if (m) return new Error(`${m[1]} has not set chat up again on any current device.`);
+  return e instanceof Error ? e : new Error(s);
+}
+// the account's device ids a claim handed out, by address (to name the people whose old devices were left out)
+const ownersOf = (claim, ids) => uniq((ids || []).map((d) => (claim.key_packages || []).find((k) => k.device_id === d)?.address || '').filter(Boolean));
 export const MAX_PEOPLE = 50;
 const KEY_PACKAGES = 30;
 
@@ -134,6 +147,8 @@ export class Engine {
     if (!me.published) {
       if (!me.identity) {
         me.identity = JSON.parse(this.client.create_identity('web', this.label, this.now()));
+        // a new identity: the account's devices of an earlier setup go once it is published (format-v1 8.5)
+        me.retireStale = true;
         this.putJ('state', 'me', me);
         await this.persist();
       }
@@ -144,7 +159,29 @@ export class Engine {
       this.putJ('state', 'me', me);
       await this.persist();
     }
+    if (me.retireStale) await this.retireStaleDevices(me);
     this.cursor = this.getJ('state', 'cursor') || '';
+  }
+  // After a NEW identity is published (first use here, or set up again after "Forget chat on this browser"): the
+  // account's devices the relay still holds that the new signed list does not name are removed -- chat-devices, the
+  // core's stale_own_devices, chat-device-remove for each (hearth-chat-core docs/format-v1.md 8.5). Until that is done
+  // other clients skip those devices. A failure is not fatal: it is tried again at the next unlock.
+  async retireStaleDevices(me = this.getJ('state', 'me')) {
+    if (!me || !me.retireStale) return [];
+    let gone = [];
+    try {
+      const ans = await this.api.call('GET', '/devices');
+      const stale = JSON.parse(this.client.stale_own_devices(JSON.stringify(ans)));
+      for (const d of stale) {
+        try { await this.api.call('DELETE', `/devices/${d}`); } catch (e) { if (e.status !== 404) throw e; }
+        gone.push(d);
+      }
+    } catch { return gone; }
+    me.retireStale = false;
+    this.putJ('state', 'me', me);
+    await this.persist();
+    if (gone.length) this.emit('stale-removed', { count: gone.length });
+    return gone;
   }
 
   // ---- the lock ----------------------------------------------------------------------------------------------------
@@ -193,7 +230,7 @@ export class Engine {
     this.client = this.store.load_client();
     const me = this.getJ('state', 'me');
     if (me) this.api.device = me.device_id;
-    if (!me || !me.published || !this.client) await this.register();
+    if (!me || !me.published || !this.client || me.retireStale) await this.register();
     this.cursor = this.getJ('state', 'cursor') || '';
     this.migrateVerified();
   }
@@ -280,6 +317,10 @@ export class Engine {
   meta(gid) {
     return this.getJ('conv', gid) || { gid, created_ts: this.now(), last_ts: this.now(), unread: 0, preview: '', people: [] };
   }
+  // the conversation's old devices: members whose account's current signed list does not name them
+  staleOf(gid) {
+    try { return JSON.parse(this.client.stale_members(gid)); } catch { return []; }
+  }
   people(gid) {
     try {
       return uniq(JSON.parse(this.client.conversations()).find((g) => g.group_id === gid)?.members.map((m) => m.address) || []);
@@ -354,10 +395,16 @@ export class Engine {
       // every member is checked against its account's signed device list: fetch the lists this device lacks first
       for (const a of m.people) if (!this.getJ('ident', a)) { try { await this.fetchTrust(a); } catch { /* checked below */ } }
       try {
-        const probs = JSON.parse(this.client.check_group(gid));
+        // a device its owner's new list does not name is an old one (they set chat up again): an information line
+        // and "Remove old devices", not a warning
+        const stale = this.staleOf(gid);
+        const probs = JSON.parse(this.client.check_group(gid)).filter((p) => !stale.some((d) => p.includes(d.device_id)));
         const sig = probs.join('|');
         if (probs.length && sig !== m.problems) for (const p of probs) this.addSystem(gid, `Warning: ${p}`);
         m.problems = sig;
+        const ssig = stale.map((d) => d.device_id).sort().join('|');
+        if (stale.length && ssig !== m.stale) for (const a of uniq(stale.map((d) => d.address))) this.addSystem(gid, `${a} has an old device in this conversation (from before they set chat up again).`);
+        m.stale = ssig;
       } catch { /* a conversation this device left */ }
       this.putJ('conv', gid, m);
     }
@@ -415,6 +462,7 @@ export class Engine {
         people, others, unread: m.unread || 0, last_ts: m.last_ts || m.created_ts || 0, preview: m.preview || '',
         preview_mine: m.preview_from === this.address, group: others.length > 1 || !!(g.name || m.name),
         changed: others.some((a) => this.getJ('ident', a)?.changed),
+        stale: (g.stale_devices || []).map((d) => ({ address: d.address, device_id: d.device_id })),
       };
     });
     return out.sort((a, b) => b.last_ts - a.last_ts);
@@ -568,10 +616,12 @@ export class Engine {
     const no = [];
     for (const a of addresses) if (!(await this.lookup(a))) no.push(a);
     if (no.length) throw new Error(this.unreachable(no));
-    for (const a of [...addresses, this.address]) await this.fetchTrust(a);
+    const changed = [];
+    for (const a of [...addresses, this.address]) if ((await this.fetchTrust(a)) === 'changed') changed.push(a);
     const { c, missing } = await this.claim([...addresses, this.address]);
     if (missing.length) throw new Error(this.unreachable(missing));
-    const create = JSON.parse(this.client.create_conversation(JSON.stringify(c)));
+    let create;
+    try { create = JSON.parse(this.client.create_conversation(JSON.stringify(c))); } catch (e) { throw plainError(e, changed); }
     const gid = create.group_id;
     await this.persist();
     try {
@@ -585,6 +635,7 @@ export class Engine {
     m.people = this.people(gid); m.active = true; m.request = false;
     this.putJ('conv', gid, m);
     this.addSystem(gid, addresses.length > 1 ? `You started a group with ${addresses.join(', ')}.` : `You started a conversation with ${addresses[0]}.`);
+    for (const a of ownersOf(c, create.skipped_devices)) this.addSystem(gid, `${a} has an old device that was left out.`);
     await this.persist();
     if (name && name.trim()) await this.rename(gid, name);
     this.emit('changed', { gids: [gid] });
@@ -597,14 +648,17 @@ export class Engine {
     const no = [];
     for (const a of addresses) if (!(await this.lookup(a))) no.push(a);
     if (no.length) throw new Error(this.unreachable(no));
-    for (const a of addresses) await this.fetchTrust(a);
+    const changed = [];
+    for (const a of addresses) if ((await this.fetchTrust(a)) === 'changed') changed.push(a);
     await this.sync();
     const { c, missing } = await this.claim(addresses);
     if (missing.length) throw new Error(this.unreachable(missing));
-    await this.postCommit(gid, () => this.client.add(gid, JSON.stringify(c)));
+    let body;
+    try { body = await this.postCommit(gid, () => this.client.add(gid, JSON.stringify(c))); } catch (e) { throw plainError(e, changed); }
     const m = this.meta(gid); const before = m.people || [];
     m.people = this.people(gid); this.putJ('conv', gid, m);
     for (const a of addresses) if (!before.includes(a)) this.addSystem(gid, `You added ${a}.`);
+    for (const a of ownersOf(c, body.skipped_devices)) this.addSystem(gid, `${a} has an old device that was left out.`);
     await this.persist();
     this.emit('changed', { gids: [gid] });
   }
@@ -616,6 +670,22 @@ export class Engine {
     this.addSystem(gid, `You removed ${a}.`);
     await this.persist();
     this.emit('changed', { gids: [gid] });
+  }
+  // "Remove old devices": a commit that takes out every member its account's list no longer names
+  async removeStale(gid) {
+    await this.sync();
+    const stale = this.staleOf(gid);
+    if (!stale.length) return 0;
+    await this.postCommit(gid, () => {
+      const b = this.client.remove_stale(gid);
+      if (b === 'null') throw new Error('No old devices to remove any more.');
+      return b;
+    });
+    const m = this.meta(gid); m.people = this.people(gid); m.stale = ''; this.putJ('conv', gid, m);
+    this.addSystem(gid, `You removed old devices of ${uniq(stale.map((d) => d.address)).join(', ')}.`);
+    await this.persist();
+    this.emit('changed', { gids: [gid] });
+    return stale.length;
   }
   async leave(gid) {
     await this.sync();
@@ -692,7 +762,7 @@ export class Engine {
   async devices() {
     const r = await this.api.call('GET', '/devices');
     const me = this.getJ('state', 'me');
-    return (r.devices || r.items || []).map((d) => ({ id: d.device_id, label: d.label, kind: d.kind, last_seen: d.last_seen_at || null, current: d.device_id === me?.device_id }));
+    return (r.devices || r.items || []).filter((d) => !d.revoked_at && !d.revoked).map((d) => ({ id: d.device_id, label: d.label, kind: d.kind, last_seen: d.last_seen_at || null, current: d.device_id === me?.device_id }));
   }
   lockSettings() {
     const st = JSON.parse(this.store.status(this.now(), this.boot));

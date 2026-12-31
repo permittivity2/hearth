@@ -1,4 +1,4 @@
-// A copy of hearth-chat-core's tests/relay-stub/relay.mjs at core commit 1cd05ead97426389635f1e068f2eb955a601de95 (unchanged at 94fffd4)
+// A copy of hearth-chat-core's tests/relay-stub/relay.mjs at core commit 201b554baddf472a533775051fbac613ef1971ea (release 0.1.1: GET /chat/devices answers like the real relay)
 // (the model of the relay the core's own tests use), for this web client's tests; refresh it with the core.
 // A stand-in for the realm's chat relay (hearthd's `chat` feature), in plain Node with no dependencies: the M1
 // relay contract of docs/relay-contract-m1.md (and M0's abilities), in memory. It exists so the core's clients --
@@ -72,12 +72,18 @@ export function createRelay() {
       return ok({ device_id: id });
     }
     if (method === 'GET' && p === '/chat/devices') {
-      return ok({ items: accountDevices(me).map((id) => ({ device_id: id, ...devices.get(id), current: id === devId })) });
+      // as the real relay answers: {devices: [...]}, revoked ones kept with revoked_at
+      return ok({ devices: [...devices].filter(([, d]) => d.account === me).map(([id, d]) => ({ device_id: id, label: d.label, kind: d.kind, revoked_at: d.revoked ? d.revokedAt : null, current: id === devId })) });
+    }
+    if ((m = p.match(/^\/chat\/requests\/([A-Za-z0-9_-]+)\/(accept|decline|block)$/)) && method === 'POST') {
+      // the account's answer to a message request (the real relay ends a decline's delivery; the stub only answers)
+      return ok({ group_id: m[1], state: m[2] === 'accept' ? 'member' : m[2] + 'd' });
     }
     if ((m = p.match(/^\/chat\/devices\/([A-Za-z0-9_-]+)$/)) && method === 'DELETE') {
       const d = devices.get(m[1]);
       if (!d || d.account !== me) return err(404, 'no such device');
       d.revoked = true;
+      d.revokedAt = d.revokedAt || new Date().toISOString();
       return ok({ revoked: true });
     }
     if (method === 'PUT' && p === '/chat/identity') {

@@ -81,7 +81,7 @@ def run(words, ctx, capsys=None):
     ["requests"], ["requests", "ls"], ["requests", "accept", "G1"], ["accept", "G1"], ["decline", "G1"], ["block", "G1"],
     ["new", "bob@example.com", "cat@example.com", "--name", "Lunch"], ["send", "G1", "hello", "there"], ["send", "bob@example.com", "-"],
     ["read", "G1", "--since", "3", "--follow"], ["watch", "--quiet"], ["verify", "bob@example.com", "--mark"], ["members", "G1"],
-    ["add", "G1", "cat@example.com"], ["remove", "G1", "cat@example.com"], ["leave", "G1"], ["name", "G1", "New", "name"],
+    ["add", "G1", "cat@example.com"], ["remove", "G1", "cat@example.com"], ["remove-stale", "G1"], ["leave", "G1"], ["name", "G1", "New", "name"],
     ["devices"], ["devices", "approve", "D2", "KEY=", "--label", "tablet"], ["devices", "remove", "D2"], ["interactive"],
     ["send", "G1", "x", "--passcode-fd", "4"], ["ls", "--passcode-file", "/tmp/p"],
     ["lookup", "bob@example.com"], ["settings", "show"],          # the generated server verbs stay
@@ -102,6 +102,19 @@ def test_setup_leaves_the_window_to_hearth_chat_whose_default_is_every_open(fake
     run(["setup", "--window", "daily"], ctx_for())
     argv = calls(fake)[-1]["argv"]
     assert argv[argv.index("--window") + 1] == "daily"
+
+
+def test_remove_stale_and_members_go_to_hearth_chat_as_they_are(fake, capsys):
+    # the member view, the old devices of someone who set chat up again, and their removal are hearth-chat's (core 0.1.1)
+    assert run(["remove-stale", "G1"], ctx_for()) == 0
+    assert calls(fake)[-1]["words"] == ["remove-stale", "G1"]
+    assert run(["members", "G1"], ctx_for()) == 0
+    assert calls(fake)[-1]["words"] == ["members", "G1"]
+
+
+def test_the_tui_shows_old_devices_apart_in_members():
+    from hearth_chat_cli import tui
+    assert "/remove-stale" in tui.HELP
 
 
 def test_no_passcode_argument_exists():

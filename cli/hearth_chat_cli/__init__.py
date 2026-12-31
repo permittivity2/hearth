@@ -35,7 +35,8 @@ def register(sub, ids=None, prog="hearth-cli"):
     ids = set(ids or ())
     add = lambda name, help, **kw: _common(sub.add_parser(name, help=help, description=kw.pop("description", help), **kw))  # noqa: E731
 
-    p = add("setup", "make this terminal a chat device (the passcode is set here; --join for a further device of yours)")
+    p = add("setup", "make this terminal a chat device (the passcode is set here; --join for a further device of yours). "
+                     "Without --join on an account that has chat already: a new identity, and your devices of the earlier setup are removed")
     p.add_argument("--label", metavar="<name>", help="what your other devices call this one (default: the host name)")
     p.add_argument("--join", action="store_true", help="a further device of an account that has one: prints the line to approve it with")
     p.add_argument("--window", choices=WINDOWS, help="how long an unlock lasts (default every-open: the passcode each time; a restart always asks)")
@@ -94,9 +95,12 @@ def register(sub, ids=None, prog="hearth-cli"):
     p.add_argument("--no-qr", action="store_true", help="the digits and the QR text only")
     p.set_defaults(func=cmd_verify)
 
-    p = add("members", "the people in a conversation (and their devices)")
+    p = add("members", "the people in a conversation (and their devices); old devices of someone who set chat up again are shown apart")
     p.add_argument("conversation", metavar="<conversation>")
     p.set_defaults(func=passthrough("members", ("conversation",)))
+    p = add("remove-stale", "take out of a conversation the old devices of people who set chat up again (not on their signed device list)")
+    p.add_argument("conversation", metavar="<conversation>")
+    p.set_defaults(func=passthrough("remove-stale", ("conversation",)))
     p = add("add", "add people to a group")
     p.add_argument("conversation", metavar="<conversation>")
     p.add_argument("addresses", nargs="+", metavar="<address>")

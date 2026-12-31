@@ -11,7 +11,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:-$HERE/../../..}
-# the pin: one line "TAG SHA256", e.g. "hearth-chat-v0.1.0 7f01...ce"
+# the pin: one line "TAG SHA256", e.g. "hearth-chat-v0.1.1 1880...87be"
 read -r TAG PINNED < <(grep -v '^#' "$HERE/hearth-chat.pin" | head -1)
 [ -n "${TAG:-}" ] && [ -n "${PINNED:-}" ] || { echo "contrib/chat/hearth-chat.pin: one line 'TAG SHA256'" >&2; exit 2; }
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
