@@ -1,3 +1,36 @@
+hearthd (0.146.0) unstable; urgency=medium
+
+  * account takeover paths (an independent review of 0.135-0.143): the API's
+    set-account needs `current_password` to set a recovery address on an
+    account without a second factor (a code when it has one); `forgot` mails
+    the reset link to the recovery address only when it is confirmed and
+    has stood 7 days (else to the account's own mailbox; the page answers
+    the same words); an unlock code goes only to such an address; making an
+    app password, turning the app-password rule on or making a personal
+    token needs the current password when there is no second factor
+    (hearth-cli prompts); a password change without "also disconnect"
+    revokes the personal tokens and app passwords made in the last 24 hours
+    (`revoked_recent`).
+  * security notices for account-changing events (password, recovery
+    address, second factor, app password, token, new device) go at once and
+    are outside the 4-a-day cap (a separate 20-a-day cap); an unauthenticated
+    "forgot password" no longer opens the 6-hour window. schema identity/033.
+  * a lock, a new password, a reset, suspend, archive and delete now end the
+    account's open IMAP connections (fleet request mail.kick-account:
+    `doveadm kick` then `doveadm auth cache flush` on the mail vip holder),
+    spend outstanding reset links (a locked, suspended or archived account
+    cannot reset), and invalidate WebDAV's 60-second authentication cache.
+  * device removal ends the app's refresh tokens too; device-register is
+    closed to app tokens and cannot revive a removed device; the
+    notification long poll is capped per account and token and uses one
+    shared query; acknowledgements are scoped to the device; mail
+    notifications carry no sender or subject.
+  * metrics: a flapping target is a problem and its alerts no longer reset
+    on a single up sample (new alert ExporterFlapping); the mail doctor
+    reports a problem when Dovecot lacks the lock or app-password clauses.
+  * `Lock::lock` is one transaction.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 31 Dec 2026 17:54:23 -0600
 hearthd (0.145.0) unstable; urgency=medium
 
   * contacts, Merge & fix: the "sure" tier is now only the same e-mail
