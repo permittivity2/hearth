@@ -187,9 +187,9 @@ def manpage(version, index=None):
         out += section("CHAT")
         out += para(hearth_chat_cli.ALPHA_NOTICE + " The chat commands come with the package python3-hearth-chat and drive hearth-chat(1) (package "
                     "hearth-chat), where all of the crypto is: messages are end-to-end encrypted, the realm's server only ever holds ciphertext, and this "
-                    "device keeps them in a store encrypted under the chat passcode and a device secret, under "
-                    "${XDG_DATA_HOME:-~/.local/share}/hearth-chat/<realm>/<account>/. The API token reaches hearth-chat over a pipe; the passcode is asked "
-                    "at the terminal by hearth-chat itself, or read from --passcode-fd or a 0600 --passcode-file; message text is an argument of send only "
+                    "device keeps them in a store encrypted under your four chat words and a device secret, under "
+                    "${XDG_DATA_HOME:-~/.local/share}/hearth-chat/<realm>/<account>/. The API token reaches hearth-chat over a pipe; the four words are made, shown and asked "
+                    "at the terminal by hearth-chat itself (hearth-cli never sees one; if the realm resets chat, the chats here are erased and setup runs again), or read from --passcode-fd or a 0600 --passcode-file; message text is an argument of send only "
                     "when you type it so, and goes to hearth-chat on standard input. HEARTH_CHAT_NO_ALPHA_NOTICE=1 silences the one-line notice.")
         for usage, about in chat:
             out += item(bold(usage), about)

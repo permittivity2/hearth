@@ -403,3 +403,56 @@ def test_the_man_page_has_the_chat_section():
     page = mkman.manpage("0.0.0")
     assert ".SH CHAT" in page and "interactive" in page and "lock\\-settings" in page
     assert "Hearth Chat is alpha software" in page
+
+
+# ---- chat release 1: the reset and the strict setup (hearthd 0.147.0) -------------------------------------------------------
+
+def test_a_reset_wipes_the_chats_here_and_leads_to_setup(fake, capsys):
+    (fake / "fake_reset").write_text("")
+    rc = run(["ls"], ctx_for())
+    err = capsys.readouterr().err
+    assert rc == 3
+    assert "Chat has been reset. Set it up again." in err and "hearth-cli chat setup" in err
+    assert [c["words"][0] for c in calls(fake)] == ["ls", "wipe-local"], "the local chat store is erased (hearth-chat wipe-local)"
+    assert (fake / "wiped").exists()
+    # set up again: one more run, and nothing is refused any more
+    assert run(["ls"], ctx_for()) == 0
+
+
+def test_a_reset_in_json_mode_is_one_json_error_line(fake, capsys):
+    (fake / "fake_reset").write_text("")
+    assert run(["ls"], ctx_for(as_json=True)) == 3
+    assert json.loads(capsys.readouterr().err.strip().splitlines()[-1])["error"].startswith("Chat has been reset. Set it up again.")
+
+
+def test_setup_refused_as_out_of_date_says_to_update_and_wipes_nothing(fake, capsys):
+    (fake / "fake_old_client").write_text("")
+    rc = run(["setup"], ctx_for())
+    err = capsys.readouterr().err
+    assert rc == 4
+    assert "out of date" in err and "setup_epoch" in err and "update the hearth-chat package" in err
+    assert "wipe-local" not in [c["words"][0] for c in calls(fake)], "nothing was made by a refused setup: nothing to erase"
+
+
+def test_setup_passes_through_and_the_words_are_hearth_chats_not_made_here(fake, capsys):
+    assert run(["setup", "--label", "laptop"], ctx_for()) == 0
+    c = calls(fake)[-1]
+    assert c["words"] == ["setup", "--label", "laptop"]
+    # hearth-cli never generates, shows or checks the four words: the argv holds none, and no passcode option is added
+    assert not any(a.startswith("--passcode") or a.startswith("--new-passcode") for a in c["argv"])
+    src = (Path(hearth_chat_cli.__file__).parent).glob("*.py")
+    assert not any("generate_passcode_words" in f.read_text() or "wordlist" in f.read_text() for f in src if f.name in ("__init__.py", "runner.py"))
+
+
+def test_start_again_needs_a_yes_and_erases_only_the_local_chats(fake, capsys):
+    assert run(["start-again"], ctx_for()) == 2            # stdin is not a terminal under pytest: it will not guess a yes
+    assert "--yes" in capsys.readouterr().err and calls(fake) == []
+    assert run(["start-again", "--yes"], ctx_for()) == 0
+    assert [c["words"] for c in calls(fake)] == [["wipe-local"]]
+
+
+def test_reset_sentences_and_reasons():
+    assert runner.is_reset("hearth-chat: POST devices: 409 Chat has been reset. Set it up again.")
+    assert runner.is_reset("x", "chat_reset_required")
+    assert runner.is_reset("POST devices: 409 This version of chat is out of date: update the app, then set chat up again.")
+    assert not runner.is_reset("unauthorized: the API refused the token")

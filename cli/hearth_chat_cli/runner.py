@@ -29,6 +29,27 @@ ALPHA_NOTICE = "Hearth Chat is alpha software. Use it at your own risk: messages
 NO_NOTICE_ENV = "HEARTH_CHAT_NO_ALPHA_NOTICE"
 PACKAGE = "hearth-chat"
 
+# hearthd 0.147.0 (chat release 1, the alpha reset): the realm answers 409 {code: "chat_reset_required"} with one of these two
+# sentences (docs/chat.md "The reset at upgrade"). hearth-chat says the server's sentence in its error line, so that is what
+# is matched here; a hearth-chat that reports `reason: chat_reset_required` itself is matched too.
+RESET = "Chat has been reset. Set it up again."
+OUT_OF_DATE = "This version of chat is out of date: update the app, then set chat up again."
+RESET_REASON = "chat_reset_required"
+
+
+def is_reset(text="", reason=""):
+    """Is this error line (or its reason) the realm saying chat was reset (or that this client is too old to set up)?"""
+    return reason == RESET_REASON or (RESET in (text or "")) or (OUT_OF_DATE in (text or ""))
+
+
+def reset_error(text="", setting_up=False):
+    """The ChatError for a reset. A device the realm no longer knows (`RESET`) wipes its local chats and sets up again; a
+    register refused as out of date is a hearth-chat that does not send `setup_epoch`: nothing to wipe, update it."""
+    if setting_up or OUT_OF_DATE in (text or ""):
+        return ChatError("this hearth-chat is out of date for this realm (it does not send setup_epoch, which hearthd 0.147.0 requires): "
+                         "update the hearth-chat package, then run: hearth-cli chat setup", 4, RESET_REASON)
+    return ChatError(RESET, 3, RESET_REASON)
+
 
 class ChatError(Exception):
     def __init__(self, message, code=1, reason="error"):
@@ -160,17 +181,20 @@ class Chat:
         try:
             p = subprocess.Popen(self.argv(json_mode or capture, token_fd=r) + list(words), pass_fds=self._fds(r),
                                  stdin=(subprocess.PIPE if text is not None else subprocess.DEVNULL if capture else None),
-                                 stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE, env=self.env())
+                                 stdout=subprocess.PIPE if (capture or json_mode) else None, stderr=subprocess.PIPE, env=self.env())
         finally:
             os.close(r)
         # the child's standard error is said as it comes (setup's explanation before its result, when the two streams
         # share a terminal or a file), but for the line of a refused token: that run is made again with a fresh one, and
         # the line is said only if the second run is refused too
         held = []
+        reset_lines = []
 
         def relay():
             for raw in iter(p.stderr.readline, b""):
                 line = raw.decode(errors="replace")
+                if is_reset(line):
+                    reset_lines.append(line)
                 if "unauthorized: the API refused the token" in line and retry:
                     held.append(line)
                     continue
@@ -189,28 +213,50 @@ class Chat:
                     pass
             fed = threading.Thread(target=feed, daemon=True)
             fed.start()
-        out = p.stdout.read() if capture else b""
+        echoed = []
+        if json_mode and not capture:
+            # a JSON run is said as it comes, and watched for the realm's reset on the way
+            def echo():
+                for raw in iter(p.stdout.readline, b""):
+                    sys.stdout.write(raw.decode(errors="replace"))
+                    sys.stdout.flush()
+                    echoed.append(raw)
+            et = threading.Thread(target=echo, daemon=True)
+            et.start()
+            out = b""
+            p.wait()
+            et.join()
+            out = b"".join(echoed)
+            capture_view = True
+        else:
+            out = p.stdout.read() if capture else b""
+            capture_view = capture
         p.wait()
         t.join()
         if fed:
             fed.join()
         p.stderr.close()
-        if capture:
+        if capture or json_mode:
             p.stdout.close()
         objs = []
-        if capture:
+        if capture_view:
             for line in out.decode(errors="replace").splitlines():
                 if line.startswith("{"):
                     try:
                         objs.append(json.loads(line))
                     except ValueError:
                         pass
-        unauthorized = bool(held) or any(o.get("reason") == "unauthorized" for o in objs)
+        unauthorized = bool(held) or (capture and any(o.get("reason") == "unauthorized" for o in objs))
         if unauthorized and retry:
             self.token(fresh=True)
             return self.run(words, text=text, json_mode=json_mode, capture=capture, retry=False)
         for line in held:
             sys.stderr.write(line)
+        # the realm reset chat (or does not know this device any more): the caller wipes and says so; a reset seen while
+        # `setup` runs means this hearth-chat is too old for the realm (nothing was made here to wipe)
+        if p.returncode and (reset_lines or any(is_reset(o.get("error", ""), o.get("reason", "")) for o in objs if o.get("type") == "error")):
+            text = (reset_lines[0] if reset_lines else "") or next((o.get("error", "") for o in objs if o.get("type") == "error"), "")
+            raise reset_error(text, setting_up=bool(words) and words[0] == "setup")
         return p.returncode, objs
 
     def query(self, words, text=None):
@@ -297,6 +343,8 @@ class Serve:
             if o.get("type") == "done":
                 return o.get("code", 0), lines, None
             if o.get("type") == "error":
+                if is_reset(o.get("error", ""), o.get("reason", "")):
+                    raise reset_error(o.get("error", ""))
                 if o.get("reason") == "unauthorized" and retry:
                     self._send({"op": "token", "token": self.chat.token(fresh=True)})
                     return self.request(op, args, text, on_event, retry=False)

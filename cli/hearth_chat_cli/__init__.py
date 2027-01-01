@@ -13,7 +13,7 @@ import sys
 import threading
 import queue
 
-from . import qr
+from . import qr, runner
 from .runner import ALPHA_NOTICE, Chat, ChatError, Serve, notice  # noqa: F401 (ALPHA_NOTICE: one constant, re-exported)
 
 __all__ = ["register", "ALPHA_NOTICE"]
@@ -50,7 +50,11 @@ def register(sub, ids=None, prog="hearth-cli"):
     p.add_argument("--window", choices=WINDOWS, help="every-open, daily or weekly")
     p.add_argument("--wipe-after", metavar="<n|off>", help="erase after n wrong passcodes in a row (5 or more), or off")
     p.set_defaults(func=cmd_lock_settings)
-    p = add("passcode", "change the chat passcode: passcode change")
+    p = add("start-again", "lost your four words and have no other device: erase the chats on this terminal, then set up again (hearth-cli chat setup)")
+    p.add_argument("--yes", action="store_true", help="do not ask")
+    p.set_defaults(func=cmd_start_again)
+
+    p = add("passcode", "change the chat passcode (four new words): passcode change")
     p.add_argument("action", choices=["change"], help="change")
     p.add_argument("--new-passcode-fd", type=int, metavar="<n>", help="the new passcode from descriptor n")
     p.add_argument("--new-passcode-file", metavar="<path>", help="the new passcode from a 0600 file")
@@ -152,11 +156,24 @@ def _fail(e, as_json):
     return e.code or 1
 
 
+def _start_again(args, ctx):
+    """Erase the chats on this terminal without opening them (hearth-chat wipe-local: the store and the device secret)."""
+    try:
+        Chat(ctx, args).run(["wipe-local"], json_mode=bool(getattr(args, "json", False)), retry=False)
+    except ChatError:
+        pass
+
+
 def guarded(f):
     def run(args, ctx):
         try:
             return f(args, ctx)
         except ChatError as e:
+            if e.reason == runner.RESET_REASON and e.code == 3:
+                # the realm reset chat (copy deck 9.5): the chats here are gone from the realm's side too, so erase them here
+                # and lead to the strict setup (four new words)
+                _start_again(args, ctx)
+                e = ChatError(f"{runner.RESET} Run: hearth-cli chat setup", 3, runner.RESET_REASON)
             return _fail(e, getattr(args, "json", False))
     run.__name__ = f.__name__
     return run
@@ -209,6 +226,20 @@ def cmd_lock_settings(args, ctx):
     if args.wipe_after:
         words += ["--wipe-after", args.wipe_after]
     return _run(args, ctx, words)
+
+
+@guarded
+def cmd_start_again(args, ctx):
+    # copy deck 9.4, in these words
+    LOST = "Without your four words or another device, your old chats cannot be read. You can start again."
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise ChatError("start-again asks for a yes at the terminal: add --yes to do it here", 2)
+        sys.stderr.write(LOST + "\nErase the chats on this terminal? [y/N] ")
+        sys.stderr.flush()
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            raise ChatError("nothing erased", 1)
+    return _run(args, ctx, ["wipe-local"])
 
 
 @guarded

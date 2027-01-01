@@ -60,6 +60,29 @@ def command(words, token, text, rid, as_json):
         else:
             sys.stderr.write("hearth-chat: " + msg + "\n")
         return 1
+    # the realm reset chat (hearthd 0.147.0): as the real program says the server's sentence on a refused call
+    if cmd == "wipe-local":
+        s["records"] = []
+        save(s)
+        open(os.path.join(D, "wiped"), "w").close()
+        out({"type": "wiped"}, rid)
+        if not as_json:
+            print("the chats on this terminal are erased. Run `setup` to set chat up again.")
+        return 0
+    if os.path.exists(os.path.join(D, "fake_reset")) and not os.path.exists(os.path.join(D, "wiped")) and cmd != "setup":
+        msg = "POST conversations: 409 Chat has been reset. Set it up again."
+        if as_json:
+            out({"type": "error", "error": msg, "code": 1, "reason": "error"}, rid)
+        else:
+            sys.stderr.write("hearth-chat: " + msg + "\n")
+        return 1
+    if cmd == "setup" and os.path.exists(os.path.join(D, "fake_old_client")):
+        msg = "POST devices: 409 This version of chat is out of date: update the app, then set chat up again."
+        if as_json:
+            out({"type": "error", "error": msg, "code": 1, "reason": "error"}, rid)
+        else:
+            sys.stderr.write("hearth-chat: " + msg + "\n")
+        return 1
     if cmd == "ls":
         out({"type": "conversation", "conversation": "G1", "name": "Lunch", "with": ["bob@example.com"], "unread": 0, "request": False, "active": True}, rid)
     elif cmd == "send":
