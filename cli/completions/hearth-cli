@@ -3,4 +3,12 @@
 # itself (register-python-argcomplete runs it with _ARGCOMPLETE set): the live argparse tree, built from the
 # suite's ability index -- the one cached by the last run, or the copy the package ships -- so profiles, groups,
 # commands and options complete, and an ability a newer hearthd adds completes without a change here.
-eval "$(register-python-argcomplete hearth-cli)"
+#
+# python3-argcomplete names its helper register-python-argcomplete on current Debian/Ubuntu and only
+# register-python-argcomplete3 on older ones (Ubuntu 20.04's 1.8.1): use whichever exists. bash-completion throws
+# away this file's stderr, so a missing helper must not be left to fail silently with an empty eval.
+if command -v register-python-argcomplete >/dev/null 2>&1; then
+    eval "$(register-python-argcomplete hearth-cli)"
+elif command -v register-python-argcomplete3 >/dev/null 2>&1; then
+    eval "$(register-python-argcomplete3 hearth-cli)"
+fi

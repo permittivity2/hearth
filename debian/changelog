@@ -1,3 +1,17 @@
+hearthd (0.147.1) unstable; urgency=medium
+
+  * hearth-cli tab completion on older Ubuntu: python3-argcomplete names its
+    helper register-python-argcomplete3 on Ubuntu 22.04 (and 20.04) and only
+    register-python-argcomplete on current releases; the shipped completion file
+    called the second name alone, so on 22.04 the eval ran an empty command and
+    registered nothing, silently (bash-completion discards the file's stderr).
+    The file now uses whichever helper exists. cli/tests/test_completion.py
+    sources it with each name alone on PATH (and with neither).
+  * t/110-contacts-hardening-scan.t: the event-loop bound is 500 ms (a loaded CI
+    runner measured 103 ms against 100).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 01 Jan 2027 20:45:00 -0600
+
 hearthd (0.147.0) unstable; urgency=medium
 
   * chat, the alpha reset (schema chat/004; docs/chat.md "The reset at

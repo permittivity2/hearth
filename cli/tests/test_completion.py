@@ -70,3 +70,35 @@ def test_a_plain_accounts_index_has_no_admin_group(monkeypatch):
     index = {"version": "v1", "abilities": [a for a in abilities.shipped_index()["abilities"] if a["who"] != "admin"]}
     assert "admin" not in words(monkeypatch, "hearth-cli ", index=index)
     assert "blocks" in words(monkeypatch, "hearth-cli ", index=index)
+
+
+def _registered_by(tmp_path, helper_names):
+    """Source the shipped completion file in bash with a PATH that holds only these argcomplete helper names (each a
+    stub that prints the `complete` line the real one would) and say whether hearth-cli got a completion."""
+    import shutil
+    import subprocess
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in helper_names:
+        stub = bindir / name
+        stub.write_text('#!/bin/sh\necho "complete -o default -F _stub_%s $1"\n' % name.replace("-", "_"))
+        stub.chmod(0o755)
+    script = (
+        "_stub_register_python_argcomplete() { :; }; _stub_register_python_argcomplete3() { :; }\n"
+        "source '%s'\ncomplete -p hearth-cli 2>/dev/null\n" % COMPLETION_FILE
+    )
+    # the stubs' directory ALONE on PATH (bash by absolute path): this machine's own argcomplete must not be found
+    env = {"PATH": str(bindir), "HOME": str(tmp_path)}
+    r = subprocess.run([shutil.which("bash"), "-c", script], capture_output=True, text=True, env=env)
+    return r.stdout
+
+
+def test_the_completion_file_works_with_either_helper_name(tmp_path):
+    for sub in ("new", "old", "none"):
+        (tmp_path / sub).mkdir()
+    # current Debian/Ubuntu: register-python-argcomplete
+    assert "hearth-cli" in _registered_by(tmp_path / "new", ["register-python-argcomplete"])
+    # older Ubuntu (20.04's argcomplete 1.8.1): only the 3-suffixed name, which used to register nothing, silently
+    assert "hearth-cli" in _registered_by(tmp_path / "old", ["register-python-argcomplete3"])
+    # neither helper: nothing registered, and no error either
+    assert _registered_by(tmp_path / "none", []) == ""
