@@ -240,18 +240,21 @@ export class ChatClient {
         return ret !== 0;
     }
     /**
-     * Commit the removal of the stale members: a `chat-commit` body, or "null".
+     * Commit the removal of the stale members: a `chat-commit` body, or "null". A person's action, never a timer.
+     * 0.1.2: `now_ms` (required) -- each stale member's account list must have been fetched again
+     * ([`ChatClient::trust_identity`]) within two minutes of it, else an error naming the addresses to fetch first.
      * @param {string} group_id
+     * @param {number} now_ms
      * @returns {string}
      */
-    remove_stale(group_id) {
+    remove_stale(group_id, now_ms) {
         let deferred3_0;
         let deferred3_1;
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
             const ptr0 = passStringToWasm0(group_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
             const len0 = WASM_VECTOR_LEN;
-            wasm.chatclient_remove_stale(retptr, this.__wbg_ptr, ptr0, len0);
+            wasm.chatclient_remove_stale(retptr, this.__wbg_ptr, ptr0, len0, now_ms);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
@@ -579,6 +582,38 @@ export class ChatClient {
         }
     }
     /**
+     * The person chose the offered copy: the own state is dropped, the kept Welcome joined; answers the `joined`
+     * event (JSON). Save the client after it.
+     * @param {string} group_id
+     * @returns {string}
+     */
+    confirm_replace(group_id) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(group_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.chatclient_confirm_replace(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            var ptr2 = r0;
+            var len2 = r1;
+            if (r3) {
+                ptr2 = 0; len2 = 0;
+                throw takeObject(r2);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export2(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
      * The account's first device: a new identity key. Answers the body of `chat-identity-set`.
      * @param {string} kind
      * @param {string} label
@@ -611,6 +646,25 @@ export class ChatClient {
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
             wasm.__wbindgen_export2(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * The person kept their own copy: the kept Welcome is dropped.
+     * @param {string} group_id
+     */
+    decline_replace(group_id) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(group_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.chatclient_decline_replace(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
         }
     }
     /**
@@ -705,6 +759,27 @@ export class ChatClient {
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
             wasm.__wbindgen_export2(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * The Welcomes kept aside (0.1.2): each would replace this device's live state of a conversation. JSON list of
+     * `{"group_id", "epoch", "members", "inviter", "previous_epoch"}`.
+     * @returns {string}
+     */
+    pending_replacements() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.chatclient_pending_replacements(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export2(deferred1_0, deferred1_1, 1);
         }
     }
     /**
@@ -913,6 +988,8 @@ export class ChatClient {
      * Take in a `chat-changes` / `chat-wait` page: `{"events": [...], "errors": [...], "lists_needed": [...]}`.
      * Fetch `chat-identity` for each address of `lists_needed`, [`ChatClient::trust_identity`] it, then
      * [`ChatClient::check_group`].
+     *
+     * A page whose bodies are over 4 MiB together is refused whole, an item over 1 MiB is an error of its own (0.1.2).
      * @param {string} page
      * @returns {string}
      */
@@ -1243,6 +1320,8 @@ export class ChatStore {
     }
     /**
      * The changes to write to IndexedDB: `{"cleared": bool, "changes": [[name, base64 | null], ...]}`.
+     * Unlocked, the records written since the last call are flushed first (0.1.2: the header's generation and record
+     * digest go with them, so the records and the header in IndexedDB always describe each other).
      * @returns {string}
      */
     take_changes() {
@@ -1328,6 +1407,58 @@ export class ChatStore {
         }
     }
     /**
+     * After `cache_unlock` (daily / weekly): the session secret the page keeps in `sessionStorage` -- never in
+     * IndexedDB -- and hands back with [`ChatStore::set_session_secret`] after a reload, before `resume_challenge`.
+     * Without it, a reload needs the passcode. `undefined` when there is none.
+     * @returns {Uint8Array | undefined}
+     */
+    session_secret() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.chatstore_session_secret(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            if (r3) {
+                throw takeObject(r2);
+            }
+            let v1;
+            if (r0 !== 0) {
+                v1 = getArrayU8FromWasm0(r0, r1).slice();
+                wasm.__wbindgen_export2(r0, r1 * 1, 1);
+            }
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * The device key's answer to [`counter_challenge`] (0.1.2): call it right after [`ChatStore::load`], before
+     * `finish_create`, `begin_unlock` or `resume_challenge`. Checks the lock counters against their MAC (an edited
+     * counter is "tampered with": the longest delay is armed).
+     * @param {Uint8Array} mixed
+     * @param {number} now_ms
+     * @param {string} boot
+     */
+    set_counter_key(mixed, now_ms, boot) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passArray8ToWasm0(mixed, wasm.__wbindgen_export3);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const len1 = WASM_VECTOR_LEN;
+            wasm.chatstore_set_counter_key(retptr, this.__wbg_ptr, ptr0, len0, now_ms, ptr1, len1);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * Reopen within the window without the passcode (never after a restart): the challenge, then
      * [`ChatStore::finish_resume`].
      * @param {number} now_ms
@@ -1376,6 +1507,24 @@ export class ChatStore {
             var v2 = getArrayU8FromWasm0(r0, r1).slice();
             wasm.__wbindgen_export2(r0, r1 * 1, 1);
             return v2;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * @param {Uint8Array} secret
+     */
+    set_session_secret(secret) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passArray8ToWasm0(secret, wasm.__wbindgen_export3);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.chatstore_set_session_secret(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
@@ -1718,6 +1867,29 @@ export class ChatStore {
 if (Symbol.dispose) ChatStore.prototype[Symbol.dispose] = ChatStore.prototype.free;
 
 /**
+ * The right shape (4 or more words, every one on the list)? The number of words, or an error sentence.
+ * @param {string} text
+ * @returns {number}
+ */
+export function check_passcode_words_shape(text) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.check_passcode_words_shape(retptr, ptr0, len0);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        if (r2) {
+            throw takeObject(r1);
+        }
+        return r0 >>> 0;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
  * The core's version.
  * @returns {string}
  */
@@ -1739,6 +1911,203 @@ export function core_version() {
 }
 
 /**
+ * The challenge whose answer by the device key (HMAC, WebCrypto) keys the store's lock counters (0.1.2): one per
+ * device, the same every time. Ask the key once per page load and hand the answer to
+ * [`ChatStore::set_counter_key`] before creating, unlocking or resuming.
+ * @returns {Uint8Array}
+ */
+export function counter_challenge() {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.counter_challenge(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var v1 = getArrayU8FromWasm0(r0, r1).slice();
+        wasm.__wbindgen_export2(r0, r1 * 1, 1);
+        return v1;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * Four random words for a new Hearth passcode, as a JSON array of strings: drawn by the core from the browser's
+ * CSPRNG (`crypto.getRandomValues`), uniformly, 51.7 bits. The one function every client calls; a page must never
+ * make up words or offer a shuffle of its own.
+ * @returns {string}
+ */
+export function generate_passcode_words() {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.generate_passcode_words(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+        var ptr1 = r0;
+        var len1 = r1;
+        if (r3) {
+            ptr1 = 0; len1 = 0;
+            throw takeObject(r2);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+        wasm.__wbindgen_export2(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * What a person typed (or a scanned recovery QR) as the canonical words: lowercase, single spaces; an error sentence
+ * (never the word itself) otherwise.
+ * @param {string} text
+ * @returns {string}
+ */
+export function normalize_passcode_words(text) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.normalize_passcode_words(retptr, ptr0, len0);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+        var ptr2 = r0;
+        var len2 = r1;
+        if (r3) {
+            ptr2 = 0; len2 = 0;
+            throw takeObject(r2);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+        wasm.__wbindgen_export2(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * The words of a scanned recovery QR payload as a JSON array; an error when it is not one.
+ * @param {string} payload
+ * @returns {string}
+ */
+export function parse_recovery_qr(payload) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(payload, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.parse_recovery_qr(retptr, ptr0, len0);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+        var ptr2 = r0;
+        var len2 = r1;
+        if (r3) {
+            ptr2 = 0; len2 = 0;
+            throw takeObject(r2);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+        wasm.__wbindgen_export2(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * The strict rule in numbers, as JSON: `{allow_pin, min_words, generated_words, wordlist_len, kdf_memory_kib}`.
+ * @returns {string}
+ */
+export function passcode_rules() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.passcode_rules(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        deferred1_0 = r0;
+        deferred1_1 = r1;
+        return getStringFromWasm0(r0, r1);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+        wasm.__wbindgen_export2(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * The list the words come from, as a JSON array (7,772 words, sorted): for type-ahead.
+ * @returns {string}
+ */
+export function passcode_wordlist() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.passcode_wordlist(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        deferred1_0 = r0;
+        deferred1_1 = r1;
+        return getStringFromWasm0(r0, r1);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+        wasm.__wbindgen_export2(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * The recovery sheet's content as JSON: `{title, words, words_line, qr_payload, warning, made_on}`. `words_json` is a
+ * JSON array of the words. The QR payload is `hearth-words:v1:` and the words joined by hyphens. Nothing is kept.
+ * @param {string} words_json
+ * @param {string} address
+ * @param {string} date
+ * @returns {string}
+ */
+export function recovery_sheet(words_json, address, date) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(words_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(address, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(date, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+        const len2 = WASM_VECTOR_LEN;
+        wasm.recovery_sheet(retptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+        var ptr4 = r0;
+        var len4 = r1;
+        if (r3) {
+            ptr4 = 0; len4 = 0;
+            throw takeObject(r2);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+        wasm.__wbindgen_export2(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
  * Two devices, one conversation, one message each way, inside this module: "ok" or what failed.
  * @returns {string}
  */
@@ -1756,6 +2125,37 @@ export function self_test() {
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
         wasm.__wbindgen_export2(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * Erase the local chat store without opening it (any format, any parameters): what the page calls when the server
+ * says chat was reset. Answers the same JSON as [`ChatStore::take_changes`] (`{"cleared": true, "changes": []}`): the
+ * page clears its IndexedDB store of records and starts again from nothing; nothing is migrated.
+ * @returns {string}
+ */
+export function wipe_local_chat_store() {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.wipe_local_chat_store(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+        var ptr1 = r0;
+        var len1 = r1;
+        if (r3) {
+            ptr1 = 0; len1 = 0;
+            throw takeObject(r2);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+        wasm.__wbindgen_export2(deferred2_0, deferred2_1, 1);
     }
 }
 
