@@ -168,7 +168,8 @@ sub prune ($self) {
 
 sub verbs ($self) {
     return ($self->SUPER::verbs,
-            { name => 'prune', summary => 'the clean-up of the chat schema now (the minute\'s job does it): acked posts, posts past retention, old Welcomes, conversations nobody is in any more', code => 'cmd_prune', root => 1 });
+            { name => 'prune', summary => 'the clean-up of the chat schema now (the minute\'s job does it): acked posts, posts past retention, old Welcomes, conversations nobody is in any more', code => 'cmd_prune', root => 1 },
+            { name => 'reset-status', summary => 'the chat reset epoch: when chat was last reset (the alpha\'s setups were dumped at the 0.147.0 upgrade) and how many accounts had chat data then (read-only)', code => 'cmd_reset_status', root => 1 });
 }
 
 # hearth chat prune: the minute's clean-up by hand (counts only)
@@ -180,6 +181,18 @@ sub cmd_prune ($self, @args) {
     if ($self->opt('json')) { $self->json($p); return 0 }
     $self->say(sprintf('chat: deleted %d acked post(s), %d past retention, %d Welcome(s), %d rate window(s), %d attachment(s), %d conversation(s) nobody is in any more, %d used key package(s), %d report(s) that name no account any more',
                        map { $_ // 0 } @{$p}{qw(acked old welcomes rate attachments groups key_packages reports)}));
+    return 0;
+}
+
+# hearth chat reset-status: read-only -- the reset epoch, when it was made, what was dumped (counts from the migration)
+sub cmd_reset_status ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth chat reset-status [--json]\n" if @args;
+    require Hearth::Chat::Store;
+    my $r = Hearth::Chat::Store->new(dbh => $self->dbh)->reset_info;
+    if ($self->opt('json')) { $self->json($r ? { reset_epoch => $r->{epoch} + 0, at => $r->{at}, accounts => $r->{accounts} + 0, devices => $r->{devices} + 0, conversations => $r->{groups} + 0, note => $r->{note} } : { reset_epoch => 0 }); return 0 }
+    unless ($r) { $self->say('chat: no reset recorded (schema chat/004 is not applied here yet)'); return 0 }
+    $self->say(sprintf('chat: reset epoch %d, made %s: %d account(s) had chat set up (%d device(s), %d conversation(s)); all of it was removed, people set chat up again on their devices', $r->{epoch}, $r->{at}, $r->{accounts}, $r->{devices}, $r->{groups}));
     return 0;
 }
 

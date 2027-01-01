@@ -76,7 +76,7 @@ is_deeply [ $mod->(preview => 'true')->minutely ], [], 'nothing to do: no line';
 is $mod->(preview => 'true')->cmd_prune, 0, 'hearth chat prune';
 like $out, qr/chat: deleted 0 acked post\(s\), 1 past retention/, 'says what went';
 is $dbh->selectrow_array('SELECT count(*) FROM chat.messages'), 0;
-is_deeply [ map { $_->{name} } $mod->()->verbs ], [qw(status url prune)];
+is_deeply [ map { $_->{name} } $mod->()->verbs ], [qw(status url prune reset-status)];
 
 $pg->{stop}->();
 done_testing;

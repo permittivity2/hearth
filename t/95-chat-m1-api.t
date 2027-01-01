@@ -92,7 +92,7 @@ sub H ($who, $dev = undef) { return { Authorization => ($tok{$who} // "Bearer $w
 # devices, key packages and a chat identity for everyone
 my %dev;
 for my $who (qw(ann bob cat dan)) {
-    $t->post_ok('/api/v1/chat/devices' => H($who) => json => { kind => 'cli', label => $who })->status_is(201);
+    $t->post_ok('/api/v1/chat/devices' => H($who) => json => { kind => 'cli', label => $who, setup_epoch => 1 })->status_is(201);
     $dev{$who} = $t->tx->res->json->{device_id};
     $t->post_ok('/api/v1/chat/keypackages' => H($who, $dev{$who}) => json => { key_packages => [ map { b64(rnd(279)) } 1 .. 4 ], last_resort => b64(rnd(279)) })->status_is(201);
     $t->put_ok('/api/v1/chat/identity' => H($who, $dev{$who}) => json => { identity_key => b64(substr($who x 32, 0, 32)), device_list => b64(rnd(300)) })->status_is(200, "$who\'s first identity");
@@ -191,14 +191,14 @@ $t->put_ok('/api/v1/chat/settings' => H('bob') => json => { unblock => ['cat@exa
     $b->post_ok('/api/devices' => { Cookie => $cookie, 'X-Hearth-Chat' => '1' } => json => { kind => 'web', label => 'x' })->status_is(403, 'no Origin at all: refused');
     $b->post_ok('/api/devices' => { Cookie => $cookie, Origin => 'https://chat.example.com' } => json => { kind => 'web', label => 'x' })->status_is(403, 'the right Origin without the header (a blind form post): refused')
       ->json_like('/error' => qr/X-Hearth-Chat/);
-    $b->post_ok('/api/devices' => { Cookie => $cookie, Origin => 'https://chat.example.com', 'Content-Type' => 'text/plain', 'X-Hearth-Chat' => '1' } => '{"kind":"web","label":"x"}')->status_is(201, 'the chat page itself: in');
+    $b->post_ok('/api/devices' => { Cookie => $cookie, Origin => 'https://chat.example.com', 'Content-Type' => 'text/plain', 'X-Hearth-Chat' => '1' } => '{"kind":"web","label":"x","setup_epoch":1}')->status_is(201, 'the chat page itself: in');
     my $junk = $b->tx->res->json->{device_id};
     $b->post_ok("/api/requests/$gid2/accept" => { Cookie => $cookie, Origin => 'https://notes.example.com', 'X-Hearth-Chat' => '1' })->status_is(403, 'accepting a request from a sibling site: refused');
     $b->post_ok("/api/requests/$gid2/accept" => { Cookie => $cookie, Origin => 'https://chat.example.com' })->status_is(403, '...or without the header');
     $b->post_ok('/api/devices' => { %page, Origin => 'http://chat.example.com', 'X-Forwarded-Proto' => 'https' } => json => { kind => 'web', label => 'x' })->status_is(403, 'a plain-http Origin on the https site: refused');
     $b->delete_ok("/api/devices/$junk" => { Cookie => $cookie, Origin => 'https://chat.example.com', 'X-Hearth-Chat' => '1' })->status_is(200, 'the page removes the device it made');
     $b->get_ok('/api/settings' => { Cookie => $cookie })->status_is(200, 'a read with the cookie asks nothing (another origin cannot read the answer)');
-    $t->post_ok('/api/v1/chat/devices' => { %{ H('bob') }, Origin => 'https://notes.example.com' } => json => { kind => 'cli', label => 'y' })->status_is(201, 'a bearer token is no browser\'s: the Origin is not looked at');
+    $t->post_ok('/api/v1/chat/devices' => { %{ H('bob') }, Origin => 'https://notes.example.com' } => json => { kind => 'cli', label => 'y', setup_epoch => 1 })->status_is(201, 'a bearer token is no browser\'s: the Origin is not looked at');
     $t->delete_ok('/api/v1/chat/devices/' . $t->tx->res->json->{device_id} => H('bob'))->status_is(200);
 }
 

@@ -1899,24 +1899,25 @@ my @BILLING = (
 # by hearth-chat-core on the person's device; the server cannot read any of it. Not MCP tools (mcp => 0): a server-side
 # caller holds no keys, so there is nothing for it to read or write. hearth-cli's chat commands come with the core's
 # Python binding (stage M1); until then these are for the core's clients (the apps, the test client).
-my $CHAT_DEVICE = 'The call acts as one of the account\'s chat devices: send `X-Hearth-Device: <device_id>` (from chat-device-add). Without it 400; a device of another account, or one that was removed, 403.';
+my $CHAT_DEVICE = 'The call acts as one of the account\'s chat devices: send `X-Hearth-Device: <device_id>` (from chat-device-add). Without it 400; a device of another account, or one that was removed, 403; a device id the realm has no row for at all (the alpha\'s devices were dumped, or the database was restored) 409 {"code": "chat_reset_required", "reset_epoch": N}: wipe the local chat store and set chat up again.';
 my $CHAT_PREVIEW = 'Chat answers only on a realm whose chat nodes run with `features.chat.preview: true` (stage M0 of the chat plan); elsewhere every chat ability answers 503 `{"error": "chat is not open on this realm yet"}`. 503 `{"error": "no node runs chat in this realm"}` when the realm has no chat node.';
 my @CHAT = (
     {
         id => 'chat-devices', title => 'List my chat devices', method => 'GET', path => '/chat/devices', who => 'signed-in', scope => 'read', mcp => 0,
         summary => 'The account\'s chat devices: label, kind, when made and last seen, removed ones with when; the calling device marked current.',
         description => 'Every phone, browser and terminal that chats as the account is a device of its own, a member of each of the account\'s conversations. `key_packages` counts the free key packages the device keeps in the directory (refill under 20).',
-        response => '{"devices": [{"device_id": "q3Vb8kLm2Xn0Rt5Wy7Za1c", "label": "Pixel", "kind": "android", "created_at": "2026-12-29T10:00:00Z", "last_seen_at": "2026-12-29T11:00:00Z", "revoked_at": null, "key_packages": 99, "current": true}]}',
-        notes => [ $CHAT_PREVIEW ],
+        response => '{"devices": [{"device_id": "q3Vb8kLm2Xn0Rt5Wy7Za1c", "label": "Pixel", "kind": "android", "created_at": "2026-12-29T10:00:00Z", "last_seen_at": "2026-12-29T11:00:00Z", "revoked_at": null, "key_packages": 99, "current": true}], "reset_epoch": 1}',
+        notes => [ 'reset_epoch: the realm\'s chat reset epoch (chat 004). Read it before registering a device and send it as setup_epoch; a device that set up under a lower one wipes its local chat store and shows "Chat has been reset. Set it up again." (docs/chat.md "The reset at upgrade").', $CHAT_PREVIEW ],
     },
     {
         id => 'chat-device-add', title => 'Register a chat device', method => 'POST', path => '/chat/devices', who => 'signed-in', scope => 'write', status => 201, mcp => 0,
         summary => 'Make this app, browser or terminal one of the account\'s chat devices; answers its device id.',
         description => 'The realm makes the id (22 characters of base64url); the device puts it in its MLS credential and sends it as `X-Hearth-Device` from then on. No key travels: the device\'s keys are made and kept on the device.',
         params => [ { name => 'label', in => 'body', about => 'The person\'s own name for the device, up to 100 characters.', example => 'Pixel' },
-                    { name => 'kind', in => 'body', about => 'web, android, ios or cli.', example => 'android' } ],
-        response => '{"device_id": "q3Vb8kLm2Xn0Rt5Wy7Za1c", "label": "Pixel", "kind": "android", "created_at": "2026-12-29T10:00:00Z", "last_seen_at": null, "revoked_at": null}',
-        notes => [ 'An account has 20 devices at most (409 past that: remove one first).', $CHAT_PREVIEW ],
+                    { name => 'kind', in => 'body', about => 'web, android, ios or cli.', example => 'android' },
+                    { name => 'setup_epoch', in => 'body', required => 1, about => 'The realm\'s reset_epoch as chat-devices answers it now. Missing or not the current one: 409 {"code": "chat_reset_required", "reset_epoch": N}.', example => '1' } ],
+        response => '{"device_id": "q3Vb8kLm2Xn0Rt5Wy7Za1c", "label": "Pixel", "kind": "android", "created_at": "2026-12-29T10:00:00Z", "last_seen_at": null, "revoked_at": null, "reset_epoch": 1}',
+        notes => [ 'An account has 20 devices at most (409 past that: remove one first).', 'An old client that sends no setup_epoch is refused 409 with code chat_reset_required: it must be updated and set chat up again (the alpha\'s chat setups were dumped).', $CHAT_PREVIEW ],
     },
     {
         id => 'chat-device-remove', title => 'Remove a chat device', method => 'DELETE', path => '/chat/devices/:id', who => 'signed-in', scope => 'write', mcp => 0,

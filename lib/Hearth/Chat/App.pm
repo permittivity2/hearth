@@ -226,6 +226,14 @@ sub web_file ($c) {
 # ---- the gate, the errors, the bytes -----------------------------------------------------------------------------
 
 sub fail ($c, $status, $error, %more) { $c->res->headers->cache_control('no-store'); $c->render(json => { error => $error, %more }, status => $status); return undef }
+# chat_reset_required (409): the realm's chat was reset (chat 004) or does not know this device; the client wipes its local
+# chat store, records nothing of the old setup, and sets chat up again (docs/chat.md "The reset at upgrade")
+use constant RESET_WORDS => 'Chat has been reset. Set it up again.';
+sub reset_required ($c, $words = RESET_WORDS) {
+    return $c->fail(409, $words, code => 'chat_reset_required', reset_epoch => $c->app->store->reset_epoch);
+}
+# the epoch every state answer carries (left out where chat 004 is not applied)
+sub epoch_field ($c) { my $e = $c->app->store->reset_epoch; return $e ? (reset_epoch => $e) : () }
 sub no_such ($c) { return $c->fail(404, 'no such chat call') }
 
 # the browser's door, for a write (the class's rule in Hearth::App::Controller takes any page under the base domain; here it
@@ -308,7 +316,14 @@ sub device ($c) {
     return $c->fail(400, 'X-Hearth-Device names the device this call acts as (register one with POST /api/devices)') unless defined $id && length $id;
     my ($dev) = $c->attempt(sub { $c->app->store->device_for($me->{account_id}, $id) });
     return undef if $c->res->code;
-    return $c->fail(403, 'X-Hearth-Device names no device of yours') unless $dev;
+    unless ($dev) {
+        # an id no row has at all: the alpha's devices were dumped (chat 004), or the database was restored -- the client wipes
+        # its chat store and sets chat up again; an id that is another account's stays the plain 403
+        my ($known) = $c->attempt(sub { $c->app->store->device_exists($id) });
+        return undef if $c->res->code;
+        return $c->reset_required if !$known && $c->app->store->reset_epoch;
+        return $c->fail(403, 'X-Hearth-Device names no device of yours');
+    }
     return $c->fail(403, 'this device was removed from the account') if $dev->{revoked_at};
     eval { $c->app->store->touch($dev) };
     return $dev;
@@ -338,16 +353,24 @@ sub item_out ($i) {
 sub device_add ($c) {
     my $j = $c->body or return;
     my $me = $c->current;
+    # a device sets up under the realm's CURRENT reset epoch (read it from GET /api/devices, `reset_epoch`): an old client
+    # sends none -- it does not know the reset -- and is refused with chat_reset_required, so it cannot rebuild the old state
+    my ($now) = $c->attempt(sub { $c->app->store->reset_epoch });
+    return if $c->res->code;
+    if ($now) {
+        my $se = $j->{setup_epoch};
+        return $c->reset_required('This version of chat is out of date: update the app, then set chat up again.') unless defined $se && !ref $se && $se =~ /^\d{1,9}$/ && $se + 0 == $now;
+    }
     my ($d) = $c->attempt(sub { $c->app->store->device_add($me->{account_id}, label => $j->{label}, kind => $j->{kind} // 'cli') });
     return unless $d;
-    return $c->render(json => device_out($d), status => 201);
+    return $c->render(json => { %{ device_out($d) }, $c->epoch_field }, status => 201);
 }
 sub devices ($c) {
     my $me = $c->current;
     my $cur = $c->req->headers->header('X-Hearth-Device') // '';
     my @d = $c->attempt(sub { $c->app->store->devices($me->{account_id}) });
     return if $c->res->code;
-    return $c->render(json => { devices => [ map { device_out($_, $cur) } @d ] });
+    return $c->render(json => { devices => [ map { device_out($_, $cur) } @d ], $c->epoch_field });
 }
 sub device_remove ($c) {
     my $me = $c->current;
@@ -375,7 +398,7 @@ sub kp_count ($c) {
     my $dev = $c->device or return;
     my ($r) = $c->attempt(sub { $c->app->store->kp_count($dev) });
     return unless $r;
-    return $c->render(json => { count => $r->{count}, last_resort => ($r->{last_resort} ? \1 : \0) });
+    return $c->render(json => { count => $r->{count}, last_resort => ($r->{last_resort} ? \1 : \0), $c->epoch_field });
 }
 sub kp_claim ($c) {
     my $dev = $c->device or return;
@@ -456,7 +479,7 @@ sub page ($c, $dev, $since, $limit) {
     return $p;
 }
 sub render_page ($c, $p) {
-    return $c->render(json => { items => [ map { item_out($_) } @{ $p->{items} } ], cursor => cursor_out($p->{cursor}), more => ($p->{more} ? \1 : \0) });
+    return $c->render(json => { items => [ map { item_out($_) } @{ $p->{items} } ], cursor => cursor_out($p->{cursor}), more => ($p->{more} ? \1 : \0), $c->epoch_field });
 }
 sub changes ($c) {
     my $dev = $c->device or return;
@@ -643,7 +666,7 @@ sub identity_set ($c) {
     eval { $c->app->identity->_audit($acct, 'chat.identity.set', { device => $dev->{device_id}, key_changed => $r->{key_changed}, first => $r->{first},
                                                                      (defined $confirmed ? (confirmed => $confirmed) : ()), client => $c->tx->remote_address, via => 'chat' }) };
     $c->notify_identity_changed($acct, $dev) if $r->{key_changed};
-    return $c->render(json => { updated_at => iso($r->{updated_at}) });
+    return $c->render(json => { updated_at => iso($r->{updated_at}), $c->epoch_field });
 }
 # the content-free `security` notification to the account's other devices (identity 029; best effort): the chat identity was
 # replaced -- a phone that still holds the old one learns it was not it
@@ -663,8 +686,8 @@ sub identity ($c) {
     my $me = $c->current;
     my ($r) = $c->attempt(sub { $c->app->store->identity_of($me->{account_id}, $c->stash('address')) });
     return if $c->res->code;
-    return $c->fail(404, 'no chat identity for that address') unless $r;
-    return $c->render(json => { address => lc $r->{address}, identity_key => b64($r->{identity_key}), device_list => b64($r->{device_list}), updated_at => iso($r->{updated_at}) });
+    return $c->fail(404, 'no chat identity for that address', $c->epoch_field) unless $r;
+    return $c->render(json => { address => lc $r->{address}, identity_key => b64($r->{identity_key}), device_list => b64($r->{device_list}), updated_at => iso($r->{updated_at}), $c->epoch_field });
 }
 sub proposal ($c) {
     my $dev = $c->device or return;

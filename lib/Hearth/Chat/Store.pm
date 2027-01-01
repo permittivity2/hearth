@@ -155,6 +155,29 @@ sub device_for ($self, $acct, $id) {
     return $self->_row("SELECT $DEV FROM chat.devices WHERE device_id = ? AND account_id = ?", $id, $acct);
 }
 
+# is there a device row of this id at all (any account, revoked or not)? A wiped alpha device is not one: the client is
+# told to reset (Hearth::Chat::App::device)
+sub device_exists ($self, $id) {
+    return 0 unless defined $id && $id =~ /^[A-Za-z0-9_-]{16,64}$/;
+    my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM chat.devices WHERE device_id = ?', undef, $id);
+    return $n ? 1 : 0;
+}
+
+# ---- the reset epoch (chat 004; docs/chat.md "The reset at upgrade") -------------------------------------------------
+
+# the latest reset: { epoch, at, accounts, devices, groups, note }, or undef where chat 004 is not applied yet (then no
+# epoch is told and none is asked for)
+sub reset_info ($self) {
+    return undef unless $self->m4;
+    return $self->_row('SELECT epoch, at, accounts, devices, groups, note FROM chat.reset_epochs ORDER BY epoch DESC LIMIT 1');
+}
+# the epoch alone (0 where chat 004 is not there)
+sub reset_epoch ($self) { my $r = $self->reset_info; return $r ? $r->{epoch} + 0 : 0 }
+# chat 004 there?
+sub m4 ($self) {
+    return $self->{m4} //= (eval { $self->{dbh}->selectrow_array(q{SELECT to_regclass('chat.reset_epochs') IS NOT NULL}) } ? 1 : 0);
+}
+
 # seen now (once a minute at most: a busy device would otherwise write a row for every call)
 sub touch ($self, $dev) {
     $self->{dbh}->do("UPDATE chat.devices SET last_seen_at = now() WHERE device_id = ? AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 minute')", undef, $dev->{device_id});

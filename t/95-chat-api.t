@@ -82,11 +82,11 @@ $t->get_ok('/api/v1/chat/devices' => H('ann'))->status_is(503)->json_is('/error'
 $cfg->{features}{chat}{preview} = 1;
 
 # ---- devices
-$t->post_ok('/api/v1/chat/devices' => H('ann') => json => { label => 'terminal', kind => 'cli' })->status_is(201)->json_like('/device_id' => qr/^[A-Za-z0-9_-]{22}$/);
+$t->post_ok('/api/v1/chat/devices' => H('ann') => json => { label => 'terminal', kind => 'cli', setup_epoch => 1 })->status_is(201)->json_like('/device_id' => qr/^[A-Za-z0-9_-]{22}$/);
 my $a1 = $t->tx->res->json->{device_id};
-$t->post_ok('/api/v1/chat/devices' => H('bob') => json => { label => 'phone', kind => 'android' })->status_is(201);
+$t->post_ok('/api/v1/chat/devices' => H('bob') => json => { label => 'phone', kind => 'android', setup_epoch => 1 })->status_is(201);
 my $b1 = $t->tx->res->json->{device_id};
-$t->post_ok('/api/v1/chat/devices' => H('cat') => json => { kind => 'web' })->status_is(201);
+$t->post_ok('/api/v1/chat/devices' => H('cat') => json => { kind => 'web', setup_epoch => 1 })->status_is(201);
 my $c1 = $t->tx->res->json->{device_id};
 $t->post_ok('/api/v1/chat/devices' => { Authorization => 'Bearer ' . ('r' x 48) } => json => { kind => 'cli' })->status_is(403, 'a read token may not register a device');
 $t->get_ok('/api/v1/chat/devices' => H('ann', $a1))->status_is(200)->json_is('/devices/0/device_id' => $a1)->json_is('/devices/0/current' => 1);

@@ -1,3 +1,25 @@
+hearthd (0.147.0) unstable; urgency=medium
+
+  * chat, the alpha reset (schema chat/004; docs/chat.md "The reset at
+    upgrade"): at the upgrade every account's chat setup is dumped -- identity
+    keys and signed device lists, devices with their key packages, every
+    conversation with its posts and Welcomes, link boxes, the "chatted with"
+    ledger and the counters. Kept: a person's settings, blocks and contacts
+    list, the abuse reports, and everything outside the chat schema. The
+    migration records reset epoch 1 (chat.reset_epochs) once.
+  * chat relay: `reset_epoch` is in the answers of chat-devices,
+    chat-device-add, chat-keypackages-count, chat-changes, chat-wait,
+    chat-identity (also its 404) and chat-identity-set. A device registers
+    with `setup_epoch` (the current reset_epoch); an old client without it is
+    refused 409 `chat_reset_required`, and so is a device id the realm no
+    longer has: the client wipes its local chat store and sets chat up again
+    ("Chat has been reset. Set it up again.").
+  * `hearth chat reset-status [--json]`: the reset epoch, when, and how many
+    accounts had chat set up at the reset (read-only).
+  * API reference: chat-device-add takes `setup_epoch`; the chat answers name
+    `reset_epoch`.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 31 Dec 2026 23:59:00 -0600
 hearthd (0.146.0) unstable; urgency=medium
 
   * account takeover paths (an independent review of 0.135-0.143): the API's

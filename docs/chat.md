@@ -450,6 +450,44 @@ accounts on the sandbox through `contrib/chat/m1-combined-proof.sh` with the pac
 ways, messages both ways, a group of three, a leave and a re-add, the lock on both sides, the live connection through
 nginx on both sides, the canary in no server-side place, device file or browser store.
 
+## The reset at upgrade (0.147.0, schema chat/004)
+
+**What happens, in order, when a realm upgrades to 0.147.0** -- so the people in the alpha can be told first ("your chats
+will disappear; set chat up again"):
+
+1. The migration `schema/chat/004_alpha_reset.sql` runs once, under the chat module's advisory lock, at the first
+   `hearth apply` on any node of the realm (the upgrade does it). Nothing needs to be switched on.
+2. It **removes every account's chat setup**: the published identity keys and signed device lists (`chat.identities`), every
+   device with its key packages, cursors and push tokens (`chat.devices`), every conversation with its posts, Welcomes,
+   attachment rows and membership (`chat.groups`, `chat.messages`, `chat.welcomes`, `chat.group_members`,
+   `chat.member_spans`, `chat.group_accounts`, `chat.attachments`), the link boxes (`chat.links`), the "chatted with"
+   ledger (`chat.known` rows of source `chatted`), and the counters (`chat.rate`, `chat.claims`).
+3. It **keeps** a person's own choices (`chat.settings`, `chat.blocks`, the contacts list, `chat.known` rows of source
+   `contact`), the abuse reports (`chat.reports`), the chat feature's configuration and secrets, and everything outside the
+   chat schema: mail, drive, calendar, contacts and the rest are not touched. Attachment files stored through the drive
+   daemon are removed by the minute's clean-up as their rows are gone.
+4. It records **reset epoch 1** with the time and the counts (`chat.reset_epochs`: accounts, devices, conversations). A later
+   reset would be epoch 2, and so on. `sudo hearth chat reset-status [--json]` shows it (read-only).
+5. Every device that opens chat after that finds its setup gone (below), wipes its local chat store and shows one screen,
+   "Chat has been reset. Set it up again." with the button "Set up chat". Old messages are gone for good; nothing of the old
+   chat is kept on the server or migrated.
+
+**The rule for clients.** `reset_epoch` (an integer, 1 or more) is in the answers of `chat-devices` (`GET /api/devices`),
+`chat-device-add`, `chat-keypackages-count`, `chat-changes`, `chat-wait`, `chat-identity` (also in its 404) and
+`chat-identity-set`. A device records the epoch it set up under. It must wipe its local chat store and show the reset
+screen when (a) the server's `reset_epoch` is greater than the recorded one, or (b) the server has no identity for the
+account the device believes is set up (`chat-identity` of its own address answers 404), or (c) any call answers **HTTP 409
+with `"code": "chat_reset_required"`** (the realm does not know the device's id at all). After the wipe it sets chat up as
+new: read `reset_epoch` from `GET /api/devices`, register with `setup_epoch` set to it, publish the identity, record the
+epoch.
+
+**Old clients.** `POST /api/devices` without `setup_epoch`, or with one that is not the realm's current `reset_epoch`, is
+refused **409** `{"error": "...", "code": "chat_reset_required", "reset_epoch": N}`: an old client cannot register a device
+over the wiped state. Its old device id is unknown to the realm, so every other call answers the same 409 (a device id that
+belongs to another account is still the plain 403). The refusal uses the words "This version of chat is out of date:
+update the app, then set chat up again." for a missing or wrong `setup_epoch` and "Chat has been reset. Set it up again."
+for an unknown device. Nothing of the old state is recreated: the identity can only be published by a registered device.
+
 ## Setting chat up again (core 0.1.1)
 
 A person who loses every device that holds their chat identity -- a cleared browser, "Forget chat on this browser",
@@ -627,6 +665,7 @@ reissues the node's certificate with the new name.
 hearth chat status [--json]     is the daemon answering, which version, is its database there
 hearth chat url                 where it is served
 hearth chat prune [--json]      the clean-up now (the minute's job does it)
+hearth chat reset-status [--json]  the reset epoch and what was dumped (read-only; "The reset at upgrade")
 ```
 
 No verb shows anything of a conversation: there is nothing readable to show.

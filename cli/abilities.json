@@ -4706,6 +4706,12 @@
           "in" : "body",
           "name" : "kind",
           "required" : false
+        },
+        {
+          "about" : "The realm's reset_epoch as chat-devices answers it now. Missing or not the current one: 409 {\"code\": \"chat_reset_required\", \"reset_epoch\": N}.",
+          "in" : "body",
+          "name" : "setup_epoch",
+          "required" : true
         }
       ],
       "path" : "/api/v1/chat/devices",

@@ -41,7 +41,11 @@ my $oa = $old->device_add($ann, kind => 'cli'); my $ob = $old->device_add($bob, 
 my $og = ct(16);
 $old->create($oa, $og, epoch => 1, devices => [ $ob->{device_id} ], welcomes => { $ob->{device_id} => ct(200) });
 $dbh->do(q{INSERT INTO chat.settings (account_id, who_may_start) VALUES (?, 'known')}, undef, $gus);
-my @done = Hearth::DB::Schema->new(dbh => $dbh, dir => "$FindBin::Bin/../schema")->apply('chat');
+# 002 and 003 only: chat 004 (the alpha's reset) would dump this populated data; it has its own test (t/97-chat-reset.t)
+my $d23 = tempdir(CLEANUP => 1);
+mkdir "$d23/chat";
+copy($_, "$d23/chat/") or die $! for map { "$FindBin::Bin/../schema/chat/$_" } qw(001_relay.sql 002_requests_limits_reports.sql 003_claims_and_identity_window.sql);
+my @done = Hearth::DB::Schema->new(dbh => $dbh, dir => $d23)->apply('chat');
 is_deeply [ map { $_->{version} } @done ], [2, 3], 'chat 002 and 003 applied over the populated 001';
 is $dbh->selectrow_array('SELECT who_may_start FROM chat.settings WHERE account_id = ?', undef, $gus), 'known', '001\'s settings row kept as it was';
 is_deeply $dbh->selectall_arrayref(q{SELECT account_id, state FROM chat.group_accounts ORDER BY account_id}), [ [ $ann, 'member' ], [ $bob, 'member' ] ], 'the conversation\'s accounts are members';
