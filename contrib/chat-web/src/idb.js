@@ -60,6 +60,26 @@ export class Idb {
     tx.objectStore(KEYS).put(key, 'device');
     await done(tx);
   }
+  // the chat reset's epoch this browser set chat up under (the server's `reset_epoch`), next to the store and readable
+  // while the store is locked; 0 = the realm had no reset epoch then
+  async getEpoch() {
+    const tx = this.db.transaction(KEYS, 'readonly');
+    const v = await req(tx.objectStore(KEYS).get('epoch'));
+    return Number.isInteger(v) ? v : null;
+  }
+  async putEpoch(n) {
+    const tx = this.db.transaction(KEYS, 'readwrite');
+    tx.objectStore(KEYS).put(n, 'epoch');
+    await done(tx);
+  }
+  // the reset: every record, the device key and the epoch (the core's wipe_local_chat_store erases the records; the
+  // device-secret entry is the page's own, the core cannot reach it)
+  async wipeAll() {
+    const tx = this.db.transaction([RECORDS, KEYS], 'readwrite');
+    tx.objectStore(RECORDS).clear();
+    tx.objectStore(KEYS).clear();
+    await done(tx);
+  }
   async destroy() {
     this.db.close();
     await req(this.idb.deleteDatabase(this.name));
@@ -68,7 +88,7 @@ export class Idb {
 
 // The same interface in memory (the Node tests; the page never uses it).
 export class MemIdb {
-  constructor() { this.map = new Map(); this.key = null; }
+  constructor() { this.map = new Map(); this.key = null; this.epoch = null; }
   async records() { return [...this.map]; }
   async apply({ cleared, changes }) {
     if (cleared) this.map.clear();
@@ -77,5 +97,8 @@ export class MemIdb {
   async replaceAll(changes) { return this.apply({ cleared: true, changes }); }
   async getKey() { return this.key; }
   async putKey(k) { this.key = k; }
-  async destroy() { this.map.clear(); this.key = null; }
+  async getEpoch() { return this.epoch; }
+  async putEpoch(n) { this.epoch = n; }
+  async wipeAll() { this.map.clear(); this.key = null; this.epoch = null; }
+  async destroy() { this.map.clear(); this.key = null; this.epoch = null; }
 }

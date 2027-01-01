@@ -18,7 +18,10 @@ w.initSync({ module: fs.readFileSync(path.join(here, '../core/hearth_chat_wasm_b
 
 const CANARY = `HEARTH-PLAINTEXT-CANARY-web-${Date.now()}`;
 const relay = createRelay();
-const ANN_ANIMALS = 'dog,cat,gerbil,hamster,monkey,elephant,giraffe,penguin,badger';
+const ANN_ANIMALS = 'dog,cat,gerbil,hamster,monkey,elephant,giraffe,penguin,badger,lion';
+// four words as the CORE generates them (the page never makes any up): one set per person
+const fresh = () => JSON.parse(w.generate_passcode_words()).join(' ');
+const [BOB, CAT, DAN, WIPEW, BOB2, FAY, GUS, BOB3, WRONG] = Array.from({ length: 9 }, fresh);
 
 // the page's fetch, answered by the stub in-process (the stub's bearer "token" is the address)
 function fetcher(address) {
@@ -49,10 +52,10 @@ test('first use: three accounts, each a device with its own passcode kind', asyn
   await people.ann.create({ kind: 'animals', text: ANN_ANIMALS, window: 'every-open' });
   people.bob = engine('bob@example.com');
   await people.bob.open();
-  await people.bob.create({ kind: 'pin', text: '27182818', window: 'daily' });
+  await people.bob.create({ kind: 'words', text: BOB, window: 'daily' });
   people.cat = engine('cat@example.com');
   await people.cat.open();
-  await people.cat.create({ kind: 'passphrase', text: 'correct horse battery staple', window: 'weekly' });
+  await people.cat.create({ kind: 'words', text: CAT, window: 'weekly' });
   for (const p of Object.values(people)) assert.equal(p.info().unlocked, true);
   assert.equal(await people.ann.existingIdentity(), true);
   assert.equal(people.ann.key.extractable, false, 'the device key is not extractable');
@@ -155,7 +158,7 @@ test('message request settings: who may start, requests off', async () => {
   assert.deepEqual([s.whoMayStart, s.messageRequests], ['known', false]);
   const dan = engine('dan@example.com');
   await dan.open();
-  await dan.create({ kind: 'pin', text: '90817263', window: 'every-open' });
+  await dan.create({ kind: 'words', text: DAN, window: 'every-open' });
   await assert.rejects(() => dan.newConversation(['bob@example.com']), /no one there can be reached/);
   await bob.setSettings({ whoMayStart: 'anyone', messageRequests: true });
 });
@@ -167,7 +170,7 @@ test('the lock: reload, wrong passcodes counted with growing delays, the right o
   let info = await a2.open();
   assert.deepEqual([info.exists, info.unlocked, info.status.resumable, info.status.kind], [true, false, false, 'animals']);
   for (let i = 1; i <= 5; i++) {
-    await assert.rejects(() => a2.unlock('animals', 'cat,dog,gerbil,hamster,monkey,elephant,giraffe,penguin,badger'), /wrong|passcode/i);
+    await assert.rejects(() => a2.unlock('animals', 'cat,dog,gerbil,hamster,monkey,elephant,giraffe,penguin,badger,lion'), /wrong|passcode/i);
   }
   info = a2.info();
   assert.equal(info.status.failed, 5);
@@ -182,8 +185,13 @@ test('the lock: reload, wrong passcodes counted with growing delays, the right o
   assert.equal(a2.thread(people.gid).title, 'Lunch crew', 'the conversation came back from the encrypted store');
 
   // bob: once a day -- the same browser session reopens without the passcode, a restart never does
+  const secret = bob.sessionSecret;
+  assert.ok(secret, 'a daily unlock hands the page its session secret (the page keeps it in sessionStorage)');
+  assert.ok(![...(await bob.idb.records())].some(([, v]) => v === secret), 'the secret is in none of the IndexedDB records');
+  const noSecret = engine('bob@example.com', bob.idb, 'boot-1');
+  assert.equal((await noSecret.open()).status.resumable, false, 'a reload without the session secret resumes nothing (core 0.1.2)');
   const b2 = engine('bob@example.com', bob.idb, 'boot-1');
-  info = await b2.open();
+  info = await b2.open({ sessionSecret: secret });
   assert.equal(info.status.resumable, true);
   await b2.resume();
   assert.equal(b2.info().unlocked, true);
@@ -194,7 +202,7 @@ test('the lock: reload, wrong passcodes counted with growing delays, the right o
   const b4 = engine('bob@example.com', bob.idb, 'boot-1');
   clock += 25 * 3600 * 1000;
   assert.equal((await b4.open()).status.resumable, false, 'past the day the passcode is asked');
-  await b4.unlock('pin', '27182818');
+  await b4.unlock('words', BOB);
   people.bob = b4;
   people.ann = a2;
 });
@@ -203,15 +211,15 @@ test('changing the lock setting and the passcode keeps everything (the core\'s c
   const { bob } = people;
   const before = bob.thread(people.gid).messages.length;
   const recsBefore = (await bob.idb.records()).length;
-  assert.deepEqual(await bob.setLock({ window: 'weekly', wipeAfter: 10 }), { kind: 'pin', window: 'weekly', wipeAfter: 10 });
-  await assert.rejects(() => bob.changePasscode({ oldKind: 'pin', oldText: '11112222', kind: 'animals', text: 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon' }), /wrong|passcode/i);
+  assert.deepEqual(await bob.setLock({ window: 'weekly', wipeAfter: 10 }), { kind: 'words', window: 'weekly', wipeAfter: 10 });
+  await assert.rejects(() => bob.changePasscode({ oldKind: 'words', oldText: WRONG, kind: 'animals', text: 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon' }), /wrong|passcode/i);
   assert.equal(bob.info().status.failed, 1, 'a wrong current passcode counts like a wrong unlock');
-  const s = await bob.changePasscode({ oldKind: 'pin', oldText: '27182818', kind: 'animals', text: 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon' });
+  const s = await bob.changePasscode({ oldKind: 'words', oldText: BOB, kind: 'animals', text: 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon' });
   assert.deepEqual(s, { kind: 'animals', window: 'weekly', wipeAfter: 10 });
   assert.ok(Math.abs((await bob.idb.records()).length - recsBefore) < 5, 'the store was not rebuilt');
   const b2 = engine('bob@example.com', bob.idb, 'boot-9');
   await b2.open();
-  await assert.rejects(() => b2.unlock('pin', '27182818'));
+  await assert.rejects(() => b2.unlock('words', BOB));
   await b2.unlock('animals', 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon');
   assert.equal(b2.thread(people.gid).messages.length, before);
   assert.equal(b2.search('hello').length, 2, 'the search index is intact');
@@ -220,10 +228,12 @@ test('changing the lock setting and the passcode keeps everything (the core\'s c
   assert.ok(b2.thread(people.gid).messages.some((m) => m.text === 'still there?'));
   // Lock now is lock_hard: the same session needs the passcode again
   const b3 = engine('bob@example.com', bob.idb, 'boot-9');
-  assert.equal((await b3.open()).status.resumable, true, 'weekly: the same session reopens without the passcode');
+  const kept = b2.sessionSecret;
+  assert.equal((await b3.open({ sessionSecret: kept })).status.resumable, true, 'weekly: the same session reopens without the passcode');
   await b2.lock();
+  assert.equal(b2.sessionSecret, null, 'Lock now forgets the session secret');
   const b4 = engine('bob@example.com', bob.idb, 'boot-9');
-  assert.equal((await b4.open()).status.resumable, false, 'after Lock now, a reload in the same session asks for the passcode');
+  assert.equal((await b4.open({ sessionSecret: kept })).status.resumable, false, 'after Lock now, a reload in the same session asks for the passcode');
   await b4.unlock('animals', 'owl,frog,octopus,turkey,lion,snake,ant,scorpion,marmot,raccoon');
   people.bob = b4;
 });
@@ -248,12 +258,12 @@ test('verified marks live in the core\'s trust store; an older build\'s marks ar
 test('wipe after N wrong passcodes erases the store on this browser', async () => {
   const e = engine('erin@example.com');
   await e.open();
-  await e.create({ kind: 'pin', text: '55501234', window: 'every-open', wipeAfter: 5 });
+  await e.create({ kind: 'words', text: WIPEW, window: 'every-open', wipeAfter: 5 });
   const e2 = engine('erin@example.com', e.idb);
   await e2.open();
-  for (let i = 0; i < 4; i++) await assert.rejects(() => e2.unlock('pin', '00000000'));
+  for (let i = 0; i < 4; i++) await assert.rejects(() => e2.unlock('words', WRONG));
   clock += 31000;
-  await assert.rejects(() => e2.unlock('pin', '00000000'), /wiped|erased/i);
+  await assert.rejects(() => e2.unlock('words', WRONG), /wiped|erased/i);
   assert.ok(e2.events.some(([t]) => t === 'wiped'));
   assert.equal(e2.info().exists, false);
   assert.equal((await e.idb.records()).length, 0, 'no record left in IndexedDB');
@@ -270,7 +280,7 @@ test('setting chat up again: old devices removed, skipped, shown apart, removed 
   const bob2 = engine('bob@example.com');
   await bob2.open();
   assert.equal(await bob2.existingIdentity(), true);
-  await bob2.create({ kind: 'pin', text: '31415926', window: 'every-open' });
+  await bob2.create({ kind: 'words', text: BOB2, window: 'every-open' });
   const nowBob = live('bob@example.com');
   assert.equal(nowBob.length, 1);
   assert.notEqual(nowBob[0], oldBob[0], 'only the new device is left on the relay');
@@ -297,13 +307,13 @@ test('setting chat up again: old devices removed, skipped, shown apart, removed 
   // a third party who never met bob starts a chat: it works
   const fay = engine('fay@example.com');
   await fay.open();
-  await fay.create({ kind: 'pin', text: '66607080', window: 'every-open' });
+  await fay.create({ kind: 'words', text: FAY, window: 'every-open' });
   const g2 = await fay.newConversation(['bob@example.com']);
   await fay.send(g2, 'hi bob');
   await bob2.sync();
   assert.ok(bob2.thread(g2).messages.some((m) => m.text === 'hi bob'));
   // a device registered but not on its account's list (left over, or never approved) is left out, said in one line
-  const extra = relay.handle('POST', '/chat/devices', { authorization: 'Bearer cat@example.com' }, { label: 'old', kind: 'web' }).body.device_id;
+  const extra = relay.handle('POST', '/chat/devices', { authorization: 'Bearer cat@example.com' }, { label: 'old', kind: 'web', setup_epoch: relay.epoch() }).body.device_id;
   const extraClient = new w.ChatClient('cat@example.com', extra);
   relay.handle('POST', '/chat/keypackages', { authorization: 'Bearer cat@example.com', 'x-hearth-device': extra }, JSON.parse(extraClient.key_packages_body(2)));
   const g3 = await fay.newConversation(['cat@example.com']);
@@ -311,10 +321,10 @@ test('setting chat up again: old devices removed, skipped, shown apart, removed 
   // a person whose only device on the relay is not on their list: refused in plain words
   const gus = engine('gus@example.com');
   await gus.open();
-  await gus.create({ kind: 'pin', text: '12121212', window: 'every-open' });
+  await gus.create({ kind: 'words', text: GUS, window: 'every-open' });
   const g1 = live('gus@example.com')[0];
   relay.handle('DELETE', `/chat/devices/${g1}`, { authorization: 'Bearer gus@example.com' }, {});
-  const gx = relay.handle('POST', '/chat/devices', { authorization: 'Bearer gus@example.com' }, { label: 'x', kind: 'web' }).body.device_id;
+  const gx = relay.handle('POST', '/chat/devices', { authorization: 'Bearer gus@example.com' }, { label: 'x', kind: 'web', setup_epoch: relay.epoch() }).body.device_id;
   const gxClient = new w.ChatClient('gus@example.com', gx);
   relay.handle('POST', '/chat/keypackages', { authorization: 'Bearer gus@example.com', 'x-hearth-device': gx }, JSON.parse(gxClient.key_packages_body(2)));
   await assert.rejects(() => fay.newConversation(['gus@example.com']), /^Error: gus@example.com has not set chat up again on any current device\.$/);
@@ -334,7 +344,7 @@ test('setting chat up again: old devices removed, skipped, shown apart, removed 
   const bob3 = engine('bob@example.com', bob2.idb);
   await bob3.open();
   assert.equal(bob3.info().exists, false, 'nothing left on this browser');
-  await bob3.create({ kind: 'pin', text: '27272727', window: 'every-open' });
+  await bob3.create({ kind: 'words', text: BOB3, window: 'every-open' });
   const after = live('bob@example.com');
   assert.equal(after.length, 1);
   assert.ok(!before.includes(after[0]), 'set up again: only the new device is left');
@@ -344,7 +354,7 @@ test('setting chat up again: old devices removed, skipped, shown apart, removed 
   me.retireStale = true; bob3.putJ('state', 'me', me); await bob3.persist();
   const bob4 = engine('bob@example.com', bob3.idb);
   await bob4.open();
-  await bob4.unlock('pin', '27272727');
+  await bob4.unlock('words', BOB3);
   assert.ok(!live('bob@example.com').includes(extraBob), 'the next unlock finishes the removal');
 });
 

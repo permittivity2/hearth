@@ -11,18 +11,26 @@
 // The relay's contract: hearth-chat-core docs/relay-contract-m1.md (paths under /chat/ there are under `api.base`
 // here: the chat site's /api/ with the realm cookie, or /api/v1/chat/ with a bearer token).
 
+const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const toB64 = (u8) => btoa(String.fromCharCode(...u8));
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 export class ApiError extends Error {
-  constructor(status, error, body) { super(error); this.status = status; this.body = body; }
+  constructor(status, error, body) { super(error); this.status = status; this.body = body; this.code = body && typeof body === 'object' ? body.code : undefined; }
 }
+// The server reset chat (hearthd 0.147.0: schema chat/004, `reset_epoch`): this device's setup is gone there. Thrown by
+// the Api's guard; the Engine wipes the local chat store and the page shows the reset screen (`reset: true`).
+export class ResetRequired extends ApiError {
+  constructor(body = {}) { super(409, 'Chat has been reset. Set it up again.', { ...body, code: 'chat_reset_required' }); this.reset = true; }
+}
+const isReset = (e) => !!e && (e.reset === true || e.code === 'chat_reset_required');
 
 export class Api {
   constructor({ base = '/api', fetch: f = globalThis.fetch.bind(globalThis), headers = {} } = {}) {
     this.base = base; this.f = f; this.headers = headers; this.device = null;
   }
-  async call(method, path, body, { signal } = {}) {
+  async call(method, path, body, { signal, noGuard = false } = {}) {
     // x-hearth-chat on every call: the relay's browser door (the realm cookie) takes a write only with this custom header
     // and this site's exact Origin -- a form post or fetch from any other origin, a sibling site of the realm included,
     // cannot carry it without a CORS preflight the chat site never answers (docs/chat.md "The browser's door")
@@ -38,6 +46,7 @@ export class Api {
     }
     let j = null;
     try { j = await res.json(); } catch { /* not JSON */ }
+    if (!noGuard && this.guard) this.guard(j, res.status);
     if (!res.ok) throw new ApiError(res.status, (j && j.error) || `the realm answered ${res.status}`, j);
     return j;
   }
@@ -76,22 +85,77 @@ export class Engine {
     this.q = Promise.resolve();
     this.manualLock = false;
     this.ackHook = null;
+    this.epoch = null;            // the reset epoch this browser set chat up under (idb); null = no setup recorded (an alpha store)
+    this.counterSet = false;
+    this.sessionSecret = null;
+    api.guard = (j, status) => this.guard(j, status);
+  }
+
+  // Every answer of the relay carries `reset_epoch` (hearthd 0.147.0). A greater one than this device recorded at setup,
+  // or a 409 chat_reset_required, means the server dropped every chat setup: wipe and start again.
+  guard(j, status) {
+    if (status === 409 && j && j.code === 'chat_reset_required') throw new ResetRequired(j);
+    if (j && Number.isInteger(j.reset_epoch) && this.epoch !== null && j.reset_epoch > this.epoch) throw new ResetRequired(j);
   }
 
   // one operation at a time: the MLS state and the store are not shared between two awaits
   run(fn) {
-    const p = this.q.then(() => fn());
+    const p = this.q.then(async () => {
+      try { return await fn(); } catch (e) {
+        if (isReset(e)) { await this.resetLocal(); this.emit('reset', {}); e.reset = true; }
+        throw e;
+      }
+    });
     this.q = p.catch(() => {});
     return p;
   }
 
   // ---- the store ---------------------------------------------------------------------------------------------------
-  async open() {
+  async open({ sessionSecret } = {}) {
     const recs = await this.idb.records();
     this.store?.free?.();
     this.store = this.w.ChatStore.load(JSON.stringify(recs));
     this.key = await this.idb.getKey();
+    this.epoch = await this.idb.getEpoch();
+    this.counterSet = false;
+    if (this.key) await this.setCounterKey();
+    if (this.store.exists()) {
+      // an alpha store (no epoch recorded, or a PIN / passphrase kind): the strict release does not open it, it starts again
+      const st = JSON.parse(this.store.status(this.now(), this.boot));
+      if (this.epoch === null || !['words', 'animals'].includes(st.kind)) return { ...(await this.resetLocal()), reset: true };
+      // the server may have reset since this browser last looked; asked before the lock screen (the cookie is enough)
+      try { await this.api.call('GET', '/devices'); } catch (e) {
+        if (isReset(e)) return { ...(await this.resetLocal()), reset: true };
+        /* offline: the lock screen, the check comes with the first call */
+      }
+      if (sessionSecret) { try { this.store.set_session_secret(fromB64(sessionSecret)); } catch { /* a stale secret: the passcode then */ } }
+    }
     return this.info();
+  }
+  // the device key's answer to the core's counter challenge keys the lock counters' MAC (once per page load, core 0.1.2)
+  async setCounterKey() {
+    this.store.set_counter_key(await this.mix(this.w.counter_challenge()), this.now(), this.boot);
+    this.counterSet = true;
+  }
+  // The reset: the core erases the records without opening them (any format), the page erases what the core cannot (the
+  // device key and the recorded epoch), and the engine starts from nothing, as on a new browser.
+  async resetLocal() {
+    await this.idb.apply(JSON.parse(this.w.wipe_local_chat_store()));
+    await this.idb.wipeAll();
+    this.client?.free?.();
+    this.client = null;
+    this.store?.free?.();
+    this.store = this.w.ChatStore.load('[]');
+    Object.assign(this, { key: null, epoch: null, counterSet: false, cursor: '', manualLock: false });
+    this.api.device = null;
+    this.setSessionSecret(null);
+    return this.info();
+  }
+  setSessionSecret(b64) { this.sessionSecret = b64; this.emit('session-secret', { secret: b64 }); }
+  // the server's current reset epoch (0 = a realm without one), read before a brand-new setup
+  async serverEpoch() {
+    const r = await this.api.call('GET', '/devices', undefined, { noGuard: true });
+    return Number.isInteger(r.reset_epoch) ? r.reset_epoch : 0;
   }
   info() {
     const exists = !!this.store && this.store.exists();
@@ -123,12 +187,18 @@ export class Engine {
   }
   async create({ kind, text, window, wipeAfter = 0, code }) {
     if (this.store.exists()) throw new Error('a chat store exists on this browser already');
+    // the epoch this setup belongs to, read first and recorded with the store (a setup that dies half way is an
+    // alpha-looking store with no epoch: the next open starts again)
+    const epoch = await this.serverEpoch();
     if (!this.key) {
       this.key = await this.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
       await this.idb.putKey(this.key);
     }
-    const ch = this.store.begin_create(kind, text, window, wipeAfter);
+    if (!this.counterSet) await this.setCounterKey();
+    const ch = this.store.begin_create(kind, this.canon(kind, text), window, wipeAfter);
     this.store.finish_create(await this.mix(ch), this.now(), this.boot);
+    await this.idb.putEpoch(epoch);
+    this.epoch = epoch;
     await this.persist();
     await this.cacheUnlock();
     await this.register({ code });
@@ -141,7 +211,15 @@ export class Engine {
   async register({ code } = {}) {
     let me = this.getJ('state', 'me');
     if (!me) {
-      const d = await this.api.call('POST', '/devices', { label: this.label, kind: 'web' });
+      // setup_epoch = the epoch recorded with the store; the server refuses a missing or stale one (409 chat_reset_required).
+      // A greater epoch in the refusal means chat was reset meanwhile: that is a reset, not a retry.
+      const body = { label: this.label, kind: 'web' };
+      if (this.epoch > 0) body.setup_epoch = this.epoch;
+      let d;
+      try { d = await this.api.call('POST', '/devices', body, { noGuard: true }); } catch (e) {
+        if (e.code === 'chat_reset_required' && Number.isInteger(e.body?.reset_epoch) && e.body.reset_epoch > (this.epoch || 0)) throw new ResetRequired(e.body);
+        throw e;
+      }
       me = { address: this.address, device_id: d.device_id, label: this.label, created: this.now(), published: false };
       this.putJ('state', 'me', me);
       await this.persist();
@@ -191,10 +269,14 @@ export class Engine {
   }
 
   // ---- the lock ----------------------------------------------------------------------------------------------------
+  // the text the store parses: four words as the core normalises them (lowercase, single spaces), animals as names
+  canon(kind, text) {
+    return kind === 'words' ? this.w.normalize_passcode_words(text) : text;
+  }
   async unlock(kind, text) {
     let ch;
     try {
-      ch = this.store.begin_unlock(kind, text, this.now(), this.boot);
+      ch = this.store.begin_unlock(kind, this.canon(kind, text), this.now(), this.boot);
     } catch (e) { await this.afterFailure(); throw e; }
     try {
       this.store.finish_unlock(await this.mix(ch), this.now(), this.boot);
@@ -219,10 +301,13 @@ export class Engine {
   }
   async cacheUnlock() {
     const st = JSON.parse(this.store.status(this.now(), this.boot));
-    if (st.window === 'every-open') return;
+    if (st.window === 'every-open') { this.setSessionSecret(null); return; }
     const ch = this.store.session_challenge(this.now(), this.boot);
     this.store.cache_unlock(await this.mix(ch), this.now(), this.boot);
     await this.persist();
+    // the page keeps this in sessionStorage (never IndexedDB): a reload resumes inside the window, a closed browser does not
+    const sec = this.store.session_secret();
+    this.setSessionSecret(sec ? toB64(sec) : null);
   }
   // within the unlock window and the same browser session: no passcode (never after a browser restart)
   async resume() {
@@ -236,9 +321,18 @@ export class Engine {
     this.client = this.store.load_client();
     const me = this.getJ('state', 'me');
     if (me) this.api.device = me.device_id;
+    // the server holds no identity for an account this device thinks is set up: chat was reset there
+    if (me && me.published) await this.checkIdentity();
     if (!me || !me.published || !this.client || me.retireStale) await this.register();
     this.cursor = this.getJ('state', 'cursor') || '';
     this.migrateVerified();
+  }
+  async checkIdentity() {
+    try { await this.api.call('GET', `/identity/${encodeURIComponent(this.address)}`); } catch (e) {
+      if (isReset(e)) throw e;
+      if (e.status === 404) throw new ResetRequired(e.body || {});
+      /* offline or a server hiccup: not a reset */
+    }
   }
   // an earlier build of this page kept verified marks in a namespace of its own: move them onto the core's trust store
   // (once; a mark whose identity key changed since is dropped, as the core would have)
@@ -258,6 +352,7 @@ export class Engine {
     this.client?.free?.();
     this.client = null;
     this.store.lock_hard();       // the cached unlock goes too: a reload in this session needs the passcode
+    this.setSessionSecret(null);
     this.manualLock = true;
     await this.idb.apply(JSON.parse(this.store.take_changes()));
     return this.info();
@@ -341,7 +436,12 @@ export class Engine {
     const M = (gid) => { if (!metas.has(gid)) metas.set(gid, this.meta(gid)); touched.add(gid); return metas.get(gid); };
     for (const e of events) {
       const gid = e.group_id;
-      if (e.type === 'joined') {
+      if (e.type === 'joined' && e.replaced && e.replaced.needs_confirmation) {
+        // core 0.1.2 (fable-1 F4): a Welcome into a conversation this device still holds as active replaces NOTHING until
+        // the person chooses (it could be a fork): the page shows "<inviter> offers another copy" with two buttons
+        M(gid);
+        this.addSystem(gid, `${e.inviter || 'Someone'} offers another copy of this conversation. Choose whether to use it.`);
+      } else if (e.type === 'joined') {
         const m = M(gid);
         m.request = !!e.request; m.inviter = e.inviter || null; m.last_ts = this.now(); m.active = true;
         this.addSystem(gid, e.inviter && e.inviter !== this.address ? `${e.inviter} started this conversation with you.` : 'You joined.');
@@ -459,6 +559,7 @@ export class Engine {
   }
   conversations() {
     const core = JSON.parse(this.client.conversations());
+    const offers = new Map(JSON.parse(this.client.pending_replacements()).map((p) => [p.group_id, p]));
     const out = core.map((g) => {
       const m = this.meta(g.group_id);
       const people = uniq(g.members.map((x) => x.address));
@@ -469,6 +570,7 @@ export class Engine {
         preview_mine: m.preview_from === this.address, group: others.length > 1 || !!(g.name || m.name),
         changed: others.some((a) => this.getJ('ident', a)?.changed),
         stale: (g.stale_devices || []).map((d) => ({ address: d.address, device_id: d.device_id })),
+        offer: offers.has(g.group_id) ? { inviter: offers.get(g.group_id).inviter || null } : null,
       };
     });
     return out.sort((a, b) => b.last_ts - a.last_ts);
@@ -683,7 +785,7 @@ export class Engine {
     const stale = this.staleOf(gid);
     if (!stale.length) return 0;
     await this.postCommit(gid, () => {
-      const b = this.client.remove_stale(gid);
+      const b = this.client.remove_stale(gid, this.now());
       if (b === 'null') throw new Error('No old devices to remove any more.');
       return b;
     });
@@ -692,6 +794,20 @@ export class Engine {
     await this.persist();
     this.emit('changed', { gids: [gid] });
     return stale.length;
+  }
+  // the person's choice about an offered copy of a conversation (core 0.1.2 confirm_replace / decline_replace)
+  async answerReplacement(gid, use) {
+    if (use) {
+      const ev = JSON.parse(this.client.confirm_replace(gid));
+      await this.persist();
+      const out = await this.applyEvents([{ ...ev, replaced: null }], []);
+      for (const g of out.commitFor) await this.commitPending(g);
+    } else {
+      this.client.decline_replace(gid);
+      this.addSystem(gid, 'You kept your copy of this conversation.');
+    }
+    await this.persist();
+    this.emit('changed', { gids: [gid] });
   }
   async leave(gid) {
     await this.sync();
@@ -788,7 +904,7 @@ export class Engine {
   async changePasscode({ oldKind, oldText, kind, text }) {
     let ch2;
     try {
-      const ch1 = this.store.begin_change_passcode(oldKind, oldText, kind, text, this.now(), this.boot);
+      const ch1 = this.store.begin_change_passcode(oldKind, this.canon(oldKind, oldText), kind, this.canon(kind, text), this.now(), this.boot);
       ch2 = this.store.continue_change_passcode(await this.mix(ch1), this.now(), this.boot);
     } catch (e) { await this.afterFailure(); throw e; }
     this.store.finish_change_passcode(await this.mix(ch2));
@@ -804,6 +920,7 @@ export class Engine {
     if (me) { try { await this.api.call('DELETE', `/devices/${me.device_id}`); } catch { /* removed already, or offline */ } }
     this.client?.free?.();
     this.client = null;
+    this.setSessionSecret(null);
     await this.idb.destroy();
   }
 }

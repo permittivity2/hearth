@@ -350,7 +350,7 @@ PATH only if it is a compiled program (never hearthd's Perl daemon).
 (One constant, `ALPHA_NOTICE`, in `hearth_chat_cli/runner.py`, the same sentence as the web client's and `hearth-chat`'s
 own: one line on standard error at the start of `setup`, `new`, `send`, `watch` and `interactive` -- never with `-j`,
 silenced by `HEARTH_CHAT_NO_ALPHA_NOTICE=1`; `interactive` says it once before the screen and keeps "alpha" in its
-status line; `setup` also explains, always: a forgotten passcode loses the messages on this device, the server cannot
+status line; `setup` also explains, always: lost four words (and no other device) lose the messages on this device, the server cannot
 recover them, no external security review yet; and what is true already: end-to-end encrypted, ciphertext only on the
 server.)
 
@@ -366,7 +366,7 @@ server). Without the module those commands are listed and each says `sudo apt in
 
 ```
 hearth-cli chat setup [--label L] [--join] [--window every-open|daily|weekly] [--wipe-after N|off]
-hearth-cli chat status | unlock | lock | lock-settings [--window W] [--wipe-after N|off] | passcode change
+hearth-cli chat status | unlock | lock | lock-settings [--window W] [--wipe-after N|off] | passcode change | start-again [--yes]
 hearth-cli chat ls [--offline] | requests [ls|accept|decline|block C] | accept C | decline C | block C
 hearth-cli chat new ADDRESS... [--name N]
 hearth-cli chat send C|ADDRESS [TEXT... | -] [--reply ID]
@@ -394,11 +394,14 @@ passcode, 4 refused (the other side's settings, a trust check).
   `unauthorized`. Never a command line (ps), never the environment (inherited by every grandchild, readable in
   `/proc/<pid>/environ` for the process's life), never a second file; and `hearth-chat` never reads hearth-cli's token
   file itself, so one program alone spends refresh tokens.
-- **The passcode** never passes through Python: `hearth-chat` asks at the terminal itself (`/dev/tty`, echo off; under
-  `interactive` the screen is suspended while it asks) or reads `--passcode-fd N` / a `--passcode-file` of mode 0600
-  (refused otherwise), one line `pin:DIGITS`, `passphrase:TEXT` or `animals:NAME,...`. The **animal grid** on a
-  terminal is a numbered list of the 24 animals whose numbering is shuffled every time it is shown; 7 to 10 picks, in
-  order, no repeats, typed as numbers without echo.
+- **The passcode is four words, made by hearth-chat** (chat release 1, the strict setup; "Strict setup" below).
+  It never passes through Python: `hearth-chat setup` generates the four words itself (the core's generator, the same
+  list and function the browser and the apps call), shows them once and asks for them to be typed back; every later
+  command asks for them at the terminal (`/dev/tty`, echo off; under `interactive` the screen is suspended while it
+  asks) or reads `--passcode-fd N` / a `--passcode-file` of mode 0600 (refused otherwise), one line of the four words
+  (`words:` in front is accepted) or `animals:NAME,...` (exactly 10: the optional alternative; the **animal grid** on a
+  terminal is a numbered list of the 24 animals whose numbering is shuffled every time it is shown). A PIN is refused.
+  hearth-cli itself never sees, makes or checks a word.
 - **Message text** reaches `hearth-chat` on standard input (or inside a serve request), is printed on the terminal as
   the answer to the person's command, and is in no log, no error line, no window title.
 - **The device's state** is `${XDG_DATA_HOME:-~/.local/share}/hearth-chat/<realm>/<account>/` (0700): `store`
@@ -408,13 +411,13 @@ passcode, 4 refused (the other side's settings, a trust check).
   the web: daily or weekly) lets later commands open the store without the passcode **until the computer restarts** (the cached unlock
   is bound to `/proc/sys/kernel/random/boot_id`) or `hearth-cli chat lock`; wrong passcodes are delayed from the fifth
   on; `--wipe-after N` (off by default) erases the store.
-- **What the passcode protects against, honestly** (the web and the terminal alike): the wrong-passcode delays and the
+- **What the four words protect against, honestly** (the web and the terminal alike): the wrong-try delays and the
   erase-after-N count are kept by the client itself, in the store's own header -- they bind someone **at the keyboard of
   the honest page or terminal**, not someone who copied the browser profile or the data directory, who can put the
-  counters back and try offline as fast as their hardware runs Argon2id. A **6-digit PIN is a million tries** at most
-  against such a copy; the browser's device key and the terminal's `device.secret` are mixed in, so the copy must
-  include them, but a copy of the whole profile does. Where the computer is shared or may be copied, pick a passphrase or
-  the animal sequence (7 to 10 picks from 24: 10^9 and up) and the every-open window. The setup screens say the same.
+  counters back and try offline as fast as their hardware runs Argon2id. Four random words from a 7,772-word list are
+  about 51.7 bits, stretched by Argon2id (256 MiB, 3 passes): out of reach for guessing; ten animals from 24 are about 42
+  bits. The browser's device key and the terminal's `device.secret` are mixed in, so the copy must include them, but a
+  copy of the whole profile does. Where the computer is shared or may be copied, use the every-open window.
 - **Live delivery**: `watch`, `read --follow` and `interactive` hold the live connection (`wss://chat.<realm>/api/live`,
   a WebSocket client in the standard library, `hearth_chat_cli/live.py`) as a wake-up only and have `hearth-chat` fetch
   from its saved cursor. The web client's rule: the server sends a frame at least every 25 s; **no frame for 60 s** and
@@ -449,6 +452,54 @@ command above, `interactive` through a pty, the canary technique of the M1 proof
 accounts on the sandbox through `contrib/chat/m1-combined-proof.sh` with the packaged `hearth-chat`): requests both
 ways, messages both ways, a group of three, a leave and a re-add, the lock on both sides, the live connection through
 nginx on both sides, the canary in no server-side place, device file or browser store.
+
+## Strict setup: four words (chat release 1, 0.147.0)
+
+**What a person sees.** Chat makes the key; the person never invents one.
+
+1. **Your chat key.** "These four words are the only key to your chats. Hearth cannot reset them." The four words come from
+   the core's generator (never from the page's own code), shown large with Show / Hide, and three things to do: **Save to
+   password manager**, **Print recovery sheet**, **I saved them**. Hearth keeps the words nowhere: not in Hearth Notes,
+   not on the server, not in a backup.
+2. **Type them once** ("To make sure you have them."). The core normalises what was typed (any case, spaces, commas or
+   hyphens between the words, or the text a scanned sheet gives) and it must be the same four words.
+3. **Chat is ready.**
+
+*More options* on the first screen: the name of this browser, how often chat asks for the words (every time it is opened,
+once a day, once a week: unchanged), erasing after wrong tries, and **10 animals from the grid instead of words** (exactly
+ten; the grid is shuffled and hidden while the page is in the background). There is no PIN and no free-form passphrase.
+
+**Save to password manager (web).** A browser has no "save this secret" call of its own. The page holds a visually hidden
+form (a username field holding the account's address, a password field holding the four words, autocomplete
+`new-password`), fills it when the button is pressed and submits it without leaving the page, which is what Firefox,
+Chrome and Safari password managers offer to save; where the page has the Credential Management API (Chromium) it also
+stores a `PasswordCredential`. Whether the browser's offer appears is the browser's choice (a manager may want the page
+to navigate, or be off): the page says so and leaves **Print recovery sheet** beside it. On the unlock screen a hidden
+username field lets the manager fill the words back in.
+
+**Print recovery sheet.** The title "Hearth chat recovery sheet", "Made on <date> for <address>", the four words large,
+the same words as a QR code (the text `hearth-words:v1:word-word-word-word`), and "Keep it somewhere safe. Anyone with
+this sheet and your Hearth password can read your chats." The content comes from the core's `recovery_sheet`; the page
+lays it out in a print-only element (the print style sheet hides everything else) and removes it after printing.
+
+**Lost the words.** "Without your four words or another device, your old chats cannot be read. You can start again."
+with the button **Start again** (web: on the lock screen, erases chat on this browser and sets up as new;
+`hearth-cli chat start-again`). **A new device** uses the four words for now (type them, or the recovery sheet's text);
+approval by scanning a QR code from an old device comes with the next release.
+
+**The terminal.** `hearth-cli chat setup` runs `hearth-chat setup`, which generates and shows the four words and asks for
+them back. If the realm answers `409 chat_reset_required` to any command, hearth-cli erases the chats on the terminal
+(`hearth-chat wipe-local`) and says "Chat has been reset. Set it up again. Run: hearth-cli chat setup". A `setup`
+refused as "out of date" means the installed `hearth-chat` does not send `setup_epoch` yet: it is not wiped, update the
+package.
+
+**The reset in the web client.** The page records the realm's `reset_epoch` in IndexedDB next to the store (readable while
+the store is locked), sends it as `setup_epoch` when it registers a new device, and on any answer with a greater
+`reset_epoch`, a 409 `chat_reset_required`, or a 404 for its own identity it runs the core's `wipe_local_chat_store`, clears
+what the core cannot (the device key and the epoch record) and shows "Chat has been reset. Set it up again." with
+**Set up chat**. A store made before this release has no epoch recorded and is treated the same way at once. The lock
+timing's cached unlock keeps its session secret in `sessionStorage` only (core 0.1.2): a reload inside the window resumes,
+a closed browser never does.
 
 ## The reset at upgrade (0.147.0, schema chat/004)
 

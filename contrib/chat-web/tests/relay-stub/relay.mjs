@@ -1,5 +1,9 @@
 // A copy of hearth-chat-core's tests/relay-stub/relay.mjs at core commit 201b554baddf472a533775051fbac613ef1971ea (release 0.1.1: GET /chat/devices answers like the real relay)
 // (the model of the relay the core's own tests use), for this web client's tests; refresh it with the core.
+// CHANGED HERE (hearthd 0.147.0, chat release 1): `reset_epoch` in every answer, `setup_epoch` required to register a
+// device, `409 {code: "chat_reset_required", reset_epoch}` for a missing/wrong `setup_epoch` or a device id the relay
+// holds no row for, and `relay.reset()` (what the server's chat/004 migration does: every identity, device, key package and
+// conversation gone, the epoch one higher). `createRelay({resetEpoch: 0})` is a realm where 004 is not applied (no epoch).
 // A stand-in for the realm's chat relay (hearthd's `chat` feature), in plain Node with no dependencies: the M1
 // relay contract of docs/relay-contract-m1.md (and M0's abilities), in memory. It exists so the core's clients --
 // the WASM module (tests/wasm/node.mjs) and hearth-chat-testclient (tests/e2e/testclient.sh) -- can be exercised end
@@ -13,8 +17,9 @@
 
 const EPOCH_LAG = 5;
 
-export function createRelay() {
+export function createRelay({ resetEpoch = 1 } = {}) {
   let seq = 0;
+  let epochNow = resetEpoch;
   const devices = new Map();      // device_id -> {account, label, kind, revoked}
   const identities = new Map();   // address -> {identity_key, device_list, updated_at}
   const keyPackages = new Map();  // device_id -> {list: [b64], lastResort: b64|null}
@@ -52,7 +57,7 @@ export function createRelay() {
     }
   }
 
-  function handle(method, path, headers, body) {
+  function handleInner(method, path, headers, body) {
     const auth = (headers.authorization || headers.Authorization || '').replace(/^Bearer\s+/, '').trim();
     if (!auth) return err(401, 'sign in');
     const me = auth.toLowerCase();
@@ -67,6 +72,7 @@ export function createRelay() {
     };
     let m;
     if (method === 'POST' && p === '/chat/devices') {
+      if (epochNow && body.setup_epoch !== epochNow) return err(409, 'This version of chat is out of date: update the app, then set chat up again.', { code: 'chat_reset_required' });
       const id = id22();
       devices.set(id, { account: me, label: body.label || '', kind: body.kind || 'cli', revoked: false });
       return ok({ device_id: id });
@@ -223,7 +229,23 @@ export function createRelay() {
   function dump() {
     return JSON.stringify({ identities: [...identities], keyPackages: [...keyPackages], log, welcomes });
   }
-  return { handle, dump };
+  function handle(method, path, headers, body) {
+    const devId = headers['x-hearth-device'] || headers['X-Hearth-Device'];
+    let r;
+    if (epochNow && devId && !devices.has(devId)) r = err(409, 'Chat has been reset. Set it up again.', { code: 'chat_reset_required' });
+    else r = handleInner(method, path, headers, body);
+    if (epochNow && r.body && typeof r.body === 'object' && !Array.isArray(r.body)) r.body = { ...r.body, reset_epoch: epochNow };
+    return r;
+  }
+
+  // what the server's chat/004 migration does (tests only): every chat setup gone, the epoch one higher
+  function reset() {
+    for (const m of [devices, identities, keyPackages, groups, cursors]) m.clear();
+    log.length = 0; welcomes.length = 0;
+    epochNow += 1;
+    return epochNow;
+  }
+  return { handle, dump, reset, epoch: () => epochNow };
 }
 
 export async function serve(relay, port) {

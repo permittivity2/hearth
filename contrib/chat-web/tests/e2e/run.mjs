@@ -1,7 +1,7 @@
 // The web client end to end in headless Firefox, through the core's relay stub behind tests/harness/server.mjs (the
 // chat site's headers: strict CSP and Trusted Types). Two accounts in the browser (two origins: 127.0.0.1 and
 // localhost, so two cookie jars and two IndexedDBs) and a third account as the engine in Node on the same relay:
-//   first use with the animal grid (ann) and a PIN (bob), a chat request accepted, messages both ways, a reply and a
+//   first use with the ten-animal grid (ann) and four words (bob), a chat request accepted, messages both ways, a reply and a
 //   reaction, a group made, named and changed, safety numbers compared and marked, the settings, "Verify this page",
 //   a reload within the unlock window (no passcode), "Lock now", wrong and right passcodes, a browser restart (a new
 //   session: the passcode again), the escalating delay, a second tab, the long-poll fallback;
@@ -31,9 +31,10 @@ execFileSync(path.join(top, 'build.sh'), [webDir]);
 w.initSync({ module: fs.readFileSync(path.join(top, 'core/hearth_chat_wasm_bg.wasm')) });
 
 const CANARY = `HEARTH-PLAINTEXT-CANARY-browser-${Date.now()}`;
-const ANN = ['dog', 'cat', 'gerbil', 'hamster', 'monkey', 'elephant', 'giraffe', 'penguin', 'badger'];
-const BOB_PIN0 = '27182818';
-const BOB_PIN = '61803398';
+const ANN = ['dog', 'cat', 'gerbil', 'hamster', 'monkey', 'elephant', 'giraffe', 'penguin', 'badger', 'lion'];
+const fresh = () => JSON.parse(w.generate_passcode_words()).join(' ');   // four words as the core makes them
+let BOB_PIN0 = '';   // bob's four words (set at his setup), then the changed ones
+let BOB_PIN = '';
 let failures = 0;
 const results = [];
 const check = (ok, what) => { results.push(`${ok ? 'ok' : 'NOT OK'} - ${what}`); console.log(results.at(-1)); if (!ok) failures++; };
@@ -64,6 +65,21 @@ const fillAll = (ctx, sel, value) => b.ev(ctx, `(() => { for (const e of documen
 const text = (ctx, sel = '#chat-app') => b.ev(ctx, `document.querySelector(${JSON.stringify(sel)})?.innerText || ''`);
 const pick = async (ctx, animals) => { for (const a of animals) await click(ctx, `.hc-animal[data-animal="${a}"]:not([disabled])`); };
 const hash = (ctx, hsh) => b.ev(ctx, `(location.hash = ${JSON.stringify(hsh)}, true)`);
+const getWords = async (ctx) => (await text(ctx, '[data-testid=words]')).trim().split(/\s+/);
+// the strict setup through the page: the four words, "I saved them", typed back, Chat is ready, Open chat
+async function wordsSetup(ctx, { window: win = null, existBox = false } = {}) {
+  await b.waitFor(ctx, `!!document.querySelector('[data-testid=words]')`, 'the four words', 60000);
+  const ws = await getWords(ctx);
+  if (win) { await click(ctx, '.hc-more summary'); await click(ctx, `.hc-more input[name=hc-window][value=${win}]`); }
+  if (existBox) await click(ctx, '.hc-setup .banner--warn input[type=checkbox]');
+  await click(ctx, '[data-testid=saved]');
+  await fill(ctx, '.hc-ceremony input.form-input', ws.join(' '));
+  await click(ctx, '.hc-ceremony button[type=submit]');
+  await b.waitFor(ctx, `!!document.querySelector('.hc-ready')`, 'chat is ready', 120000);
+  await click(ctx, '[data-testid=open]');
+  return ws.join(' ');
+}
+const toAnimals = async (ctx) => { await b.waitFor(ctx, `!!document.querySelector('.hc-more summary')`, 'more options'); await click(ctx, '.hc-more summary'); await click(ctx, '[data-testid=mode]'); await b.waitFor(ctx, `!!document.querySelector('.hc-animal')`, 'the animal grid'); };
 const noConfirm = (ctx) => b.ev(ctx, '(window.confirm = () => true, true)');
 
 // automated accessibility checks of what is on screen: every control named, labels for inputs, no positive tabindex,
@@ -143,9 +159,11 @@ try {
   check(true, 'ann: the setup screen under the strict CSP and Trusted Types');
   const ALPHA_SEEN = `(() => { const n = document.querySelector('.hc-alpha[role=note]'); return !!n && n.innerText.includes(${JSON.stringify(ALPHA_NOTICE)}) && !!n.querySelector('a[href="#/alpha"]'); })()`;
   check(await b.ev(ta, ALPHA_SEEN), 'the alpha notice (role=note, the exact words, the "What does alpha mean?" link) on the setup screen');
+  await toAnimals(ta);
   const order1 = await b.ev(ta, `[...document.querySelectorAll('.hc-animal')].map((e) => e.dataset.animal).join(',')`);
   await b.reload(ta);
   await b.waitFor(ta, `!!document.querySelector('.hc-setup')`, 'the setup screen again');
+  await toAnimals(ta);
   const order2 = await b.ev(ta, `[...document.querySelectorAll('.hc-animal')].map((e) => e.dataset.animal).join(',')`);
   check(order1.split(',').length === 24 && order1 !== order2, 'the grid shows the 24 animals, shuffled on each display');
   check(await b.ev(ta, `[...document.querySelectorAll('.hc-animal')].every((e) => e.getAttribute('aria-label') && e.querySelector('svg[aria-hidden="true"]') && e.querySelector('.hc-animal__name').textContent.trim())`), 'every tile: an icon, a visible name, an accessible name');
@@ -173,9 +191,8 @@ try {
   check(await b.ev(ta, `!document.querySelector('.hc-animals').classList.contains('hc-veiled')`), 'and comes back (shuffled again) when it returns');
   await shootAll(ta, '01-setup-animals', null, { full: true });
   await pick(ta, ANN);
-  check(await b.ev(ta, `document.querySelectorAll('.hc-picks .hc-chip:not(.hc-chip--empty)').length`) === 9, 'nine animals picked, no repeats possible (picked tiles are disabled)');
-  check(await b.ev(ta, `document.querySelector('.hc-strength').innerText.includes('bits')`), 'the strength line');
-  // masked by default, as a PIN is: no picked animal's name in the chips or on the grid's picked buttons
+  check(await b.ev(ta, `document.querySelectorAll('.hc-picks .hc-chip:not(.hc-chip--empty)').length`) === 10, 'ten animals picked, no repeats possible (picked tiles are disabled), no more than ten');
+  // masked by default: no picked animal's name in the chips or on the grid's picked buttons
   check(await b.ev(ta, `(() => { const t = document.querySelector('.hc-picks').innerText.toLowerCase(); return ${JSON.stringify(ANN)}.every((a) => !t.includes(a.toLowerCase())) && [...document.querySelectorAll('.hc-animal.is-picked')].every((x) => x.getAttribute('aria-label') === 'picked'); })()`), 'the picks are masked by default (count and positions only)');
   await click(ta, '.hc-picks-show input');
   check(await b.ev(ta, `(() => { const t = document.querySelector('.hc-picks').innerText.toLowerCase(); return t.includes(${JSON.stringify(ANN[0].toLowerCase())}); })()`), '"Show my picks" shows them');
@@ -185,15 +202,16 @@ try {
   await b.waitFor(ta, `document.querySelector('.hc-animals__legend')?.textContent.includes('again')`, 'the confirm grid');
   await pick(ta, ['cat', 'dog']);    // the wrong order first
   await pick(ta, ANN.slice(2));
-  await click(ta, '.hc-warn input[type=checkbox]');
   await click(ta, '.hc-setup button[type=submit]');
-  await b.waitFor(ta, `document.querySelector('.hc-setup > .form-error')?.textContent.includes('same animals')`, 'the mismatch refused');
+  await b.waitFor(ta, `[...document.querySelectorAll('.hc-setup .form-error')].some((e) => e.textContent.includes('same animals'))`, 'the mismatch refused');
   check(true, 'a confirmation in another order is refused');
   await pick(ta, ANN);
   await clickText(ta, 'button', 'Next: confirm them');
   await pick(ta, ANN);
   await click(ta, '.hc-setup button[type=submit]');
-  await b.waitFor(ta, `!!document.querySelector('.hc-layout')`, 'ann ready', 60000);
+  await b.waitFor(ta, `!!document.querySelector('.hc-ready')`, 'ann ready', 60000);
+  await click(ta, '[data-testid=open]');
+  await b.waitFor(ta, `!!document.querySelector('.hc-layout')`, 'ann in chat', 60000);
   check(true, 'ann: chat set up with the animal grid');
   check(await b.ev(ta, ALPHA_SEEN), 'the alpha notice on the chat screen');
   check(await b.ev(ta, `document.querySelector('.hc-foot').innerText`).then((t) => /end-to-end encrypted.*served by 127\.0\.0\.1.*version chat-web.*sha256 [0-9a-f]{12}/s.test(t)), 'the footer line names the realm, the version and the manifest hash');
@@ -202,23 +220,13 @@ try {
   await b.activate(tb);
   await b.nav(tb, `${B}/test/login?as=bob@example.com`);
   await b.waitFor(tb, `!!document.querySelector('.hc-setup')`, 'bob setup');
-  await click(tb, '.hc-kind input[value=pin]');
-  await fillAll(tb, '.hc-entry input[type=password]', '123456');
-  check((await text(tb, '.hc-strength')).includes('weak'), 'a straight-run PIN is called weak');
-  await fillAll(tb, '.hc-entry input[type=password]', BOB_PIN0);
-  await shootAll(tb, '04-setup-pin', null, { full: true });
-  await click(tb, 'input[name=hc-window][value=daily]');
-  await click(tb, '.hc-setup button[type=submit]');
-  check((await text(tb, '.hc-setup > .form-error')).includes('understand'), 'the "forgetting loses the messages" box must be ticked');
-  await click(tb, '.hc-warn input[type=checkbox]');
-  await click(tb, '.hc-setup button[type=submit]');
-  await b.waitFor(tb, `!!document.querySelector('.hc-layout')`, 'bob ready', 60000);
-  check(true, 'bob: chat set up with a PIN');
+  BOB_PIN0 = await wordsSetup(tb, { window: 'daily' });
+  check(true, 'bob: chat set up with four words (daily unlock)');
 
   // ---- cat (Node) ---------------------------------------------------------------------------------------------------
   const cat = nodeEngine('cat@example.com');
   await cat.open();
-  await cat.create({ kind: 'pin', text: '31415926', window: 'every-open' });
+  await cat.create({ kind: 'words', text: fresh(), window: 'every-open' });
 
   // ---- ann starts a chat with bob ------------------------------------------------------------------------------------
   await b.activate(ta);
@@ -290,7 +298,10 @@ try {
   // cat was away for both the removal and the re-add: it syncs now and is back in the conversation
   await cat.sync();
   const catG = cat.conversations().find((c) => c.gid === gidG);
-  check(catG?.active === true, 'a member removed and added back while away rejoins on its next sync');
+  // core 0.1.2: a Welcome into a conversation the device still holds as active is OFFERED, never silently swapped in
+  check(catG?.active === true && !!catG.offer, 'a member removed and added back while away is OFFERED the new copy (core 0.1.2: nothing is replaced until the person chooses)');
+  await cat.answerReplacement(gidG, true);
+  check(cat.conversations().find((c) => c.gid === gidG)?.offer === null, 'the offered copy is used: the member rejoins');
   await cat.send(gidG, 'cat is back');
   await a11y(ta, 'about');
   await shootAll(ta, '10-about-group', null, { full: true });
@@ -371,28 +382,31 @@ try {
   await b.reload(tb);
   await b.waitFor(tb, `!!document.querySelector('.hc-layout') || !!document.querySelector('.hc-lock')`, 'after reload');
   check(await q(tb, '.hc-lock'), 'after Lock now, a reload in the same session asks for the passcode (lock_hard)');
-  await fill(tb, '.hc-lock input[type=password]', '11112222');
+  await fill(tb, '.hc-lock input[type=password]', BOB_PIN0.split(' ').reverse().join(' '));
   await click(tb, '.hc-lock button[type=submit]');
-  await b.waitFor(tb, `document.querySelector('.hc-lock .form-error')?.textContent.includes('not the passcode')`, 'wrong PIN refused');
-  check((await text(tb, '.hc-wait')).includes('1 wrong passcode'), 'the wrong passcode is counted and said');
+  await b.waitFor(tb, `document.querySelector('.hc-lock .form-error')?.textContent.includes('not your words')`, 'wrong PIN refused');
+  check((await text(tb, '.hc-wait')).includes('1 wrong try'), 'the wrong try is counted and said');
   await fill(tb, '.hc-lock input[type=password]', BOB_PIN0);
   await click(tb, '.hc-lock button[type=submit]');
   await b.waitFor(tb, `!!document.querySelector('.hc-layout')`, 'unlocked');
-  check(true, 'the right PIN opens it');
+  check(true, 'the right words open it');
   // change the passcode (the core's three steps; the messages stay) and the lock setting
   await hash(tb, '#/settings');
-  await b.waitFor(tb, `[...document.querySelectorAll('.hc-section button')].some((x) => x.textContent.includes('Change the passcode'))`, 'settings again');
-  await clickText(tb, '.hc-section button', 'Change the passcode');
-  await b.waitFor(tb, `!!document.querySelector('.hc-passform')`, 'the passcode form');
+  await b.waitFor(tb, `[...document.querySelectorAll('.hc-section button')].some((x) => x.textContent.includes('Change my four words'))`, 'settings again');
+  await clickText(tb, '.hc-section button', 'Change my four words');
+  await b.waitFor(tb, `!!document.querySelector('.hc-passform [data-testid=words]')`, 'the new words', 60000);
   await shootAll(tb, '20-change-passcode', null, { full: true });
-  await b.ev(tb, `(() => { const i = document.querySelectorAll('.hc-passform input[type=password]'); i[0].value = '00001111'; i[1].value = i[2].value = ${JSON.stringify(BOB_PIN)}; return true; })()`);
+  BOB_PIN = (await getWords(tb)).join(' ');
+  await click(tb, '.hc-passform [data-testid=saved]');
+  await b.waitFor(tb, `document.querySelectorAll('.hc-passform input.hc-words-input').length === 2`, 'type them once and the current key');
+  await b.ev(tb, `(() => { const i = document.querySelectorAll('.hc-passform input.hc-words-input'); i[0].value = ${JSON.stringify(BOB_PIN)}; i[1].value = ${JSON.stringify(fresh())}; return true; })()`);
   await click(tb, '.hc-passform button[type=submit]');
-  await b.waitFor(tb, `document.querySelector('.hc-passform .form-error')?.textContent.includes('not your current passcode')`, 'wrong current passcode refused', 30000);
-  check(true, 'a wrong current passcode is refused');
-  await b.ev(tb, `(() => { const i = document.querySelectorAll('.hc-passform input[type=password]'); i[0].value = ${JSON.stringify(BOB_PIN0)}; i[1].value = i[2].value = ${JSON.stringify(BOB_PIN)}; return true; })()`);
+  await b.waitFor(tb, `document.querySelector('.hc-passform .form-error')?.textContent.includes('not your current key')`, 'wrong current key refused', 60000);
+  check(true, 'a wrong current key is refused');
+  await b.ev(tb, `(() => { const i = document.querySelectorAll('.hc-passform input.hc-words-input'); i[0].value = ${JSON.stringify(BOB_PIN)}; i[1].value = ${JSON.stringify(BOB_PIN0)}; return true; })()`);
   await click(tb, '.hc-passform button[type=submit]');
-  await b.waitFor(tb, `document.querySelector('.hc-pane .banner')?.textContent.includes('new passcode')`, 'passcode changed', 30000);
-  check(true, 'the passcode changed in place');
+  await b.waitFor(tb, `document.querySelector('.hc-pane .banner')?.textContent.includes('new four words')`, 'the words changed', 60000);
+  check(true, 'the four words changed in place (the core\'s three steps)');
   await clickText(tb, '.hc-section button', 'Change the lock setting');
   await b.waitFor(tb, `!!document.querySelector('.hc-lockform')`, 'the lock form');
   await shootAll(tb, '21-lock-setting', null, { full: true });
@@ -411,15 +425,15 @@ try {
   await b.waitFor(tb2, `!!document.querySelector('.hc-lock') || !!document.querySelector('.hc-layout')`, 'after restart');
   check(await q(tb2, '.hc-lock'), 'after a browser restart the passcode is asked even within the day');
   check(await b.ev(tb2, ALPHA_SEEN), 'the alpha notice on the lock screen');
-  await a11y(tb2, 'lock (PIN)');
-  await shootAll(tb2, '15-lock-pin');
+  await a11y(tb2, 'lock (words)');
+  await shootAll(tb2, '15-lock-words');
   for (let i = 0; i < 5; i++) {
-    await fill(tb2, '.hc-lock input[type=password]', `0000000${i}`);
+    await fill(tb2, '.hc-lock input[type=password]', fresh());
     await click(tb2, '.hc-lock button[type=submit]');
     await b.waitFor(tb2, `document.querySelector('.hc-wait')?.textContent.includes('${i + 1} wrong')`, `wrong ${i + 1}`);
   }
   const wait = await text(tb2, '.hc-wait');
-  check(/5 wrong passcodes.*Try again in (30|29|28) seconds/.test(wait) && await b.ev(tb2, `document.querySelector('.hc-lock button[type=submit]').disabled`), `the delay grows and is shown: "${wait}"`);
+  check(/5 wrong tries.*Try again in (30|29|28) seconds/.test(wait) && await b.ev(tb2, `document.querySelector('.hc-lock button[type=submit]').disabled`), `the delay grows and is shown: "${wait}"`);
   await shootAll(tb2, '16-lock-delay');
   await b.waitFor(tb2, `!document.querySelector('.hc-lock button[type=submit]').disabled`, 'the delay over', 40000);
   await fill(tb2, '.hc-lock input[type=password]', BOB_PIN);
@@ -427,7 +441,7 @@ try {
   await b.waitFor(tb2, `!!document.querySelector('.hc-layout')`, 'bob back');
   await hash(tb2, `#/c/${gidAB}`);
   await b.waitFor(tb2, `document.querySelector('.hc-msgs')?.innerText.includes(${JSON.stringify(CANARY)})`, 'history after the restart');
-  check(true, 'after the right PIN: the history came back from the encrypted store');
+  check(true, 'after the right words: the history came back from the encrypted store');
 
   // ann (every open): a reload asks for the animals; a wrong order is refused; the right one opens
   await b.activate(ta);
@@ -438,7 +452,7 @@ try {
   await shootAll(ta, '17-lock-animals', null, { full: true });
   await pick(ta, [...ANN.slice(1), ANN[0]]);
   await click(ta, '.hc-lock button[type=submit]');
-  await b.waitFor(ta, `document.querySelector('.hc-lock .form-error')?.textContent.includes('not the passcode')`, 'wrong order refused', 60000);
+  await b.waitFor(ta, `document.querySelector('.hc-lock .form-error')?.textContent.includes('not your words')`, 'wrong order refused', 60000);
   check(true, 'the right animals in the wrong order are refused');
   await pick(ta, ANN);
   await click(ta, '.hc-lock button[type=submit]');
@@ -558,18 +572,21 @@ try {
     await b2.waitFor(tn, `!!document.querySelector('.hc-setup')`, 'bob\'s setup in a fresh profile');
     await b2.waitFor(tn, `document.querySelector('.hc-setup').innerText.includes('Your other chat devices are removed')`, 'the existing-identity warning', 15000);
     check(true, 'a fresh browser profile of bob: the setup says his other chat devices will be removed');
-    await click2('.hc-kind input[value=pin]');
-    await fill2('.hc-entry input[type=password]', '24681357');
-    await click2('.hc-warn input[type=checkbox]');
-    await click2('.hc-setup .banner--warn:not(.hc-warn) input[type=checkbox]');   // "I understand: start a new chat identity here"
-    await click2('.hc-setup button[type=submit]');
+    await b2.waitFor(tn, `!!document.querySelector('[data-testid=words]')`, 'four words', 60000);
+    const bw = (await ev2(`document.querySelector('[data-testid=words]').innerText`)).trim();
+    await click2('.hc-setup .banner--warn input[type=checkbox]');   // "I understand: start a new chat identity here"
+    await click2('[data-testid=saved]');
+    await fill2('.hc-ceremony input.form-input', bw);
+    await click2('.hc-ceremony button[type=submit]');
+    await b2.waitFor(tn, `!!document.querySelector('.hc-ready')`, 'ready', 120000);
+    await click2('[data-testid=open]');
     await b2.waitFor(tn, `!!document.querySelector('.hc-layout')`, 'bob set up again', 60000);
     const both = liveDevs('bob@example.com');
     check(both.length === 2 && both.includes(bobOld[0]), 'with the removal held back by the realm, bob\'s old device stays registered');
     // a third party who never met bob starts a chat: the old device is skipped (one line), the chat works
     const dan = nodeEngine('dan@example.com');
     await dan.open();
-    await dan.create({ kind: 'pin', text: '55505550', window: 'every-open' });
+    await dan.create({ kind: 'words', text: fresh(), window: 'every-open' });
     const gidD = await dan.newConversation(['bob@example.com']);
     check(dan.thread(gidD).messages.some((m) => m.kind === 'system' && m.text === 'bob@example.com has an old device that was left out.'), 'the third party is told: "bob@example.com has an old device that was left out."');
     await dan.send(gidD, 'hello new bob');
@@ -581,7 +598,7 @@ try {
     await fetch(`${A}/test/hold-removals?on=0`);
     await b2.reload(tn);
     await b2.waitFor(tn, `!!document.querySelector('.hc-lock')`, 'bob\'s new browser locked after a reload');
-    await fill2('.hc-lock input[type=password]', '24681357');
+    await fill2('.hc-lock input[type=password]', bw);
     await click2('.hc-lock button[type=submit]');
     await b2.waitFor(tn, `!!document.querySelector('.hc-layout')`, 'unlocked', 60000);
     const one = liveDevs('bob@example.com');
@@ -626,10 +643,10 @@ try {
     // a person with no current device: refused in plain words
     const gus = nodeEngine('gus@example.com');
     await gus.open();
-    await gus.create({ kind: 'pin', text: '12121212', window: 'every-open' });
+    await gus.create({ kind: 'words', text: fresh(), window: 'every-open' });
     const g1 = liveDevs('gus@example.com')[0];
     srv.relay.handle('DELETE', `/chat/devices/${g1}`, { authorization: 'Bearer gus@example.com' }, {});
-    const gx = srv.relay.handle('POST', '/chat/devices', { authorization: 'Bearer gus@example.com' }, { label: 'x', kind: 'web' }).body.device_id;
+    const gx = srv.relay.handle('POST', '/chat/devices', { authorization: 'Bearer gus@example.com' }, { label: 'x', kind: 'web', setup_epoch: srv.relay.epoch() }).body.device_id;
     srv.relay.handle('POST', '/chat/keypackages', { authorization: 'Bearer gus@example.com', 'x-hearth-device': gx }, JSON.parse(new w.ChatClient('gus@example.com', gx).key_packages_body(2)));
     await hash(ta, '#/new');
     await b.waitFor(ta, `!!document.querySelector('.hc-page input[type=email]')`, 'new chat');
@@ -643,6 +660,7 @@ try {
   await b.close(tb2).catch(() => {});
 } catch (e) {
   check(false, `the run stopped: ${e.message}`); console.log(e.stack);
+  try { for (const x of await b.tabs()) console.log('TAB:', (await b.ev(x, 'document.querySelector("#chat-app")?.innerText.slice(0, 3500) || ""'))); } catch { /* none */ }
   console.log(JSON.stringify(b.console.slice(-10), null, 1));
 } finally {
   await b.quit();

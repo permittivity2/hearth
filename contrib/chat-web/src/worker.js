@@ -13,7 +13,7 @@ let wasmSha = null;
 const emit = (event, data) => self.postMessage({ event, data });
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 
-async function start({ api, live: livePath, address, bootId, label }) {
+async function start({ api, live: livePath, address, bootId, label, sessionSecret }) {
   const res = await fetch('hearth_chat_wasm_bg.wasm', { cache: 'no-cache' });
   if (!res.ok) throw new Error(`the chat module could not be loaded (${res.status})`);
   const bytes = await res.arrayBuffer();
@@ -24,7 +24,7 @@ async function start({ api, live: livePath, address, bootId, label }) {
   engine = new Engine({ w, api: new Api({ base: api }), idb, boot: bootId, address, emit, label });
   live = new Live({ url: livePath, engine, emit });
   self.addEventListener('online', () => live.wake());
-  const info = await engine.run(() => engine.open());
+  const info = await engine.run(() => engine.open({ sessionSecret }));
   return { ...info, core: w.core_version() };
 }
 
@@ -51,6 +51,7 @@ const OPS = {
   newConversation: (a) => engine.run(() => engine.newConversation(a.addresses, a.name)),
   add: (a) => engine.run(() => engine.add(a.gid, a.addresses)),
   remove: (a) => engine.run(() => engine.remove(a.gid, a.address)),
+  answerReplacement: (a) => engine.run(() => engine.answerReplacement(a.gid, a.use)),
   leave: (a) => engine.run(() => engine.leave(a.gid)),
   removeStale: (a) => engine.run(() => engine.removeStale(a.gid)),
   answerRequest: (a) => engine.run(() => engine.answerRequest(a.gid, a.answer)),
@@ -66,6 +67,10 @@ const OPS = {
   changePasscode: (a) => engine.run(() => engine.changePasscode(a)),
   search: (a) => engine.run(() => engine.search(a.q)),
   forget: () => { live?.stop(); return engine.run(() => engine.forget()); },
+  // the words come ONLY from the core (never made up in the page); the core also checks, normalises and lays out the sheet
+  generateWords: () => JSON.parse(w.generate_passcode_words()),
+  normalizeWords: (a) => { try { return { ok: true, text: w.normalize_passcode_words(a.text), count: w.check_passcode_words_shape(a.text) }; } catch { return { ok: false }; } },
+  recoverySheet: (a) => JSON.parse(w.recovery_sheet(JSON.stringify(a.words), a.address, a.date)),
   wasmSha: () => wasmSha,
   live: () => live?.state || 'offline',
 };
@@ -82,6 +87,6 @@ self.onmessage = async (m) => {
     if (e && e.status === 401) emit('signed-out', {});
     // the relay's words only (its `needs` and `reason`, for the page to ask for a code): never a body of a message
     const b = e && e.body && typeof e.body === 'object' ? e.body : {};
-    self.postMessage({ id, ok: false, error: { message, status: e && e.status, needs: typeof b.needs === 'string' ? b.needs : undefined, reason: typeof b.reason === 'string' ? b.reason : undefined } });
+    self.postMessage({ id, ok: false, error: { message, status: e && e.status, reset: !!(e && e.reset), needs: typeof b.needs === 'string' ? b.needs : undefined, reason: typeof b.reason === 'string' ? b.reason : undefined } });
   }
 };

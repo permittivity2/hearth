@@ -26,24 +26,34 @@
 .form-error { color: var(--error); min-height: 1.2em; }
 .form-error:empty { min-height: 0; }
 
-/* ---- passcode kinds and strength ----------------------------------------------------------------------------- */
+/* ---- the lock setting ------------------------------------------------------------------------------------------ */
 .hc-kinds { border: 0; display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .hc-kinds legend { width: 100%; margin-bottom: var(--space-2); }
 .hc-kinds .check { width: 100%; }
 .hc-kinds .form-hint { width: 100%; }
-.hc-kind { flex: 1 1 11rem; display: grid; grid-template-columns: auto 1fr; gap: 0 var(--space-2); padding: var(--space-3); border: 1px solid var(--border-strong); border-radius: var(--radius-md); cursor: pointer; background: var(--black-secondary); }
-.hc-kind input { grid-row: span 2; margin-top: 0.25em; accent-color: var(--silver-bright); }
-.hc-kind.is-on { border-color: var(--silver-medium); background: var(--surface-hover); }
-.hc-kind__name { color: var(--silver-bright); font-weight: var(--weight-semibold); }
-.hc-kind__hint { color: var(--text-muted); font-size: var(--app-sm); }
-.hc-kind:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
-.hc-strength { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); color: var(--text-secondary); font-size: var(--app-sm); min-height: 1.5em; }
-.hc-meter { display: inline-block; width: 6rem; height: 6px; border-radius: var(--radius-pill); background: var(--black-tertiary); overflow: hidden; }
-.hc-meter__bar { display: block; height: 100%; }
-.hc-meter__bar--weak { width: 20%; background: var(--error); }
-.hc-meter__bar--fair { width: 45%; background: var(--warning); }
-.hc-meter__bar--good { width: 75%; background: var(--info); }
-.hc-meter__bar--strong { width: 100%; background: var(--success); }
+
+/* ---- the four words (setup, 9.1) ------------------------------------------------------------------------------- */
+.hc-words-row { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
+.hc-words { flex: 1 1 14rem; margin: 0; padding: var(--space-4); border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--black-secondary);
+  font-family: var(--font-mono, ui-monospace, monospace); font-size: 1.6rem; line-height: 1.4; letter-spacing: 0.02em; color: var(--silver-bright); text-align: center; overflow-wrap: anywhere; user-select: all; }
+.hc-words--hidden { color: var(--text-muted); user-select: none; }
+.hc-save-row .btn { flex: 1 1 10rem; }
+.hc-more { border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-2) var(--space-3); }
+.hc-more summary { cursor: pointer; color: var(--text-secondary); }
+.hc-words-input { font-size: 1.2rem; }
+.hc-code[hidden] { display: none; }
+
+/* ---- the recovery sheet: on paper only ------------------------------------------------------------------------- */
+.hc-sheet-print { display: none; }
+@media print {
+  body > * { display: none !important; }
+  body > .hc-sheet-print { display: block !important; position: static; margin: 2cm; color: #000; background: #fff; font-family: system-ui, sans-serif; }
+  .hc-sheet-print h1 { font-size: 22pt; margin: 0 0 12pt; }
+  .hc-sheet-print__made { font-size: 11pt; margin: 0 0 24pt; }
+  .hc-sheet-print__words { font-family: ui-monospace, monospace; font-size: 26pt; line-height: 1.4; margin: 0 0 24pt; overflow-wrap: anywhere; }
+  .hc-sheet-print svg { display: block; width: 6cm; height: 6cm; margin: 0 0 24pt; }
+  .hc-sheet-print__warn { font-size: 12pt; border-top: 1px solid #000; padding-top: 10pt; }
+}
 
 /* ---- the animal grid ------------------------------------------------------------------------------------------ */
 .hc-animals { display: flex; flex-direction: column; gap: var(--space-3); }

@@ -18,6 +18,41 @@ hearthd (0.147.0) unstable; urgency=medium
     accounts had chat set up at the reset (read-only).
   * API reference: chat-device-add takes `setup_epoch`; the chat answers name
     `reset_epoch`.
+  * chat web client (chat-web 2, hearth-chat-core 0.2.0): the strict setup.
+    First use is three screens: four words made by the core (never by the page),
+    shown large with Show/Hide, "Save to password manager" (a hidden form the
+    browser's manager offers to save, plus the Credential Management API where
+    there is one), "Print recovery sheet" (the core's sheet with a QR of
+    hearth-words:v1:w-w-w-w, print-only element), "I saved them", type them once
+    (the core normalises case, spaces, commas, hyphens), "Chat is ready". No PIN
+    and no free-form passphrase; the 24-animal grid stays as the optional
+    alternative behind "More options", exactly ten. The lock timing (every open,
+    daily, weekly) and the wipe after wrong tries are unchanged; "Change my four
+    words" makes new words. "Lost your four words?" says the deck's sentence and
+    offers "Start again". The copy deck (setup-copy.md section 9) lives in
+    src/words.js; the alpha page says "four words".
+  * chat web client, the reset: the page records the reset epoch it set up
+    under (IndexedDB, readable while locked), sends it as `setup_epoch`, and on a
+    greater `reset_epoch`, a 409 `chat_reset_required`, a missing identity for
+    its own account, or a store made by the alpha build it wipes the local chat
+    store (the core's wipe_local_chat_store, the device key and the epoch too)
+    and shows "Chat has been reset. Set it up again." / "Set up chat". Core 0.1.2
+    things the page now does: the lock counters' key, the cached unlock's session
+    secret kept in sessionStorage (a reload resumes inside the window, a closed
+    browser never does), remove_stale's clock, and an offered copy of a
+    conversation (a Welcome into a live one) shown with "Use the offered copy" /
+    "Keep mine". Tests: tests/strict.test.mjs, tests/e2e/strict.mjs, the relay
+    stub's reset model; tests/e2e/strict-real.mjs is the sandbox proof.
+  * python3-hearth-chat / hearth-cli chat: setup is hearth-chat's (four words
+    generated, shown, typed back); when the realm answers 409 `chat_reset_required`
+    the chats on the terminal are erased (hearth-chat wipe-local) and the person
+    is led back to `hearth-cli chat setup`; a setup refused as out of date says to
+    update hearth-chat (it must send setup_epoch); new `hearth-cli chat
+    start-again [--yes]` (lost the four words: erase here, set up as new).
+    Depends: hearth-chat (>= 0.2.0).
+  * docs/chat.md: "Strict setup: four words" (what the four words are, the
+    recovery sheet, a new device uses the words for now, QR approval comes with
+    the next release), the terminal client section.
 
  -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 31 Dec 2026 23:59:00 -0600
 hearthd (0.146.0) unstable; urgency=medium
