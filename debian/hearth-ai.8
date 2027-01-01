@@ -55,7 +55,7 @@
 .\" ========================================================================
 .\"
 .IX Title "HEARTH-AI 8"
-.TH HEARTH-AI 8 2026-12-22 "hearthd 0.77.0" Hearth
+.TH HEARTH-AI 8 2027-01-01 "hearthd 0.147.0" Hearth
 .\" For nroff, turn off justification.  Always turn off hyphenation; it makes
 .\" way too many mistakes in technical documents.
 .if n .ad l
@@ -70,11 +70,11 @@ hearth\-ai \- Hearth's AI service
 .Ve
 .SH DESCRIPTION
 .IX Header "DESCRIPTION"
-A small Mojolicious application: the one place in a suite that talks to Anthropic.
+A small Mojolicious application: the one place in a realm that talks to Anthropic.
 It is normally run by \fBhearth\-ai.service\fR as the user \fBhearth-ai\fR (group hearth),
 listening on this node's fleet address, port 8475, with the node certificate. A
 feature that wants a model's answer sends the Messages API request it would have sent
-to Anthropic to \f(CW\*(C`POST /v1/messages\*(C'\fR with the suite's token; the service adds the API
+to Anthropic to \f(CW\*(C`POST /v1/messages\*(C'\fR with the realm's token; the service adds the API
 key, holds each client to a daily budget, records the call in the database table
 \&\f(CW\*(C`ai.requests\*(C'\fR and returns Anthropic's answer, status and bytes untouched. Enable it
 with \f(CW\*(C`hearth enable ai\*(C'\fR; set the key with \f(CW\*(C`hearth ai key\*(C'\fR.

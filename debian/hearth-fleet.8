@@ -55,7 +55,7 @@
 .\" ========================================================================
 .\"
 .IX Title "HEARTH-FLEET 8"
-.TH HEARTH-FLEET 8 2026-12-13 "hearthd 0.55.0" Hearth
+.TH HEARTH-FLEET 8 2027-01-01 "hearthd 0.147.0" Hearth
 .\" For nroff, turn off justification.  Always turn off hyphenation; it makes
 .\" way too many mistakes in technical documents.
 .if n .ad l
@@ -87,10 +87,12 @@ the identifier \fBhearth-fleet\fR.
 .PP
 Routes: \f(CW\*(C`/healthz\*(C'\fR (unsigned: the hearthd version and this node's name),
 \&\f(CW\*(C`/status\*(C'\fR, \f(CW\*(C`/doctor\*(C'\fR, \f(CW\*(C`/features\*(C'\fR (signed: \f(CW\*(C`hearth \-\-json <verb>\*(C'\fR, hearth's
-exit code in \f(CW\*(C`X\-Hearth\-Exit\*(C'\fR), \f(CW\*(C`POST /jobs/apply\*(C'\fR and \f(CW\*(C`POST /jobs/upgrade\*(C'\fR
-(signed: a transient systemd unit \f(CW\*(C`hearth\-job\-<id>\*(C'\fR, answered with the job id
-at once; one at a time), \f(CW\*(C`/jobs/<id>\*(C'\fR (signed: state, exit code and log).
-Nothing else.
+exit code in \f(CW\*(C`X\-Hearth\-Exit\*(C'\fR; the answer is kept for \f(CW\*(C`features.fleet.cache_seconds\*(C'\fR,
+default 30, and served to every master asking within that window with its age in
+\&\f(CW\*(C`X\-Hearth\-Age\*(C'\fR \-\- a job or a \f(CW\*(C`hearth apply\*(C'\fR on this node empties it), \f(CW\*(C`POST /jobs/apply\*(C'\fR
+and \f(CW\*(C`POST /jobs/upgrade\*(C'\fR (signed: a transient systemd unit \f(CW\*(C`hearth\-job\-<id>\*(C'\fR,
+answered with the job id at once; one at a time), \f(CW\*(C`/jobs/<id>\*(C'\fR (signed: state,
+exit code and log). Nothing else.
 .SH FILES
 .IX Header "FILES"
 \&\fI/etc/hearth/hearth.conf\fR and \fI/etc/hearth/config.d/\fR for \fBbase_domain\fR,
