@@ -321,7 +321,7 @@ sub session ($self, $id) {
     my $gr = $self->grace_cols ? 's.enrol_only, a.second_factor_required_since, floor(extract(epoch FROM a.second_factor_required_since))::bigint AS second_factor_required_epoch, ' : '';
     my $sd = $self->standing_col ? 'a.standing, a.standing_reason, ' : '';
     return $self->{dbh}->selectrow_hashref(<<"SQL", undef, _sid_pair($id));
-SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf$mf$gr$sd
+SELECT s.session_id, s.account_id, s.expires_at, s.created_at, extract(epoch FROM s.created_at)::bigint AS created_epoch, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf$mf$gr$sd
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.sessions s JOIN identity.accounts a USING (account_id)
  WHERE s.session_id IN (?, ?) AND s.expires_at > now() AND a.status = 'active'@{[ $self->_not_locked ]}

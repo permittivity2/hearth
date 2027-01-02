@@ -135,6 +135,7 @@ sub bundle ($self) {
         $out{theme_files} = { map { my $b = $theme->{$_}; $_ => (_is_text($b) ? do { utf8::decode($b); +{ text => $b } } : { base64 => encode_base64($b, '') }) } sort keys %$theme };
     }
     $out{theme} = $cfg->{theme} if ref $cfg->{theme} eq 'HASH' && %{ $cfg->{theme} };
+    $out{realm_name} = $cfg->{realm_name} if defined $cfg->{realm_name} && !ref $cfg->{realm_name} && length $cfg->{realm_name};     # what the realm calls itself: the realm's, like the look (docs/vault.md)
     my $reg = registrar_bundle($cfg);
     $out{registrar} = $reg if $reg;
     my $host_name = eval { $cli->node->hostname } // 'this node';
@@ -304,6 +305,12 @@ sub import_bundle ($self, $text) {
     if (ref $b->{theme} eq 'HASH' && %{ $b->{theme} } && !(ref $cfg->{theme} eq 'HASH' && %{ $cfg->{theme} })) {
         my $path = $cli->config->update_dropin('theme', sub ($doc) { $doc->{theme} = $b->{theme} }, "# The realm's look (hearth import): theme.skin, product, footer, sites -- docs/theme.md.\n");
         push @changed, 'theme: ' . join(', ', sort keys %{ $b->{theme} }) . " written to $path";
+    }
+    # realm_name: the realm's too; written where this node has none of its own
+    if (defined $b->{realm_name} && !ref $b->{realm_name} && length $b->{realm_name} && !(defined $cfg->{realm_name} && length $cfg->{realm_name})) {
+        my $name = $b->{realm_name};
+        my $path = $cli->config->update_dropin('realm-name', sub ($doc) { $doc->{realm_name} = $name }, "# What the realm calls itself to people (hearth import): realm_name -- docs/vault.md.\n");
+        push @changed, "realm_name: $name written to $path";
     }
     return @changed;
 }

@@ -92,7 +92,7 @@ sub verbs ($self) {
         # app passwords (identity 031; docs/login.md "App passwords")
         { name => 'vault', args => 'list [<email>]', summary => 'the Vault grants (every account, or one with its history): who may enrol in a Vault and until when (docs/vault.md)', code => 'cmd_vault', root => 1, read => 1 },
         { name => 'vault', args => 'status <email>', summary => 'whether the Vault is available to the account, until when, and whether it enrolled (yes or no, nothing else)', code => 'cmd_vault', root => 1, read => 1 },
-        { name => 'vault', args => 'grant <email> --for <length> [--note <words>]', summary => 'make the Vault available to the account for a length: minutes (90) or units w d h m (30d, 2d4h5m); 0 = no end; audited', code => 'cmd_vault', root => 1 },
+        { name => 'vault', args => 'grant <email> --for <length> [--note <words>]', summary => 'make the Vault available to the account for a length: minutes (90) or units y mo w d h m (1y, 6mo, 30d, 2d4h5m); 0 = no end; audited', code => 'cmd_vault', root => 1 },
         { name => 'vault', args => 'revoke <email>', summary => 'the Vault is not available to the account any more (every grant ends now; nothing that is locked is touched); audited', code => 'cmd_vault', root => 1 },
         { name => 'app-passwords', args => '<email> [ls] [--all]', summary => 'the account\'s app passwords (name, services, device, made, last used and from where; never a secret) and its rule on the main password for mail, calendar, contacts and files programs; --all the revoked ones too', code => 'cmd_app_passwords', root => 1, read => 1 },
         { name => 'app-passwords', args => '<email> revoke <id>|--all', summary => 'revoke one of the account\'s app passwords (or every one): the program holding it is refused from now on; audited, the person told by mail', code => 'cmd_app_passwords', root => 1 },
@@ -1032,7 +1032,7 @@ sub cmd_vault ($self, @args) {
     my $o = $self->getopts(\@args, 'for=s', 'note=s', 'all');
     $o->{for} //= $self->opt('for');      # --for is a global option (Hearth::CLI names it so that it is not read as --force)
     my $what = shift(@args) // '';
-    my $usage = "usage: hearth account vault list [<email>] | status <email> | grant <email> --for <30d|2w|90|0> [--note <words>] | revoke <email>\n";
+    my $usage = "usage: hearth account vault list [<email>] | status <email> | grant <email> --for <1y|6mo|30d|90|0> [--note <words>] | revoke <email>\n";
     die $usage unless $what =~ /^(?:list|status|grant|revoke)$/;
     require Hearth::Identity::Vault; require Hearth::Realm;
     my $store = $self->store;
@@ -1045,8 +1045,8 @@ sub cmd_vault ($self, @args) {
         if ($self->opt('json')) { $self->json({ items => [ map { Hearth::Identity::Vault::row_out($_) } @{ $r->{items} } ], total => $r->{total}, realm_default => ($default ? JSON::PP::true : JSON::PP::false) }); return 0 }
         $self->say('the realm makes the Vault available to every account (vault.available_to_all)') if $default;
         $self->say(@{ $r->{items} } ? () : 'no Vault grants' . ($a ? " for $a->{email}" : ''));
-        $self->say(map { sprintf('%-4s %-30s %-8s %s -> %s · by %s%s%s', $_->{grant_id}, $_->{email}, $_->{source}, _short($_->{starts_at}), defined $_->{ends_at} ? _short($_->{ends_at}) : 'no end',
-                                 length($_->{granted_by}) ? $_->{granted_by} : '?', length($_->{note}) ? " · $_->{note}" : '', defined $_->{revoked_at} ? ' · REVOKED ' . _short($_->{revoked_at}) : $_->{active} ? ' · active' : ' · ended') } @{ $r->{items} });
+        $self->say(map { sprintf('%-4s %-30s %-8s %s -> %s · by %s%s%s', $_->{grant_id}, $_->{email}, $_->{source}, Hearth::Util::iso_time($_->{starts_at}), defined $_->{ends_at} ? Hearth::Util::iso_time($_->{ends_at}) : 'no end',
+                                 length($_->{granted_by}) ? $_->{granted_by} : '?', length($_->{note}) ? " · $_->{note}" : '', defined $_->{revoked_at} ? ' · REVOKED ' . Hearth::Util::iso_time($_->{revoked_at}) : $_->{active} ? ' · active' : ' · ended') } @{ $r->{items} });
         return 0;
     }
     die $usage unless @args == 1;
@@ -1058,7 +1058,7 @@ sub cmd_vault ($self, @args) {
         return 0;
     }
     if ($what eq 'grant') {
-        die "identity: say for how long: --for 30d (minutes, or units w d h m; 0 = no end)\n" unless defined $o->{for};
+        die "identity: say for how long: --for 30d (minutes, or units y mo w d h m; 0 = no end)\n" unless defined $o->{for};
         my $m = eval { Hearth::Identity::Vault::parse_for($o->{for}) }; die 'identity: ' . Hearth::Util::errmsg($@) . "\n" unless defined $m;
         if ($self->dry_run) { $self->say("identity: would make the Vault available to $a->{email} " . ($m ? 'for ' . Hearth::Duration::minutes_words($m) : 'with no end')); return 0 }
         my $row = eval { Hearth::Identity::Vault::grant($store, $a->{account_id}, for => $o->{for}, note => $o->{note}, by => 'operator', via => 'cli') } or die 'identity: ' . Hearth::Util::errmsg($@) . "\n";

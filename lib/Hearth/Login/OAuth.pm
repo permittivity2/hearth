@@ -248,11 +248,48 @@ sub login_url ($c, $next) {
     my $hint = lc($c->param('login_hint') // ''); $hint =~ s/^\s+|\s+$//g;
     return '/login?next=' . Mojo::Util::url_escape($next) . ($hint =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ && length $hint <= 254 ? '&email=' . Mojo::Util::url_escape($hint) : '');
 }
+# prompt=login and max_age=0 (OpenID Connect Core 3.1.2.1): an existing session is NOT used silently -- the person signs in again
+# (the password, and the second factor when the account has one: the sign-in page's own steps) before a code is issued; the
+# consent flow goes on as usual after. The sign-in page sends them back to this address with `prompt=login` (and max_age) taken
+# out and `reauth=<unix time of the request>` put in: the request is answered from a session made after that time (and
+# the time must be recent, REAUTH_MINUTES), so going back to this address with the old session asks again rather than looping
+# or skipping. Other prompt words (consent, none...) are left as they were.
+use constant REAUTH_MINUTES => 15;
+sub wants_reauth ($c) {
+    my $prompt = $c->param('prompt') // '';
+    return 1 if grep { $_ eq 'login' } split /\s+/, $prompt;
+    my $age = $c->param('max_age');
+    return 1 if defined $age && $age =~ /^\s*0+\s*$/;
+    return 0;
+}
+# this request's address without prompt=login and max_age, with reauth=<now>
+sub reauth_next ($c) {
+    my $q = $c->req->url->query->clone;
+    my @rest = grep { $_ ne 'login' } split /\s+/, ($q->param('prompt') // '');
+    $q->remove('prompt'); $q->remove('max_age'); $q->remove('reauth');
+    $q->append(prompt => join(' ', @rest)) if @rest;
+    $q->append(reauth => time);
+    return $c->req->url->path->to_string . '?' . $q->to_string;
+}
+# does the session satisfy a reauth=<time> this request carries (a session of ours made since, within the window)?
+sub reauth_ok ($c, $s) {
+    my $t = $c->param('reauth');
+    return 1 unless defined $t;
+    return 0 unless $t =~ /^\d{9,11}$/ && $t <= time + 60 && $t >= time - REAUTH_MINUTES * 60;
+    return defined $s->{created_epoch} && $s->{created_epoch} > $t ? 1 : 0;
+}
 sub authorize ($c, $client) {
     my $r = authorize_request($c, $client) or return;
     my $s = $c->current;
     $s = undef if $s && ($s->{enrol_only} || ($s->{standing} // '') eq 'banned');      # a session that may only set up a second factor (or a banned account) allows no app in
-    $s or return $c->redirect_to(login_url($c, $c->req->url->path_query));
+    $s or return $c->redirect_to(login_url($c, wants_reauth($c) ? reauth_next($c) : $c->req->url->path_query));
+    if (wants_reauth($c) || defined $c->param('reauth')) {
+        # a request that names reauth but no prompt=login is the return from the sign-in page: the session must be the new one
+        if (wants_reauth($c) || !reauth_ok($c, $s)) {
+            return plain($c, 403, 'Signing in again needs a browser, signed in as yourself; an API token cannot allow an app.') if $s->{api_token};
+            return $c->redirect_to(login_url($c, reauth_next($c)));
+        }
+    }
     return plain($c, 403, 'Consent is given in a browser, signed in as yourself; an API token cannot allow an app.') if $s->{api_token};
     my $have = eval { $c->app->store->consent($s->{account_id}, $client->{client_id}) };
     return issue_code($c, $s, $r) if $r->{prompt} ne 'consent' && Hearth::Identity::Store::consent_covers($have, $r->{scope});

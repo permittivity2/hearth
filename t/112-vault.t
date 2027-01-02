@@ -74,8 +74,14 @@ $dbh->do(q{INSERT INTO identity.vault_grants (account_id, starts_at, ends_at) VA
 ok !Hearth::Identity::Vault::status($store, $ann)->{available}, 'a grant that starts tomorrow: not yet';
 ok Hearth::Identity::Vault::status($store, $ann, at => time + 86400 + 60)->{available}, '...and is then';
 $dbh->do('DELETE FROM identity.vault_grants WHERE account_id = ? AND revoked_at IS NULL', undef, $ann);
+# years and months (Gardner's wording: days, months, years, 0): y = 365 days, mo = 30 days, m stays minutes
+for my $c ([ '1y' => 365 * 1440 ], [ '6mo' => 180 * 1440 ], [ '90d' => 90 * 1440 ], [ '1m' => 1 ]) {
+    my $g = Hearth::Identity::Vault::grant($store, $bob, for => $c->[0]);
+    is $n->(q{SELECT round(extract(epoch FROM ends_at - starts_at) / 60) FROM identity.vault_grants WHERE grant_id = ?}, $g->{grant_id}), $c->[1], "--for $c->[0] is $c->[1] minutes";
+}
+$dbh->do('DELETE FROM identity.vault_grants WHERE account_id = ?', undef, $bob);
 # refusals
-for my $bad ('', 'soon', '1y', '1h2d', '-1', undef) { ok !eval { Hearth::Identity::Vault::grant($store, $ann, for => $bad); 1 }, "for '" . ($bad // 'undef') . "' refused"; }
+for my $bad ('', 'soon', '1z', '1h2d', '-1', undef) { ok !eval { Hearth::Identity::Vault::grant($store, $ann, for => $bad); 1 }, "for '" . ($bad // 'undef') . "' refused"; }
 like $@, qr/say for how long/, 'with the way out';
 ok !eval { Hearth::Identity::Vault::grant($store, $ann, for => '100000w'); 1 }, 'longer than 100 years: refused'; like $@, qr/longer than the longest allowed/;
 ok !eval { Hearth::Identity::Vault::grant($store, $ann, for => '1d', note => 'x' x 201); 1 }, 'a long note refused';
@@ -169,18 +175,19 @@ $t->post_ok('/api/v1/admin/accounts/ann@example.com/vault' => $H->($adm) => json
 my $gid = $t->tx->res->json->{grant}{id}; ok $gid > 0 && !ref $gid, 'the id a number';
 $t->get_ok('/api/v1/vault' => $H->($atok))->json_is('/available' => JSON::PP::true);
 $t->post_ok("/api/v1/admin/accounts/$bob/vault" => $H->($adm) => json => { for => '0' })->status_is(201, 'by account id too')->json_is('/available_until' => undef)->json_is('/grant/ends_at' => undef);
+$t->post_ok('/api/v1/admin/accounts/bob@example.com/vault' => $H->($adm) => json => { for => '1y' })->status_is(201, 'a year over the API');
 $t->post_ok('/api/v1/admin/accounts/bob@example.com/vault' => $H->($adm) => json => { for => 90 })->status_is(201, 'a JSON number is minutes');
 is $n->(q{SELECT round(extract(epoch FROM ends_at - starts_at) / 60) FROM identity.vault_grants WHERE grant_id = ?}, $t->tx->res->json->{grant}{id}), 90;
-$t->post_ok('/api/v1/admin/accounts/bob@example.com/vault' => $H->($adm) => json => { for => '1y' })->status_is(400)->json_like('/error' => qr/not a length of time/);
+$t->post_ok('/api/v1/admin/accounts/bob@example.com/vault' => $H->($adm) => json => { for => '1z' })->status_is(400)->json_like('/error' => qr/not a length of time/);
 $t->post_ok('/api/v1/admin/accounts/bob@example.com/vault' => $H->($adm) => json => {})->status_is(400)->json_like('/error' => qr/say for how long/);
 $t->post_ok('/api/v1/admin/accounts/bob@example.com/vault' => $H->($adm) => json => { for => '1d', note => { x => 1 } })->status_is(201, 'a note that is not text is ignored');
 $t->post_ok('/api/v1/admin/accounts/nobody@example.com/vault' => $H->($adm) => json => { for => '1d' })->status_is(404);
 $t->post_ok('/api/v1/admin/accounts/ann@example.com/vault' => { %{ $H->($adm) }, 'Content-Type' => 'application/json' } => '[1]')->status_is(400);
 # list
-$t->get_ok('/api/v1/admin/vault' => $H->($adm))->status_is(200)->json_is('/total' => 4)->json_is('/realm_default' => JSON::PP::false)->json_hasnt('/status')->json_is('/limit' => 50);
-is scalar @{ $t->tx->res->json->{items} }, 4;
+$t->get_ok('/api/v1/admin/vault' => $H->($adm))->status_is(200)->json_is("/total" => 5)->json_is('/realm_default' => JSON::PP::false)->json_hasnt('/status')->json_is('/limit' => 50);
+is scalar @{ $t->tx->res->json->{items} }, 5;
 $t->get_ok('/api/v1/admin/vault?account=ann@example.com' => $H->($adm))->json_is('/total' => 1)->json_is('/items/0/email' => 'ann@example.com')->json_is('/status/email' => 'ann@example.com')->json_is('/status/available' => JSON::PP::true)->json_is('/status/enrolled' => JSON::PP::false);
-$t->get_ok('/api/v1/admin/vault?limit=2&offset=1' => $H->($adm))->json_is('/total' => 4)->json_is('/offset' => 1); is scalar @{ $t->tx->res->json->{items} }, 2, 'paged';
+$t->get_ok('/api/v1/admin/vault?limit=2&offset=1' => $H->($adm))->json_is("/total" => 5)->json_is('/offset' => 1); is scalar @{ $t->tx->res->json->{items} }, 2, 'paged';
 $t->get_ok('/api/v1/admin/vault?account=nobody@example.com' => $H->($adm))->status_is(404);
 # revoke
 $t->delete_ok('/api/v1/admin/accounts/ann@example.com/vault?note=term+ended' => $H->($adm))->status_is(200)->json_is('/revoked' => 1)->json_is('/available' => JSON::PP::false)->json_like('/said' => qr/1 grant ended; the Vault is not available/);
@@ -188,7 +195,7 @@ $t->get_ok('/api/v1/vault' => $H->($atok))->json_is('/available' => JSON::PP::fa
 $t->delete_ok('/api/v1/admin/accounts/ann@example.com/vault' => $H->($adm))->status_is(200)->json_is('/revoked' => 0)->json_like('/said' => qr/no grant was running/);
 $t->get_ok('/api/v1/admin/vault?account=ann@example.com' => $H->($adm))->json_is('/total' => 1)->json_like('/items/0/revoked_at' => qr/^\d{4}/)->json_is('/items/0/active' => JSON::PP::false, 'the history stays');
 $t->delete_ok('/api/v1/admin/accounts/nobody@example.com/vault' => $H->($adm))->status_is(404);
-is $n->(q{SELECT count(*) FROM identity.audit WHERE event = 'vault.granted' AND details->>'by' = 'root@example.com' AND details->>'via' = 'api'}), 4, 'every grant audited with who and how';
+is $n->(q{SELECT count(*) FROM identity.audit WHERE event = 'vault.granted' AND details->>'by' = 'root@example.com' AND details->>'via' = 'api'}), 5, 'every grant audited with who and how';
 is $n->(q{SELECT count(*) FROM identity.audit WHERE event = 'vault.revoked' AND details->>'note' = 'term ended'}), 1, 'the revoke too, with its note';
 # a realm without identity 034 answers 503 to the admin abilities and "not available" to the person
 {
@@ -274,12 +281,12 @@ $dbh->do('DELETE FROM identity.vault_grants');
     ($rc, $out, $err) = $run->('account', 'vault', 'grant', 'bob@example.com', '--for', '0');
     is $rc, 0; like $out, qr/with no end/;
     ($rc, $out, $err) = $run->('account', 'vault', 'list');
-    is $rc, 0, 'list'; like $out, qr/^\d+\s+ann\@example\.com\s+admin\s+\d{4}-\d\d-\d\d \S+ -> \d{4}-\d\d-\d\d \S+ · by operator · from the shell · active$/m, 'a line each'; like $out, qr/bob\@example\.com .* -> no end · by operator/;
+    is $rc, 0, 'list'; like $out, qr/^\d+\s+ann\@example\.com\s+admin\s+\d{4}-\d\d-\d\dT\S+Z -> \d{4}-\d\d-\d\dT\S+Z · by operator · from the shell · active$/m, 'a line each'; like $out, qr/bob\@example\.com .* -> no end · by operator/;
     ($rc, $out, $err) = $run->('account', 'vault', 'list', 'ann@example.com', '--json');
     is JSON::PP->new->decode($out)->{total}, 1, 'one account';
     ($rc, $out, $err) = $run->('account', 'vault', 'grant', 'ann@example.com');
     isnt $rc, 0, 'no length'; like $err, qr/say for how long/;
-    ($rc, $out, $err) = $run->('account', 'vault', 'grant', 'ann@example.com', '--for', '1y');
+    ($rc, $out, $err) = $run->('account', 'vault', 'grant', 'ann@example.com', '--for', '1z');
     isnt $rc, 0, 'a unit that is not one'; like $err, qr/not a length of time/;
     ($rc, $out, $err) = $run->('account', 'vault', 'grant', 'nobody@example.com', '--for', '1d');
     isnt $rc, 0, 'unknown'; like $err, qr/no account with the email/;

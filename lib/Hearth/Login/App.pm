@@ -1781,7 +1781,7 @@ sub vault_view ($c, $a) {
     my $l = Hearth::Identity::Vault::list($store, account_id => $a->{account_id}, limit => 5);
     return { status => $st, words => Hearth::Identity::Vault::words($st), default => $default, grants => $l->{items}, total => $l->{total}, name => Hearth::Realm::name($c->app->hearth) };
 }
-# POST /admin/accounts/vault: email, for (minutes, or units w d h m; 0 = no end), note -- the Vault is available to the account for a term
+# POST /admin/accounts/vault: email, for (minutes, or units y mo w d h m; 0 = no end), note -- the Vault is available to the account for a term
 sub admin_vault_grant ($c) {
     my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my $row = eval { Hearth::Identity::Vault::grant($c->app->store, $a->{account_id}, for => scalar($c->param('for')), note => scalar($c->param('note')), by => $c->current->{email}, via => 'page', client => $c->tx->remote_address) }
@@ -4190,7 +4190,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
 % if (my $vv = stash('vault_view')) {
 <section class="panel" id="vault"><div class="panel__head"><h2 class="panel__title"><%= $vv->{name} %> Vault</h2></div><div class="panel__body">
 <p>The Vault is <strong><%= $vv->{words} %></strong>. Enrolled: <strong><%= $vv->{status}{enrolled} ? 'yes' : 'no' %></strong> (available only says the person may enrol; what an enrolment holds is never shown here).<%= $vv->{default} ? ' The realm makes the Vault available to every account (vault.available_to_all).' : '' %></p>
-<form method="post" action="/admin/accounts/vault" class="limit"><input type="hidden" name="email" value="<%= $a->{email} %>"><span class="limit__words">Make available for</span><input class="form-input" name="for" placeholder="30d, 2w, 90 (minutes), 2d4h5m or 0 for no end" pattern="\s*(\d+\s*[wWdDhHmM]\s*)+|\s*\d+\s*" aria-label="How long the Vault is available to <%= $a->{email} %>" required><input class="form-input" name="note" maxlength="200" placeholder="note (optional)" aria-label="Note"><button type="submit" class="btn btn-sm">make available</button></form>
+<form method="post" action="/admin/accounts/vault" class="limit"><input type="hidden" name="email" value="<%= $a->{email} %>"><span class="limit__words">Make available for</span><input class="form-input" name="for" placeholder="1y, 6mo, 30d, 2w, 90 (minutes), 2d4h5m, or 0 for no end" pattern="\s*((\d+\s*([yYwWdDhHmM]|[mM][oO])\s*)+|\d+)\s*" aria-label="How long the Vault is available to <%= $a->{email} %>" required><input class="form-input" name="note" maxlength="200" placeholder="note (optional)" aria-label="Note"><button type="submit" class="btn btn-sm">make available</button></form>
 % if ($vv->{status}{available} && !$vv->{default}) {
 <form method="post" action="/admin/accounts/vault/revoke"><input type="hidden" name="email" value="<%= $a->{email} %>"><button type="submit" class="btn btn-sm btn-danger" onclick="return confirm('Take the Vault away from <%= $a->{email} %>? Nothing they locked is touched.')">Revoke</button></form>
 % }

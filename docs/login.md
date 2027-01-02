@@ -317,6 +317,14 @@ reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps
   carrying the challenge, the scope and the resource) with `state` and `iss` (RFC 9207). An account that allowed
   this client these scopes before skips the page -- unless the client sends `prompt=consent`. The page is a
   POST from a page of ours (the Origin check every form of the login has), in the realm's look.
+- **`prompt=login` and `max_age=0`** (OpenID Connect Core 3.1.2.1; the phone app sends it from its "Forgot it?" path). An
+  existing session is **not** used silently: the browser is sent to the sign-in page (the password, and the second factor
+  when the account has one and the browser is not trusted: the page's own steps), and only after that a code is issued; the
+  consent page still applies as above. The sign-in page sends the person back to the same request with `prompt=login` and
+  `max_age` taken out (other prompt words stay) and `reauth=<unix time>` put in: a request with `reauth` is answered only
+  from a session made **after** that time (and the time must be under 15 minutes old), so going back to the address with the
+  old session asks again instead of skipping or looping. It is not in the RFC 8414 metadata (`prompt_values_supported` is
+  OpenID's, not 8414's). An API token cannot do it (403).
 - **The tokens.** `POST /oauth/token`, `grant_type=authorization_code` with `code`, `redirect_uri` (as it was),
   `client_id` and `code_verifier`: the code is spent on the first try whatever happens, the verifier must hash to
   the code's challenge, the client and the URI must match; the answer is `{access_token, token_type: Bearer,
@@ -592,7 +600,7 @@ features:
       github_url: https://github.com/permittivity2/hearth-android   # the source ('' = no link)
       sha256_fingerprints: []       #   the signing certificate's SHA-256 fingerprints, for /.well-known/assetlinks.json
       entry_code:                   #   the phone app's Entry Code: how long away before it is asked again (docs/vault.md "Durations")
-        default_timeout: 15m        #     what a person starts with (minutes, or units w d h m)
+        default_timeout: 15m        #     what a person starts with (minutes, or units y mo w d h m)
         max_timeout: 28d            #     the longest a person may choose; the API's `app.entry_code` carries both as whole minutes
 realm_name: MailMasker              # top level, beside base_domain: what the realm calls itself to people (else theme.product, else the base domain)
 vault:                              # top level (docs/vault.md)

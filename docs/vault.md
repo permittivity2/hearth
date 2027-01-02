@@ -39,8 +39,7 @@ domain, which is the realm's technical name. Resolution, in one function (`Heart
 So an install that sets nothing looks exactly as before. The theme's `product` (page titles, logo alt text, footers)
 resolves through it. `hearth status` prints it (`realm mailmasker.org (MailMasker)`, and `realm_name` in `--json`), and the
 account answer carries it (`realm_name`, a string). It is up to 60 characters, no line breaks or `<>`; the doctor (the login
-feature's check) names one that is not. Like `base_domain` it is read from each node's config: put it in
-`/etc/hearth/config.d/` on the nodes that serve the login (it is not carried by `hearth export | import`).
+feature's check) names one that is not. It is carried by `hearth export | hearth import` like the theme block, so a joining node has the same name.
 
 ## Durations: minutes, or units
 
@@ -50,13 +49,13 @@ Every length of time a person or an administrator types for these settings is re
 | Typed | Means |
 |---|---|
 | `90` | 90 minutes (a plain number is minutes) |
-| `15m`, `12h`, `30d`, `4w` | units: `w` weeks, `d` days, `h` hours, `m` minutes |
-| `2d4h5m`, `1w2d`, `2D 4H` | combined, any case, spaces allowed; largest unit first, each once |
+| `15m`, `12h`, `30d`, `4w`, `6mo`, `1y` | units: `y` year (365 days), `mo` month (30 days), `w` weeks, `d` days, `h` hours, `m` **minutes** |
+| `2d4h5m`, `1w2d`, `2D 4H` | combined, any case, spaces allowed; largest unit first (`y mo w d h m`), each once; `mo` is read before `m`, so `1mo` is a month and `1m` a minute |
 | `0` | zero: where the setting allows it, "no end" / "none" |
 | `28d` | 40320 minutes |
 
-There is no month or year unit (a month is not a fixed length): `52w` or `365d`. A mistake is answered in words ("the
-duration '1y' is not a length of time: minutes (90) or units w d h m (2d4h5m, 1w)"; "longer than the longest allowed, 4
+A month is always 30 days and a year 365 (these are terms, not calendar dates): `90d`, `6mo` and `1y` work in the verbs, the admin form, the API's `for` and the entry-timeout settings. A mistake is answered in words ("the
+duration '1y' is not a length of time: minutes (90) or units y mo w d h m (1y, 6mo, 2d4h5m, 1w; m is minutes, mo is months)"; "longer than the longest allowed, 4
 weeks"), never a guess.
 
 ## The realm settings
@@ -103,7 +102,7 @@ vault:
 ## Granting availability
 
 A **grant** says: this account may enrol from `starts_at` to `ends_at` (no `ends_at` = no end). Grants add up: the Vault
-is available while any one of them is running; revoking ends every running one; the rows stay as the history.
+is available while any one of them is running; revoking ends every running one; the rows stay as the history. **To change a term, revoke and grant again.**
 
 Who: an administrator, on the account's page, over the API, or an operator on a node.
 
@@ -112,7 +111,7 @@ Who: an administrator, on the account's page, over the API, or an operator on a 
 ```
 sudo hearth account vault grant ann@example.com --for 30d --note "alpha friend"
 sudo hearth account vault grant ann@example.com --for 2w
-sudo hearth account vault grant ann@example.com --for 365d
+sudo hearth account vault grant ann@example.com --for 1y         # or 6mo, 90d, 365d
 sudo hearth account vault grant ann@example.com --for 0           # no end
 sudo hearth account vault revoke ann@example.com
 sudo hearth account vault status ann@example.com                  # available until ...; enrolled: no

@@ -14,8 +14,8 @@ use Hearth::Util ();
 #
 #   ready($s)                                  1 when identity 034 is in the database
 #   grant($s, $account_id, for => <duration text or minutes>, note =>, by =>, source =>, via =>, client =>)
-#                                              the new grant row; `for` 0 = no end; the text is Hearth::Duration's (30d, 1y is
-#                                              NOT a unit: 52w or 365d). Audited vault.granted. Dies with the reason in words.
+#                                              the new grant row; `for` 0 = no end; the text is Hearth::Duration's (30d, 1y, 6mo,
+#                                              90). Audited vault.granted. Dies with the reason in words.
 #   revoke($s, $account_id, by =>, via =>, client =>, note =>)
 #                                              how many grants were ended (every one not revoked yet, running or still to start);
 #                                              audited vault.revoked when it was more than none
@@ -49,7 +49,7 @@ sub ready ($s) {
 }
 sub _need ($s) { die "the Vault's availability is not in the realm's database yet (identity 034): an administrator runs sudo hearth apply on an identity node\n" unless ready($s) }
 
-# `for`: a duration text (minutes, or units w d h m) or whole minutes; "0" = no end. Returns minutes (0 = no end).
+# `for`: a duration text (minutes, or units y mo w d h m) or whole minutes; "0" = no end. Returns minutes (0 = no end).
 sub parse_for ($for) {
     die "say for how long: minutes (90), units (30d, 2w, 12h) or 0 for no end\n" unless defined $for && !ref $for && length $for;
     my $m = Hearth::Duration::parse_minutes($for, name => 'the length of the grant', allow_zero => 1, max => MAX_MINUTES);

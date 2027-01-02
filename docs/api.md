@@ -380,6 +380,8 @@ Claude Desktop, Settings, Connectors, add the URL. The first call's 401 starts t
 page shows the connection and disconnects it. `hearth mcp` (`docs/mcp.md`) is the other MCP server, the
 operator's, over ssh on a node: its tools are the CLI's verbs, not the account's abilities; the two do not cross.
 
+`GET /oauth/authorize` honours `prompt=login` and `max_age=0`: an existing browser session is not used silently; the person signs in again (`docs/login.md` "Apps and AI clients") before the code is issued.
+
 ## Drive, Notes, Calendar, Contacts, Search: the relay
 
 The drive, notes, calendar, contacts and search abilities do nothing themselves: each is **relayed** (`Hearth::API::Relay`) to the
@@ -1158,7 +1160,7 @@ default; the phone app's Entry Code reads them). The administrator's (second fac
 lists the grants newest first, paged (`limit`, `offset`, `active=1`; `total`, `realm_default`), with `account=<address or
 id>` only that account's and its `status` (availability now and `enrolled` yes/no: nothing else of an enrolment is
 visible); `POST /admin/accounts/<id>/vault {for, note}` answers 201 with the `grant`, the new availability and `said`
-(`for` is minutes or units `w d h m`, `0` = no end; 400 with the reason for anything else); `DELETE
+(`for` is minutes or units `y mo w d h m`, `0` = no end; 400 with the reason for anything else); `DELETE
 /admin/accounts/<id>/vault` ends every running grant (`revoked`: how many). Audited (`vault.granted`, `vault.revoked`).
 A realm without `identity/034` answers 503 to the admin abilities. hearth-cli: `vault status`, `admin vault ls [--account
 <a>]`, `admin vault grant <account> --for 30d [--note ...]`, `admin vault revoke <account>`; operator: `sudo hearth

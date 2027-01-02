@@ -39,6 +39,18 @@ hearthd (0.148.0) unstable; urgency=medium
     recorded once beside epoch 1. Clients that set up under epoch 1 are
     refused 409 chat_reset_required until they wipe and set up again. Release
     order matters: clients that set up under epoch 2 first (docs/vault.md).
+  * durations: units `mo` (30 days) and `y` (365 days) beside w d h m; `m`
+    stays minutes, `mo` is read before it, so `--for 1y`, `6mo`, `90d`, `0`
+    work in the verbs, the admin form, the API's `for` and the entry timeouts.
+  * realm_name travels with `hearth export | hearth import` (written where a
+    node has none of its own); the fleet doctor on a master notes nodes that
+    call the realm by different names (the overview row carries realm_name).
+  * `hearth account vault list|status` print UTC with a trailing Z; docs: a
+    term is changed by revoking and granting again (grants add up).
+  * OAuth /oauth/authorize honours prompt=login and max_age=0: an existing
+    session is not used silently; the person signs in again (and the second
+    factor, when the account has one) before the code; consent goes on as
+    before. The way back carries reauth=<time>; only a newer session passes.
   * tests: t/110-duration-realm.t, t/111-chat-reset-2.t, t/112-vault.t,
     cli/tests/test_vault.py; t/97-chat-reset.t stops its schema at 004.
 

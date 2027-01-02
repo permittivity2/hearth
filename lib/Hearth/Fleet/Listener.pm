@@ -297,6 +297,15 @@ sub check ($self) {
         my ($ov, $info) = Hearth::Fleet::Overview::load(cfg => $self->config->load, path => $self->overview_file);
         if (!$ov) { push @notes, 'no fleet overview yet (hearth-fleet-refresh.timer writes it within a minute; sudo hearth fleet overview --write now)' }
         elsif ((my $age = Hearth::Fleet::Overview::age($ov)) > Hearth::Fleet::Overview::OLD_AFTER) { push @problems, 'the fleet overview is ' . Hearth::Fleet::Overview::ago($age) . ' old -- hearth-fleet-refresh.timer is not refreshing it (journalctl -u hearth-fleet-refresh)' }
+        if ($ov && ref $ov->{nodes} eq 'ARRAY') {
+            # every node of the realm should call it the same (realm_name, docs/vault.md): the ones that differ are named
+            my %by;
+            push @{ $by{ $_->{realm_name} } }, ($_->{hostname} // $_->{name} // '?') for grep { ref $_ eq 'HASH' && $_->{reachable} && defined $_->{realm_name} && length $_->{realm_name} } @{ $ov->{nodes} };
+            if (keys %by > 1) {
+                my ($main) = sort { @{ $by{$b} } <=> @{ $by{$a} } || $a cmp $b } keys %by;
+                push @notes, "realm_name differs between nodes: most say '$main', but " . join('; ', map { "'$_': " . join(', ', sort @{ $by{$_} }) } grep { $_ ne $main } sort keys %by) . ' (set realm_name the same everywhere; hearth export | hearth import carries it to a joining node)';
+            }
+        }
         if ($info->{db_error}) { push @problems, "the fleet overview does not reach the realm's database: $info->{db_error}" }
         elsif ($info->{database} && $info->{file} && (!$info->{db_row} || $info->{file_at} - ($info->{db_at} // 0) > Hearth::Fleet::Overview::OLD_AFTER)) {
             push @problems, 'the fleet overview is in the file here but ' . ($info->{db_row} ? 'the realm\'s database has one ' . Hearth::Fleet::Overview::ago($info->{file_at} - $info->{db_at}) =~ s/ ago$//r . ' older' : 'not in the realm\'s database')

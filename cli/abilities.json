@@ -5796,7 +5796,7 @@
           "required" : true
         },
         {
-          "about" : "How long: minutes, or units w d h m (30d, 2d4h5m), or 0 for no end.",
+          "about" : "How long: minutes, or units y mo w d h m (1y, 6mo, 30d, 2d4h5m), or 0 for no end.",
           "in" : "body",
           "name" : "for",
           "required" : true

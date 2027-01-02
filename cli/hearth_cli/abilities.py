@@ -220,7 +220,7 @@ GROUP_HELP = {
     ("devices",): "the phones, terminals and browsers your account signed in from: ls, show, rename, rm (its sessions and tokens end), register (this profile's own device)",
     ("app-passwords",): "passwords for mail programs, calendar and contact apps and file managers, one per program: ls (and the rule on your main password there), create <name> [--scopes mail|calendar|contacts|files]...  [--device <uuid>] [--code] (printed once), rename <id> <name>, revoke <id>, require true|false [--code] (your own choice, at once; the realm requires them of nobody by default)",
     ("vault",): "your Vault: status (may you turn it on, until when, did you); the realm's name for it is in the account answer",
-    ("admin", "vault"): "who may turn a Vault on: ls [--account <address>] (the grants and the history), grant <account> --for <30d|2w|90|0> [--note ...] (0 = no end), revoke <account> (nothing locked is touched; an administrator sees only enrolled yes or no)",
+    ("admin", "vault"): "who may turn a Vault on: ls [--account <address>] (the grants and the history), grant <account> --for <1y|6mo|30d|90|0> [--note ...] (0 = no end), revoke <account> (nothing locked is touched; an administrator sees only enrolled yes or no)",
     ("notifications",): "the notifications waiting for a device: check [<device>] [--after <cursor>] [--wait <seconds>], get <uuid>, ack [<device>] <uuid>; this profile's device when none is named",
 }
 

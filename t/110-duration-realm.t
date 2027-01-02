@@ -11,20 +11,20 @@ use Hearth::Realm ();
 # ---- the parser: a table
 my @ok = (
     [ '90' => 90 ], [ '1' => 1 ], [ '0' => 0, allow_zero => 1 ], [ '15m' => 15 ], [ '2d4h5m' => 2 * 1440 + 4 * 60 + 5 ], [ '1w' => 10080 ], [ '28d' => 40320 ], [ '4w' => 40320 ],
-    [ '2D4H5M' => 3125 ], [ ' 2d 4h 5m ' => 3125 ], [ '1w2d3h4m' => 10080 + 2880 + 180 + 4 ], [ '30d' => 43200 ], [ '12h' => 720 ], [ '0d' => 0, allow_zero => 1 ], [ '007' => 7 ],
+    [ '1y' => 525600 ], [ '6mo' => 259200 ], [ '1MO' => 43200 ], [ '1M' => 1 ], [ '90d' => 129600 ], [ '1y6mo2w3d4h5m' => 525600 + 259200 + 20160 + 4320 + 240 + 5 ], [ '1mo30m' => 43230 ], [ '2D4H5M' => 3125 ], [ ' 2d 4h 5m ' => 3125 ], [ '1w2d3h4m' => 10080 + 2880 + 180 + 4 ], [ '30d' => 43200 ], [ '12h' => 720 ], [ '0d' => 0, allow_zero => 1 ], [ '007' => 7 ],
     [ '40320' => 40320, max => 40320 ], [ '1m' => 1, min => 1 ],
 );
 for my $c (@ok) { my ($in, $want, %o) = @$c; is parse_minutes($in, %o), $want, "'$in' is $want minutes" }
 is parse_minutes(90), 90, 'a number as a number too';
 my @bad = (
-    [ '' => qr/is empty/ ], [ '   ' => qr/is empty/ ], [ undef, => qr/is empty/ ], [ 'abc' => qr/is not a length of time/ ], [ '1y' => qr/is not a length of time/ ], [ '-5' => qr/is not a length of time/ ],
+    [ '' => qr/is empty/ ], [ '   ' => qr/is empty/ ], [ undef, => qr/is empty/ ], [ 'abc' => qr/is not a length of time/ ], [ '1z' => qr/is not a length of time/ ], [ '5mon' => qr/is not a length of time/ ], [ '1d1y' => qr/out of order/ ], [ '1m1mo' => qr/out of order/ ], [ '1mo1mo' => qr/twice or out of order/ ], [ '-5' => qr/is not a length of time/ ],
     [ '1.5h' => qr/is not a length of time/ ], [ '5x' => qr/is not a length of time/ ], [ '1h2d' => qr/out of order/ ], [ '1d1d' => qr/twice or out of order/ ], [ '0' => qr/cannot be zero/ ],
     [ '0m' => qr/cannot be zero/ ], [ '9999999999' => qr/is not a length of time/ ], [ '99999999w' => qr/too long/ ],
     [ '29d' => qr/longer than the longest allowed, 4 weeks/, max => 40320 ], [ '3' => qr/shorter than the smallest allowed, 5 minutes/, min => 5 ],
 );
 for my $c (@bad) { my ($in, $re, %o) = @$c; my $r = eval { parse_minutes($in, name => 'the x', %o); 1 }; ok !$r, "'" . ($in // 'undef') . "' is refused"; like $@, $re, '...with its reason' }
 unlike $@, qr/ at \S+ line \d+/, 'no file and line in a message';
-like eval { parse_minutes('abc'); 1 } ? '' : $@, qr/^the duration 'abc' is not a length of time: minutes \(90\) or units w d h m \(2d4h5m, 1w\)$/, 'the default name and the way out are in the message';
+like eval { parse_minutes('abc'); 1 } ? '' : $@, qr/^the duration 'abc' is not a length of time: minutes \(90\) or units y mo w d h m \(1y, 6mo, 2d4h5m, 1w; m is minutes, mo is months\)$/, 'the default name and the way out are in the message';
 is minutes_words(40320), '4 weeks'; is minutes_words(1500), '1 day 1 hour'; is minutes_words(0), 'no time'; is minutes_words(61), '1 hour 1 minute'; is minutes_words(15), '15 minutes';
 
 # ---- the realm's name
@@ -57,9 +57,9 @@ is_deeply Hearth::Realm::vault({ vault => { available_to_all => 0, grace => 0 } 
 
 # ---- the doctor
 is_deeply [ Hearth::Realm::problems({ base_domain => 'x.org' }) ], [], 'nothing set: nothing wrong';
-my @p = Hearth::Realm::problems({ realm_name => 'x' x 61, features => { login => { app => { entry_code => { default_timeout => '1y', max_timeout => 0, speed => 1 } } } }, vault => { available_to_all => 'maybe', grace => 'long', more => 1 } });
+my @p = Hearth::Realm::problems({ realm_name => 'x' x 61, features => { login => { app => { entry_code => { default_timeout => '1z', max_timeout => 0, speed => 1 } } } }, vault => { available_to_all => 'maybe', grace => 'long', more => 1 } });
 like join("\n", @p), qr/^realm_name must be a short text/m, 'a long realm name';
-like join("\n", @p), qr/features\.login\.app\.entry_code\.default_timeout '1y' is not a length of time/, 'a bad default';
+like join("\n", @p), qr/features\.login\.app\.entry_code\.default_timeout '1z' is not a length of time/, 'a bad default';
 like join("\n", @p), qr/features\.login\.app\.entry_code\.max_timeout cannot be zero|max_timeout.*shorter/, 'a zero maximum';
 like join("\n", @p), qr/entry_code: unknown key 'speed'/, 'a stray key';
 like join("\n", @p), qr/vault\.available_to_all must be true or false \(got 'maybe'\)/; like join("\n", @p), qr/vault\.grace 'long' is not a length/; like join("\n", @p), qr/vault: unknown key 'more'/;

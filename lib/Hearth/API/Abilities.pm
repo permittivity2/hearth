@@ -2286,9 +2286,9 @@ my @VAULT = (
     {
         id => 'vault-grant', title => 'Make the Vault available to an account', method => 'POST', path => '/admin/accounts/#id/vault', who => 'admin', status => 201,
         summary => 'The account may enrol in a Vault for a term: days, weeks, or 0 for no end.',
-        description => '`for` is minutes (`90`) or units w d h m in any combination (`30d`, `2d4h5m`, `4w`); `0` = no end. It adds a grant starting now; grants add up (the Vault is available while any is running). It does not enrol anyone: the person does that themselves. Audited (vault.granted); the account is not mailed yet.',
+        description => '`for` is minutes (`90`) or units y mo w d h m in any combination (`30d`, `2d4h5m`, `4w`); `0` = no end. It adds a grant starting now; grants add up (the Vault is available while any is running). It does not enrol anyone: the person does that themselves. Audited (vault.granted); the account is not mailed yet.',
         params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => 'ann@example.com' },
-                    { name => 'for', in => 'body', required => 1, about => 'How long: minutes, or units w d h m (30d, 2d4h5m), or 0 for no end.', example => '30d' },
+                    { name => 'for', in => 'body', required => 1, about => 'How long: minutes, or units y mo w d h m (1y, 6mo, 30d, 2d4h5m), or 0 for no end.', example => '30d' },
                     { name => 'note', in => 'body', about => 'A few words for the history, up to 200 characters.', example => 'alpha friend' } ],
         response => '{"grant": ' . $VAULT_GRANT . ', "email": "ann@example.com", "available": true, "available_until": "2027-01-31T12:00:00Z", "enrolled": false, "said": "ann@example.com: the Vault is available until 2027-01-31T12:00:00Z."}',
         notes => [ 'A length that is not one: 400 with the reason. An unknown account: 404.' ],

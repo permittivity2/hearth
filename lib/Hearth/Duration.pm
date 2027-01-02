@@ -14,9 +14,11 @@ our @EXPORT_OK = qw(parse_minutes minutes_words);
 #   max        => N      more than N minutes is refused, in words
 #   min        => N      less than N minutes is refused (zero excepted when allow_zero)
 #   name       => 'x'    what the text is, for the messages ("the entry timeout")
-# A unit may appear once, largest first (w d h m); "1h2d" is refused rather than guessed at.
+# A unit may appear once, largest first (y mo w d h m); "1h2d" is refused rather than guessed at. `m` is MINUTES, `mo` is
+# months: 30 days (43200 minutes); `y` is 365 days (525600 minutes). "5mon" or "1M" as months is not guessed: `mo` only
+# (case-insensitive, so "1M" is one minute, not a month).
 
-use constant PER => { w => 10080, d => 1440, h => 60, m => 1 };
+use constant PER => { y => 525600, mo => 43200, w => 10080, d => 1440, h => 60, m => 1 };
 
 sub parse_minutes ($text, %o) {
     my $name = $o{name} // 'the duration';
@@ -26,13 +28,13 @@ sub parse_minutes ($text, %o) {
     if ($t =~ /^\d{1,9}$/) { $n = $t + 0 }
     else {
         my $rest = $t =~ s/\s+//gr;
-        die "$name '$text' is not a length of time: minutes (90) or units w d h m (2d4h5m, 1w)\n" unless $rest =~ /^(?:\d{1,9}[wdhm])+$/;
+        die "$name '$text' is not a length of time: minutes (90) or units y mo w d h m (1y, 6mo, 2d4h5m, 1w; m is minutes, mo is months)\n" unless $rest =~ /^(?:\d{1,9}(?:mo|[ywdhm]))+$/;
         my ($total, $last) = (0, 99);
-        my @order = qw(w d h m);
-        while ($rest =~ /(\d{1,9})([wdhm])/g) {
+        my @order = qw(y mo w d h m);
+        while ($rest =~ /(\d{1,9})(mo|[ywdhm])/g) {
             my ($v, $u) = ($1 + 0, $2);
             my ($i) = grep { $order[$_] eq $u } 0 .. $#order;
-            die "$name '$text': the unit $u comes twice or out of order (write the largest first: w d h m)\n" if $i <= ($last == 99 ? -1 : $last);
+            die "$name '$text': the unit $u comes twice or out of order (write the largest first: y mo w d h m)\n" if $i <= ($last == 99 ? -1 : $last);
             $last = $i;
             $total += $v * PER->{$u};
         }

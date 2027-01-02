@@ -730,6 +730,18 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     Hearth::Fleet::Overview::write(Hearth::Fleet::Overview::build(answers => [], features => [], now => time), $ENV{HEARTH_FLEET_OVERVIEW});
     $c = $mod->check;
     is_deeply $c->{notes}, [], 'no notes once the master has asked, a key is here and the overview is fresh';
+    # realm_name (docs/vault.md): nodes that call the realm by different names are noted, naming the odd ones out
+    {
+        my $o = Hearth::Fleet::Overview::build(answers => [], features => [], now => time);
+        $o->{nodes} = [ map { { hostname => $_->[0], reachable => 1, realm_name => $_->[1] } } [ 'hearth-a', 'MailMasker' ], [ 'hearth-b', 'MailMasker' ], [ 'hearth-c', 'Old Name' ], [ 'hearth-d', undef ] ];
+        delete $_->{realm_name} for grep { !defined $_->{realm_name} } @{ $o->{nodes} };
+        Hearth::Fleet::Overview::write($o, $ENV{HEARTH_FLEET_OVERVIEW});
+        is_deeply $mod->check->{notes}, ["realm_name differs between nodes: most say 'MailMasker', but 'Old Name': hearth-c (set realm_name the same everywhere; hearth export | hearth import carries it to a joining node)"], 'one node with another name: a note naming it (a node that says nothing is not counted)';
+        $o->{nodes}[2]{realm_name} = 'MailMasker';
+        Hearth::Fleet::Overview::write($o, $ENV{HEARTH_FLEET_OVERVIEW});
+        is_deeply $mod->check->{notes}, [], 'all alike: no note';
+        Hearth::Fleet::Overview::write(Hearth::Fleet::Overview::build(answers => [], features => [], now => time), $ENV{HEARTH_FLEET_OVERVIEW});
+    }
     Hearth::Fleet::Overview::write(Hearth::Fleet::Overview::build(answers => [], features => [], now => time - 1800), $ENV{HEARTH_FLEET_OVERVIEW});
     $c = $mod->check;
     like $c->{problems}[-1], qr/^the fleet overview is 30 min ago old -- hearth-fleet-refresh\.timer is not refreshing it/, 'an overview half an hour old: the timer is not running it';

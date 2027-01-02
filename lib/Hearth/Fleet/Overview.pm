@@ -150,6 +150,7 @@ sub _node_row ($a, $now) {
     my $healthy = $d->{error} ? undef : $d->{healthy} ? 1 : 0;
     push @warn, "doctor: $d->{error}" if $d->{error};
     return { %row, hostname => $s->{hostname}, hearthd => $s->{hearth} // $pin->{hearthd}, base_domain => $s->{base_domain}, realm => $s->{realm} // $s->{base_domain},
+             (defined $s->{realm_name} ? (realm_name => $s->{realm_name}) : ()),     # what the node calls the realm (docs/vault.md): the masters' doctor notes a node that differs
              reachable => _bool(1), error => undef, ok => _bool($s->{ok}), healthy => (defined $healthy ? _bool($healthy) : undef),
              (map { $_ => $s->{$_} } grep { defined $s->{$_} } qw(ram_mb ram_avail_mb disk_avail_mb uptime_seconds)),
              vips => (ref $s->{vips} eq 'ARRAY' ? $s->{vips} : []),      # the floating addresses the node reports: { feature, address, held } (docs/redundancy.md)

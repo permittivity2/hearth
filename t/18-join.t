@@ -260,6 +260,18 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
     my @och = with_env($o, sub { Hearth::Join->new(cli => cli_for("$o/hearth.conf", "$o/features"))->import_bundle($bundle) });
     is scalar(grep { m{^wrote \Q$o\E/theme/} } @och), 3, 'the three files written there too'; ok !(grep { /^theme: / } @och), 'the theme block is not written over one of its own' or diag explain \@och;
     ok !-e "$o/config.d/theme.yml", 'no theme.yml'; is with_env($o, sub { Hearth::Config->new(conf_path => "$o/hearth.conf")->load })->{theme}{product}, 'Our Name', 'its own block kept';
+    # realm_name travels like the theme block: exported when set, written where the node has none, never over its own
+    ok !exists $tb->{realm_name}, 'no realm_name set: none exported';
+    spew_atomic("$a/config.d/realm.yml", "realm_name: MailMasker\n");
+    my $rb = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    is YAML::XS::Load($rb)->{realm_name}, 'MailMasker', 'the bundle carries realm_name';
+    my @rch = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($rb) });
+    is scalar(grep { /^realm_name: MailMasker written to \Q$n\E\/config\.d\/realm-name\.yml$/ } @rch), 1, 'import writes it' or diag explain \@rch;
+    is with_env($n, sub { Hearth::Config->new(conf_path => "$n/hearth.conf")->load })->{realm_name}, 'MailMasker', 'and it is config there now';
+    is scalar(grep { /^realm_name/ } with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($rb) })), 0, 'again: nothing';
+    my @och2 = with_env($o, sub { Hearth::Join->new(cli => cli_for("$o/hearth.conf", "$o/features"))->import_bundle($rb) });
+    is scalar(grep { /^realm_name/ } @och2), 1, 'a node without its own gets it';
+    unlink "$a/config.d/realm.yml"; unlink "$o/config.d/realm-name.yml";
     # a path in a bundle that climbs or hides is left out
     my $junk = YAML::XS::Load($bundle);
     $junk->{theme_files} = { '../evil' => { text => 'x' }, '.hidden/x' => { text => 'x' }, 'default/../../x' => { text => 'x' }, '/abs' => { text => 'x' }, 'default/.x' => { text => 'x' }, 'ok/fine.css' => { text => 'y' }, 'default/nothing' => { size => 3 } };

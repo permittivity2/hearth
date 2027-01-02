@@ -43,7 +43,7 @@ require Mojo::Util;
     sub find_by_id ($self, $id) { my $a = $self->{accounts}{$id} or return undef; return { %$a } }
     sub password_hash ($self, $id) { return $self->{accounts}{$id}{hash} }
     sub roles_of ($self, $id) { return grep { length } split /,/, $self->{accounts}{$id}{roles} // '' }
-    sub create_session ($self, %s) { $self->{sessions}{ $s{session_id} } = { %s, expires_at => '2027-01-01 00:00:00+00', created_at => 'now', last_seen_at => 'now' }; $self->_audit($s{account_id}, 'login.ok', {}); 1 }
+    sub create_session ($self, %s) { $self->{sessions}{ $s{session_id} } = { %s, expires_at => '2027-01-01 00:00:00+00', created_at => 'now', created_epoch => time, last_seen_at => 'now' }; $self->_audit($s{account_id}, 'login.ok', {}); 1 }
     sub session ($self, $id) { my $s = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{ $s->{account_id} }; return undef unless $a->{status} eq 'active';
                                return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles}, recovery_email => $a->{recovery_email} } }
     sub touch_session ($self, $id) { 1 }
@@ -220,6 +220,39 @@ $L->get_ok($auth->(state => 'again'))->status_is(302)->header_like(Location => q
 my ($CODE2) = $L->tx->res->headers->location =~ /code=([A-Za-z0-9]+)/;
 $L->get_ok($auth->(prompt => 'consent'))->status_is(200)->text_is('h1' => 'Allow Claude?', 'prompt=consent asks again');
 $L->get_ok($auth->(scope => 'read', client_id => $LOOP, redirect_uri => 'http://127.0.0.1:8765/cb'))->status_is(200, 'another client: its own consent page');
+# prompt=login / max_age=0: the session is not used silently; the person signs in again, then the code (consent covers it: no page)
+{
+    $store->{sessions}{$_}{created_epoch} -= 100 for keys %{ $store->{sessions} };          # every session so far is a little old
+    for my $ask ([ prompt => 'login' ], [ max_age => '0' ], [ prompt => 'login consent' ]) {
+        $L->get_ok($auth->(@$ask))->status_is(302)->header_like(Location => qr{^/login\?next=%2Foauth%2Fauthorize%3F}, "$ask->[0]=$ask->[1]: not used silently: the sign-in page");
+        my ($next) = Mojo::Util::url_unescape(($L->tx->res->headers->location =~ /next=([^&]*)/)[0]);
+        unlike $next, qr/prompt=login|max_age/, 'the way back has neither'; like $next, qr/reauth=\d{10}/, 'but a reauth time';
+        like $next, qr/prompt=consent/, 'the other prompt word stays' if $ask->[1] =~ /consent/;
+        like $next, qr/code_challenge=\Q$CH\E/, 'and the whole request';
+    }
+    $L->get_ok($auth->(prompt => 'login'));
+    my ($again) = Mojo::Util::url_unescape(($L->tx->res->headers->location =~ /next=([^&]*)/)[0]);
+    $L->get_ok($again)->status_is(302)->header_like(Location => qr{^/login\?next=}, 'going back with the OLD session asks again (no skip, no loop)');
+    my ($again2) = Mojo::Util::url_unescape(($L->tx->res->headers->location =~ /next=([^&]*)/)[0]);
+    my ($t1) = $again =~ /reauth=(\d+)/; my ($t2) = $again2 =~ /reauth=(\d+)/; ok $t2 >= $t1, 'with a fresh reauth time';
+    $L->get_ok($auth->(reauth => time - 3600))->status_is(302)->header_like(Location => qr{^/login\?next=}, 'a reauth that is old: asked again');
+    $L->get_ok($auth->(reauth => 'soon'))->status_is(302)->header_like(Location => qr{^/login\?next=}, 'a reauth that is no time: asked again');
+    $L->get_ok($auth->(reauth => time + 3600))->status_is(302)->header_like(Location => qr{^/login\?next=}, 'one in the future: asked again');
+    sleep 1;        # the new session is made after the request (whole seconds)
+    $L->post_ok('/login' => \%from => form => { email => 'ann@example.com', password => 'open sesame', next => $again2 })->status_is(302)->header_like(Location => qr{^/oauth/authorize\?}, 'signed in again: back to the request');
+    $L->get_ok($again2)->status_is(302)->header_like(Location => qr/^\Q$CB\E\?code=[A-Za-z0-9]{48}&iss=.*state=xyz$/, 'the code is issued (the consent covers it)');
+    $L->get_ok($auth->(prompt => 'login', state => 'third'))->status_is(302)->header_like(Location => qr{^/login\?next=}, 'the next prompt=login asks again');
+    sleep 1;
+    $L->post_ok('/login' => \%from => form => { email => 'ann@example.com', password => 'open sesame', next => '/account' })->status_is(302);     # keep a session for the tests below
+    # a stranger with prompt=login: sign in, and the way back does not loop
+    my $X = Test::Mojo->new($L->app); $X->ua->max_redirects(0);
+    $X->get_ok($auth->(prompt => 'login'))->status_is(302)->header_like(Location => qr{^/login\?next=.*reauth%3D\d+}, 'a stranger: the sign-in page, the way back already carries reauth');
+    my ($xn) = Mojo::Util::url_unescape(($X->tx->res->headers->location =~ /next=([^&]*)/)[0]);
+    unlike $xn, qr/prompt=login/, 'no prompt=login on the way back';
+    sleep 1;
+    $X->post_ok('/login' => \%from => form => { email => 'ann@example.com', password => 'open sesame', next => $xn })->status_is(302);
+    $X->get_ok($xn)->status_is(302)->header_like(Location => qr/^\Q$CB\E\?code=/, 'after the sign-in: the code, no loop');
+}
 # an API token is no way to consent
 $store->{tokens}{'p' x 48} = { kind => 'personal', client_id => 'hearth-api', account_id => 1, scope => 'write', name => 'laptop', expires => 2_000_000_000 };
 {
