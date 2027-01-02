@@ -105,16 +105,16 @@ account may use (`docs/api.md`). hearth-cli turns each ability into a command an
 ## test suite
 The tests in `t/` (and `cli/tests/`): the Perl and Python tests of Hearth itself, nothing to do with a realm.
 
-# Signing in, and the keys of chat
+# Signing in, the Entry Code and the Vault
 
-How a person gets in, and what protects chat. Some of what follows is planned, not built yet; each entry says which.
-Words a person reads on a screen are the ones in **bold** below; older code and documents say other words for some of
-them (noted in each entry).
+How a person gets in, what opens the phone app, and what the optional Vault protects. Some of it is planned, not built
+yet; each entry says which. Words a person reads on a screen are the ones in **bold**; older code and documents say other
+words for some of them (noted in each entry).
 
 ## password
-The account's password. The realm's server checks it when the person signs in. It is never used to decrypt chat: the
-**four words** are a different secret, and the server never sees them. (When an account also has **app passwords**, its
-password is the **main password**.)
+The account's password. The realm's server checks it when the person signs in. It is never used to decrypt chat or
+anything in a Vault: the **four words** are a different secret, and the server never sees them. (When an account also has
+**app passwords**, its password is the **main password**.)
 
 ## sign-in
 Proving to the realm that you are the account: the **password**, then the **second factor** when the account has one. It
@@ -122,58 +122,96 @@ gives a browser, phone or terminal a session with the realm's server. It has not
 
 ## second factor
 A code from an authenticator app, a code mailed to a confirmed recovery address, or a **recovery code**, asked at sign-in
-from a device the account does not trust yet. Required for administrators. Not the same as the **four words**.
+from a device the account does not trust yet. Required for administrators and for enrolling in a **Vault**.
 
 ## recovery codes
 A short list of one-time codes made when the second factor is enrolled, for when the authenticator is lost. They open the
-account's sign-in. They are not the four words and do not decrypt chat.
+account's sign-in. They are not the four words and do not open a Vault.
+
+## realm name
+What a realm calls itself to people: `MailMasker` for the realm mailmasker.org. Pages, apps and messages use it (the page
+titles, the logo text, "MailMasker Vault"). An administrator sets it (`realm_name` in the config; planned, and the existing
+`theme.product` is its fallback, and the base domain the last fallback). Not the same as the **base domain**, which is the
+realm's technical name.
+
+## Vault
+The optional, stronger protection an account may turn on. On screen it is called **`<realm name>` Vault** ("MailMasker
+Vault"), never "Hearth Vault". In a Vault, what is stored on the realm's servers is locked with a key only the person can
+make, the **root key**, from their **four words**: the **operator** cannot read it, and no one can get it back for the
+person. What a Vault covers: **chat** (its history survives losing every device) and **files** in a Vault folder (first
+version); **mail** comes later and cannot be read by ordinary mail programs without a bridge; contacts and calendars cannot be
+locked this way (the server must read them). A Vault protects what is stored, not mail on its way in: incoming mail reaches
+the realm as readable text and is locked the moment it lands. Planned. (Older documents call this "full security at rest".)
+Chat itself does not need a Vault: chat is end-to-end private for every account (see **device key**).
+
+## vault availability
+Whether an account **may** turn its Vault on: the realm makes it **available** to the account for a term, given by an
+administrator (days, months, years, or `0` for no end) or, later, by a payment. Available is not the same as **enrolled**:
+availability only allows the person to enrol. Say "available until", never "bought" or "owned" (a realm makes things
+available; it is the same wording as a **lease**). When the term ends the person's locked data stays readable with the four
+words; what ends is enrolling and new locking (docs/vault.md, planned). A realm may make the Vault available to everyone.
+
+## enrolled (in a Vault)
+The account has turned its Vault on: it has a second factor and recovery codes, and has made, saved and proved it has its
+**four words**. Only the person decides to enrol. Planned.
 
 ## four words
-Four random words Hearth generates for a person when chat is set up (shown as **your four words**). They are the only key to
-the person's chats: Hearth cannot reset them and the realm's server never has them. Older code and documents call them the
-**passcode** (or the root key); pages people read say **words**. The same words are typed to add a device when none of the
-person's other devices can approve it, and after everything is lost. About 51 bits, stretched with a slow memory-hungry
-function (Argon2id, 256 MiB), which is what keeps them safe without a server-side secret. (`docs/chat.md` "Strict setup".)
+Four random words Hearth generates for a person **when they enrol in a Vault** (shown as **your four words**). They are the
+only key to the Vault: the realm cannot reset them and its server never has them. Older code and documents call them the
+**passcode**; pages people read say **words**. They are typed rarely: to add a device that no other device of the person can
+approve, and after everything is lost. About 51 bits, stretched with a slow memory-hungry function (Argon2id, 256 MiB), which
+is what keeps them safe without a server-side secret. (Built today for chat: docs/chat.md "Strict setup". Planned: moved to
+the Vault enrolment.)
 
 ## root key
-The key the **four words** derive: it protects a person's chat keys on a device and in the person's backups. It belongs to
-**chat only** today; nothing else in Hearth is encrypted with it. Not shown to people: they see "your four words".
+The key the **four words** derive. It locks what a **Vault** holds on the servers and the person's backups. It is never shown
+to people (they see "your four words") and never sent to the server.
 
 ## recovery sheet
-The printed page (or a PDF to print) with the **four words** and the same words as a QR code, made when chat is set up.
-Planned: it can also carry the **recovery codes** of the second factor, so one sheet holds what an account needs.
+The printed page (or a PDF to print) with the **four words** and the same words as a QR code, made when a Vault is enrolled.
+It can also carry the second factor's **recovery codes**, so one sheet holds what the account needs.
 
 ## device key
-A key a phone keeps in its secure hardware (the Android Keystore, the iPhone's Keychain) and a computer keeps in its keyring,
-so that a device can open chat again without anyone typing the **four words** every time. Phones use one today for the
-cached unlock; the terminal's keyring use is planned. Only this device can use it; it is never sent anywhere.
+A key a device keeps in its secure hardware (the Android Keystore, the iPhone's Keychain), a browser keeps as a key the page
+cannot read out (WebCrypto), and a computer keeps in its keyring. It locks the chat data stored on that one device, so chat
+is private and unreadable to anyone who copies the device's files, **without the person typing anything**. It is never sent
+anywhere. Losing the device loses its copy of chat unless the account is in a **Vault** (which keeps a locked copy of the
+history) or another of the person's devices can approve a new one.
 
-## chat unlock
-Making one device's chat data readable for a while: after the person unlocks, chat opens without asking again until the
-**unlock window** ends, the computer restarts, or the person locks chat. It applies to **chat only**: mail, drive and
-calendars are held by the server and are not locked this way. Not to be confused with unlocking a **lock**ed account,
-and not the same as the **app lock**.
+## Entry Code
+The code that opens the **phone app**, the whole app (mail, drive, chat): **nothing else opens it**, not even the phone's Face
+ID or fingerprint. Phones only; a browser and the terminal do not have one. It is a **gate**, not encryption: what protects
+the data on the phone is the **device key**. The person chooses one of: 4 to 32 characters; 4 to 10 pictures picked in order
+from a grid of animals, of cars or of food; the grids are 24 pictures each and every picture has a spoken name for screen
+readers. Forgetting it loses nothing: signing in again with the password (and second factor) lets the person choose a new one.
+It is asked again after a time away (`entry timeout`), after the phone restarts, and after a **hidden lock**. Planned.
+(Today's app lock: Face ID or the phone's lock, chosen in Settings.)
 
-## unlock window
-How long a **chat unlock** lasts. Today a choice of presets (every time the app opens, daily, weekly). Planned: any length,
-typed as minutes or with units (`90`, `2d4h5m`; `w`, `d`, `h`, `m`); each realm sets a **default** (1 week) and a
-**maximum** (28 days); and for the first two days after chat is set up the window is a day, so the person types the words
-again while they still remember them, then it follows the setting. A restart always needs the words.
+## entry timeout
+How long the phone app stays open after the person leaves it before the **Entry Code** is asked again. Typed in minutes or
+with units (`90`, `2d4h5m`; `w`, `d`, `h`, `m`). The realm sets a **default** (15 minutes) and a **maximum** (28 days); the
+person may choose any length up to the maximum in Settings. Planned.
 
-## app lock
-The lock on the whole Hearth app on a phone: Face ID, a fingerprint or the phone's own lock, asked when the app opens.
-It keeps someone who picks up an unlocked phone out of mail, drive and chat alike. It is not the **chat unlock**: the
-chat unlock is the chat's own encryption layer and works inside it. (Today the Android app has an app lock; the iPhone's
-is off by default.)
+## wrong-code wait
+What a wrong **Entry Code** costs: three wrong tries in a row wait 10 minutes; each further wrong try waits longer -- 1
+hour, 12 hours, 1 day, 1 week, 1 month, 1 year, 10 years, 100 years. A right code starts the count again. It keeps a
+curious friend out; it is not the protection of the data. Anyone who knows the password can choose a new code at once.
+
+## hidden lock
+A spot in the phone app, never labelled, where a long press locks the app at once (the keys leave memory and the next
+opening asks for the **Entry Code**): for when a phone has to be handed over. Settings say where it is. The app's
+picture in the phone's recent-apps list is blank while locked, and a notification shows no message text while locked.
 
 ## set up chat, add a device, start again
-**Set up chat**: the first time, with new **four words**. **Add a device**: one more phone, browser or terminal of the same
-person, with the same chats (planned: approved from a device already set up by scanning a QR code; until then, by typing
-the four words). **Start again**: erase this device's chats and make new words; earlier chats cannot be read afterwards.
+**Set up chat**: the first time; nothing to type, the device key is made by the device. **Add a device**: one more phone,
+browser or terminal of the same person, with the same chats (planned: approved from a device already set up by scanning a QR
+code; in a Vault also by typing the four words). **Start again**: erase this device's chats and make a new identity; earlier
+chats cannot be read afterwards.
 
 ## reset
 The one-time wipe of every chat setup made during the alpha, done by the upgrade to hearthd 0.147.0 (`hearth chat
-reset-status` says when). Every device shows "Chat has been reset. Set it up again." and starts fresh.
+reset-status` says when). Every device shows "Chat has been reset. Set it up again." and starts fresh. (One more is planned
+for the move to device keys; only the two test accounts have chat.)
 
 ## chat identity
 The key pair that makes a person's chats theirs: other people's devices trust it. One per account; each of the account's
@@ -181,6 +219,6 @@ The key pair that makes a person's chats theirs: other people's devices trust it
 
 ## operator
 The person who runs a realm: the one who installs and upgrades Hearth and holds the administrator role. The operator
-cannot read chats: the server holds only scrambled copies and never has the **four words**. One caveat: in a browser the
-chat's code is the page the realm serves, so a browser has to trust its operator; the phone apps and the terminal client
-do not.
+cannot read chats: the server holds only scrambled copies and never has a device's key or the **four words**. One caveat:
+in a browser the chat's code is the page the realm serves, so a browser has to trust its operator; the phone apps and the
+terminal client do not.
