@@ -2,6 +2,6 @@
 core_commit e017f37d96eb24490e6ec3b7b193dcdc973bcb0e
 core_repo https://github.com/permittivity2/hearth-chat-core
 core_version 0.3.0
-ci_run local-build
+ci_run 53234598807
 sha256 6dfdb8080b08b8d498fd6e5bab42038c6442d308b24dbbd8b607c002cf319221 hearth_chat_wasm.js
-sha256 41899070ff64f3b9a0a8e4a504828bb910760b5de597196fbbed9ed52aaec760 hearth_chat_wasm_bg.wasm
+sha256 df55e56a383a34f646b7e09293ae7a015f53f752b6ad4d82563b74ec1d846487 hearth_chat_wasm_bg.wasm
