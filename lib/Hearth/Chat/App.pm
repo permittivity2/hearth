@@ -183,6 +183,7 @@ use Mojo::IOLoop;
 use Mojo::JSON ();
 use Hearth;
 use Hearth::Util qw(errmsg);
+use Hearth::Realm;
 
 sub healthz ($c) {
     my $live = $c->app->{live};
@@ -197,7 +198,7 @@ sub healthz ($c) {
 sub index ($c) {
     my $web = $c->app->web;
     return $c->render('index', soon => Hearth::Chat::App::SOON) unless $web->present;
-    return $c->render('shell', entry_sri => $web->sri(Hearth::Chat::Web::ENTRY), css_sri => $web->sri('app.css'), version => $web->version->{version} // '');
+    return $c->render('shell', entry_sri => $web->sri(Hearth::Chat::Web::ENTRY), css_sri => $web->sri('app.css'), version => $web->version->{version} // '', realm_name => Hearth::Realm::name($c->app->hearth));
 }
 # the placeholder's few lines of style, as a file (the policy allows no inline style)
 sub page_css ($c) {
@@ -791,7 +792,7 @@ __DATA__
 % my $me = current();
 <%= theme_header app => 'Chat', email => ($me ? $me->{email} // '' : ''), home => '/' %>
 <div class="app__body"><main class="app__main">
-<div id="chat-app" data-api="/api" data-live="/api/live" data-version="<%= $version %>" data-address="<%= $me ? lc($me->{email} // '') : '' %>"></div>
+<div id="chat-app" data-api="/api" data-live="/api/live" data-version="<%= $version %>" data-realm-name="<%= $realm_name %>" data-address="<%= $me ? lc($me->{email} // '') : '' %>"></div>
 <noscript><p class="chat-noscript">Chat runs in the browser and needs JavaScript. For the strongest privacy use the app.</p></noscript>
 </main></div>
 <%= theme_footer %>

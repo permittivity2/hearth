@@ -1,5 +1,18 @@
 hearthd (0.148.0) unstable; urgency=medium
 
+  * chat on the device key (chat core 0.3.0; docs/chat.md "Setting chat up:
+    one button"): the web client's first use is one sentence and one button,
+    nothing typed; the device key is wrapped by a non-extractable WebCrypto
+    key in the browser and opens the store by itself; the lock screens, the
+    lock settings and the wrong-try code are gone; the four-word ceremony,
+    the recovery sheet and the animal grid wait in src/vault-enrolment.js for
+    the Vault; a reset (greater reset_epoch, chat_reset_required, an
+    old-format store, a lost key) wipes the store and the wrapped key. The
+    chat shell carries data-realm-name for the first-use sentence.
+  * python3-hearth-chat / hearth-cli chat: setup asks nothing; unlock, lock,
+    lock-settings and passcode print a note and exit 0; words and wipe-local
+    are new; exit 5 = reset, exit 3 = key missing (start-again asks before
+    erasing). Depends: hearth-chat (>= 0.3.0).
   * realm name (docs/vault.md "The realm's name"): a new top-level setting
     `realm_name` (MailMasker); what the realm calls itself to people. One
     function, Hearth::Realm::name: realm_name, else theme.product, else the

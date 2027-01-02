@@ -349,7 +349,7 @@ my $sri = 'sha256-' . encode_base64(Digest::SHA::sha256($files{'app.js'}), '');
 $p->get_ok('/' => H('bob'))->status_is(200)->element_exists('#chat-app', 'the shell')->element_exists_not('p.soon')
   ->element_exists(qq{script[type="module"][src="/app/app.js"][integrity="$sri"]}, 'the entry with its integrity hash from the manifest')
   ->element_exists('link[href="/app/app.css"][integrity]', 'the client\'s stylesheet with its hash')
-  ->element_exists('#chat-app[data-address="bob@example.com"]', 'the signed-in address for the client')->element_exists('header.topbar', 'the realm\'s header');
+  ->element_exists('#chat-app[data-address="bob@example.com"]', 'the signed-in address for the client')->element_exists('#chat-app[data-realm-name="example.com"]', 'the realm name for the first-use sentence (realm_name, else the theme product, else the base domain)')->element_exists('header.topbar', 'the realm\'s header');
 $html = $p->tx->res->body;
 unlike $html, qr/<script(?![^>]*\bsrc=)/i, 'the shell: no inline script either';
 $p->get_ok('/app/app.js' => H('bob'))->status_is(200)->content_is($files{'app.js'})->content_type_like(qr{javascript})->header_like('Content-Security-Policy' => qr/default-src 'none'/);
