@@ -76,7 +76,7 @@ ${man.has('app.css') ? `<link rel="stylesheet" href="/app/app.css" integrity="${
   </div>
 </header>
 <div class="app__body"><main class="app__main">
-<div id="chat-app" data-api="/api" data-live="/api/live" data-version="${esc(version)}" data-address="${esc(me)}"></div>
+<div id="chat-app" data-api="/api" data-live="/api/live" data-version="${esc(version)}" data-address="${esc(me)}" data-vault-preview="1"></div>
 <noscript><p class="chat-noscript">Chat runs in the browser and needs JavaScript. For the strongest privacy use the app.</p></noscript>
 </main></div>
 <footer class="appfoot">Product of Silver Linings, LLC - <a href="https://projects.silverliningsllc.com/">https://projects.silverliningsllc.com/</a></footer>

@@ -13,7 +13,7 @@ let wasmSha = null;
 const emit = (event, data) => self.postMessage({ event, data });
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 
-async function start({ api, live: livePath, address, bootId, label, sessionSecret }) {
+async function start({ api, live: livePath, address, label }) {
   const res = await fetch('hearth_chat_wasm_bg.wasm', { cache: 'no-cache' });
   if (!res.ok) throw new Error(`the chat module could not be loaded (${res.status})`);
   const bytes = await res.arrayBuffer();
@@ -21,10 +21,10 @@ async function start({ api, live: livePath, address, bootId, label, sessionSecre
   await init({ module_or_path: bytes });
   if (w.self_test() !== 'ok') throw new Error('the chat module failed its own test');
   const idb = await Idb.open(address);
-  engine = new Engine({ w, api: new Api({ base: api }), idb, boot: bootId, address, emit, label });
+  engine = new Engine({ w, api: new Api({ base: api }), idb, address, emit, label });
   live = new Live({ url: livePath, engine, emit });
   self.addEventListener('online', () => live.wake());
-  const info = await engine.run(() => engine.open({ sessionSecret }));
+  const info = await engine.run(() => engine.open());
   return { ...info, core: w.core_version() };
 }
 
@@ -35,9 +35,6 @@ const OPS = {
   existingIdentity: () => engine.run(() => engine.existingIdentity()),
   create: (a) => engine.run(() => engine.create(a)),
   register: (a) => engine.run(() => engine.register(a).then(() => engine.info())),
-  unlock: (a) => engine.run(() => engine.unlock(a.kind, a.text)),
-  resume: () => engine.run(() => engine.resume()),
-  lock: () => { live?.stop(); return engine.run(() => engine.lock()); },
   startLive: () => { live.start(); return true; },
   wake: () => { live?.wake(); return true; },
   conversations: () => engine.run(() => engine.conversations()),
@@ -62,12 +59,10 @@ const OPS = {
   settings: () => engine.run(() => engine.settings()),
   setSettings: (a) => engine.run(() => engine.setSettings(a)),
   devices: () => engine.run(() => engine.devices()),
-  lockSettings: () => engine.run(() => engine.lockSettings()),
-  setLock: (a) => engine.run(() => engine.setLock(a)),
-  changePasscode: (a) => engine.run(() => engine.changePasscode(a)),
   search: (a) => engine.run(() => engine.search(a.q)),
   forget: () => { live?.stop(); return engine.run(() => engine.forget()); },
-  // the words come ONLY from the core (never made up in the page); the core also checks, normalises and lays out the sheet
+  // VAULT ENROLMENT (V2b), not part of chat setup any more: the words come ONLY from the core (never made up in the page);
+  // the core also checks, normalises and lays out the sheet
   generateWords: () => JSON.parse(w.generate_passcode_words()),
   normalizeWords: (a) => { try { return { ok: true, text: w.normalize_passcode_words(a.text), count: w.check_passcode_words_shape(a.text) }; } catch { return { ok: false }; } },
   recoverySheet: (a) => JSON.parse(w.recovery_sheet(JSON.stringify(a.words), a.address, a.date)),

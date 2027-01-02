@@ -6,10 +6,9 @@
 // Types refuse them anyway), no inline style, no message text in a URL, a title, a notification or the console, and
 // nothing in localStorage but two non-secret preferences (notifications on/off, the last tab).
 import { h, append, clear, icon, timeShort, dayLabel, clock, duration, svgEl } from './ui.js';
-import { ANIMALS, animalLabel, WEB_RULES, problem, canonical, shuffle } from './passcode.js';
-import { t, sheetDate } from './words.js';
-import { animalSvg } from './animals.js';
+import { t, tf } from './words.js';
 import * as QR from './qr.js';
+import { vaultEnrolment } from './vault-enrolment.js';
 import { ALPHA_NOTICE, ALPHA_LINK, ALPHA_PAGE } from './alpha.js';
 
 const root = document.getElementById('chat-app');
@@ -20,12 +19,14 @@ const cfg = {
   version: D.version || '',
   address: (D.address || '').trim().toLowerCase(),
   realm: location.hostname.replace(/^chat\./, ''),
+  vaultPreview: D.vaultPreview === '1',
 };
+// the realm's own name ("MailMasker"): the server's `realm_name` when the chat shell carries it (data-realm-name), else the
+// theme's product as the shell's logo names it, else the base domain
+cfg.realmName = (D.realmName || '').trim() || (document.querySelector('.topbar__logo')?.getAttribute('alt') || '').trim() || cfg.realm;
 const APP_BASE = new URL('./', import.meta.url);
 const baseTitle = document.title || 'Chat';
 const PREF_NOTIFY = 'hearth-chat-notify';
-// the cached unlock's secret (daily / weekly windows): sessionStorage only, never IndexedDB, gone with the browser session
-const SECRET_KEY = 'hearth-chat-session-secret';
 const prefs = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* private mode */ } },
@@ -38,6 +39,10 @@ const S = {
 };
 let cleanups = [];
 const onCleanup = (f) => cleanups.push(f);
+let uid = 0;
+const nid = (p) => `${p}-${++uid}`;
+// the Vault's words and animal grid: in the tree and tested, shown only on the preview route until V2b
+const vault = vaultEnrolment({ S, call, cfg, render: () => render(), toast: (x) => toast(x), nid, onCleanup });
 
 // ---- the Worker -------------------------------------------------------------------------------------------------------
 let worker = null;
@@ -65,28 +70,6 @@ function startWorker() {
     if (d.ok) p[0](d.value); else { const e = new Error(d.error.message); e.status = d.error.status; e.needs = d.error.needs; e.reason = d.error.reason; e.reset = !!d.error.reset; p[1](e); }
   };
   worker.onerror = () => fatal('The chat module stopped. Reload the page.');
-}
-
-// ---- the browser session (the core's restart rule) ------------------------------------------------------------------
-// The store binds a cached unlock to a "boot session" id: on a phone the device's boot, here the browser's session.
-// sessionStorage lives as long as the tab; a new tab asks the open tabs of this browser for theirs; with none open
-// (the browser was closed), a new id: the passcode is asked again whatever the unlock window says.
-async function browserSession() {
-  const KEY = 'hearth-chat-boot';
-  let id = null;
-  try { id = sessionStorage.getItem(KEY); } catch { /* none */ }
-  const bc = 'BroadcastChannel' in globalThis ? new BroadcastChannel('hearth-chat-boot') : null;
-  if (!id && bc) {
-    id = await new Promise((resolve) => {
-      const t = setTimeout(() => resolve(null), 300);
-      bc.onmessage = (e) => { if (e.data && typeof e.data.boot === 'string') { clearTimeout(t); resolve(e.data.boot); } };
-      bc.postMessage({ ask: true });
-    });
-  }
-  if (!id) id = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
-  try { sessionStorage.setItem(KEY, id); } catch { /* the id still holds for this page */ }
-  if (bc) bc.onmessage = (e) => { if (e.data && e.data.ask) bc.postMessage({ boot: id }); };
-  return id;
 }
 
 // the default name of this device: the browser's family only. The label travels in the signed device list, which the
@@ -135,10 +118,7 @@ async function main() {
 async function boot() {
   try {
     startWorker();
-    const bootId = await browserSession();
-    let sessionSecret;
-    try { sessionSecret = sessionStorage.getItem(SECRET_KEY) || undefined; } catch { /* none */ }
-    const info = await call('start', { api: cfg.api, live: cfg.live, address: cfg.address, bootId, label: browserLabel(), sessionSecret });
+    const info = await call('start', { api: cfg.api, live: cfg.live, address: cfg.address, label: browserLabel() });
     S.core = info.core;
     await arrive(info);
   } catch (e) { fatal(e.message); }
@@ -157,17 +137,10 @@ async function arrive(info) {
   S.info = info;
   if (info.reset) { S.phase = 'reset'; render(); return; }   // 9.5: one screen, then the strict setup
   if (!info.exists) {
-    S.phase = 'setup'; S.setup = null; dropCeremony();
+    S.phase = 'setup'; S.setup = null;
     S.existing = await call('existingIdentity').catch(() => false);
     render();
-    ensureCeremony().catch(() => {});
     return;
-  }
-  if (!info.unlocked) {
-    if (info.status.resumable && !info.manualLock) {
-      try { S.info = await call('resume'); return arrive(S.info); } catch (e) { if (e.reset) { S.phase = 'reset'; render(); return; } /* the passcode then */ }
-    }
-    S.phase = 'locked'; render(); return;
   }
   S.phase = 'ready';
   await refresh();
@@ -214,11 +187,7 @@ function onEvent(type, data) {
     if (S.phase === 'ready') renderReady({ keepComposer: true });
   } else if (type === 'reset') {
     // the server reset chat: the worker already wiped the local store; 9.5
-    S.phase = 'reset'; S.setup = null; dropCeremony(); render();
-  } else if (type === 'session-secret') {
-    try { if (data.secret) sessionStorage.setItem(SECRET_KEY, data.secret); else sessionStorage.removeItem(SECRET_KEY); } catch { /* the passcode then */ }
-  } else if (type === 'wiped') {
-    S.flash = 'Too many wrong tries: chat on this browser was erased, as you had asked.';
+    S.phase = 'reset'; S.setup = null; render();
   }
 }
 
@@ -242,6 +211,7 @@ function route() {
   if (p[0] === 'settings') return { name: 'settings' };
   if (p[0] === 'verify-page') return { name: 'verify-page' };
   if (p[0] === 'alpha') return { name: 'alpha' };
+  if (p[0] === 'vault-preview') return { name: 'vault-preview' };
   if (p[0] === 'c' && p[1]) {
     if (p[2] === 'about') return { name: 'about', gid: p[1] };
     if (p[2] === 'verify' && p[3]) return { name: 'verify', gid: p[1], address: decodeURIComponent(p[3]) };
@@ -272,6 +242,7 @@ function render() {
   const body = h('div', { class: 'hc-body' });
   root.appendChild(body);
   if (route().name === 'alpha') body.appendChild(alphaPage());
+  else if (cfg.vaultPreview && route().name === 'vault-preview' && S.phase !== 'loading') body.appendChild(vaultPreviewScreen());
   else if (S.phase === 'loading') append(body, h('div', { class: 'hc-center' }, h('div', { class: 'spinner', role: 'status', 'aria-label': 'Loading chat' }), h('p', { class: 'text-muted' }, 'Opening chat…')));
   else if (S.phase === 'error') append(body, notice('Chat could not start', S.error, h('button', { class: 'btn', type: 'button', onclick: () => location.reload() }, 'Reload')));
   else if (S.phase === 'other-tab') append(body, notice('Chat is open in another tab', 'One tab of this browser holds your chat at a time, so the two never write over each other.', h('button', { class: 'btn btn-primary', type: 'button', onclick: takeOver }, 'Use chat in this tab')));
@@ -279,7 +250,6 @@ function render() {
   else if (S.phase === 'removed') append(body, notice('This browser is no longer a chat device', 'It was removed from your account, so nothing more reaches it. To chat here again, forget chat on this browser and set it up anew.', h('button', { class: 'btn btn-danger', type: 'button', onclick: forgetHere }, 'Forget chat on this browser')));
   else if (S.phase === 'reset') body.appendChild(resetScreen());
   else if (S.phase === 'setup') body.appendChild(setupScreen());
-  else if (S.phase === 'locked') body.appendChild(lockScreen());
   else if (S.phase === 'ready') body.appendChild(readyScreen());
   root.appendChild(footer());
 }
@@ -343,257 +313,12 @@ async function loadManifest() {
   if (el && S.manifest?.manifest_sha256) el.textContent = S.manifest.manifest_sha256.slice(0, 12);
 }
 
-// ---- the passcode: four words, or ten animals ---------------------------------------------------------------------------
-// STRICT (chat release 1): Hearth makes the passcode, the person never invents one. Four words come from the core (the
-// worker's `generateWords`, never made up here); the ten-animal grid stays as the optional alternative behind "More
-// options". No PIN. All the words this page says about it are in words.js.
-
-let uid = 0;
-const nid = (p) => `${p}-${++uid}`;
-
-function animalPicker({ legend, onChange }) {
-  const picks = [];
-  const lid = nid('hc-animals');
-  const wrap = h('div', { class: 'hc-animals', role: 'group', 'aria-labelledby': lid });
-  const say = h('p', { class: 'sr-only', 'aria-live': 'polite' });
-  const chips = h('ol', { class: 'hc-picks', 'aria-label': 'Your picks, in order' });
-  const grid = h('div', { class: 'hc-grid' });
-  const veil = h('div', { class: 'hc-veil', 'aria-hidden': 'true' }, 'Hidden while this page is in the background');
-  const undo = h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onclick: () => { picks.pop(); draw(); say.textContent = 'Removed the last pick'; } }, 'Undo last');
-  const clr = h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onclick: () => { picks.length = 0; draw(); say.textContent = 'Cleared'; } }, 'Clear');
-  // the picked animals are masked by default, as a PIN is: the chips show their count and positions only, a picked
-  // button on the grid says "picked" without the name, the live region says "3 of 10"; "Show my picks" shows the names
-  const showId = nid('hc-show-picks');
-  let shown = false;
-  const showPicks = h('label', { class: 'check hc-picks-show', for: showId }, h('input', { id: showId, type: 'checkbox', onchange: (e) => { shown = e.target.checked; draw(); } }), ' Show my picks');
-  let order = shuffle(ANIMALS.length);
-  function drawGrid() {
-    clear(grid);
-    for (const i of order) {
-      const name = ANIMALS[i];
-      const taken = picks.includes(name);
-      grid.appendChild(h('button', {
-        type: 'button', class: ['hc-animal', taken && 'is-picked'], dataset: { animal: name }, disabled: taken || picks.length >= WEB_RULES.animals,
-        'aria-label': taken ? (shown ? `${animalLabel(name)}, picked` : 'picked') : animalLabel(name),
-        onclick: () => {
-          if (picks.includes(name) || picks.length >= WEB_RULES.animals) return;
-          picks.push(name);
-          const at = [...grid.children].findIndex((b) => b.dataset.animal === name);
-          draw();
-          say.textContent = `${shown ? `${animalLabel(name)}, ` : ''}${picks.length} of ${WEB_RULES.animals}`;
-          const next = [...grid.children].slice(at).find((b) => !b.disabled) || [...grid.children].find((b) => !b.disabled);
-          (next || undo).focus();
-        },
-      }, animalSvg(document, name, 52), h('span', { class: 'hc-animal__name', 'aria-hidden': 'true' }, animalLabel(name))));
-    }
-  }
-  function drawChips() {
-    clear(chips);
-    picks.forEach((a, i) => chips.appendChild(h('li', { class: ['hc-chip', !shown && 'hc-chip--masked'] }, h('span', { class: 'hc-chip__n', 'aria-hidden': 'true' }, String(i + 1)),
-      shown ? animalLabel(a) : h('span', { class: 'hc-chip__dot', 'aria-label': `pick ${i + 1}` }, '●'))));
-    if (!picks.length) chips.appendChild(h('li', { class: 'hc-chip hc-chip--empty' }, 'Nothing picked yet'));
-    undo.disabled = !picks.length; clr.disabled = !picks.length;
-  }
-  function draw() { drawChips(); drawGrid(); onChange && onChange(picks.slice()); }
-  grid.addEventListener('keydown', (e) => {
-    const keys = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 'down', ArrowUp: 'up' };
-    if (!(e.key in keys)) return;
-    const btns = [...grid.children];
-    const at = btns.indexOf(document.activeElement);
-    if (at < 0) return;
-    const cols = Math.max(1, Math.round(grid.clientWidth / (btns[0].offsetWidth || 1)));
-    const step = keys[e.key] === 'down' ? cols : keys[e.key] === 'up' ? -cols : keys[e.key];
-    for (let j = at + step; j >= 0 && j < btns.length; j += step) { if (!btns[j].disabled) { btns[j].focus(); e.preventDefault(); return; } }
-  });
-  // hidden while the page is not looked at (a screenshot of the background tab, a screen share of another window);
-  // shuffled again when it comes back
-  const hide = () => wrap.classList.add('hc-veiled');
-  const show = () => { if (!wrap.classList.contains('hc-veiled')) return; wrap.classList.remove('hc-veiled'); order = shuffle(ANIMALS.length); drawGrid(); };
-  const vis = () => (document.hidden ? hide() : show());
-  document.addEventListener('visibilitychange', vis);
-  window.addEventListener('blur', hide);
-  window.addEventListener('focus', show);
-  onCleanup(() => { document.removeEventListener('visibilitychange', vis); window.removeEventListener('blur', hide); window.removeEventListener('focus', show); });
-  append(wrap, h('p', { id: lid, class: 'hc-animals__legend' }, legend),
-    h('div', { class: 'hc-picks-row' }, chips, h('div', { class: 'hc-picks-actions' }, undo, clr, showPicks)), say, h('div', { class: 'hc-grid-wrap' }, grid, veil));
-  draw();
-  return { el: wrap, value: () => picks.slice(), reset() { picks.length = 0; order = shuffle(ANIMALS.length); draw(); } };
-}
-
-// The animals entry: exactly ten, then the same ten again. { el, value(), confirmed(), matches(), focus(), reset() }
-function animalsEntry({ confirm = false, onChange = () => {} } = {}) {
-  if (!confirm) {
-    const p = animalPicker({ legend: t('unlock.animals'), onChange });
-    return { el: p.el, value: () => p.value(), focus: () => p.el.querySelector('.hc-animal:not([disabled])')?.focus(), reset: () => p.reset() };
-  }
-  const first = animalPicker({ legend: `Pick exactly ${WEB_RULES.animals} animals, in an order you will remember. The grid is shuffled every time.`, onChange: () => onChange() });
-  let second = null;
-  const box = h('div', { class: 'hc-stack' }, first.el);
-  const msg = h('span', { class: 'form-error', 'aria-live': 'polite' });
-  const again = h('button', { type: 'button', class: 'btn', onclick: () => {
-    const why = problem('animals', first.value());
-    if (why) { msg.textContent = why; return; }
-    msg.textContent = '';
-    second = animalPicker({ legend: 'Now pick the same animals again, in the same order (the grid is shuffled).', onChange: () => onChange() });
-    clear(box); box.appendChild(second.el);
-    second.el.querySelector('.hc-animal')?.focus();
-    onChange();
-  } }, 'Next: confirm them');
-  const nextRow = h('div', { class: 'form-actions' }, again, msg);
-  box.appendChild(nextRow);
-  return {
-    el: box,
-    value: () => (second ? second.value() : first.value()),
-    confirmed: () => !!second,
-    matches: () => !!second && first.value().join(',') === second.value().join(','),
-    first: () => first.value(),
-    focus: () => first.el.querySelector('.hc-animal')?.focus(),
-    reset: () => { second = null; first.reset(); msg.textContent = ''; clear(box); append(box, first.el, nextRow); },
-  };
-}
-
-// The four words typed once (the lock, the confirmation, the new-passcode check): the field, a show/hide box, and a
-// hidden username so a password manager that saved the words fills them in.
-function wordsEntry({ label = t('unlock.label'), autocomplete = 'current-password', withUser = true } = {}) {
-  const id = nid('hc-words');
-  const input = h('input', { id, class: 'form-input hc-words-input', type: 'password', autocomplete, spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off', name: 'hearth-chat-words' });
-  const showId = nid('hc-show');
-  const show = h('label', { class: 'check', for: showId }, h('input', { id: showId, type: 'checkbox', onchange: (e) => { input.type = e.target.checked ? 'text' : 'password'; } }), ' Show what I type');
-  const user = withUser ? h('input', { type: 'text', class: 'sr-only', tabindex: '-1', autocomplete: 'username', value: cfg.address, readonly: true, 'aria-hidden': 'true', 'aria-label': 'Account address', name: 'username' }) : null;
-  return {
-    el: h('div', { class: 'hc-stack' }, user, h('div', { class: 'form-row' }, h('label', { class: 'form-label', for: id }, label), input), show),
-    value: () => input.value,
-    focus: () => input.focus(),
-    reset: () => { input.value = ''; },
-  };
-}
-
-// the entry for the passcode kind the store has (the lock screen and "change the passcode")
-function lockEntry(kind) {
-  return kind === 'animals' ? animalsEntry() : wordsEntry();
-}
-
-// ---- first use: the strict setup (copy deck 9.1) ----------------------------------------------------------------------
-// S.ceremony = { words, step: 1 | 2, shown } is the four words this page got from the core, held here only until they are
-// confirmed (or the person leaves); nothing keeps them on disk, and nothing is sent to the realm.
-async function ensureCeremony() {
-  if (S.ceremony || S.ceremonyLoading) return S.ceremony;
-  S.ceremonyLoading = true;
-  try { S.ceremony = { words: await call('generateWords'), step: 1, shown: true, saved: false }; } finally { S.ceremonyLoading = false; }
-  render();
-  return S.ceremony;
-}
-const dropCeremony = () => { S.ceremony = null; };
-
-// "Save to password manager": a real form (username = the account's address, password = the four words) submitted
-// without leaving the page, which is what a browser's password manager offers to save; where the page has the Credential
-// Management API (Chromium), the credential is also stored directly. Hearth keeps the words NOWHERE.
-async function saveToPasswordManager(words) {
-  const text = words.join(' ');
-  const form = document.getElementById('hc-save-form');
-  try {
-    if ('PasswordCredential' in globalThis && navigator.credentials?.store) {
-      await navigator.credentials.store(new globalThis.PasswordCredential({ id: cfg.address, password: text, name: `Hearth chat (${cfg.realm})` }));
-    }
-  } catch { /* the form below is the other way */ }
-  if (form) {
-    form.querySelector('input[type=password]').value = text;
-    if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit', { cancelable: true }));
-  }
-  S.ceremony.saved = true;
-  render();
-}
-
-// Print recovery sheet: the core's sheet content (title, the words, the QR payload, the warning, "Made on <date> for
-// <address>") laid out in a print-only element; the print stylesheet hides the rest of the page. Removed again after printing.
-async function printSheet(words) {
-  const sheet = await call('recoverySheet', { words, address: cfg.address, date: sheetDate() });
-  document.querySelector('.hc-sheet-print')?.remove();
-  const q = QR.encode(sheet.qr_payload);
-  const n = q.size + 8;
-  const qr = svgEl('svg', { viewBox: `0 0 ${n} ${n}`, width: 220, height: 220, role: 'img', 'aria-label': 'QR code of your four words', class: 'hc-qr', 'shape-rendering': 'crispEdges' },
-    svgEl('rect', { x: 0, y: 0, width: n, height: n, fill: '#ffffff' }), svgEl('path', { d: QR.svgPath(q), fill: '#000000' }));
-  const el = h('div', { class: 'hc-sheet-print', 'data-qr': sheet.qr_payload.slice(0, 16) },
-    h('h1', null, sheet.title),
-    h('p', { class: 'hc-sheet-print__made' }, sheet.made_on),
-    h('p', { class: 'hc-sheet-print__words' }, sheet.words_line),
-    qr,
-    h('p', { class: 'hc-sheet-print__warn' }, sheet.warning));
-  document.body.appendChild(el);
-  const remove = () => { el.remove(); window.removeEventListener('afterprint', remove); };
-  window.addEventListener('afterprint', remove);
-  setTimeout(remove, 120000);
-  window.print();
-  return el;
-}
-
-// The words, the three buttons, and (as a second step) typing them once. `onDone(words)` is called with the confirmed
-// words; it may throw to show a message.
-function wordsCeremonyEl({ onDone, doneLabel = t('strict.2.next'), extra = null, busyLabel = null }) {
-  const c = S.ceremony;
-  if (!c) { ensureCeremony().catch((e) => { S.error = e.message; }); return h('div', { class: 'hc-center' }, h('div', { class: 'spinner', role: 'status', 'aria-label': 'Preparing your words' })); }
-  if (c.step === 1) {
-    const shownWords = c.shown ? c.words.join(' ') : '•••• •••• •••• ••••';
-    const wordsEl = h('p', { class: ['hc-words', !c.shown && 'hc-words--hidden'], 'data-testid': 'words', 'aria-live': 'polite' }, shownWords);
-    const toggle = h('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'aria-pressed': String(!c.shown), onclick: () => { c.shown = !c.shown; render(); } }, c.shown ? t('strict.1.hide') : t('strict.1.show'));
-    const saveForm = h('form', { id: 'hc-save-form', class: 'sr-only', 'aria-hidden': 'true', autocomplete: 'on', onsubmit: (e) => e.preventDefault() },
-      h('input', { type: 'text', name: 'username', autocomplete: 'username', value: cfg.address, readonly: true, tabindex: '-1', 'aria-label': 'Account address' }),
-      h('input', { type: 'password', name: 'password', autocomplete: 'new-password', tabindex: '-1', 'aria-label': 'Your four words' }),
-      h('button', { type: 'submit', tabindex: '-1' }, 'save'));
-    return h('div', { class: 'hc-stack hc-ceremony', 'data-step': '1' },
-      h('h1', { id: 'hc-setup-title' }, t('strict.1.title')),
-      h('p', null, t('strict.1.body')),
-      h('div', { class: 'hc-words-row' }, wordsEl, toggle),
-      h('div', { class: 'form-actions hc-save-row' },
-        h('button', { type: 'button', class: 'btn', 'data-testid': 'save', onclick: () => saveToPasswordManager(c.words) }, t('strict.1.save')),
-        h('button', { type: 'button', class: 'btn', 'data-testid': 'print', onclick: () => printSheet(c.words).catch((e) => toast(e.message)) }, t('strict.1.print'))),
-      c.saved ? h('p', { class: 'form-hint', role: 'status' }, t('strict.1.saved')) : null,
-      saveForm,
-      extra,
-      h('div', { class: 'form-actions' }, h('button', { type: 'button', class: 'btn btn-primary', 'data-testid': 'saved', onclick: () => { c.step = 2; render(); } }, t('strict.1.next'))));
-  }
-  const entry = wordsEntry({ label: t('strict.2.label'), autocomplete: 'off', withUser: false });
-  const err = h('p', { class: 'form-error', role: 'alert' });
-  const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, doneLabel);
-  const form = h('form', { class: 'hc-stack hc-ceremony', 'data-step': '2', novalidate: true, onsubmit: async (e) => {
-    e.preventDefault();
-    err.textContent = '';
-    const typed = await call('normalizeWords', { text: entry.value() });
-    const want = await call('normalizeWords', { text: c.words.join(' ') });
-    if (!typed.ok) { err.textContent = t('words.bad'); return; }
-    if (typed.text !== want.text) { err.textContent = t('strict.2.err'); entry.reset(); entry.focus(); return; }
-    btn.disabled = true; btn.classList.add('is-loading');
-    if (busyLabel) btn.textContent = busyLabel;
-    try { await onDone(c.words); } catch (x) { err.textContent = x.message; btn.disabled = false; btn.classList.remove('is-loading'); btn.textContent = doneLabel; }
-  } },
-  h('h1', { id: 'hc-setup-title' }, t('strict.2.title')),
-  h('p', null, t('strict.2.body')),
-  entry.el,
-  err,
-  extra,
-  h('div', { class: 'form-actions' }, btn, h('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { c.step = 1; render(); } }, t('strict.2.back'))));
-  queueMicrotask(() => entry.focus());
-  return form;
-}
-
-// lock timing (every open / daily / weekly) and the wipe after wrong passcodes: the same two settings as before, unchanged
-function lockOptions(lock = { window: 'every-open', wipeAfter: 0 }) {
-  const win = h('fieldset', { class: 'hc-kinds' }, h('legend', { class: 'form-label' }, 'Ask for my four words'),
-    ...[['every-open', 'Every time I open chat'], ['daily', 'Once a day'], ['weekly', 'Once a week']].map(([v, words]) => {
-      const id = nid('hc-win');
-      return h('label', { class: 'check', for: id }, h('input', { id, type: 'radio', name: 'hc-window', value: v, checked: lock.window === v }), ` ${words}`);
-    }),
-    h('p', { class: 'form-hint' }, 'Always after the browser was closed and opened again, whatever you choose here.'));
-  const wipeId = nid('hc-wipe');
-  const wipe = h('select', { id: wipeId, class: 'form-select', name: 'hc-wipe' }, ...[[0, 'Never (wrong guesses only wait longer and longer)'], [5, 'After 5 wrong tries in a row'], [10, 'After 10'], [20, 'After 20']]
-    .map(([v, t2]) => h('option', { value: String(v), selected: lock.wipeAfter === v }, t2)));
-  const el = h('div', { class: 'hc-stack' }, win, h('div', { class: 'form-row' }, h('label', { class: 'form-label', for: wipeId }, 'Erase chat on this browser after wrong tries'), wipe));
-  return { el, read: () => ({ window: el.querySelector('input[name="hc-window"]:checked')?.value || 'every-open', wipeAfter: Number(wipe.value || 0) }) };
-}
-
+// ---- first use: one button (Vault model V1a) ------------------------------------------------------------------------
+// Chat is private for everyone and nothing is typed to set it up: the worker makes the device key (the core's
+// generate_device_key), wraps it with a non-extractable WebCrypto key of this browser and opens the store with it. The
+// four words, the recovery sheet and the animal grid are the Vault's (vault-enrolment.js), not part of this screen.
 function setupScreen() {
-  const st = S.setup || (S.setup = { mode: 'words', label: browserLabel(), window: 'every-open', wipeAfter: 0, created: false, existOk: false, code: '' });
-  if (st.done) return readyCard(st.done);
+  const st = S.setup || (S.setup = { created: false, existOk: false, code: '' });
   const existId = nid('hc-exist');
   const exist = S.existing ? h('input', { id: existId, type: 'checkbox', checked: st.existOk, onchange: (e) => { st.existOk = e.target.checked; } }) : null;
   const existBox = exist ? h('div', { class: 'banner banner--warn' }, icon('warn', 18), h('div', null,
@@ -606,69 +331,49 @@ function setupScreen() {
     h('label', { class: 'form-label', for: codeId }, 'A fresh code from your second factor (your account has one: replacing your chat identity needs it)'), code,
     h('p', { class: 'form-hint' }, 'Six digits from the authenticator app, a code mailed to you for this sign-in, or one of your recovery codes.'),
     h('p', { class: 'form-error', role: 'alert' }, st.codeMsg || ''));
-  const labelId = nid('hc-label');
-  const labelIn = h('input', { id: labelId, class: 'form-input', value: st.label, maxlength: 60, oninput: (e) => { st.label = e.target.value; } });
-  const lock = lockOptions({ window: st.window, wipeAfter: st.wipeAfter });
-  const sync = () => { const r = lock.read(); st.window = r.window; st.wipeAfter = r.wipeAfter; };
-  lock.el.addEventListener('change', sync);
-  const finish = async (kind, text) => {
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const btn = h('button', { class: 'btn btn-primary', type: 'submit', 'data-testid': 'setup' }, t('first.button'));
+  const finish = async () => {
     if (S.existing && !st.existOk) throw new Error('Tick the box about your other chat device first.');
-    sync();
     const typed = st.needCode ? st.code.trim() : undefined;
     if (st.needCode && !typed) throw new Error('Type the code from your second factor.');
     let info;
     try {
       if (st.created) info = await call('register', { code: typed });
-      else info = await call('create', { kind, text, window: st.window, wipeAfter: st.wipeAfter, label: st.label.trim() || browserLabel(), code: typed });
+      else info = await call('create', { code: typed });
     } catch (e2) {
       // the relay answered: the store on this browser is made, only the publication is left
       if (!st.created && e2.status !== undefined && !e2.reset) st.created = true;
       if (e2.needs === 'code') { st.needCode = true; st.codeMsg = e2.reason === 'missing' ? 'Your account has a second factor: type a fresh code to replace your chat identity.' : e2.message; st.code = ''; render(); throw new Error(st.codeMsg); }
       throw e2;
     }
-    dropCeremony();
-    st.done = info;
-    render();
+    S.setup = null;
+    await arrive(info);
   };
-  const more = h('details', { class: 'hc-more', open: st.mode === 'animals' },
-    h('summary', null, t('strict.1.more')),
-    h('div', { class: 'hc-stack' },
-      h('div', { class: 'form-row' }, h('label', { class: 'form-label', for: labelId }, 'Name of this browser'), labelIn,
-        h('p', { class: 'form-hint' }, 'Anyone on this realm who looks your address up for chat can see this name (it is in your published device list), as can the realm. Keep it plain: a browser\'s name, not what the computer is.')),
-      lock.el, codeRow,
-      h('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'mode', onclick: () => { st.mode = st.mode === 'animals' ? 'words' : 'animals'; render(); } }, st.mode === 'animals' ? t('strict.1.words') : t('strict.1.animals'))));
-  let body;
-  if (st.mode === 'animals') {
-    const entry = animalsEntry({ confirm: true });
-    const err = h('p', { class: 'form-error', role: 'alert' });
-    const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Set up chat');
-    body = h('form', { class: 'hc-stack', novalidate: true, onsubmit: async (e) => {
-      e.preventDefault(); err.textContent = '';
-      if (!entry.confirmed()) { err.textContent = 'Pick your animals, then confirm them.'; return; }
-      const why = problem('animals', entry.first());
-      if (why) { err.textContent = why; return; }
-      if (!entry.matches()) { err.textContent = 'The second pick was not the same animals in the same order. Pick them again.'; entry.reset(); return; }
-      btn.disabled = true; btn.classList.add('is-loading'); btn.textContent = 'Setting up (a few seconds)…';
-      try { await finish('animals', canonical('animals', entry.value())); } catch (x) { err.textContent = x.message; btn.disabled = false; btn.classList.remove('is-loading'); btn.textContent = 'Set up chat'; }
-    } }, h('h1', { id: 'hc-setup-title' }, t('strict.1.title')), h('p', null, t('strict.1.body')), entry.el, existBox, more, h('div', { class: 'form-actions' }, btn), err);
-  } else {
-    body = h('div', { class: 'hc-stack' }, existBox, wordsCeremonyEl({
-      extra: S.ceremony?.step === 1 ? more : h('div', { class: 'hc-stack' }, codeRow),
-      busyLabel: 'Setting up (a few seconds)…',
-      onDone: (words) => finish('words', words.join(' ')),
-    }));
-  }
-  return h('section', { class: 'hc-card hc-setup', 'aria-labelledby': 'hc-setup-title' }, body);
+  const form = h('form', { class: 'hc-stack', novalidate: true, onsubmit: async (e) => {
+    e.preventDefault(); err.textContent = '';
+    btn.disabled = true; btn.classList.add('is-loading'); btn.textContent = t('first.working');
+    try { await finish(); } catch (x) { err.textContent = x.message; btn.disabled = false; btn.classList.remove('is-loading'); btn.textContent = t('first.button'); }
+  } },
+  h('h1', { id: 'hc-setup-title' }, t('first.title')),
+  h('p', null, tf('first.body', { 'realm name': cfg.realmName })),
+  existBox, codeRow,
+  h('div', { class: 'form-actions' }, btn), err);
+  return h('section', { class: 'hc-card hc-setup', 'aria-labelledby': 'hc-setup-title' }, form);
 }
 
-function readyCard(info) {
-  return h('section', { class: 'hc-card hc-setup hc-ready', 'aria-labelledby': 'hc-setup-title' },
-    h('h1', { id: 'hc-setup-title' }, t('strict.3.title')),
-    h('p', null, t('strict.3.body.web')),
-    h('div', { class: 'form-actions' }, h('button', { type: 'button', class: 'btn btn-primary', 'data-testid': 'open', onclick: () => { S.setup = null; arrive(info); } }, t('strict.3.next'))));
+// The Vault enrolment's screens, shown only on the preview route (cfg.vaultPreview): the four words, save, print, type
+// them once. Nothing here is saved or sent; it keeps the pieces working and tested until V2b wires them in.
+function vaultPreviewScreen() {
+  const note = h('p', { class: 'banner banner--info', 'data-testid': 'vault-preview' }, 'Preview of the Vault enrolment (not in use yet). Nothing here is saved or sent.');
+  const done = S.vaultPreviewDone ? h('p', { class: 'form-hint', role: 'status', 'data-testid': 'vault-preview-done' }, 'The words were typed right.') : null;
+  const body = vault.wordsCeremonyEl({ doneLabel: t('strict.2.next'), onDone: async () => { S.vaultPreviewDone = true; vault.dropCeremony(); render(); } });
+  const animals = vault.animalsEntry({ confirm: true });
+  return h('section', { class: 'hc-card hc-setup', 'aria-labelledby': 'hc-setup-title' }, note, done, body,
+    h('h2', null, 'Ten animals (the other way)'), animals.el);
 }
 
-// 9.5: the server reset chat (or this browser held an alpha store): one screen, straight into the strict setup
+// 9.5: the server reset chat (or this browser held an old-format store): one screen, straight into the one-button setup
 function resetScreen() {
   return h('section', { class: 'hc-card hc-notice hc-reset', 'aria-labelledby': 'hc-reset-title' },
     h('h1', { id: 'hc-reset-title' }, t('reset.body')),
@@ -677,75 +382,14 @@ function resetScreen() {
 async function startSetup() {
   S.info = await call('info').catch(() => S.info);
   S.existing = await call('existingIdentity').catch(() => false);
-  S.setup = null; dropCeremony();
+  S.setup = null;
   S.phase = 'setup';
   render();
-  ensureCeremony().catch(() => {});
-}
-
-// ---- the lock screen ----------------------------------------------------------------------------------------------
-function lockScreen() {
-  const st = S.info.status;
-  const kind = st.kind === 'animals' ? 'animals' : 'words';
-  const entry = lockEntry(kind);
-  const err = h('p', { class: 'form-error', role: 'alert' });
-  const wait = h('p', { class: 'hc-wait', 'aria-live': 'polite' });
-  const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Unlock');
-  const why = S.info.manualLock ? 'You locked chat.' : st.window === 'every-open' ? 'Chat asks for your four words every time you open it.' : st.resumable === false && S.info.status.failed === 0 ? 'Chat asks again after the browser was closed, or when your unlock time is over.' : '';
-  let timer = null;
-  const tick = (status) => {
-    clearInterval(timer);
-    let left = status.retry_in_ms;
-    const parts = [];
-    if (status.failed) parts.push(`${status.failed} wrong ${status.failed === 1 ? 'try' : 'tries'} in a row.`);
-    if (status.wipe_after) parts.push(`${Math.max(0, status.wipe_after - status.failed)} more and chat on this browser is erased.`);
-    const draw = () => {
-      wait.textContent = [...parts, left > 0 ? `Try again in ${duration(left)}.` : ''].filter(Boolean).join(' ');
-      btn.disabled = left > 0;
-    };
-    draw();
-    if (left > 0) timer = setInterval(() => { left -= 1000; draw(); if (left <= 0) clearInterval(timer); }, 1000);
-  };
-  onCleanup(() => clearInterval(timer));
-  tick(st);
-  const form = h('form', { class: 'hc-card hc-lock', 'aria-labelledby': 'hc-lock-title', novalidate: true, onsubmit: async (e) => {
-    e.preventDefault();
-    err.textContent = '';
-    const v = entry.value();
-    if (kind === 'animals') { const p = problem('animals', v); if (p) { err.textContent = p; return; } } else {
-      const n = await call('normalizeWords', { text: v });
-      if (!n.ok) { err.textContent = t('unlock.shape'); return; }
-    }
-    btn.disabled = true; btn.classList.add('is-loading');
-    try {
-      const info = await call('unlock', { kind, text: kind === 'animals' ? canonical('animals', v) : v });
-      await arrive(info);
-    } catch (e2) {
-      btn.classList.remove('is-loading');
-      if (e2.reset) { S.phase = 'reset'; render(); return; }
-      const info = await call('info').catch(() => null);
-      if (info && !info.exists) { S.flash = 'Too many wrong tries: chat on this browser was erased, as you had asked.'; await arrive(info); return; }
-      err.textContent = /wrong passcode/i.test(e2.message) ? t('unlock.wrong') : /try again/i.test(e2.message) ? 'Too many wrong tries: wait a little.' : e2.message;
-      if (info) { S.info = info; tick(info.status); } else btn.disabled = false;
-      entry.reset();
-      entry.focus();
-    }
-  } },
-  h('div', { class: 'hc-lock__icon', 'aria-hidden': 'true' }, icon('lock', 40)),
-  h('h1', { id: 'hc-lock-title' }, 'Chat is locked'),
-  why ? h('p', { class: 'text-muted' }, why) : null,
-  entry.el, wait, h('div', { class: 'form-actions' }, btn), err,
-  h('details', { class: 'hc-forgot' }, h('summary', null, 'Lost your four words?'),
-    h('p', null, t('lost.body')),
-    h('button', { type: 'button', class: 'btn btn-danger', onclick: forgetHere }, t('lost.button'))));
-  queueMicrotask(() => entry.focus());
-  return form;
 }
 
 async function forgetHere() {
-  if (!confirm(`${t('lost.body')}\n\nThis erases chat on this browser and it stops being one of your chat devices.`)) return;
+  if (!confirm(`${t('forget.confirm')}`)) return;
   try { await call('forget'); } catch { /* the records go anyway */ }
-  try { sessionStorage.removeItem(SECRET_KEY); } catch { /* none */ }
   location.reload();
 }
 
@@ -1064,20 +708,10 @@ function settingsView() {
     };
   }).catch((e) => { clear(who); who.appendChild(h('p', { class: 'form-error' }, e.message)); });
 
-  // the app lock
-  const lock = h('section', { class: 'hc-section' }, h('h3', null, 'App lock'));
-  page.appendChild(lock);
-  call('lockSettings').then((l) => {
-    if (S.changing) { append(lock, changePasscodeForm(l)); return; }
-    const words = { 'every-open': 'every time you open chat', daily: 'once a day', weekly: 'once a week' }[l.window];
-    append(lock,
-      h('p', null, `Your key is ${l.kind === 'animals' ? 'ten animals from the grid' : 'four words'}; chat asks for it ${words}, and always after the browser was closed. `,
-        l.wipeAfter ? `After ${l.wipeAfter} wrong tries in a row, chat on this browser is erased.` : 'Wrong tries are never erased: each wrong guess past four waits longer.'),
-      h('div', { class: 'form-actions' },
-        h('button', { class: 'btn', type: 'button', onclick: () => { lock.replaceWith(lockSettingForm(l)); } }, 'Change the lock setting'),
-        h('button', { class: 'btn', type: 'button', onclick: () => { S.changing = true; dropCeremony(); render(); ensureCeremony().catch(() => {}); } }, 'Change my four words'),
-        h('button', { class: 'btn', type: 'button', onclick: async () => { S.info = await call('lock'); S.phase = 'locked'; render(); } }, icon('lock', 16), ' Lock now')));
-  }).catch(() => {});
+  // this browser's chat key: no lock, nothing typed (the key is kept by the browser itself)
+  const keyBox = h('section', { class: 'hc-section' }, h('h3', null, t('keys.title')), h('p', null, t('keys.body')));
+  page.appendChild(keyBox);
+  call('devices').then((ds) => { const me = ds.find((d) => d.current); if (me) keyBox.appendChild(h('p', { class: 'form-hint' }, `${t('keys.name')} "${me.label || me.kind}". ${t('keys.rename')}`)); }).catch(() => {});
 
   // notifications (this tab only)
   const nId = nid('hc-notify');
@@ -1106,49 +740,6 @@ function settingsView() {
   return page;
 }
 
-function lockSettingForm(l) {
-  const err = h('p', { class: 'form-error', role: 'alert' });
-  const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save the lock setting');
-  const win = h('fieldset', { class: 'hc-kinds' }, h('legend', { class: 'form-label' }, 'Ask for my four words'),
-    ...[['every-open', 'Every time I open chat'], ['daily', 'Once a day'], ['weekly', 'Once a week']].map(([v, words]) => {
-      const id = nid('hc-win');
-      return h('label', { class: 'check', for: id }, h('input', { id, type: 'radio', name: 'hc-window', value: v, checked: l.window === v }), ` ${words}`);
-    }), h('p', { class: 'form-hint' }, 'Always after the browser was closed and opened again, whatever you choose here.'));
-  const wipeId = nid('hc-wipe');
-  const wipe = h('select', { id: wipeId, class: 'form-select' }, ...[[0, 'Never (wrong guesses only wait longer and longer)'], [5, 'After 5 wrong tries in a row'], [10, 'After 10'], [20, 'After 20']]
-    .map(([v, t2]) => h('option', { value: String(v), selected: l.wipeAfter === v }, t2)));
-  const form = h('form', { class: 'hc-section hc-lockform', novalidate: true, onsubmit: async (e) => {
-    e.preventDefault(); err.textContent = ''; btn.disabled = true;
-    try {
-      await call('setLock', { window: form.querySelector('input[name="hc-window"]:checked').value, wipeAfter: Number(wipe.value) });
-      S.flash = 'The new lock setting is in place.'; render();
-    } catch (x) { err.textContent = x.message; btn.disabled = false; }
-  } }, h('h3', null, 'Lock setting'), win,
-  h('div', { class: 'form-row' }, h('label', { class: 'form-label', for: wipeId }, 'Erase chat on this browser after wrong tries'), wipe),
-  h('div', { class: 'form-actions' }, btn, h('a', { class: 'btn btn-ghost', href: '#/settings', onclick: (e) => { e.preventDefault(); render(); } }, 'Cancel')), err);
-  return form;
-}
-
-function changePasscodeForm(l) {
-  // new four words (made by the core, like the first time), after the current ones are typed; the messages stay
-  const oldKind = l.kind === 'animals' ? 'animals' : 'words';
-  const old = lockEntry(oldKind);
-  const form = h('div', { class: 'hc-section hc-passform' },
-    h('h3', null, 'Change my four words'),
-    h('p', { class: 'form-hint' }, 'Your messages stay as they are; only the key that opens them changes. Hearth makes new words; the old ones stop working.'),
-    wordsCeremonyEl({ extra: S.ceremony?.step === 2 ? h('div', { class: 'hc-stack' }, h('h4', { class: 'form-label' }, 'Your current key'), old.el) : null, doneLabel: 'Save my new four words', onDone: async (words) => {
-      const o = old.value();
-      if (oldKind === 'animals') { const p = problem('animals', o); if (p) throw new Error(`Your current key: ${p}`); } else if (!(await call('normalizeWords', { text: o })).ok) throw new Error(`Your current key: ${t('unlock.shape')}`);
-      try {
-        await call('changePasscode', { oldKind, oldText: oldKind === 'animals' ? canonical('animals', o) : o, kind: 'words', text: words.join(' ') });
-      } catch (x) {
-        throw new Error(/try again/i.test(x.message) ? 'Too many wrong tries: wait a little.' : /wrong|passcode/i.test(x.message) ? 'That is not your current key.' : x.message);
-      }
-      dropCeremony(); S.changing = false; S.flash = 'Your new four words are in place.'; render();
-    } }),
-    h('div', { class: 'form-actions' }, h('a', { class: 'btn btn-ghost', href: '#/settings', onclick: (e) => { e.preventDefault(); S.changing = false; dropCeremony(); render(); } }, 'Cancel')));
-  return form;
-}
 
 // what this browser loaded, hashed here, beside what the realm says it serves (/app/version)
 function verifyPageView() {

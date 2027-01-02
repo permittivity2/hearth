@@ -11,9 +11,9 @@ export const ALPHA_PAGE = {
   risks: {
     heading: 'What may go wrong',
     items: [
-      'Messages can be lost. If you lose your four words and have no other device that is set up, the messages on that browser or phone cannot be read again.',
-      'A new version may need a reset: your conversations on a device may have to start over between versions. Chat set up before the four-word release was reset once, and a later version may do it again.',
-      'Nobody can recover your messages for you. The server never has your four words or a key to your messages, so the people who run it cannot bring them back.',
+      'Messages can be lost. If you lose the chat key this device keeps (a cleared browser, a lost phone) and have no other device that is set up, the messages on it cannot be read again.',
+      'A new version may need a reset: your conversations on a device may have to start over between versions. Chat has been reset before, and a later version may do it again.',
+      'Nobody can recover your messages for you. The server never has a key to your messages, so the people who run it cannot bring them back.',
       'No outside security review has been done yet. Until one is, treat chat as a preview.',
       'Things can change or break without notice.',
     ],
@@ -23,7 +23,7 @@ export const ALPHA_PAGE = {
     items: [
       'Chat is end-to-end encrypted: only the people in a conversation can read it.',
       'The server holds only encrypted messages (ciphertext) it has no key for. It never sees what you write, a conversation’s name, or a reaction.',
-      'Your messages are also encrypted on each device, under your four words.',
+      'Your messages are also encrypted on each device, under a key the device keeps itself. Nobody types anything to open chat.',
     ],
   },
 };

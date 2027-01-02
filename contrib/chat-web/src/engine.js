@@ -5,14 +5,14 @@
 //
 // Everything this device keeps -- the MLS state, the cursor, the conversations' names and previews, every message,
 // the reactions, the verified marks, the search index -- is a value in the encrypted store (XChaCha20-Poly1305 under a
-// data key wrapped by Argon2id(passcode) and this browser's non-extractable device key). IndexedDB only ever gets the
-// store's records (Idb). Nothing goes to localStorage, nothing to the console, no text into a URL.
+// data key wrapped by this browser's DEVICE KEY: 32 random bytes from the core that live only in memory and, wrapped by
+// a non-extractable WebCrypto AES-GCM key, in IndexedDB). Nobody types anything to set chat up or to open it. IndexedDB
+// only ever gets the store's records and that wrapped key (Idb). Nothing goes to localStorage, nothing to the console,
+// no text into a URL.
 //
 // The relay's contract: hearth-chat-core docs/relay-contract-m1.md (paths under /chat/ there are under `api.base`
 // here: the chat site's /api/ with the realm cookie, or /api/v1/chat/ with a bearer token).
 
-const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-const toB64 = (u8) => btoa(String.fromCharCode(...u8));
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -70,24 +70,21 @@ export function plainError(e, changed = []) {
 }
 // the account's device ids a claim handed out, by address (to name the people whose old devices were left out)
 const ownersOf = (claim, ids) => uniq((ids || []).map((d) => (claim.key_packages || []).find((k) => k.device_id === d)?.address || '').filter(Boolean));
+const DK_AAD = new TextEncoder().encode('hearth-chat web device key v1');
 export const MAX_PEOPLE = 50;
 const KEY_PACKAGES = 30;
 
 export class Engine {
-  constructor({ w, api, idb, subtle = globalThis.crypto.subtle, now = () => Date.now(), boot, address, emit = () => {}, label = 'Browser' }) {
-    Object.assign(this, { w, api, idb, subtle, now, boot, emit, label });
+  constructor({ w, api, idb, subtle = globalThis.crypto.subtle, now = () => Date.now(), address, emit = () => {}, label = 'Browser' }) {
+    Object.assign(this, { w, api, idb, subtle, now, emit, label });
     this.address = normAddr(address);
     this.store = null;
     this.client = null;
-    this.key = null;
     this.cursor = '';
     this.viewing = null;
     this.q = Promise.resolve();
-    this.manualLock = false;
     this.ackHook = null;
     this.epoch = null;            // the reset epoch this browser set chat up under (idb); null = no setup recorded (an alpha store)
-    this.counterSet = false;
-    this.sessionSecret = null;
     api.guard = (j, status) => this.guard(j, status);
   }
 
@@ -111,34 +108,35 @@ export class Engine {
   }
 
   // ---- the store ---------------------------------------------------------------------------------------------------
-  async open({ sessionSecret } = {}) {
+  // Open what this browser has: nothing (first use), a store locked by the device key (open it, no typing), or one that
+  // cannot be opened here -- an old-format store of the alpha builds, a device key that is gone or does not fit, a
+  // setup that never recorded its epoch, a server that reset chat -- which is wiped, and `reset: true` says so.
+  async open() {
     const recs = await this.idb.records();
     this.store?.free?.();
     this.store = this.w.ChatStore.load(JSON.stringify(recs));
-    this.key = await this.idb.getKey();
     this.epoch = await this.idb.getEpoch();
-    this.counterSet = false;
-    if (this.key) await this.setCounterKey();
-    if (this.store.exists()) {
-      // an alpha store (no epoch recorded, or a PIN / passphrase kind): the strict release does not open it, it starts again
-      const st = JSON.parse(this.store.status(this.now(), this.boot));
-      if (this.epoch === null || !['words', 'animals'].includes(st.kind)) return { ...(await this.resetLocal()), reset: true };
-      // the server may have reset since this browser last looked; asked before the lock screen (the cookie is enough)
-      try { await this.api.call('GET', '/devices'); } catch (e) {
-        if (isReset(e)) return { ...(await this.resetLocal()), reset: true };
-        /* offline: the lock screen, the check comes with the first call */
-      }
-      if (sessionSecret) { try { this.store.set_session_secret(fromB64(sessionSecret)); } catch { /* a stale secret: the passcode then */ } }
+    const fmt = this.store.format();
+    if (fmt === 'absent') return this.info();
+    if (fmt === 'old' || this.epoch === null) return { ...(await this.resetLocal()), reset: true };
+    const bytes = await this.deviceKeyBytes();
+    if (!bytes) return { ...(await this.resetLocal()), reset: true };     // the browser lost the key: the store is useless here
+    try { this.store.open_with_device_key(bytes); } catch (e) {
+      if (/does not open/i.test(String(e && e.message || e))) return { ...(await this.resetLocal()), reset: true };
+      throw e;
+    } finally { bytes.fill(0); }
+    try {
+      // the server may have reset since this browser last looked (the cookie is enough)
+      try { await this.api.call('GET', '/devices'); } catch (e) { if (isReset(e)) throw e; /* offline: the first call checks */ }
+      await this.afterOpen();
+    } catch (e) {
+      if (isReset(e)) return { ...(await this.resetLocal()), reset: true };
+      throw e;
     }
     return this.info();
   }
-  // the device key's answer to the core's counter challenge keys the lock counters' MAC (once per page load, core 0.1.2)
-  async setCounterKey() {
-    this.store.set_counter_key(await this.mix(this.w.counter_challenge()), this.now(), this.boot);
-    this.counterSet = true;
-  }
   // The reset: the core erases the records without opening them (any format), the page erases what the core cannot (the
-  // device key and the recorded epoch), and the engine starts from nothing, as on a new browser.
+  // wrapped device key and the recorded epoch), and the engine starts from nothing, as on a new browser.
   async resetLocal() {
     await this.idb.apply(JSON.parse(this.w.wipe_local_chat_store()));
     await this.idb.wipeAll();
@@ -146,12 +144,33 @@ export class Engine {
     this.client = null;
     this.store?.free?.();
     this.store = this.w.ChatStore.load('[]');
-    Object.assign(this, { key: null, epoch: null, counterSet: false, cursor: '', manualLock: false });
+    Object.assign(this, { epoch: null, cursor: '' });
     this.api.device = null;
-    this.setSessionSecret(null);
     return this.info();
   }
-  setSessionSecret(b64) { this.sessionSecret = b64; this.emit('session-secret', { secret: b64 }); }
+  // ---- the device key ----------------------------------------------------------------------------------------------
+  // 32 random bytes made by the core (generate_device_key) open this browser's chat store. They are never written as
+  // they are: a NON-EXTRACTABLE AES-GCM CryptoKey of this browser (made here, kept in IndexedDB as an object the browser
+  // will not export) wraps them, and only that wrapped blob is stored. The bytes are in memory only while the store
+  // is opened, then zeroed.
+  async keepDeviceKey(bytes) {
+    const key = await this.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await this.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: DK_AAD }, key, bytes));
+    await this.idb.putDeviceKey({ key, iv, ct });
+    return key;
+  }
+  async deviceKeyBytes() {
+    const d = await this.idb.getDeviceKey();
+    if (!d || !d.key || !d.iv || !d.ct) return null;
+    try { return new Uint8Array(await this.subtle.decrypt({ name: 'AES-GCM', iv: d.iv, additionalData: DK_AAD }, d.key, d.ct)); } catch { return null; }
+  }
+  // true when the wrapping key in IndexedDB is the non-extractable kind (the tests and the page's own check)
+  async deviceKeyIsNonExtractable() {
+    const d = await this.idb.getDeviceKey();
+    return !!d && d.key.extractable === false;
+  }
+
   // the server's current reset epoch (0 = a realm without one), read before a brand-new setup
   async serverEpoch() {
     const r = await this.api.call('GET', '/devices', undefined, { noGuard: true });
@@ -159,15 +178,10 @@ export class Engine {
   }
   info() {
     const exists = !!this.store && this.store.exists();
-    const status = exists ? JSON.parse(this.store.status(this.now(), this.boot)) : null;
-    return { exists, unlocked: exists && !this.store.is_locked() && !!this.client, status, address: this.address, manualLock: this.manualLock };
-  }
-  async mix(challenge) {
-    if (!this.key) throw new Error('this browser lost its device key: the chat store here cannot be opened');
-    return new Uint8Array(await this.subtle.sign('HMAC', this.key, challenge));
+    return { exists, unlocked: exists && this.store.is_open() && !!this.client, address: this.address };
   }
   async persist() {
-    if (this.client && this.store.exists() && !this.store.is_locked()) this.store.save_client(this.client);
+    if (this.client && this.store.exists() && this.store.is_open()) this.store.save_client(this.client);
     const c = JSON.parse(this.store.take_changes());
     await this.idb.apply(c);
     return c;
@@ -185,22 +199,19 @@ export class Engine {
       throw e;
     }
   }
-  async create({ kind, text, window, wipeAfter = 0, code }) {
+  async create({ code } = {}) {
     if (this.store.exists()) throw new Error('a chat store exists on this browser already');
-    // the epoch this setup belongs to, read first and recorded with the store (a setup that dies half way is an
-    // alpha-looking store with no epoch: the next open starts again)
+    // the epoch this setup belongs to, read first and recorded with the store (a setup that dies half way is a store
+    // with no epoch: the next open starts again)
     const epoch = await this.serverEpoch();
-    if (!this.key) {
-      this.key = await this.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-      await this.idb.putKey(this.key);
-    }
-    if (!this.counterSet) await this.setCounterKey();
-    const ch = this.store.begin_create(kind, this.canon(kind, text), window, wipeAfter);
-    this.store.finish_create(await this.mix(ch), this.now(), this.boot);
+    const bytes = this.w.generate_device_key();
+    try {
+      await this.keepDeviceKey(bytes);
+      this.store.create_with_device_key(bytes);
+    } finally { bytes.fill(0); }
     await this.idb.putEpoch(epoch);
     this.epoch = epoch;
     await this.persist();
-    await this.cacheUnlock();
     await this.register({ code });
     return this.info();
   }
@@ -268,56 +279,8 @@ export class Engine {
     return gone;
   }
 
-  // ---- the lock ----------------------------------------------------------------------------------------------------
-  // the text the store parses: four words as the core normalises them (lowercase, single spaces), animals as names
-  canon(kind, text) {
-    return kind === 'words' ? this.w.normalize_passcode_words(text) : text;
-  }
-  async unlock(kind, text) {
-    let ch;
-    try {
-      ch = this.store.begin_unlock(kind, this.canon(kind, text), this.now(), this.boot);
-    } catch (e) { await this.afterFailure(); throw e; }
-    try {
-      this.store.finish_unlock(await this.mix(ch), this.now(), this.boot);
-    } catch (e) { await this.afterFailure(); throw e; }
-    await this.persist();
-    await this.cacheUnlock();
-    this.manualLock = false;
-    await this.afterUnlock();
-    return this.info();
-  }
-  // a wrong passcode is counted in the store's header (and a wipe after N clears it): written at once, so a reload
-  // neither forgets the count nor brings the wiped records back
-  async afterFailure() {
-    const c = JSON.parse(this.store.take_changes());
-    await this.idb.apply(c);
-    if (c.cleared) {
-      // the store erased itself (wipe after N wrong passcodes): start from nothing, as on a new browser
-      this.store.free?.();
-      this.store = this.w.ChatStore.load('[]');
-      this.emit('wiped', {});
-    }
-  }
-  async cacheUnlock() {
-    const st = JSON.parse(this.store.status(this.now(), this.boot));
-    if (st.window === 'every-open') { this.setSessionSecret(null); return; }
-    const ch = this.store.session_challenge(this.now(), this.boot);
-    this.store.cache_unlock(await this.mix(ch), this.now(), this.boot);
-    await this.persist();
-    // the page keeps this in sessionStorage (never IndexedDB): a reload resumes inside the window, a closed browser does not
-    const sec = this.store.session_secret();
-    this.setSessionSecret(sec ? toB64(sec) : null);
-  }
-  // within the unlock window and the same browser session: no passcode (never after a browser restart)
-  async resume() {
-    const ch = this.store.resume_challenge(this.now(), this.boot);
-    this.store.finish_resume(await this.mix(ch), this.now(), this.boot);
-    await this.persist();
-    await this.afterUnlock();
-    return this.info();
-  }
-  async afterUnlock() {
+  // ---- after the store is open ---------------------------------------------------------------------------------------
+  async afterOpen() {
     this.client = this.store.load_client();
     const me = this.getJ('state', 'me');
     if (me) this.api.device = me.device_id;
@@ -347,17 +310,6 @@ export class Engine {
     }
     return this.persist();
   }
-  async lock() {
-    if (this.client) this.store.save_client(this.client);
-    this.client?.free?.();
-    this.client = null;
-    this.store.lock_hard();       // the cached unlock goes too: a reload in this session needs the passcode
-    this.setSessionSecret(null);
-    this.manualLock = true;
-    await this.idb.apply(JSON.parse(this.store.take_changes()));
-    return this.info();
-  }
-
   // ---- delivery ----------------------------------------------------------------------------------------------------
   async sync() {
     for (let i = 0; i < 50; i++) {
@@ -886,41 +838,14 @@ export class Engine {
     const me = this.getJ('state', 'me');
     return (r.devices || r.items || []).filter((d) => !d.revoked_at && !d.revoked).map((d) => ({ id: d.device_id, label: d.label, kind: d.kind, last_seen: d.last_seen_at || null, current: d.device_id === me?.device_id }));
   }
-  lockSettings() {
-    const st = JSON.parse(this.store.status(this.now(), this.boot));
-    return { kind: st.kind, window: st.window, wipeAfter: st.wipe_after || 0 };
-  }
-
-  // The lock setting: the window and the wipe (the store unlocked). The cached unlock goes with it; one is written
-  // again for the new window.
-  async setLock({ window, wipeAfter = 0 }) {
-    this.store.set_policy(window, wipeAfter);
-    await this.persist();
-    await this.cacheUnlock();
-    return this.lockSettings();
-  }
-  // A new passcode, in the core's three steps around the two device-key signatures; the data key and every record
-  // stay. The old passcode is checked (a wrong one counts like a wrong unlock).
-  async changePasscode({ oldKind, oldText, kind, text }) {
-    let ch2;
-    try {
-      const ch1 = this.store.begin_change_passcode(oldKind, this.canon(oldKind, oldText), kind, this.canon(kind, text), this.now(), this.boot);
-      ch2 = this.store.continue_change_passcode(await this.mix(ch1), this.now(), this.boot);
-    } catch (e) { await this.afterFailure(); throw e; }
-    this.store.finish_change_passcode(await this.mix(ch2));
-    await this.persist();
-    await this.cacheUnlock();
-    return this.lockSettings();
-  }
-
   // Forget chat on this browser: the device leaves the account (the realm stops delivering to it at once) and every
   // record here goes, the device key with them.
   async forget() {
-    const me = this.store.exists() && !this.store.is_locked() ? this.getJ('state', 'me') : null;
+    const me = this.store.exists() && this.store.is_open() ? this.getJ('state', 'me') : null;
     if (me) { try { await this.api.call('DELETE', `/devices/${me.device_id}`); } catch { /* removed already, or offline */ } }
     this.client?.free?.();
     this.client = null;
-    this.setSessionSecret(null);
+    this.store?.close?.();
     await this.idb.destroy();
   }
 }

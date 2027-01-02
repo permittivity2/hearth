@@ -2,7 +2,8 @@
 
 hearth-cli calls register(chat_subparsers, ids=..., prog="hearth-cli") when this module is importable; every command
 added here sets func(args, ctx) like hearth-cli's own. They drive hearth-chat (package hearth-chat, the core's Rust
-binary) so every byte of crypto stays in Rust: see runner.py for how the token and the passcode travel. Message text is
+binary) so every byte of crypto stays in Rust: see runner.py for how the token travels. Since hearth-chat 0.3.0 there is no
+passcode and no lock: the terminal's chat store is opened by a device key (the keyring, or a 0600 file). Message text is
 shown on the terminal only: never in a log, an error, a window title.
 """
 
@@ -21,44 +22,46 @@ __all__ = ["register", "ALPHA_NOTICE"]
 # the generated `chat requests` group is replaced by the core's (it answers on this device and on the server)
 OWNS = ("requests",)
 
-WINDOWS = ("every-open", "daily", "weekly")
+# the commands gone with the passcode (hearth-chat 0.3.0): they stay so a script does not break -- a note, exit 0, nothing done
+GONE = {
+    "unlock": "chat on this terminal opens by itself (its device key), so there is nothing to unlock",
+    "lock": "chat on this terminal has no lock any more (its device key opens it), so there is nothing to lock",
+    "lock-settings": "chat on this terminal has no lock settings any more (no unlock window, no wipe after wrong tries)",
+    "passcode": "chat has no passcode any more: nothing is typed to set it up or open it",
+}
+GONE_TAIL = "A stronger protection, the Vault, comes later."
 
 
-def _common(p):
-    g = p.add_argument_group("the chat passcode (asked at the terminal when neither is given; never an argument)")
-    g.add_argument("--passcode-fd", type=int, metavar="<n>", help="read the passcode (pin:DIGITS, passphrase:TEXT or animals:NAME,...) from descriptor n")
-    g.add_argument("--passcode-file", metavar="<path>", help="the same from a file of mode 0600")
+def _quiet(p):
+    """The options of the passcode days, accepted and ignored so an old script does not break (hidden from --help)."""
+    for o, kw in (("--passcode-fd", {"type": int}), ("--passcode-file", {}), ("--new-passcode-fd", {"type": int}), ("--new-passcode-file", {}),
+                  ("--window", {}), ("--wipe-after", {})):
+        p.add_argument(o, help=argparse.SUPPRESS, dest="ignored_" + o.lstrip("-").replace("-", "_"), **kw)
     return p
 
 
 def register(sub, ids=None, prog="hearth-cli"):
     ids = set(ids or ())
-    add = lambda name, help, **kw: _common(sub.add_parser(name, help=help, description=kw.pop("description", help), **kw))  # noqa: E731
+    add = lambda name, help, **kw: _quiet(sub.add_parser(name, help=help, description=kw.pop("description", help), **kw))  # noqa: E731
 
-    p = add("setup", "make this terminal a chat device (the passcode is set here; --join for a further device of yours). "
-                     "Without --join on an account that has chat already: a new identity, and your devices of the earlier setup are removed")
+    p = add("setup", "make this terminal a chat device: nothing is asked (a key is made and kept in the keyring, or in a 0600 file without one; "
+                     "--join for a further device of yours). Without --join on an account that has chat already: a new identity, and your devices of the earlier setup are removed")
     p.add_argument("--label", metavar="<name>", help="what your other devices call this one (default: the host name)")
     p.add_argument("--join", action="store_true", help="a further device of an account that has one: prints the line to approve it with")
-    p.add_argument("--window", choices=WINDOWS, help="how long an unlock lasts (default every-open: the passcode each time; a restart always asks)")
-    p.add_argument("--wipe-after", metavar="<n|off>", help="erase the chats on this device after n wrong passcodes in a row (5 or more; off by default)")
     p.set_defaults(func=cmd_setup)
 
-    add("status", "this device's chat lock: locked or not, the passcode's kind, the unlock window").set_defaults(func=simple("status"))
-    add("unlock", "unlock now (within the window, later commands need no passcode until a restart)").set_defaults(func=simple("unlock"))
-    add("lock", "lock now: the passcode is needed next time; a running interactive or watch locks itself").set_defaults(func=simple("lock"))
-    p = add("lock-settings", "show or change how long an unlock lasts and the wipe after wrong passcodes")
-    p.add_argument("--window", choices=WINDOWS, help="every-open, daily or weekly")
-    p.add_argument("--wipe-after", metavar="<n|off>", help="erase after n wrong passcodes in a row (5 or more), or off")
-    p.set_defaults(func=cmd_lock_settings)
-    p = add("start-again", "lost your four words and have no other device: erase the chats on this terminal, then set up again (hearth-cli chat setup)")
+    add("status", "this terminal's chat: set up or not, and where its key is kept (keyring, file or missing)").set_defaults(func=simple("status"))
+    for word in ("unlock", "lock", "lock-settings"):
+        add(word, f"gone since hearth-chat 0.3.0 (answers with a note, exit 0): {GONE[word]}").set_defaults(func=gone(word))
+    p = add("passcode", "gone since hearth-chat 0.3.0 (answers with a note, exit 0): chat has no passcode")
+    p.add_argument("action", nargs="?", choices=["change"], help="change (ignored)")
+    p.set_defaults(func=gone("passcode"))
+    p = add("start-again", "the chat key of this terminal is lost or does not open its chats and you have no other device: erase the chats on this terminal, then set up again (hearth-cli chat setup)")
     p.add_argument("--yes", action="store_true", help="do not ask")
     p.set_defaults(func=cmd_start_again)
-
-    p = add("passcode", "change the chat passcode (four new words): passcode change")
-    p.add_argument("action", choices=["change"], help="change")
-    p.add_argument("--new-passcode-fd", type=int, metavar="<n>", help="the new passcode from descriptor n")
-    p.add_argument("--new-passcode-file", metavar="<path>", help="the new passcode from a 0600 file")
-    p.set_defaults(func=cmd_passcode)
+    add("wipe-local", "erase the chats on this terminal (and its key) without asking, without opening them; then: hearth-cli chat setup").set_defaults(func=simple("wipe-local"))
+    add("words", "four new words, made by the core, with a recovery sheet for this account (for the Vault; chat setup does not use them; "
+                 "prints them: run it where nobody watches)").set_defaults(func=simple("words"))
 
     p = add("ls", "your conversations: unread counts, requests, verified people")
     p.add_argument("--offline", action="store_true", help="from this device only, no sync")
@@ -128,7 +131,7 @@ def register(sub, ids=None, prog="hearth-cli"):
     p.add_argument("--label", metavar="<name>", help="approve: what to call it")
     p.set_defaults(func=cmd_devices)
 
-    p = add("interactive", "the terminal chat: conversations left, the thread right, the composer below (Ctrl-L locks)")
+    p = add("interactive", "the terminal chat: conversations left, the thread right, the composer below (Ctrl-L redraws)")
     p.set_defaults(func=cmd_interactive)
     return sub
 
@@ -157,7 +160,7 @@ def _fail(e, as_json):
 
 
 def _start_again(args, ctx):
-    """Erase the chats on this terminal without opening them (hearth-chat wipe-local: the store and the device secret)."""
+    """Erase the chats on this terminal without opening them (hearth-chat wipe-local: the store and the device key)."""
     try:
         Chat(ctx, args).run(["wipe-local"], json_mode=bool(getattr(args, "json", False)), retry=False)
     except ChatError:
@@ -169,11 +172,11 @@ def guarded(f):
         try:
             return f(args, ctx)
         except ChatError as e:
-            if e.reason == runner.RESET_REASON and e.code == 3:
-                # the realm reset chat (copy deck 9.5): the chats here are gone from the realm's side too, so erase them here
-                # and lead to the strict setup (four new words)
+            if e.reason == runner.RESET_REASON and e.code == runner.RESET_CODE:
+                # the realm reset chat (copy deck 9.5), or the store here is an old one: the chats here are gone from the
+                # realm's side too, so erase them here and lead to the one-step setup
                 _start_again(args, ctx)
-                e = ChatError(f"{runner.RESET} Run: hearth-cli chat setup", 3, runner.RESET_REASON)
+                e = ChatError(f"{runner.RESET} Run: hearth-cli chat setup", runner.RESET_CODE, runner.RESET_REASON)
             return _fail(e, getattr(args, "json", False))
     run.__name__ = f.__name__
     return run
@@ -205,13 +208,24 @@ def answer(word):
 
 # ---- the commands --------------------------------------------------------------------------------------------------------
 
+def gone(word):
+    """unlock, lock, lock-settings, passcode: no lock any more (hearth-chat 0.3.0). A note, exit 0, nothing run."""
+    def f(args, ctx):
+        text = f"hearth-cli chat {word}: {GONE[word]}. {GONE_TAIL}"
+        if getattr(args, "json", False):
+            print(json.dumps({"type": "deprecated", "command": word, "note": text}), flush=True)
+        else:
+            sys.stderr.write(text + "\n")
+        return 0
+    f.__name__ = "cmd_" + word.replace("-", "_")
+    return f
+
+
 @guarded
 def cmd_setup(args, ctx):
     words = ["setup"]
-    for opt in ("label", "window", "wipe_after"):
-        v = getattr(args, opt, None)
-        if v:
-            words += ["--" + opt.replace("_", "-"), v]
+    if getattr(args, "label", None):
+        words += ["--label", args.label]
     if args.join:
         words.append("--join")
     notice(args.json)
@@ -219,32 +233,17 @@ def cmd_setup(args, ctx):
 
 
 @guarded
-def cmd_lock_settings(args, ctx):
-    words = ["lock-settings"]
-    if args.window:
-        words += ["--window", args.window]
-    if args.wipe_after:
-        words += ["--wipe-after", args.wipe_after]
-    return _run(args, ctx, words)
-
-
-@guarded
 def cmd_start_again(args, ctx):
-    # copy deck 9.4, in these words
-    LOST = "Without your four words or another device, your old chats cannot be read. You can start again."
+    # the terminal's chat key is lost or does not open its store, and there is no other device to get the chats from
+    TEXT = "This erases the chats on this terminal (the ones on your other devices stay) and you set chat up again."
     if not args.yes:
         if not sys.stdin.isatty():
             raise ChatError("start-again asks for a yes at the terminal: add --yes to do it here", 2)
-        sys.stderr.write(LOST + "\nErase the chats on this terminal? [y/N] ")
+        sys.stderr.write(TEXT + "\nErase the chats on this terminal? [y/N] ")
         sys.stderr.flush()
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):
             raise ChatError("nothing erased", 1)
     return _run(args, ctx, ["wipe-local"])
-
-
-@guarded
-def cmd_passcode(args, ctx):
-    return _run(args, ctx, ["passcode-change"])
 
 
 @guarded
@@ -346,11 +345,8 @@ def follow(args, ctx, words):
                     sys.stderr.write(f"({w})\n")
                 continue
             _, lines, err = s.cmd("read", conv, "--since", str(last), *([] if w == "wake" else ["--offline"]))
-            if err and err.get("reason") == "locked":
-                code, _, err2 = s.request("unlock")
-                if err2:
-                    raise ChatError(err2.get("error") or "locked", 3)
-                continue
+            if err:
+                raise ChatError(err.get("error") or "hearth-chat failed", err.get("code") or 1, err.get("reason") or "error")
             for r in lines:
                 if r.get("type") == "record":
                     _print_record(r, args.json)
@@ -414,11 +410,10 @@ def start_serve(chat, as_json=False):
     if not st.get("set_up"):
         s.close()
         raise ChatError("this terminal is no chat device yet: hearth-cli chat setup", 2)
-    if st.get("locked"):
-        code, _, err = s.request("unlock")      # hearth-chat asks at the terminal itself
-        if err:
-            s.close()
-            raise ChatError(err.get("error") or "locked", err.get("code") or 3)
+    if st.get("device_key") == "missing" or not st.get("address"):
+        # the store is there but this terminal's key does not open it (or is gone): every call would say so
+        s.close()
+        raise ChatError("this terminal's chat key is missing or does not open its chats: hearth-cli chat start-again", 3, "device_key_missing")
     return s
 
 
@@ -436,8 +431,8 @@ def wake_thread(chat, s, wakes, stop, poll_timeout=25):
 
     def connect():
         st = _status(s)
-        if st.get("locked") or not st.get("device"):
-            raise ValueError("locked")
+        if not st.get("device"):
+            raise ValueError("no device")
         return Live(chat.realm, chat.token(), st["device"], st.get("cursor"), ca=chat.ca, connect=os.environ.get("HEARTH_CHAT_LIVE_CONNECT")).open()
 
     def poll(seconds):
@@ -516,12 +511,6 @@ def cmd_watch(args, ctx):
                 ev = None
             if ev and ev.get("type") == "exited":
                 raise ChatError("hearth-chat ended")
-            if ev and ev.get("type") == "locked":
-                if not args.json:
-                    sys.stderr.write("chat locked\n")
-                code, _, err = s.request("unlock")
-                if err:
-                    raise ChatError(err.get("error") or "locked", 3)
             if w in ("live", "reconnecting", "polling", "connecting"):
                 if not args.json:
                     sys.stderr.write(f"({w})\n")
