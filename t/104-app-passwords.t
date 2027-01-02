@@ -52,7 +52,7 @@ my $setting = sub ($name, $v) { defined $v ? $dbh->do('INSERT INTO identity.sett
     ok $back, '031 back-filled a start for the account with a factor';
     $h->do("UPDATE identity.app_password_policy SET required_since = now() - interval '30 days'");      # as if 031 ran a month ago
     my @done = Hearth::DB::Schema->new(dbh => $h, dir => $src)->apply('identity');
-    is join(',', map { $_->{version} } @done), '32,33', 'then 032 (and 033, the notice mail kinds)';
+    is join(',', map { $_->{version} } @done), '32,33,34', 'then 032 (and 033, the notice mail kinds; 034, the Vault\'s availability)';
     my ($cleared) = $h->selectrow_array('SELECT required_since IS NULL FROM identity.app_password_policy WHERE account_id = ?', undef, $old);
     ok $cleared, '032 clears the back-filled start';
     is $h->selectrow_hashref('SELECT state FROM identity.app_password_state(?)', undef, $old)->{state}, 'off', 'the default: off, the main password works';

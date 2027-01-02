@@ -5741,6 +5741,103 @@
       "who" : "admin"
     },
     {
+      "id" : "vault-status",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/vault",
+      "scope" : "read",
+      "summary" : "Whether you may turn your Vault on, until when, and whether you did.",
+      "title" : "Show my Vault availability",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "vault-list",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "An account's address or id; left out: every account.",
+          "in" : "query",
+          "name" : "account",
+          "required" : false
+        },
+        {
+          "about" : "1: only the grants running now.",
+          "in" : "query",
+          "name" : "active",
+          "required" : false
+        },
+        {
+          "about" : "How many, 50 by default, 500 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "How many to skip (paging).",
+          "in" : "query",
+          "name" : "offset",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/vault",
+      "scope" : "admin",
+      "summary" : "Who the Vault was made available to, for how long, by whom: one account or all, with the history.",
+      "title" : "List Vault grants",
+      "who" : "admin"
+    },
+    {
+      "id" : "vault-grant",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "How long: minutes, or units w d h m (30d, 2d4h5m), or 0 for no end.",
+          "in" : "body",
+          "name" : "for",
+          "required" : true
+        },
+        {
+          "about" : "A few words for the history, up to 200 characters.",
+          "in" : "body",
+          "name" : "note",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/vault",
+      "scope" : "admin",
+      "summary" : "The account may enrol in a Vault for a term: days, weeks, or 0 for no end.",
+      "title" : "Make the Vault available to an account",
+      "who" : "admin"
+    },
+    {
+      "id" : "vault-revoke",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "A few words for the history.",
+          "in" : "query",
+          "name" : "note",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/vault",
+      "scope" : "admin",
+      "summary" : "Every running or waiting grant of the account ends now. Nothing is lost; nobody is switched off.",
+      "title" : "Take the Vault away from an account",
+      "who" : "admin"
+    },
+    {
       "id" : "list-accounts",
       "method" : "GET",
       "params" : [

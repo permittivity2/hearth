@@ -591,6 +591,13 @@ features:
       android_url: ''               #   the store listing ('' = no store link)
       github_url: https://github.com/permittivity2/hearth-android   # the source ('' = no link)
       sha256_fingerprints: []       #   the signing certificate's SHA-256 fingerprints, for /.well-known/assetlinks.json
+      entry_code:                   #   the phone app's Entry Code: how long away before it is asked again (docs/vault.md "Durations")
+        default_timeout: 15m        #     what a person starts with (minutes, or units w d h m)
+        max_timeout: 28d            #     the longest a person may choose; the API's `app.entry_code` carries both as whole minutes
+realm_name: MailMasker              # top level, beside base_domain: what the realm calls itself to people (else theme.product, else the base domain)
+vault:                              # top level (docs/vault.md)
+  available_to_all: false           #   true: every account may enrol in a Vault
+  grace: 30d                        #   how long a Vault keeps working after its term ends
 ```
 
 ## How it runs

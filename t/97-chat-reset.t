@@ -12,6 +12,7 @@ use IO::Socket::IP;
 use MIME::Base64 qw(encode_base64);
 use Hearth;
 use DBD::Pg ();
+use File::Temp ();
 
 plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
 use Pg;
@@ -31,7 +32,13 @@ require Mojo::Server::Daemon;
 my $dbh = $pg->{dbh};
 my $mk = sub ($email) { my ($id) = $dbh->selectrow_array('INSERT INTO identity.accounts (email) VALUES (?) RETURNING account_id', undef, $email); $id };
 my %acct = map { $_ => $mk->("$_\@example.com") } qw(ann bob);
-my $schema = Hearth::DB::Schema->new(dbh => $dbh, dir => "$FindBin::Bin/../schema");
+# this file tests chat 004 (epoch 1): the schema directory it applies stops at 004 (005, epoch 2, has its own test: t/111-chat-reset-2.t)
+my $schema_dir = File::Temp::tempdir(CLEANUP => 1);
+{
+    require File::Copy; mkdir "$schema_dir/chat";
+    for my $f (glob("$FindBin::Bin/../schema/chat/*.sql")) { my ($v) = $f =~ m{/(\d{3})_[^/]+$}; File::Copy::copy($f, "$schema_dir/chat/") if $v <= 4 }
+}
+my $schema = Hearth::DB::Schema->new(dbh => $dbh, dir => $schema_dir);
 sub rnd ($n) { open my $fh, '<:raw', '/dev/urandom' or die; my $b; read $fh, $b, $n; return \$b }      # a scalar ref: bound as bytea by ins()
 sub ins ($sql, @v) { my $sth = $dbh->prepare($sql); my $i = 1; for my $v (@v) { ref $v eq 'SCALAR' ? $sth->bind_param($i++, $$v, { pg_type => DBD::Pg::PG_BYTEA() }) : $sth->bind_param($i++, $v) } $sth->execute; return $sth }
 

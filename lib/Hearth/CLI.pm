@@ -5,6 +5,7 @@ use JSON::PP ();
 use YAML::XS ();
 use Hearth;
 use Hearth::Config;
+use Hearth::Realm ();
 use Hearth::Features;
 use Hearth::Systemd;
 use Hearth::Node;
@@ -38,6 +39,8 @@ sub run ($class, @argv) {
     my $opt = $self->{opt};
     GetOptionsFromArray(\@argv, $opt,
         'force|f', 'no-install', 'boot', 'dry-run|n', 'json', 'verbose|v', 'quiet|q', 'data',
+        'for=s',       # hearth account vault grant --for <length>: named here so that Getopt::Long does not take `--for` for an abbreviation of --force
+
         'help|h' => sub { $self->cmd_help; exit 0 },
         'version|V' => sub { $self->cmd_version; exit 0 },
     ) or return $self->usage(2);
@@ -326,7 +329,7 @@ sub cmd_status ($self, $name = undef, @rest) {
     if ($self->{opt}{json}) {
         require Hearth::Fleet;
         print {$self->{out}} JSON::PP->new->canonical->pretty->encode({
-            hearth => $Hearth::VERSION, hostname => $self->node->hostname, base_domain => $cfg->{base_domain}, realm => $cfg->{base_domain},    # realm: the same name (docs/glossary.md)
+            hearth => $Hearth::VERSION, hostname => $self->node->hostname, base_domain => $cfg->{base_domain}, realm => $cfg->{base_domain}, realm_name => Hearth::Realm::name($cfg),    # realm: the same name (docs/glossary.md)
             %{ Hearth::Fleet::node_roles($cfg, \@rows, \@vips) },    # pools, vip_holder, db_leader, master: what a roll-out in waves plans by (docs/fleet.md "Upgrading the fleet")
             ram_mb => $mem, ram_needed_mb => $fp->{ram_mb}, ram_avail_mb => $self->node->mem_avail_mb, disk_avail_mb => $disk,
             uptime_seconds => $self->node->uptime_seconds,    # the fleet overview shows these per node (docs/fleet.md)
@@ -336,7 +339,7 @@ sub cmd_status ($self, $name = undef, @rest) {
         });
         return $bad ? 1 : 0;
     }
-    $self->say(sprintf 'hearth %s on %s -- realm %s', $Hearth::VERSION, $self->node->hostname, $cfg->{base_domain});
+    $self->say(sprintf 'hearth %s on %s -- realm %s (%s)', $Hearth::VERSION, $self->node->hostname, $cfg->{base_domain}, Hearth::Realm::name($cfg));
     $self->say(sprintf 'node: RAM %s MB (enabled features need %d MB) · disk / %s MB free · %d of %d features enabled',
         $mem // '?', $fp->{ram_mb}, $disk // '?', scalar(@enabled), scalar($self->features->names));
     $self->say('');

@@ -539,6 +539,14 @@ belongs to another account is still the plain 403). The refusal uses the words "
 update the app, then set chat up again." for a missing or wrong `setup_epoch` and "Chat has been reset. Set it up again."
 for an unknown device. Nothing of the old state is recreated: the identity can only be published by a registered device.
 
+
+**Reset epoch 2 (0.148.0, schema chat/005).** Release 1's stores are locked with the four words; from the Vault model on, a
+device keeps its chat store under its own device key and the words belong to the Vault (`docs/vault.md`). The two cannot be
+told apart, so `schema/chat/005_reset_epoch_2.sql` does exactly what 004 did (the same tables, the same things kept) and
+records epoch 2; `reset_epoch` in the answers is then 2, a client that set up under epoch 1 is refused `409
+chat_reset_required`, and `hearth chat reset-status` shows epoch 2. It runs at the first `hearth apply` after the upgrade:
+upgrade the realm only when the clients that set up under epoch 2 are out.
+
 ## Setting chat up again (core 0.1.1)
 
 A person who loses every device that holds their chat identity -- a cleared browser, "Forget chat on this browser",

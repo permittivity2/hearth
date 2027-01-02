@@ -1,3 +1,49 @@
+hearthd (0.148.0) unstable; urgency=medium
+
+  * realm name (docs/vault.md "The realm's name"): a new top-level setting
+    `realm_name` (MailMasker); what the realm calls itself to people. One
+    function, Hearth::Realm::name: realm_name, else theme.product, else the
+    base domain, so an install that sets nothing is unchanged. The theme's
+    product (page titles, logo text, footers) resolves through it; `hearth
+    status` names it (also in --json as realm_name); the account answer
+    (`GET /api/v1/account`) carries it as the string `realm_name`.
+  * realm settings with units: one duration parser, Hearth::Duration: a plain
+    number is minutes, or units w d h m combined in any case (90, 2d4h5m, 1w,
+    28d = 40320); 0 where the caller allows "no end"; plain error sentences.
+    New settings: features.login.app.entry_code.default_timeout (15m) and
+    .max_timeout (28d), vault.available_to_all (false), vault.grace (30d).
+    The doctor (login feature) names a bad value as a problem and a default
+    longer than the maximum as a note. The account answer's `app` block gains
+    `entry_code` {default_timeout_minutes, max_timeout_minutes} (whole
+    numbers; the phone apps' Entry Code reads them), and the answer gains
+    `vault` {available, available_until, enrolled}. Additive: no existing
+    field changes type.
+  * Vault availability (schema identity/034; docs/vault.md): identity.
+    vault_grants (who may enrol, from when to when, 0 = no end, by whom, a
+    note, revoked rows kept as history), identity.vault_enrollment (nothing
+    writes it yet: the enrolment step comes later) and identity.
+    vault_available(account, at, realm_default). Abilities vault-status
+    (GET /vault), and for administrators vault-list (GET /admin/vault),
+    vault-grant (POST /admin/accounts/<id>/vault {for, note}) and
+    vault-revoke (DELETE); an administrator sees only `enrolled` yes/no.
+    Operator verbs `hearth account vault list|status|grant|revoke` (--for is
+    now a global option so that it is not read as an abbreviation of
+    --force). The admin page's account page gets a Vault block (availability,
+    Make available for ..., Revoke, enrolled yes/no). Every grant and
+    revoke is audited in words. hearth-cli: `vault status`, `admin vault
+    ls|grant|revoke` (from the index; cli/abilities.json refreshed). No
+    notice mail to the account yet.
+  * chat reset epoch 2 (schema chat/005): every account's chat setup is
+    dumped once more, exactly as chat/004 did (device keys replace the four
+    words; the two kinds of store cannot be told apart) and epoch 2 is
+    recorded once beside epoch 1. Clients that set up under epoch 1 are
+    refused 409 chat_reset_required until they wipe and set up again. Release
+    order matters: clients that set up under epoch 2 first (docs/vault.md).
+  * tests: t/110-duration-realm.t, t/111-chat-reset-2.t, t/112-vault.t,
+    cli/tests/test_vault.py; t/97-chat-reset.t stops its schema at 004.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 01 Jan 2027 21:30:00 -0600
+
 hearthd (0.147.1) unstable; urgency=medium
 
   * hearth-cli tab completion on older Ubuntu: python3-argcomplete names its

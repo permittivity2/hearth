@@ -2260,6 +2260,49 @@ my @DEVICES = (
     },
 );
 
+# ---- the Vault's availability (docs/vault.md; Hearth::API::Vault, schema identity 034): whether an account MAY turn its Vault
+# on, and until when. Not whether it did: `enrolled` is false for everyone until the enrolment step exists, and an administrator
+# sees only that, never anything else about an enrolment.
+my $VAULT_STATUS = '{"available": true, "available_until": "2027-06-30T12:00:00Z", "enrolled": false}';
+my $VAULT_GRANT = '{"id": 7, "email": "ann@example.com", "source": "admin", "starts_at": "2027-01-01T12:00:00Z", "ends_at": "2027-01-31T12:00:00Z", "granted_by": "root@example.com", "note": "alpha friend", "created_at": "2027-01-01T12:00:00Z", "revoked_at": null, "active": true}';
+my @VAULT = (
+    {
+        id => 'vault-status', title => 'Show my Vault availability', method => 'GET', path => '/vault', who => 'signed-in', scope => 'read',
+        summary => 'Whether you may turn your Vault on, until when, and whether you did.',
+        description => 'The same three fields the account answer carries as `vault`: `available` (a grant of the realm is running now, or the realm makes the Vault available to everyone), `available_until` (ISO 8601; null with `available: true` = no end; null when it is not available) and `enrolled` (always false until enrolment exists). Available is not enrolled: it only says you may enrol.',
+        response => $VAULT_STATUS,
+    },
+    {
+        id => 'vault-list', title => 'List Vault grants', method => 'GET', path => '/admin/vault', who => 'admin',
+        summary => 'Who the Vault was made available to, for how long, by whom: one account or all, with the history.',
+        description => 'Every grant newest first (revoked and ended ones too, each with `active`), paged. With `account` (an address or id) only that account\'s, and `status` -- its availability now and whether it enrolled (yes or no: nothing else about an enrolment is visible to an administrator). `realm_default` says whether the realm makes the Vault available to everyone (vault.available_to_all).',
+        params => [ { name => 'account', in => 'query', about => 'An account\'s address or id; left out: every account.', example => 'ann@example.com' },
+                    { name => 'active', in => 'query', about => '1: only the grants running now.', example => '1' },
+                    { name => 'limit', in => 'query', about => 'How many, 50 by default, 500 at most.', example => '50' },
+                    { name => 'offset', in => 'query', about => 'How many to skip (paging).', example => '0' } ],
+        response => '{"items": [' . $VAULT_GRANT . '], "total": 1, "limit": 50, "offset": 0, "realm_default": false, "status": {"email": "ann@example.com", "available": true, "available_until": "2027-01-31T12:00:00Z", "enrolled": false}}',
+        notes => [ '`status` is present only with `account`. A realm without identity 034 answers 503.' ],
+    },
+    {
+        id => 'vault-grant', title => 'Make the Vault available to an account', method => 'POST', path => '/admin/accounts/#id/vault', who => 'admin', status => 201,
+        summary => 'The account may enrol in a Vault for a term: days, weeks, or 0 for no end.',
+        description => '`for` is minutes (`90`) or units w d h m in any combination (`30d`, `2d4h5m`, `4w`); `0` = no end. It adds a grant starting now; grants add up (the Vault is available while any is running). It does not enrol anyone: the person does that themselves. Audited (vault.granted); the account is not mailed yet.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => 'ann@example.com' },
+                    { name => 'for', in => 'body', required => 1, about => 'How long: minutes, or units w d h m (30d, 2d4h5m), or 0 for no end.', example => '30d' },
+                    { name => 'note', in => 'body', about => 'A few words for the history, up to 200 characters.', example => 'alpha friend' } ],
+        response => '{"grant": ' . $VAULT_GRANT . ', "email": "ann@example.com", "available": true, "available_until": "2027-01-31T12:00:00Z", "enrolled": false, "said": "ann@example.com: the Vault is available until 2027-01-31T12:00:00Z."}',
+        notes => [ 'A length that is not one: 400 with the reason. An unknown account: 404.' ],
+    },
+    {
+        id => 'vault-revoke', title => 'Take the Vault away from an account', method => 'DELETE', path => '/admin/accounts/#id/vault', who => 'admin',
+        summary => 'Every running or waiting grant of the account ends now. Nothing is lost; nobody is switched off.',
+        description => 'The grants stay as the history with a `revoked_at`. An account already enrolled keeps what is locked (an administrator cannot turn a person\'s Vault off: only the person can unlock it); what ends is new enrolments and new locking (docs/vault.md "When a term ends"). The realm-wide default (vault.available_to_all) is config, not a grant: `available` may stay true because of it. Audited (vault.revoked).',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => 'ann@example.com' },
+                    { name => 'note', in => 'query', about => 'A few words for the history.', example => 'term ended' } ],
+        response => '{"email": "ann@example.com", "revoked": 1, "available": false, "available_until": null, "enrolled": false, "said": "ann@example.com: 1 grant ended; the Vault is not available."}',
+    },
+);
+
 # ---- app passwords (docs/login.md "App passwords"; Hearth::API::AppPasswords, schema identity 031): a password Hearth makes for
 # one mail program, calendar app or file manager each, shown once, that opens only mail (IMAP, sending), calendars and contacts
 # (CalDAV/CardDAV) and files (WebDAV) -- never a sign-in, the account page, an ability or OAuth. The `about` of these
@@ -3046,9 +3089,10 @@ sub search  { return map { complete($_) } @SEARCH }
 sub billing { return map { complete($_) } @BILLING }
 sub chat    { return map { complete($_) } @CHAT }
 sub devices { return map { complete($_) } @DEVICES }
+sub vault   { return map { complete($_) } @VAULT }
 sub app_passwords { return map { complete($_) } @APP_PASSWORDS }
 sub admin   { return map { complete($_) } @ADMIN }
-sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), billing(), chat(), devices(), app_passwords(), admin()) }
+sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), billing(), chat(), devices(), app_passwords(), vault(), admin()) }
 
 # what an app's token (OAuth, kind app) may never do: the auth group but check-token, the recovery address (set-account), and
 # what hands a leased domain away (remove, give, approve a request) -- Hearth::API::App refuses them, the reference says so

@@ -141,12 +141,17 @@ sub event_words ($event, $d) {
         'access.revoked' => 'a new password signed everything else out',
         'account.locked' => 'locked', 'account.unlocked' => 'unlocked', 'unlock.requested' => 'asked the administrators to be unlocked', 'unlock.answered' => 'an unlock request was answered',
         'unlock.code_sent' => 'an unlock code was mailed to the recovery address', 'unlock.asked' => 'the unlock or lock page was used',
+        'vault.granted' => 'the Vault was made available', 'vault.revoked' => 'the Vault was taken away (no longer available)',
         'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
     );
     my $w = $w{$event} // $event;
     $w = ($event eq 'role.granted' ? 'role granted' : 'role revoked') . (defined $d->{role} ? ": $d->{role}" : '') if $event =~ /^role\.(granted|revoked)$/;
     $w .= " $d->{address}" if $event =~ /^alias\./ && defined $d->{address};
     $w .= ' (' . join(', ', @{ $d->{roles} }) . ')' if $event eq 'account.created' && ref $d->{roles} eq 'ARRAY' && @{ $d->{roles} };
+    if ($event eq 'vault.granted') {
+        $w .= ' ' . (defined $d->{until} ? "until $d->{until}" : 'with no end') . (defined $d->{for} && $d->{for} ne 'no end' ? " ($d->{for})" : '') . (defined $d->{by} ? " by $d->{by}" : '') . (defined $d->{note} ? " -- $d->{note}" : '');
+    }
+    $w .= (defined $d->{by} ? " by $d->{by}" : '') . (defined $d->{note} ? " -- $d->{note}" : '') if $event eq 'vault.revoked';
     $w .= " via $d->{via}" if $event eq 'alias.blocked' && defined $d->{via} && $d->{via} ne 'cli';
     $w .= $d->{kind} eq 'mail' ? ': the code by mail' : ': the authenticator app' if $event =~ /^second_factor\.(?:enrolled|removed)$/ && defined $d->{kind};
     $w .= " ($d->{feature}: " . ($d->{limit} eq 'default' ? "the realm's default" : Hearth::Util::size_text($d->{limit})) . ')' if $event eq 'limit.set' && defined $d->{feature} && defined $d->{limit};

@@ -15,6 +15,7 @@ use Hearth::API::Billing;
 use Hearth::API::Chat;
 use Hearth::API::Devices;
 use Hearth::API::AppPasswords;
+use Hearth::API::Vault;
 use Hearth::API::Admin;
 use Hearth::API::Relay;
 use Hearth::API::Reference ();
@@ -285,6 +286,7 @@ sub startup ($self) {
     Hearth::API::Chat->register($self);
     Hearth::API::Devices->register($self);
     Hearth::API::AppPasswords->register($self);
+    Hearth::API::Vault->register($self);
     Hearth::API::Admin->register($self);
     # the reference: the files as `hearth api docs` wrote them, and the HTML view for a browser (docs, html_index, html_page)
     $r->get('/')->to('main#front');

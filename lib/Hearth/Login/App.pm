@@ -17,6 +17,8 @@ use Hearth::Quotas ();
 use Hearth::Identity::Account ();
 use Hearth::Identity::Admin ();
 use Hearth::Identity::Invites ();
+use Hearth::Identity::Vault ();
+use Hearth::Realm ();
 use Hearth::Identity::TOTP ();
 use Hearth::Identity::FactorMail ();
 use Hearth::Identity::Lock ();
@@ -130,6 +132,7 @@ use Hearth::Login::Connect ();
 #   POST /reset/<token>     password + password2 -> set, link spent, every session ended, back to /login
 #   POST /admin/accounts/link    a reset link for an account: mailed, or shown to hand over
 #   POST /admin/accounts/invite  a new account without a password, and its invitation link
+#   POST /admin/accounts/vault   email, for: make the Vault available to the account (30d, 2d4h5m, 90 minutes, 0 = no end); .../vault/revoke
 #   POST /admin/accounts/limit   email, feature=mail|drive, size: the account's mailbox or folder limit (500M, 2G, 1T, 0 =
 #                                unlimited, default = the realm's) -- written to mail.quotas / drive.quotas straight through
 #                                the login's handle (Hearth::Quotas; docs/login.md "Limits"): the mail and drive nodes read them
@@ -470,6 +473,8 @@ sub startup ($self) {
     $aact->post('/accounts/link')->to('main#admin_link');
     $aact->post('/accounts/invite')->to('main#admin_invite');
     $aact->post('/accounts/limit')->to('main#admin_limit');
+    $aact->post('/accounts/vault')->to('main#admin_vault_grant');
+    $aact->post('/accounts/vault/revoke')->to('main#admin_vault_revoke');
     $aact->post('/accounts/standing')->to('invites#admin_standing');
     $aact->post('/accounts/invites')->to('invites#admin_invites');
     $aact->post('/invites/settings')->to('invites#admin_invite_settings');
@@ -1765,6 +1770,35 @@ sub admin_limit ($c) {
     return $c->redirect_to(account_url($a));
 }
 
+# the Vault block of the account page (docs/vault.md): what the grants say now (availability, its end, enrolled yes or no and
+# nothing else about an enrolment) and the last few grants; undef where the realm's database has no identity 034
+sub vault_view ($c, $a) {
+    my $store = $c->app->store;
+    require Hearth::Identity::Vault; require Hearth::Realm;
+    return undef unless Hearth::Identity::Vault::ready($store);
+    my $default = Hearth::Realm::vault($c->app->hearth)->{available_to_all};
+    my $st = Hearth::Identity::Vault::status($store, $a->{account_id}, realm_default => $default);
+    my $l = Hearth::Identity::Vault::list($store, account_id => $a->{account_id}, limit => 5);
+    return { status => $st, words => Hearth::Identity::Vault::words($st), default => $default, grants => $l->{items}, total => $l->{total}, name => Hearth::Realm::name($c->app->hearth) };
+}
+# POST /admin/accounts/vault: email, for (minutes, or units w d h m; 0 = no end), note -- the Vault is available to the account for a term
+sub admin_vault_grant ($c) {
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
+    my $row = eval { Hearth::Identity::Vault::grant($c->app->store, $a->{account_id}, for => scalar($c->param('for')), note => scalar($c->param('note')), by => $c->current->{email}, via => 'page', client => $c->tx->remote_address) }
+        or return $c->admin_account_page($a, error => ucfirst Hearth::Util::errmsg($@));
+    my $st = Hearth::Identity::Vault::status($c->app->store, $a->{account_id}, realm_default => Hearth::Realm::vault($c->app->hearth)->{available_to_all});
+    $c->flash(notice => "$a->{email}: the Vault is " . Hearth::Identity::Vault::words($st) . '.');
+    return $c->redirect_to(account_url($a));
+}
+# POST /admin/accounts/vault/revoke: email -- every running or waiting grant ends now
+sub admin_vault_revoke ($c) {
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
+    my $n = eval { Hearth::Identity::Vault::revoke($c->app->store, $a->{account_id}, by => $c->current->{email}, via => 'page', client => $c->tx->remote_address) };
+    return $c->admin_account_page($a, error => ucfirst Hearth::Util::errmsg($@)) unless defined $n;
+    $c->flash(notice => "$a->{email}: " . ($n ? ($n == 1 ? '1 grant' : "$n grants") . ' ended' : 'no grant was running') . '.');
+    return $c->redirect_to(account_url($a));
+}
+
 # ---- Settings: the realm's settings an administrator changes here (identity 019: identity.settings) ----------------
 
 # GET /admin/settings: the second factor's lifetime (how long a step-up holds: this page and the API's admin token)
@@ -1974,6 +2008,7 @@ sub admin_account_page ($c, $a, %o) {
                             store_features => [ $c->store_features ], sf => $c->factor_of($a->{account_id}), mf => $c->mail_factor_of($a->{account_id}),
                             browsers => scalar(my @b = eval { $store->trusted_browsers_of($a->{account_id}) }), required => ($a->{second_factor_required} ? 1 : 0),
                             grace => Hearth::Identity::Store::second_factor_grace($a, $c->app->second_factor_grace_days),
+                            vault_view => $c->vault_view($a),
                             standing_view => do { my $st = $c->app->standing; ($st && $st->table_ok) ? scalar eval { $st->admin_view($a->{account_id}) } : undef }, %o);
 }
 
@@ -4149,6 +4184,24 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <form method="post" action="/admin/accounts/limit" class="limit<%= $row && $row->{over} ? ' limit--over' : '' %>"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="feature" value="<%= $f %>"><span class="limit__words"><%= $f eq 'mail' ? 'mailbox' : 'drive' %> <%= Hearth::Login::App::Controller::Main::limit_words($row, $limits->{$f}{default_mb}) %><%= $row && defined $row->{quota_mb} ? ' (own limit)' : '' %></span><input class="form-input" name="size" placeholder="500M, 2G, 1T or default" pattern="\s*(\d+(\.\d+)?\s*([kKmMgGtTpPeE]i?[bB]?|[bB])?|default|unlimited)\s*" aria-label="<%= $f eq 'mail' ? 'Mailbox' : 'Drive' %> limit for <%= $a->{email} %>" required><button type="submit" class="btn btn-sm">set</button></form>
 %   }
 </div>
+</div></section>
+% }
+
+% if (my $vv = stash('vault_view')) {
+<section class="panel" id="vault"><div class="panel__head"><h2 class="panel__title"><%= $vv->{name} %> Vault</h2></div><div class="panel__body">
+<p>The Vault is <strong><%= $vv->{words} %></strong>. Enrolled: <strong><%= $vv->{status}{enrolled} ? 'yes' : 'no' %></strong> (available only says the person may enrol; what an enrolment holds is never shown here).<%= $vv->{default} ? ' The realm makes the Vault available to every account (vault.available_to_all).' : '' %></p>
+<form method="post" action="/admin/accounts/vault" class="limit"><input type="hidden" name="email" value="<%= $a->{email} %>"><span class="limit__words">Make available for</span><input class="form-input" name="for" placeholder="30d, 2w, 90 (minutes), 2d4h5m or 0 for no end" pattern="\s*(\d+\s*[wWdDhHmM]\s*)+|\s*\d+\s*" aria-label="How long the Vault is available to <%= $a->{email} %>" required><input class="form-input" name="note" maxlength="200" placeholder="note (optional)" aria-label="Note"><button type="submit" class="btn btn-sm">make available</button></form>
+% if ($vv->{status}{available} && !$vv->{default}) {
+<form method="post" action="/admin/accounts/vault/revoke"><input type="hidden" name="email" value="<%= $a->{email} %>"><button type="submit" class="btn btn-sm btn-danger" onclick="return confirm('Take the Vault away from <%= $a->{email} %>? Nothing they locked is touched.')">Revoke</button></form>
+% }
+% if (@{ $vv->{grants} }) {
+<p>Grants (<%= $vv->{total} %>, newest first):</p>
+<ul>
+%   for my $g (@{ $vv->{grants} }) {
+  <li><%= when_text($g->{starts_at}) %> to <%= defined $g->{ends_at} ? when_text($g->{ends_at}) : 'no end' %> · <%= $g->{source} %><%= length $g->{granted_by} ? " · by $g->{granted_by}" : '' %><%= length $g->{note} ? " · $g->{note}" : '' %><%= defined $g->{revoked_at} ? ' · revoked ' . when_text($g->{revoked_at}) : $g->{active} ? ' · active' : ' · ended' %></li>
+%   }
+</ul>
+% }
 </div></section>
 % }
 

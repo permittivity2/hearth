@@ -7,6 +7,7 @@ use Hearth::Util qw(write_secret random_token table);
 use Hearth::Util ();
 use Hearth::Login::OAuth ();
 use Hearth::Login::Connect ();
+use Hearth::Realm ();
 use Hearth::Identity::Store ();
 use Hearth::Identity::Admin ();
 
@@ -161,6 +162,7 @@ sub require_admins ($self) {
 
 sub check ($self) {
     my $r = $self->SUPER::check;
+    my $cfg = eval { $self->config->load } // {};
     push @{ $r->{problems} }, 'session_days must be a whole number of days' if defined $self->fcfg->{session_days} && $self->fcfg->{session_days} !~ /^\d+$/;
     push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(reset_hours invite_days second_factor_grace_days);
     push @{ $r->{notes} }, 'no grace for a second factor (features.login.second_factor_grace_days: 0): an account that must have one and has none may do nothing but enrol it at its next sign-in' if defined $self->fcfg->{second_factor_grace_days} && $self->fcfg->{second_factor_grace_days} =~ /^0+$/;
@@ -171,6 +173,8 @@ sub check ($self) {
     push @{ $r->{notes} }, 'apps cannot register themselves (features.login.oauth.registration: false): an AI client connects only once an operator registers it' if ref $self->fcfg->{oauth} eq 'HASH' && defined $self->fcfg->{oauth}{registration} && !Hearth::Util::bool($self->fcfg->{oauth}{registration});
     push @{ $r->{problems} }, Hearth::Login::Connect::setting_problems($self->fcfg);
     push @{ $r->{notes} }, Hearth::Login::Connect::setting_notes($self->fcfg);
+    push @{ $r->{problems} }, Hearth::Realm::problems($cfg);
+    push @{ $r->{notes} }, Hearth::Realm::notes($cfg);
     push @{ $r->{notes} }, 'no shared login secret yet (' . $self->secret_file . '; hearth apply makes one)' unless -f $self->secret_file;
     push @{ $r->{notes} }, $self->overview_note;
     return $r;

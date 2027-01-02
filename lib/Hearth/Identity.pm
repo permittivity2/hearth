@@ -2,6 +2,7 @@ package Hearth::Identity;
 use v5.36;
 use parent 'Hearth::Module';
 use JSON::PP ();
+use Hearth::Duration ();
 use Hearth::Util qw(table errmsg);
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
@@ -89,6 +90,10 @@ sub verbs ($self) {
         { name => 'notifications', args => 'purge', summary => 'delete the expired notifications and the devices removed 90 days ago (hearth fleet requests run does it every minute)', code => 'cmd_notifications', root => 1 },
         # END devices and notifications
         # app passwords (identity 031; docs/login.md "App passwords")
+        { name => 'vault', args => 'list [<email>]', summary => 'the Vault grants (every account, or one with its history): who may enrol in a Vault and until when (docs/vault.md)', code => 'cmd_vault', root => 1, read => 1 },
+        { name => 'vault', args => 'status <email>', summary => 'whether the Vault is available to the account, until when, and whether it enrolled (yes or no, nothing else)', code => 'cmd_vault', root => 1, read => 1 },
+        { name => 'vault', args => 'grant <email> --for <length> [--note <words>]', summary => 'make the Vault available to the account for a length: minutes (90) or units w d h m (30d, 2d4h5m); 0 = no end; audited', code => 'cmd_vault', root => 1 },
+        { name => 'vault', args => 'revoke <email>', summary => 'the Vault is not available to the account any more (every grant ends now; nothing that is locked is touched); audited', code => 'cmd_vault', root => 1 },
         { name => 'app-passwords', args => '<email> [ls] [--all]', summary => 'the account\'s app passwords (name, services, device, made, last used and from where; never a secret) and its rule on the main password for mail, calendar, contacts and files programs; --all the revoked ones too', code => 'cmd_app_passwords', root => 1, read => 1 },
         { name => 'app-passwords', args => '<email> revoke <id>|--all', summary => 'revoke one of the account\'s app passwords (or every one): the program holding it is refused from now on; audited, the person told by mail', code => 'cmd_app_passwords', root => 1 },
         { name => 'app-passwords', args => '<email> require on|off', summary => 'the account\'s own requirement (as its owner sets it on the account page): on = its main password is refused at once on mail, calendar, contacts and files; off withdraws it (the realm\'s rule, app_passwords_enforce in hearth account security, still holds)', code => 'cmd_app_passwords', root => 1 },
@@ -1019,6 +1024,55 @@ sub cmd_app_passwords ($self, @args) {
                              defined $_->{last_used_at} ? _short($_->{last_used_at}) : 'never', defined $_->{last_used_addr} ? " from $_->{last_used_addr}" : '',
                              defined $_->{device_name} ? " · device $_->{device_name}" : '', defined $_->{revoked_at} ? ' · REVOKED ' . _short($_->{revoked_at}) : '') } @rows);
     $self->say('  ' . Hearth::Identity::AppPasswords::policy_words($p));
+    return 0;
+}
+
+# ---- the Vault's availability (identity 034; docs/vault.md) -----------------------------------------------------------------
+sub cmd_vault ($self, @args) {
+    my $o = $self->getopts(\@args, 'for=s', 'note=s', 'all');
+    $o->{for} //= $self->opt('for');      # --for is a global option (Hearth::CLI names it so that it is not read as --force)
+    my $what = shift(@args) // '';
+    my $usage = "usage: hearth account vault list [<email>] | status <email> | grant <email> --for <30d|2w|90|0> [--note <words>] | revoke <email>\n";
+    die $usage unless $what =~ /^(?:list|status|grant|revoke)$/;
+    require Hearth::Identity::Vault; require Hearth::Realm;
+    my $store = $self->store;
+    die "identity: the Vault's availability is not in the database yet (identity 034): sudo hearth apply on an identity node\n" unless Hearth::Identity::Vault::ready($store);
+    my $default = Hearth::Realm::vault($self->config->load)->{available_to_all};
+    if ($what eq 'list') {
+        die $usage if @args > 1;
+        my $a = @args ? $self->_find($args[0]) : undef;
+        my $r = Hearth::Identity::Vault::list($store, (defined $a ? (account_id => $a->{account_id}) : ()), limit => 500);
+        if ($self->opt('json')) { $self->json({ items => [ map { Hearth::Identity::Vault::row_out($_) } @{ $r->{items} } ], total => $r->{total}, realm_default => ($default ? JSON::PP::true : JSON::PP::false) }); return 0 }
+        $self->say('the realm makes the Vault available to every account (vault.available_to_all)') if $default;
+        $self->say(@{ $r->{items} } ? () : 'no Vault grants' . ($a ? " for $a->{email}" : ''));
+        $self->say(map { sprintf('%-4s %-30s %-8s %s -> %s · by %s%s%s', $_->{grant_id}, $_->{email}, $_->{source}, _short($_->{starts_at}), defined $_->{ends_at} ? _short($_->{ends_at}) : 'no end',
+                                 length($_->{granted_by}) ? $_->{granted_by} : '?', length($_->{note}) ? " · $_->{note}" : '', defined $_->{revoked_at} ? ' · REVOKED ' . _short($_->{revoked_at}) : $_->{active} ? ' · active' : ' · ended') } @{ $r->{items} });
+        return 0;
+    }
+    die $usage unless @args == 1;
+    my $a = $self->_find($args[0]);
+    if ($what eq 'status') {
+        my $st = Hearth::Identity::Vault::status($store, $a->{account_id}, realm_default => $default);
+        if ($self->opt('json')) { $self->json({ email => $a->{email}, %{ Hearth::Identity::Vault::status_out($st) }, source => $st->{source} }); return 0 }
+        $self->say("identity: $a->{email}: the Vault is " . Hearth::Identity::Vault::words($st) . '; enrolled: ' . ($st->{enrolled} ? 'yes' : 'no'));
+        return 0;
+    }
+    if ($what eq 'grant') {
+        die "identity: say for how long: --for 30d (minutes, or units w d h m; 0 = no end)\n" unless defined $o->{for};
+        my $m = eval { Hearth::Identity::Vault::parse_for($o->{for}) }; die 'identity: ' . Hearth::Util::errmsg($@) . "\n" unless defined $m;
+        if ($self->dry_run) { $self->say("identity: would make the Vault available to $a->{email} " . ($m ? 'for ' . Hearth::Duration::minutes_words($m) : 'with no end')); return 0 }
+        my $row = eval { Hearth::Identity::Vault::grant($store, $a->{account_id}, for => $o->{for}, note => $o->{note}, by => 'operator', via => 'cli') } or die 'identity: ' . Hearth::Util::errmsg($@) . "\n";
+        my $st = Hearth::Identity::Vault::status($store, $a->{account_id}, realm_default => $default);
+        if ($self->opt('json')) { $self->json({ grant => Hearth::Identity::Vault::row_out($row), email => $a->{email}, %{ Hearth::Identity::Vault::status_out($st) } }); return 0 }
+        $self->say("identity: $a->{email}: the Vault is " . Hearth::Identity::Vault::words($st) . ' (grant ' . $row->{grant_id} . ')');
+        return 0;
+    }
+    die $usage if $o->{for};
+    if ($self->dry_run) { $self->say("identity: would take the Vault away from $a->{email}"); return 0 }
+    my $n = Hearth::Identity::Vault::revoke($store, $a->{account_id}, by => 'operator', via => 'cli', note => $o->{note});
+    my $st = Hearth::Identity::Vault::status($store, $a->{account_id}, realm_default => $default);
+    if ($self->opt('json')) { $self->json({ email => $a->{email}, revoked => $n + 0, %{ Hearth::Identity::Vault::status_out($st) } }); return 0 }
+    $self->say("identity: $a->{email}: " . ($n ? "$n grant" . ($n == 1 ? '' : 's') . ' ended' : 'no grant was running') . '; the Vault is ' . Hearth::Identity::Vault::words($st));
     return 0;
 }
 

@@ -4,6 +4,7 @@ use utf8;   # the title separator below is a character, not two bytes
 use File::Path qw(make_path remove_tree);
 use File::Basename qw(basename);
 use Hearth::Util qw(slurp spew_atomic bool);
+use Hearth::Realm ();
 
 # The look every Hearth web app shares: one stylesheet, one shell script, the logo, the tab icon
 # and the three page parts (head, header with the app launcher and the account menu, footer).
@@ -69,7 +70,7 @@ sub suite_features ($self) {
 }
 sub settings ($self) { my $t = $self->cfg->{theme}; return ref $t eq 'HASH' ? $t : {} }
 sub skin     ($self) { return lc($self->settings->{skin} // 'default') }
-sub product  ($self) { my $p = $self->settings->{product}; return defined $p && length $p ? $p : ($self->cfg->{base_domain} // 'Hearth') }
+sub product  ($self) { return Hearth::Realm::name($self->cfg) }    # realm_name, else theme.product, else the base domain (docs/vault.md "The realm's name")
 
 sub check ($self) {
     my @problems;

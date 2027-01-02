@@ -342,7 +342,7 @@ SKIP: {
       ->json_is('/limits/mail' => { limit_mb => 1048576, own_limit => Mojo::JSON->false, over => Mojo::JSON->false })->json_hasnt('/limits/drive', 'no drive tables: no drive limit')
       ->json_is('/usage/mail' => { bytes => 3145728, messages => 12, counted_ago => 60 })->json_is('/token' => { kind => 'personal', scope => 'read', name => 'phone', expires_at => '2027-06-01T00:00:00Z' })->header_is('Cache-Control' => 'no-store');
     $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(200)->json_is('/domain' => 'bob.example.com')->json_is('/usage' => {}, 'never counted: no usage')->json_is('/token/kind' => 'session')
-      ->json_is('/app' => { connect_url => 'https://account.example.com/app/connect?u=bob%40example.com', android_url => undef, github_url => 'https://github.com/permittivity2/hearth-android' }, 'the phone app\'s block: the connect link for this address, no store yet, the stock source');
+      ->json_is('/app' => { connect_url => 'https://account.example.com/app/connect?u=bob%40example.com', android_url => undef, github_url => 'https://github.com/permittivity2/hearth-android', entry_code => { default_timeout_minutes => 15, max_timeout_minutes => 40320 } }, 'the phone app\'s block: the connect link for this address, no store yet, the stock source, the Entry Code timeouts');
     {
         # with the app named and a store, and with the block switched off
         my $keep = $app->hearth; $app->hearth({ %$keep, features => { %{ $keep->{features} }, login => { %{ $keep->{features}{login} }, app => { package => 'com.example.app', android_url => 'https://play.example/app', github_url => '' } } } });

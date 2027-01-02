@@ -47,7 +47,7 @@ sub settings ($cfg) {
 sub setting_problems ($f) {
     my $a = ref $f eq 'HASH' ? $f->{app} : undef;
     return () unless defined $a;
-    return ('features.login.app must be a mapping: enabled, package, android_url, github_url, sha256_fingerprints') unless ref $a eq 'HASH';
+    return ('features.login.app must be a mapping: enabled, package, android_url, github_url, sha256_fingerprints, entry_code') unless ref $a eq 'HASH';
     my @p;
     push @p, "features.login.app.enabled must be true or false (got '$a->{enabled}')" if defined $a->{enabled} && (ref $a->{enabled} || $a->{enabled} !~ /^\s*(?:1|0|true|false|yes|no|on|off)\s*$/i);
     push @p, 'features.login.app.package must be an Android application id (reverse-domain words, like com.example.app)' if defined $a->{package} && (ref $a->{package} || ($a->{package} =~ /\S/ && !package_ok($a->{package} =~ s/^\s+|\s+$//gr)));
@@ -59,7 +59,7 @@ sub setting_problems ($f) {
         if (ref $a->{sha256_fingerprints} ne 'ARRAY') { push @p, 'features.login.app.sha256_fingerprints must be a list of SHA-256 fingerprints (AA:BB:...)' }
         else { push @p, "features.login.app.sha256_fingerprints: '" . (ref $_ ? '?' : $_) . "' is not a SHA-256 fingerprint (32 pairs of hex digits, colons between)" for grep { ref $_ || !fingerprint_ok($_) } @{ $a->{sha256_fingerprints} } }
     }
-    push @p, "features.login.app: unknown key '$_'" for grep { !/^(?:enabled|package|android_url|github_url|sha256_fingerprints)$/ } sort keys %$a;
+    push @p, "features.login.app: unknown key '$_'" for grep { !/^(?:enabled|package|android_url|github_url|sha256_fingerprints|entry_code)$/ } sort keys %$a;
     return @p;
 }
 # a note for the doctor when the setting cannot do what it is for

@@ -146,6 +146,7 @@ my %NAMES = (
     'app-passwords' => [qw(app-passwords ls)], 'app-password-create' => [qw(app-passwords create)], 'app-password-rename' => [qw(app-passwords rename)],
     'app-password-revoke' => [qw(app-passwords revoke)], 'app-passwords-require' => [qw(app-passwords require)],
     'admin-app-passwords' => [qw(admin accounts app-passwords)], 'admin-app-password-revoke' => [qw(admin accounts app-password-revoke)],
+    'vault-status' => [qw(vault status)], 'vault-list' => [qw(admin vault ls)], 'vault-grant' => [qw(admin vault grant)], 'vault-revoke' => [qw(admin vault revoke)],
 );
 # abilities under these paths are hearth-cli built-ins of their own (2fa ..., the admin step-up): not generated
 my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token', '/auth/browsers', '/auth/recovery-address');

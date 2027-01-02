@@ -11,6 +11,8 @@ use Hearth::Quotas ();
 use Hearth::Fleet::Requests ();
 use Hearth::Fleet::Store ();
 use Hearth::Login::Connect ();
+use Hearth::Realm ();
+use Hearth::API::Vault ();
 use Hearth::Identity::Standing ();
 use Hearth::Identity::Password ();
 
@@ -101,7 +103,9 @@ sub drive_block ($app) {
 sub app_block ($app, $email) {
     my $s = Hearth::Login::Connect::settings($app->hearth);
     return () unless $s->{enabled};
-    return (app => Hearth::Login::Connect::api_block($app->base_domain, $email, $s));
+    my $b = Hearth::Login::Connect::api_block($app->base_domain, $email, $s);
+    $b->{entry_code} = Hearth::Realm::entry_code($app->hearth);     # the phone app's Entry Code timeouts (docs/vault.md): minutes, whole numbers
+    return (app => $b);
 }
 
 # the limits and the use of an account as /account and the admin's show-account say them: { limits => { mail => { limit_mb,
@@ -178,6 +182,8 @@ sub account ($c) {
         space => space_block($app, $me->{account_id}),
         drive_block($app),
         app_block($app, $me->{email}),
+        realm_name => Hearth::Realm::name($app->hearth),
+        vault => Hearth::API::Vault::block($app, $me->{account_id}),
         token => { kind => $me->{kind}, scope => $me->{scope}, name => $me->{name}, expires_at => iso($me->{expires_at}) },
     });
 }

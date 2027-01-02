@@ -1146,6 +1146,24 @@ change the requirement (listing is fine); create and required are no MCP tools. 
 <id>`, `admin accounts app-password-revoke <id> <pid>`. An app password never signs in to the API: `sign-in` with one
 is a wrong password.
 
+## The Vault
+
+`API: in (vault-status, vault-list, vault-grant, vault-revoke)` -- the contract is `docs/vault.md`. Whether an account *may*
+turn a Vault on, not whether it did. `GET /vault` (any signed-in account) answers `{available, available_until, enrolled}`: the
+same three fields the account answer carries as `vault` -- `available` and `enrolled` are booleans, `available_until` an ISO
+8601 time or `null` (`null` with `available: true` = no end); `enrolled` is always `false` until enrolment exists. The
+account answer (`GET /account`) also carries `realm_name` (a string: `realm_name`, else `theme.product`, else the base
+domain) and, in `app`, `entry_code` `{default_timeout_minutes, max_timeout_minutes}` (whole numbers, 15 and 40320 by
+default; the phone app's Entry Code reads them). The administrator's (second factor, the admin token): `GET /admin/vault`
+lists the grants newest first, paged (`limit`, `offset`, `active=1`; `total`, `realm_default`), with `account=<address or
+id>` only that account's and its `status` (availability now and `enrolled` yes/no: nothing else of an enrolment is
+visible); `POST /admin/accounts/<id>/vault {for, note}` answers 201 with the `grant`, the new availability and `said`
+(`for` is minutes or units `w d h m`, `0` = no end; 400 with the reason for anything else); `DELETE
+/admin/accounts/<id>/vault` ends every running grant (`revoked`: how many). Audited (`vault.granted`, `vault.revoked`).
+A realm without `identity/034` answers 503 to the admin abilities. hearth-cli: `vault status`, `admin vault ls [--account
+<a>]`, `admin vault grant <account> --for 30d [--note ...]`, `admin vault revoke <account>`; operator: `sudo hearth
+account vault grant|revoke|list|status`.
+
 ## The reference
 
 The records are the documentation, and the reference is **per login, behind the token**: every page

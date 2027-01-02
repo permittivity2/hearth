@@ -60,8 +60,8 @@ my $call = sub ($port, $method, $path, $who, $dev, $json = undef) {
 };
 
 # ann on node B, bob on node A
-my $da = $call->($pb, POST => '/devices', 'ann', undef, { kind => 'cli', setup_epoch => 1 })->json->{device_id};
-my $db = $call->($pa, POST => '/devices', 'bob', undef, { kind => 'cli', setup_epoch => 1 })->json->{device_id};
+my $da = $call->($pb, POST => '/devices', 'ann', undef, { kind => 'cli', setup_epoch => 2 })->json->{device_id};
+my $db = $call->($pa, POST => '/devices', 'bob', undef, { kind => 'cli', setup_epoch => 2 })->json->{device_id};
 is $call->($pa, POST => '/keypackages', 'bob', $db, { key_packages => [ b64(rnd(279)) ], last_resort => b64(rnd(279)) })->code, 201;
 my $gid = encode_base64url(rnd(16));
 is $call->($pb, POST => '/conversations', 'ann', $da, { group_id => $gid, epoch => 1, devices => [$db], welcomes => [ { device_id => $db, body => b64(rnd(300)) } ] })->code, 201, 'ann starts a conversation through node B';

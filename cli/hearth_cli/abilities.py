@@ -174,6 +174,8 @@ NAMES = {
     "app-passwords": ("app-passwords", "ls"), "app-password-create": ("app-passwords", "create"), "app-password-rename": ("app-passwords", "rename"),
     "app-password-revoke": ("app-passwords", "revoke"), "app-passwords-require": ("app-passwords", "require"),
     "admin-app-passwords": ("admin", "accounts", "app-passwords"), "admin-app-password-revoke": ("admin", "accounts", "app-password-revoke"),
+    # the Vault's availability (docs/vault.md): your own status, and the administrator's grants
+    "vault-status": ("vault", "status"), "vault-list": ("admin", "vault", "ls"), "vault-grant": ("admin", "vault", "grant"), "vault-revoke": ("admin", "vault", "revoke"),
 }
 
 # abilities whose paths start with these are built-ins of their own (2fa ..., the admin step-up): not generated
@@ -217,6 +219,8 @@ GROUP_HELP = {
     ("admin", "chat"): "the realm's chat in numbers, and the abuse reports",
     ("devices",): "the phones, terminals and browsers your account signed in from: ls, show, rename, rm (its sessions and tokens end), register (this profile's own device)",
     ("app-passwords",): "passwords for mail programs, calendar and contact apps and file managers, one per program: ls (and the rule on your main password there), create <name> [--scopes mail|calendar|contacts|files]...  [--device <uuid>] [--code] (printed once), rename <id> <name>, revoke <id>, require true|false [--code] (your own choice, at once; the realm requires them of nobody by default)",
+    ("vault",): "your Vault: status (may you turn it on, until when, did you); the realm's name for it is in the account answer",
+    ("admin", "vault"): "who may turn a Vault on: ls [--account <address>] (the grants and the history), grant <account> --for <30d|2w|90|0> [--note ...] (0 = no end), revoke <account> (nothing locked is touched; an administrator sees only enrolled yes or no)",
     ("notifications",): "the notifications waiting for a device: check [<device>] [--after <cursor>] [--wait <seconds>], get <uuid>, ack [<device>] <uuid>; this profile's device when none is named",
 }
 
@@ -319,6 +323,7 @@ TABLE_COLUMNS = {
     "oauth-clients": ("client_id", "name", "accounts", "tokens", "registered_by", "created_at", "last_used_at"),
     "app-passwords": ("id", "name", "scopes", "created_at", "last_used_at", "last_used_addr", "last_used_service"), "admin-app-passwords": ("id", "name", "scopes", "created_at", "last_used_at", "revoked_at"),
     "devices": ("uuid", "kind", "name", "last_seen_at", "last_seen_addr", "current"), "admin-devices": ("uuid", "kind", "name", "last_seen_at", "last_seen_addr", "revoked_at"),
+    "vault-list": ("id", "email", "source", "starts_at", "ends_at", "granted_by", "active"),
 }
 
 METHOD_WORD = {"GET": "show", "POST": "add", "PUT": "set", "PATCH": "set", "DELETE": "remove"}
