@@ -1,7 +1,11 @@
 """A fake hearth-chat for the tests of hearth_chat_cli: it answers like the real one (JSON lines, serve) from a little
 state in FAKE_CHAT_DIR, and writes what it was given into calls.jsonl there (argv, the token from --token-fd, the
-environment's notice switch, standard input) so a test can check how hearth-cli handed things over. Passcode "123456".
-A token "expired" is refused as the real program refuses a 401."""
+environment's notice switch, standard input) so a test can check how hearth-cli handed things over. It behaves like
+hearth-chat 0.3.0 (the device-key release): no passcode, no lock; `setup` asks nothing; `status` says where the key is
+kept; unlock/lock/lock-settings/passcode-change answer a `deprecated` note and exit 0; a reset is exit 5 with
+`(reason: chat_reset_required)`; a missing key is exit 3, reason device_key_missing (files `fake_no_key`, `fake_reset`,
+`fake_old_store`, `fake_old_client` in FAKE_CHAT_DIR switch them on). A token "expired" is refused as the real program
+refuses a 401."""
 
 import json
 import os
@@ -16,7 +20,7 @@ def state():
         with open(os.path.join(D, "state.json")) as f:
             return json.load(f)
     except OSError:
-        return {"records": [], "locked": False}
+        return {"records": []}
 
 
 def save(s):
@@ -72,10 +76,35 @@ def command(words, token, text, rid, as_json):
     if os.path.exists(os.path.join(D, "fake_reset")) and not os.path.exists(os.path.join(D, "wiped")) and cmd != "setup":
         msg = "POST conversations: 409 Chat has been reset. Set it up again."
         if as_json:
-            out({"type": "error", "error": msg, "code": 1, "reason": "error"}, rid)
+            out({"type": "error", "error": msg, "code": 5, "reason": "chat_reset_required"}, rid)
+        else:
+            sys.stderr.write("hearth-chat: " + msg + " (reason: chat_reset_required)\n")
+        return 5
+    if os.path.exists(os.path.join(D, "fake_old_store")) and not os.path.exists(os.path.join(D, "wiped")) and cmd not in ("setup", "status", "words"):
+        msg = "the chat store here is from the alpha (words-locked): it is not migrated. hearth-cli chat wipe-local, then set up again"
+        if as_json:
+            out({"type": "error", "error": msg, "code": 5, "reason": "chat_reset_required"}, rid)
+        else:
+            sys.stderr.write("hearth-chat: " + msg + " (reason: chat_reset_required)\n")
+        return 5
+    if os.path.exists(os.path.join(D, "fake_no_key")) and not os.path.exists(os.path.join(D, "wiped")) and cmd not in ("setup", "status", "words"):
+        msg = "this terminal's chat key is not in the keyring and not at /x/device.key: its chats cannot be opened. `hearth-cli chat wipe-local`, then set chat up again"
+        if as_json:
+            out({"type": "error", "error": msg, "code": 3, "reason": "device_key_missing"}, rid)
         else:
             sys.stderr.write("hearth-chat: " + msg + "\n")
-        return 1
+        return 3
+    if cmd in ("unlock", "lock", "lock-settings", "passcode-change"):
+        text = f"`{cmd}` no longer exists: this terminal's chat is opened by its device key"
+        out({"type": "deprecated", "command": cmd, "note": text}, rid)
+        if not as_json:
+            sys.stderr.write(text + "\n")
+        return 0
+    if cmd == "words":
+        out({"type": "words", "words": ["one", "two", "three", "four"]}, rid)
+        if not as_json:
+            print("one two three four")
+        return 0
     if cmd == "setup" and os.path.exists(os.path.join(D, "fake_old_client")):
         msg = "POST devices: 409 This version of chat is out of date: update the app, then set chat up again."
         if as_json:
@@ -106,9 +135,16 @@ def command(words, token, text, rid, as_json):
         sys.stderr.write("What alpha means here: messages can be lost.\n")
         sys.stderr.flush()
         time.sleep(0.2)
-        print("setup done")
+        print("setup done (no words, no passcode: the key is kept in the keyring)")
     elif cmd == "status":
-        out({"type": "status", "set_up": True, "locked": s["locked"], "device": "dev1", "cursor": "c1.0"}, rid)
+        key = "missing" if os.path.exists(os.path.join(D, "fake_no_key")) else "keyring"
+        st = {"type": "status", "set_up": True, "format": 3, "old_format": False, "device_key": key, "reset_epoch": 1}
+        if key != "missing":
+            st.update({"address": "ann@example.com", "device": "dev1", "cursor": "c1.0", "generation": 7})
+        if as_json:
+            out(st, rid)
+        else:
+            print(f"chat store: format v3, open; chat key: {key}")
     else:
         out({"type": cmd, "args": rest}, rid)
         if not as_json:
@@ -124,13 +160,13 @@ def main():
         fd = int(argv[argv.index("--token-fd") + 1])
         with os.fdopen(fd) as f:
             token = f.read().strip()
-    opts = ("--realm", "--account", "--api", "--ca", "--token-fd", "--passcode-fd", "--passcode-file", "--new-passcode-fd", "--new-passcode-file")
+    opts = ("--realm", "--account", "--api", "--ca", "--token-fd")
     words, i = [], 0
     while i < len(argv):
         if argv[i] in opts:
             i += 2
             continue
-        if argv[i] in ("--json", "--kdf-min"):
+        if argv[i] == "--json":
             i += 1
             continue
         words.append(argv[i])
@@ -141,7 +177,7 @@ def main():
     log(argv=argv, token=token, notice_env=os.environ.get("HEARTH_CHAT_NO_ALPHA_NOTICE"), text=text, words=words)
     if words[0] != "serve":
         return command(words, token, text, None, as_json)
-    out({"type": "ready", "version": "fake", "locked": state()["locked"]})
+    out({"type": "ready", "version": "fake", "locked": False})
     for line in sys.stdin:
         req = json.loads(line)
         rid = req.get("id")
@@ -153,28 +189,11 @@ def main():
         if op == "quit":
             return 0
         s = state()
-        if op == "lock":
-            s["locked"] = True
-            save(s)
-            out({"type": "locked"}, rid)
-        elif op == "unlock":
-            with open("/dev/tty", "w") as w:
-                w.write("Chat PIN: ")
-                w.flush()
-            with open("/dev/tty") as r:
-                pin = r.readline().strip()
-            if pin != "123456":
-                out({"type": "error", "error": "wrong passcode (1 in a row)", "code": 3, "reason": "locked"}, rid)
-                continue
-            s["locked"] = False
-            save(s)
-            out({"type": "unlocked"}, rid)
+        if op in ("lock", "unlock"):
+            out({"type": "deprecated", "op": op, "note": "the chat store has no lock any more (0.3.0)"}, rid)
         elif op == "status":
             command(["status"], token, None, rid, True)
         elif op == "cmd":
-            if s["locked"]:
-                out({"type": "error", "error": "the chat store is locked", "code": 3, "reason": "locked"}, rid)
-                continue
             log(serve_cmd=req["args"], text=req.get("text"))
             command(req["args"], token, req.get("text"), rid, True)
         out({"type": "done", "code": 0}, rid)

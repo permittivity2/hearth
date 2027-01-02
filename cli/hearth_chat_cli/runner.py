@@ -9,8 +9,9 @@ token is never on a command line (ps shows those), never in the environment (inh
 refreshed token as a `token` line on its standard input when it answers `unauthorized`. hearth-chat never reads
 hearth-cli's token file itself: one owner refreshes the tokens, so two programs never race to spend a refresh token.
 
-**The passcode** is never seen here: hearth-chat asks at the terminal (/dev/tty, echo off) or reads the descriptor or
-the 0600 file the person named (--passcode-fd / --passcode-file are passed through as they are).
+**There is no passcode** (hearth-chat 0.3.0, the Vault model): chat on this terminal is opened by a device key that
+hearth-chat keeps in the keyring (secret-tool) or, on a machine without one, in a 0600 file. Nothing is asked and nothing
+about it passes through here; the old --passcode-* options are not handed on.
 
 **Message text** goes to the child on standard input (send, name) or in a serve request, never as an argument.
 """
@@ -35,11 +36,12 @@ PACKAGE = "hearth-chat"
 RESET = "Chat has been reset. Set it up again."
 OUT_OF_DATE = "This version of chat is out of date: update the app, then set chat up again."
 RESET_REASON = "chat_reset_required"
+RESET_CODE = 5      # hearth-chat's exit code for it (3 is now "the chat key is missing or does not open the store")
 
 
 def is_reset(text="", reason=""):
     """Is this error line (or its reason) the realm saying chat was reset (or that this client is too old to set up)?"""
-    return reason == RESET_REASON or (RESET in (text or "")) or (OUT_OF_DATE in (text or ""))
+    return reason == RESET_REASON or (RESET in (text or "")) or (OUT_OF_DATE in (text or "")) or f"reason: {RESET_REASON}" in (text or "")
 
 
 def reset_error(text="", setting_up=False):
@@ -48,7 +50,7 @@ def reset_error(text="", setting_up=False):
     if setting_up or OUT_OF_DATE in (text or ""):
         return ChatError("this hearth-chat is out of date for this realm (it does not send setup_epoch, which hearthd 0.147.0 requires): "
                          "update the hearth-chat package, then run: hearth-cli chat setup", 4, RESET_REASON)
-    return ChatError(RESET, 3, RESET_REASON)
+    return ChatError(RESET, RESET_CODE, RESET_REASON)
 
 
 class ChatError(Exception):
@@ -118,10 +120,6 @@ class Chat:
             raise ChatError("the profile names no account: hearth-cli login <email>", 2)
         self.api = entry["api"].rstrip("/") + "/api/v1"
         self.ca = entry.get("ca")
-        self.passcode_fd = getattr(args, "passcode_fd", None) if args else None
-        self.passcode_file = getattr(args, "passcode_file", None) if args else None
-        self.new_passcode_fd = getattr(args, "new_passcode_fd", None) if args else None
-        self.new_passcode_file = getattr(args, "new_passcode_file", None) if args else None
 
     def token(self, fresh=False):
         if fresh or _expiring(self.session.tokens):
@@ -130,7 +128,7 @@ class Chat:
                 raise ChatError("signed out: hearth-cli login", 2)
         return self.session.tokens["token"]
 
-    def argv(self, json_mode, token_fd=None, passcode=True):
+    def argv(self, json_mode, token_fd=None):
         a = [binary()]
         if json_mode:
             a.append("--json")
@@ -139,16 +137,7 @@ class Chat:
             a += ["--ca", self.ca]
         if token_fd is not None:
             a += ["--token-fd", str(token_fd)]
-        if passcode:
-            if self.passcode_fd is not None:
-                a += ["--passcode-fd", str(self.passcode_fd)]
-            if self.passcode_file:
-                a += ["--passcode-file", self.passcode_file]
-        if self.new_passcode_fd is not None:
-            a += ["--new-passcode-fd", str(self.new_passcode_fd)]
-        if self.new_passcode_file:
-            a += ["--new-passcode-file", self.new_passcode_file]
-        # tests only (the sandbox proof): a resolver override, the minimum key derivation, another data directory -- read
+        # tests only (the sandbox proof): a resolver override, another data directory -- read
         # only when HEARTH_CHAT_TEST=1 says this is a test, so nothing in a person's environment can add arguments to the
         # program that holds their keys
         extra = os.environ.get("HEARTH_CHAT_EXTRA_ARGS") if os.environ.get("HEARTH_CHAT_TEST") == "1" else None
@@ -157,11 +146,7 @@ class Chat:
         return a
 
     def _fds(self, token_r):
-        fds = [token_r]
-        for fd in (self.passcode_fd, self.new_passcode_fd):
-            if fd is not None:
-                fds.append(int(fd))
-        return tuple(fds)
+        return (token_r,)
 
     def env(self):
         e = dict(os.environ)
@@ -272,7 +257,7 @@ class Chat:
 
 class Serve:
     """A hearth-chat serve process: one device kept open (interactive, watch). Requests go in as JSON lines; a reader
-    thread files the answers by request id; lines with no id (a lock said by the program) go to `events`."""
+    thread files the answers by request id; lines with no id go to `events`."""
 
     def __init__(self, chat, stderr=None):
         self.chat = chat
@@ -281,8 +266,8 @@ class Serve:
         self.next_id = 0
         self.answers = {}
         self.events = queue.Queue()
-        self.p = subprocess.Popen(chat.argv(True, passcode=True) + ["serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=stderr, pass_fds=tuple(int(f) for f in (chat.passcode_fd,) if f is not None), env=chat.env())
+        self.p = subprocess.Popen(chat.argv(True) + ["serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=stderr, env=chat.env())
         self._send({"op": "token", "token": chat.token()})
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.ready = threading.Event()
@@ -349,9 +334,6 @@ class Serve:
                     self._send({"op": "token", "token": self.chat.token(fresh=True)})
                     return self.request(op, args, text, on_event, retry=False)
                 return o.get("code", 1), lines, o
-            if o.get("type") == "locked":
-                self.events.put(o)
-                continue
             lines.append(o)
             if on_event:
                 on_event(o)

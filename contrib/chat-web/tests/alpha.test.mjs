@@ -9,7 +9,7 @@ test('the alpha notice, word for word', () => {
 });
 test('the alpha page says what may go wrong and what is already true', () => {
   const risks = ALPHA_PAGE.risks.items.join(' ');
-  for (const w of ['lose your four words', 'reset', 'cannot bring them back', 'security review']) assert.ok(risks.includes(w), w);
+  for (const w of ['lose the chat key this device keeps', 'reset', 'cannot bring them back', 'security review']) assert.ok(risks.includes(w), w);
   const facts = ALPHA_PAGE.facts.items.join(' ');
   for (const w of ['end-to-end encrypted', 'ciphertext']) assert.ok(facts.includes(w), w);
 });

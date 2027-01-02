@@ -5,14 +5,13 @@
     |   bob@...         |  13  you: on my way                                      |
     +-------------------+----------------------------------------------------------+
     | > composer                                                                   |
-    | realm . account . live . alpha                                  Ctrl-L lock  |
+    | realm . account . live . alpha                                  Ctrl-Q quit  |
 
 Keys: Enter sends (or runs a /command), Up/Down or Ctrl-P/Ctrl-N another conversation, PgUp/PgDn the thread's
-history, Tab moves between the list and the composer, Esc clears the composer, Ctrl-L locks now, Ctrl-Q quits.
+history, Tab moves between the list and the composer, Esc clears the composer, Ctrl-L redraws, Ctrl-Q quits.
 Commands: /new ADDRESS... , /accept, /decline, /block, /members, /remove-stale, /verify, /leave, /name NAME, /add ADDRESS...,
 /help, /quit. A resize redraws. Message text is drawn on the screen only: never in the terminal's title, a log or an
-error line. Locking clears the screen and drops every message this process held; unlocking asks the passcode at the
-terminal (hearth-chat asks it itself, the screen suspended).
+error line. Nothing is asked to open it: the chats are opened by this terminal's device key (hearth-chat 0.3.0).
 """
 
 import curses
@@ -24,7 +23,7 @@ import time
 
 from .runner import ChatError, notice
 
-HELP = "/new ADDR.. /add ADDR.. /accept /decline /block /members /remove-stale /verify /leave /name NAME /quit   Ctrl-L lock  Ctrl-Q quit"
+HELP = "/new ADDR.. /add ADDR.. /accept /decline /block /members /remove-stale /verify /leave /name NAME /quit   Ctrl-L redraw  Ctrl-Q quit"
 
 
 class UI:
@@ -37,15 +36,12 @@ class UI:
         self.buf = ""
         self.focus = "composer"
         self.mode = "connecting"
-        self.locked = False
         self.message = "alpha: messages can be lost; /help for commands"
         self.overlay = None
-        self.wipe = False           # the next draw clears the whole terminal (after a lock: no message left on it)
+        self.wipe = False           # the next draw clears the whole terminal (Ctrl-L)
 
     # ---- data from hearth-chat
     def reload(self, sync=False):
-        if self.locked:
-            return
         if sync:
             self.s.cmd("sync")
         _, lines, err = self.s.cmd("ls", "--offline")
@@ -79,8 +75,6 @@ class UI:
         return self.convs[self.sel]["conversation"] if self.convs and 0 <= self.sel < len(self.convs) else None
 
     def _err(self, err):
-        if err.get("reason") == "locked":
-            self.lock_now(already=True)
         self.message = err.get("error") or "failed"
 
     # ---- actions
@@ -166,28 +160,6 @@ class UI:
         self.message = f"unknown command /{cmd}: /help"
         return None
 
-    def lock_now(self, already=False):
-        if not already:
-            self.s.request("lock")
-        self.locked = True
-        # drop what this process holds of the chats
-        self.convs, self.thread, self.buf, self.overlay = [], [], "", None
-        self.message = "locked"
-        self.wipe = True
-
-    def unlock(self, scr):
-        curses.endwin()
-        sys.stderr.write("\nUnlock Hearth Chat.\n")
-        code, _, err = self.s.request("unlock")
-        scr.clear()
-        curses.doupdate()
-        if err:
-            self.message = err.get("error") or "still locked"
-            return
-        self.locked = False
-        self.message = "unlocked"
-        self.reload(sync=True)
-
     # ---- drawing
     def draw(self, scr):
         if self.wipe:
@@ -200,15 +172,8 @@ class UI:
             scr.addnstr(0, 0, "the window is too small", max(1, w - 1))
             scr.refresh()
             return
-        status = f" {self.chat.realm} · {self.chat.account} · {'locked' if self.locked else self.mode} · alpha "
-        right = "Ctrl-L lock  Ctrl-Q quit "
-        if self.locked:
-            msg = ["Hearth Chat is locked.", "", "Press Enter to unlock (the passcode is asked), q to quit."]
-            for i, line in enumerate(msg):
-                scr.addnstr(h // 2 - 1 + i, max(0, (w - len(line)) // 2), line, w - 1)
-            self._status(scr, h, w, status, right)
-            scr.refresh()
-            return
+        status = f" {self.chat.realm} · {self.chat.account} · {self.mode} · alpha "
+        right = "Ctrl-L redraw  Ctrl-Q quit "
         lw = min(30, max(16, w // 3))
         body = h - 3
         # the list
@@ -295,8 +260,6 @@ class UI:
             ev = self.s.events.get_nowait()
         except queue.Empty:
             ev = None
-        if ev and ev.get("type") == "locked" and not self.locked:
-            self.lock_now(already=True)
         if ev and ev.get("type") == "exited":
             raise ChatError("hearth-chat ended")
         try:
@@ -306,23 +269,12 @@ class UI:
         if w in ("live", "polling", "reconnecting", "connecting"):
             self.mode = w
             return
-        if self.locked:
-            return
         before = {c["conversation"]: c.get("unread", 0) for c in self.convs}
         self.reload(sync=(w == "wake"))
         if any(c.get("unread", 0) > before.get(c["conversation"], 0) for c in self.convs if c["conversation"] != self.current()):
             curses.beep()
 
     def key(self, scr, ch):
-        if self.locked:
-            if ch in ("\n", "\r", curses.KEY_ENTER):
-                self.unlock(scr)
-            elif ch in ("q", "\x11", "\x03"):
-                return "quit"
-            return None
-        if ch == "\x0c":            # Ctrl-L
-            self.lock_now()
-            return None
         if ch in ("\x11", "\x03"):    # Ctrl-Q, Ctrl-C
             return "quit"
         if ch == curses.KEY_RESIZE:

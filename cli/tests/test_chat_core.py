@@ -1,7 +1,8 @@
 """hearth_chat_cli (python3-hearth-chat): the chat core's commands in hearth-cli, against a fake hearth-chat
-(tests/fake_hearth_chat.py). How the token, the passcode and the text travel; the alpha notice; the 401 retry; the
-argument parsing of every command; the QR encoder; and `interactive` driven through a pty (start, receive, send, lock,
-unlock) with the standard library's pty module."""
+(tests/fake_hearth_chat.py, which behaves like hearth-chat 0.3.0: no passcode, no lock). How the token and the text
+travel; the alpha notice; the 401 retry; the argument parsing of every command; the QR encoder; the commands gone with the
+passcode; and `interactive` driven through a pty (start, receive, send, no unlock asked) with the standard library's pty
+module."""
 
 import json
 import os
@@ -76,14 +77,14 @@ def run(words, ctx, capsys=None):
 # ---- parsing --------------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("words", [
-    ["setup", "--label", "laptop", "--window", "weekly", "--wipe-after", "10"], ["setup", "--join"], ["status"], ["unlock"], ["lock"],
+    ["setup", "--label", "laptop"], ["setup", "--join"], ["status"], ["unlock"], ["lock"], ["words"], ["wipe-local"], ["start-again", "--yes"],
     ["lock-settings", "--window", "every-open"], ["passcode", "change", "--new-passcode-fd", "5"], ["ls"], ["ls", "--offline"],
     ["requests"], ["requests", "ls"], ["requests", "accept", "G1"], ["accept", "G1"], ["decline", "G1"], ["block", "G1"],
     ["new", "bob@example.com", "cat@example.com", "--name", "Lunch"], ["send", "G1", "hello", "there"], ["send", "bob@example.com", "-"],
     ["read", "G1", "--since", "3", "--follow"], ["watch", "--quiet"], ["verify", "bob@example.com", "--mark"], ["members", "G1"],
     ["add", "G1", "cat@example.com"], ["remove", "G1", "cat@example.com"], ["remove-stale", "G1"], ["leave", "G1"], ["name", "G1", "New", "name"],
     ["devices"], ["devices", "approve", "D2", "KEY=", "--label", "tablet"], ["devices", "remove", "D2"], ["interactive"],
-    ["send", "G1", "x", "--passcode-fd", "4"], ["ls", "--passcode-file", "/tmp/p"],
+    ["send", "G1", "x", "--passcode-fd", "4"], ["ls", "--passcode-file", "/tmp/p"],       # the old options: accepted, ignored
     ["lookup", "bob@example.com"], ["settings", "show"],          # the generated server verbs stay
 ])
 def test_every_command_parses(words):
@@ -95,13 +96,13 @@ def test_the_core_takes_over_the_requests_group():
     assert args.func.__module__ == "hearth_chat_cli" and args.action == "block" and args.conversation == "G1"
 
 
-def test_setup_leaves_the_window_to_hearth_chat_whose_default_is_every_open(fake, capsys):
-    # Gardner: the stricter default -- the passcode on every open unless the person picks daily or weekly
+def test_setup_asks_nothing_and_hands_on_only_the_label(fake, capsys):
     run(["setup"], ctx_for())
-    assert "--window" not in calls(fake)[-1]["argv"]
-    run(["setup", "--window", "daily"], ctx_for())
-    argv = calls(fake)[-1]["argv"]
-    assert argv[argv.index("--window") + 1] == "daily"
+    assert calls(fake)[-1]["words"] == ["setup"]
+    run(["setup", "--label", "laptop", "--join", "--window", "daily", "--wipe-after", "10"], ctx_for())
+    c = calls(fake)[-1]
+    assert c["words"] == ["setup", "--label", "laptop", "--join"], "the old lock options are accepted and dropped"
+    assert not any(a in c["argv"] for a in ("--window", "--wipe-after", "--passcode-fd", "--passcode-file"))
 
 
 def test_remove_stale_and_members_go_to_hearth_chat_as_they_are(fake, capsys):
@@ -117,9 +118,21 @@ def test_the_tui_shows_old_devices_apart_in_members():
     assert "/remove-stale" in tui.HELP
 
 
-def test_no_passcode_argument_exists():
-    with pytest.raises(SystemExit):
-        parser().parse_args(["chat", "unlock", "--passcode", "123456"])
+def test_the_commands_gone_with_the_passcode_answer_a_note_and_exit_zero(fake, capsys):
+    for words in (["unlock"], ["lock"], ["lock-settings"], ["lock-settings", "--window", "daily", "--wipe-after", "5"], ["passcode", "change"]):
+        assert run(words, ctx_for()) == 0, words
+        err = capsys.readouterr().err
+        assert "hearth-cli chat" in err and "Vault" in err, words
+    assert calls(fake) == [], "nothing is run: the notes are said here"
+    assert run(["unlock"], ctx_for(as_json=True)) == 0
+    o = json.loads(capsys.readouterr().out)
+    assert o["type"] == "deprecated" and o["command"] == "unlock"
+
+
+def test_no_passcode_is_asked_or_handed_on_anywhere():
+    src = "".join(f.read_text() for f in Path(hearth_chat_cli.__file__).parent.glob("*.py"))
+    for bad in ("/dev/tty", "passcode_fd", "--passcode-fd\"", "unlock\")", "\"locked\"", "lock_now", "Unlock Hearth Chat"):
+        assert bad not in src.replace("--passcode-fd\", {\"type\"", ""), bad
 
 
 def test_extra_arguments_from_the_environment_count_only_in_a_test(fake, monkeypatch):
@@ -156,15 +169,6 @@ def test_the_token_is_not_in_the_childs_environment(fake, monkeypatch):
     monkeypatch.setattr(runner.subprocess, "Popen", spy)
     run(["ls"], ctx_for())
     assert "tok-1" not in json.dumps(seen["env"])
-
-
-def test_a_passcode_descriptor_is_passed_through(fake):
-    r, w = os.pipe()
-    os.write(w, b"pin:123456\n")
-    os.close(w)
-    run(["unlock", "--passcode-fd", str(r)], ctx_for())
-    c = calls(fake)[-1]
-    assert c["argv"][c["argv"].index("--passcode-fd") + 1] == str(r)
 
 
 def test_a_refused_token_is_refreshed_once_and_the_run_repeated(fake, capsys):
@@ -308,7 +312,7 @@ from hearth_cli import cli
 import hearth_chat_cli
 s = types.SimpleNamespace(tokens={{"token": "tok-1", "email": "ann@example.com", "expires_at": "2999-01-01T00:00:00Z"}}, _refresh=lambda: "tok-1")
 ctx = types.SimpleNamespace(profile="example.com", entry={{"api": "https://api.example.com", "email": "ann@example.com"}}, json=False, session=lambda: s)
-args = types.SimpleNamespace(json=False, passcode_fd=None, passcode_file=None)
+args = types.SimpleNamespace(json=False)
 sys.exit(hearth_chat_cli.cmd_interactive(args, ctx) or 0)
 """
 
@@ -358,31 +362,20 @@ class Pty:
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="pty")
-def test_interactive_start_receive_send_lock_unlock(fake):
+def test_interactive_start_receive_send_and_nothing_asked(fake):
     env = dict(os.environ, TERM="xterm", HEARTH_CHAT_LIVE_CONNECT="127.0.0.1", HEARTH_CHAT_NO_ALPHA_NOTICE="1")
     t = Pty(env)
     try:
-        t.expect("Lunch")                                     # start: the list from ls
+        t.expect("Lunch")                                     # start: the list from ls, no unlock asked first
         t.expect("alpha")                                     # the status line's entry
         (fake / "incoming").write_text("a message from bob\n")
         t.expect("a message from bob")                        # receive: the fallback's wait brought it
         t.type("my answer\r")
         t.expect("my answer")
         assert any(c.get("serve_cmd") == ["send", "G1"] and c.get("text") == "my answer" for c in calls(fake))
-        t.mark()
-        t.type("\x0c")                                        # Ctrl-L
-        t.expect("Hearth Chat is locked")
-        assert b"\x1b[2J" in t.out, "a lock clears the whole terminal"
-        after = t.out.rsplit(b"\x1b[2J", 1)[-1]
-        assert b"my answer" not in after and b"message from bob" not in after, "locked: nothing of the chats drawn after the clear"
-        t.type("\r")
-        t.expect("Chat PIN:")                                 # the core asks at the terminal itself
-        # mark first: the thread's redraw after the send can land after the mark above and before the lock's clear, and
-        # "my answer" found there would let Ctrl-Q go while the core still reads the PIN in the cooked terminal, where
-        # the line discipline takes Ctrl-Q as XON (flow control) and the program never sees it (CI 53003126039)
-        t.mark()
-        t.type("123456\r")
-        t.expect("my answer")                                 # unlocked: the thread again, drawn after curses is back in raw mode
+        t.type("\x0c")                                        # Ctrl-L is a repaint now, not a lock
+        t.expect("my answer")
+        assert b"locked" not in t.screen().lower() and b"PIN" not in t.screen() and b"passcode" not in t.screen().lower()
         t.type("\x11")                                        # Ctrl-Q
         end = time.time() + 10
         while time.time() < end:
@@ -393,15 +386,26 @@ def test_interactive_start_receive_send_lock_unlock(fake):
                 break
             t.read(0.2)
         assert t.pid is None, "Ctrl-Q quits"
+        assert not any(c.get("serve_cmd") is None and c.get("words") == ["unlock"] for c in calls(fake)), "no unlock was ever run"
     finally:
         if t.pid:
             t.close()
 
 
+def test_a_missing_chat_key_stops_interactive_and_watch_with_the_way_out(fake, capsys):
+    (fake / "fake_no_key").write_text("")
+    assert run(["watch"], ctx_for()) == 3
+    assert "chat key is missing" in capsys.readouterr().err
+    assert run(["interactive"], ctx_for()) == 3
+    assert "start-again" in capsys.readouterr().err
+
+
 def test_the_man_page_has_the_chat_section():
     import mkman
     page = mkman.manpage("0.0.0")
-    assert ".SH CHAT" in page and "interactive" in page and "lock\\-settings" in page
+    assert ".SH CHAT" in page and "interactive" in page and "start\\-again" in page and "wipe\\-local" in page
+    chat = page.split(".SH CHAT", 1)[1].split(".SH ", 1)[0]
+    assert "device key" in chat and "four words" not in chat and "passcode\\-fd" not in chat
     assert "Hearth Chat is alpha software" in page
 
 
@@ -411,7 +415,7 @@ def test_a_reset_wipes_the_chats_here_and_leads_to_setup(fake, capsys):
     (fake / "fake_reset").write_text("")
     rc = run(["ls"], ctx_for())
     err = capsys.readouterr().err
-    assert rc == 3
+    assert rc == 5, "hearth-chat 0.3.0 says a reset with exit 5 (3 is now a missing chat key)"
     assert "Chat has been reset. Set it up again." in err and "hearth-cli chat setup" in err
     assert [c["words"][0] for c in calls(fake)] == ["ls", "wipe-local"], "the local chat store is erased (hearth-chat wipe-local)"
     assert (fake / "wiped").exists()
@@ -421,7 +425,7 @@ def test_a_reset_wipes_the_chats_here_and_leads_to_setup(fake, capsys):
 
 def test_a_reset_in_json_mode_is_one_json_error_line(fake, capsys):
     (fake / "fake_reset").write_text("")
-    assert run(["ls"], ctx_for(as_json=True)) == 3
+    assert run(["ls"], ctx_for(as_json=True)) == 5
     assert json.loads(capsys.readouterr().err.strip().splitlines()[-1])["error"].startswith("Chat has been reset. Set it up again.")
 
 
@@ -434,14 +438,38 @@ def test_setup_refused_as_out_of_date_says_to_update_and_wipes_nothing(fake, cap
     assert "wipe-local" not in [c["words"][0] for c in calls(fake)], "nothing was made by a refused setup: nothing to erase"
 
 
-def test_setup_passes_through_and_the_words_are_hearth_chats_not_made_here(fake, capsys):
+def test_setup_passes_through_and_no_word_or_passcode_is_made_here(fake, capsys):
     assert run(["setup", "--label", "laptop"], ctx_for()) == 0
     c = calls(fake)[-1]
     assert c["words"] == ["setup", "--label", "laptop"]
-    # hearth-cli never generates, shows or checks the four words: the argv holds none, and no passcode option is added
     assert not any(a.startswith("--passcode") or a.startswith("--new-passcode") for a in c["argv"])
     src = (Path(hearth_chat_cli.__file__).parent).glob("*.py")
     assert not any("generate_passcode_words" in f.read_text() or "wordlist" in f.read_text() for f in src if f.name in ("__init__.py", "runner.py"))
+
+
+def test_an_old_format_store_is_a_reset_too_and_a_missing_key_is_not(fake, capsys):
+    (fake / "fake_old_store").write_text("")
+    assert run(["ls"], ctx_for()) == 5
+    assert "Chat has been reset. Set it up again." in capsys.readouterr().err
+    assert [c["words"][0] for c in calls(fake)] == ["ls", "wipe-local"]
+    # a key that is missing is NOT wiped for the person: the core's line says what to do, start-again asks first
+    (fake / "wiped").unlink(); (fake / "fake_old_store").unlink(); (fake / "calls.jsonl").unlink()
+    (fake / "fake_no_key").write_text("")
+    assert run(["ls"], ctx_for()) == 3
+    assert "wipe-local" in capsys.readouterr().err and [c["words"][0] for c in calls(fake)] == ["ls"], "nothing erased by itself"
+
+
+def test_status_words_and_wipe_local_pass_through(fake, capfd):
+    assert run(["status"], ctx_for()) == 0
+    assert "chat key: keyring" in capfd.readouterr().out
+    assert run(["status"], ctx_for(as_json=True)) == 0
+    o = json.loads(capfd.readouterr().out)
+    assert o["device_key"] == "keyring" and o["format"] == 3 and "locked" not in o
+    (fake / "fake_no_key").write_text("")
+    assert run(["status"], ctx_for(as_json=True)) == 0
+    assert json.loads(capfd.readouterr().out)["device_key"] == "missing"
+    assert run(["words"], ctx_for()) == 0 and calls(fake)[-1]["words"] == ["words"]
+    assert run(["wipe-local"], ctx_for()) == 0 and calls(fake)[-1]["words"] == ["wipe-local"]
 
 
 def test_start_again_needs_a_yes_and_erases_only_the_local_chats(fake, capsys):
@@ -454,5 +482,7 @@ def test_start_again_needs_a_yes_and_erases_only_the_local_chats(fake, capsys):
 def test_reset_sentences_and_reasons():
     assert runner.is_reset("hearth-chat: POST devices: 409 Chat has been reset. Set it up again.")
     assert runner.is_reset("x", "chat_reset_required")
+    assert runner.is_reset("hearth-chat: the chat store here is from the alpha (reason: chat_reset_required)")
+    assert runner.RESET_CODE == 5
     assert runner.is_reset("POST devices: 409 This version of chat is out of date: update the app, then set chat up again.")
     assert not runner.is_reset("unauthorized: the API refused the token")
