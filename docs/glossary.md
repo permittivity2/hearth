@@ -155,6 +155,16 @@ words; what ends is enrolling and new locking (docs/vault.md, planned). A realm 
 The account has turned its Vault on: it has a second factor and recovery codes, and has made, saved and proved it has its
 **four words**. Only the person decides to enrol. Planned.
 
+## turn off the Vault
+What an enrolled person can do at any time, for any reason (for example, the term ended and they cannot pay): the Vault's
+locked data is converted back to the realm's ordinary storage **without losing any of it**. It asks for the second factor and
+the four words, and can take from a few minutes to several hours, which the person does not have to wait for: it is a
+background job that carries on if a node restarts. Chats stay private on the person's devices; the server's locked copy of
+the chat history goes only after the turning-off device has downloaded all of it. Afterwards the old four words mean nothing
+and the person may enrol again with new ones. An administrator cannot do this for a person, because only the person can
+unlock what is locked. At the end of a **vault availability** term the Vault keeps working for a grace period; after it,
+what is locked stays locked and readable with the four words, and only new locking stops. Planned.
+
 ## four words
 Four random words Hearth generates for a person **when they enrol in a Vault** (shown as **your four words**). They are the
 only key to the Vault: the realm cannot reset them and its server never has them. Older code and documents call them the
