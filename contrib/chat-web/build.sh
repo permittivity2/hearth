@@ -10,7 +10,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 dst=${1:?the destination directory}
-WEB_VERSION=2
+WEB_VERSION=3
 core_version=$(awk '$1 == "core_version" {print $2}' "$here/core/CORE")
 core_commit=$(awk '$1 == "core_commit" {print $2}' "$here/core/CORE")
 [ -n "$core_version" ] && [ -n "$core_commit" ] || { echo "core/CORE names no core version or commit: run import-core.sh" >&2; exit 1; }
@@ -21,7 +21,7 @@ while read -r tag sum file; do
 done < "$here/core/CORE"
 rm -rf "$dst"
 install -d -m 0755 "$dst"
-for f in app.js app.css worker.js engine.js idb.js ui.js passcode.js animals.js qr.js alpha.js live.js words.js; do install -m 0644 "$here/src/$f" "$dst/$f"; done
+for f in app.js app.css worker.js engine.js idb.js ui.js passcode.js animals.js qr.js alpha.js live.js words.js vault-enrolment.js; do install -m 0644 "$here/src/$f" "$dst/$f"; done
 for f in hearth_chat_wasm.js hearth_chat_wasm_bg.wasm CORE LICENSE-MIT LICENSE-APACHE; do install -m 0644 "$here/core/$f" "$dst/$f"; done
 echo "chat-web $WEB_VERSION, core $core_version (${core_commit:0:12})" > "$dst/VERSION"
 chmod 0644 "$dst/VERSION"

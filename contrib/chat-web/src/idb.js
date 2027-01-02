@@ -1,8 +1,8 @@
 // The IndexedDB bridge of the encrypted store (hearth-chat-store's JournalBackend): the store hands out its changed
 // records ({cleared, changes: [[name, base64 | null]]}) and this writes them, one transaction per batch. The records
 // are already encrypted under blinded names; this file never sees a message. Beside them, one value that is not a
-// record: this browser's device key, a NON-EXTRACTABLE WebCrypto HMAC key (the store's device secret), which the
-// browser keeps and will not hand out as bytes.
+// record: this browser's wrapped device key = { key, iv, ct }: `key` is a NON-EXTRACTABLE WebCrypto AES-GCM key (the
+// browser keeps it and will not hand it out as bytes), `ct` the core's 32-byte device key wrapped by it.
 //
 // One database per account in this browser, named by a hash of the address (the name alone says nothing readable).
 
@@ -49,19 +49,16 @@ export class Idb {
     for (const [n, v] of changes) { if (v === null) s.delete(n); else s.put(v, n); }
     await done(tx);
   }
-  // a whole new store in one transaction (changing the passcode or the lock setting)
-  async replaceAll(changes) { return this.apply({ cleared: true, changes }); }
-  async getKey() {
+  async getDeviceKey() {
     const tx = this.db.transaction(KEYS, 'readonly');
     return (await req(tx.objectStore(KEYS).get('device'))) || null;
   }
-  async putKey(key) {
+  async putDeviceKey(v) {
     const tx = this.db.transaction(KEYS, 'readwrite');
-    tx.objectStore(KEYS).put(key, 'device');
+    tx.objectStore(KEYS).put(v, 'device');
     await done(tx);
   }
-  // the chat reset's epoch this browser set chat up under (the server's `reset_epoch`), next to the store and readable
-  // while the store is locked; 0 = the realm had no reset epoch then
+  // the chat reset's epoch this browser set chat up under (the server's `reset_epoch`), next to the store; 0 = the realm had no reset epoch then
   async getEpoch() {
     const tx = this.db.transaction(KEYS, 'readonly');
     const v = await req(tx.objectStore(KEYS).get('epoch'));
@@ -72,8 +69,8 @@ export class Idb {
     tx.objectStore(KEYS).put(n, 'epoch');
     await done(tx);
   }
-  // the reset: every record, the device key and the epoch (the core's wipe_local_chat_store erases the records; the
-  // device-secret entry is the page's own, the core cannot reach it)
+  // the reset: every record, the wrapped device key and the epoch (the core's wipe_local_chat_store erases the records;
+  // the wrapped key is the page's own, the core cannot reach it)
   async wipeAll() {
     const tx = this.db.transaction([RECORDS, KEYS], 'readwrite');
     tx.objectStore(RECORDS).clear();
@@ -88,17 +85,16 @@ export class Idb {
 
 // The same interface in memory (the Node tests; the page never uses it).
 export class MemIdb {
-  constructor() { this.map = new Map(); this.key = null; this.epoch = null; }
+  constructor() { this.map = new Map(); this.dk = null; this.epoch = null; }
   async records() { return [...this.map]; }
   async apply({ cleared, changes }) {
     if (cleared) this.map.clear();
     for (const [n, v] of changes) { if (v === null) this.map.delete(n); else this.map.set(n, v); }
   }
-  async replaceAll(changes) { return this.apply({ cleared: true, changes }); }
-  async getKey() { return this.key; }
-  async putKey(k) { this.key = k; }
+  async getDeviceKey() { return this.dk; }
+  async putDeviceKey(v) { this.dk = v; }
   async getEpoch() { return this.epoch; }
   async putEpoch(n) { this.epoch = n; }
-  async wipeAll() { this.map.clear(); this.key = null; this.epoch = null; }
-  async destroy() { this.map.clear(); this.key = null; this.epoch = null; }
+  async wipeAll() { this.map.clear(); this.dk = null; this.epoch = null; }
+  async destroy() { this.map.clear(); this.dk = null; this.epoch = null; }
 }

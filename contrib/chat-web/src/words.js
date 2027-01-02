@@ -1,10 +1,23 @@
-// The copy deck of the strict setup, in one place (tracker: 2026-12-28_feature_chat-requirements/setup-copy.md section 9;
-// the phone apps take these strings verbatim). Keys 9.1-9.5 are the deck's own; the keys marked EXTRA are this page's
+// The copy deck, in one place (tracker: 2026-12-28_feature_chat-requirements/setup-copy.md; the phone apps take these
+// strings verbatim). The `first.*`, `reset.*`, `forget.*` and `keys.*` keys are chat's own (first use without words,
+// Vault model V1a: deck section 10). The strict.*, sheet.*, new.*, old.*, lost.* and unlock.* keys are deck section 9, which
+// is now the VAULT ENROLMENT (later, V2b): kept here, tested, not shown in chat's flow. Keys 9.1-9.5 are the deck's own; the keys marked EXTRA are this page's
 // small additions (buttons and hints the deck has no row for) and are plain words by the deck's rules: no "end-to-end",
 // no "MLS", no "encrypted" on the first screen. Change the words here only.
 
 export const COPY = Object.freeze({
-  // 9.1 first device (three steps)
+  // 10. chat first use, no words (V1a). `<realm name>` is filled in by tf() from the realm's own name.
+  'first.title': 'Private chat',
+  'first.body': 'Only the people in a chat can read it. Not even <realm name>.',
+  'first.button': 'Set up chat',
+  'first.working': 'Setting up…',
+  'forget.confirm': 'This erases chat on this browser and it stops being one of your chat devices. Chats on your other devices stay.',
+  'keys.title': 'Chat on this browser',
+  'keys.body': 'Nothing is typed to open chat here: this browser keeps its own key to it. On a computer other people use, choose Forget chat on this browser when you are done.',
+  'keys.name': 'This browser is named in your device list as',
+  'keys.rename': 'Changing the name comes in a later version.',
+
+  // 9 (now the Vault enrolment, later). 9.1 first device (three steps)
   'strict.1.title': 'Your chat key',
   'strict.1.body': 'These four words are the only key to your chats. Hearth cannot reset them.',
   'strict.1.save': 'Save to password manager',
@@ -60,6 +73,8 @@ export const t = (key) => {
   if (!(key in COPY)) throw new Error(`no copy for ${key}`);
   return COPY[key];
 };
+// a line with <placeholders> filled in: tf('first.body', { 'realm name': 'MailMasker' })
+export const tf = (key, vars = {}) => t(key).replace(/<([^<>]+)>/g, (m, k) => (k in vars ? String(vars[k]) : m));
 
 // the date on the recovery sheet, in the person's own way
 export function sheetDate(now = new Date()) {

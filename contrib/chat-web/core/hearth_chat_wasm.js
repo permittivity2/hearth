@@ -1155,7 +1155,8 @@ export class ChatClient {
 if (Symbol.dispose) ChatClient.prototype[Symbol.dispose] = ChatClient.prototype.free;
 
 /**
- * The encrypted store in the browser, over a journal the page writes to IndexedDB.
+ * The encrypted store in the browser, over a journal the page writes to IndexedDB. Format v3: locked by a device key,
+ * nothing typed, no lock state.
  */
 export class ChatStore {
     static __wrap(ptr) {
@@ -1176,22 +1177,19 @@ export class ChatStore {
         wasm.__wbg_chatstore_free(ptr, 0);
     }
     /**
-     * Change the window (every-open | daily | weekly) and the wipe (0 = off, else at least 5). The store must be
-     * unlocked; the cached unlock goes (the next unlock writes one for the new window).
-     * @param {string} window
-     * @param {number} wipe_after
+     * @returns {number}
      */
-    set_policy(window, wipe_after) {
+    generation() {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passStringToWasm0(window, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len0 = WASM_VECTOR_LEN;
-            wasm.chatstore_set_policy(retptr, this.__wbg_ptr, ptr0, len0, wipe_after);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            if (r1) {
-                throw takeObject(r0);
+            wasm.chatstore_generation(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getFloat64(retptr + 8 * 0, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            if (r3) {
+                throw takeObject(r2);
             }
+            return r0;
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
@@ -1233,95 +1231,9 @@ export class ChatStore {
         }
     }
     /**
-     * Setting the passcode (first use). `window`: every-open | daily | weekly. Answers the challenge for the device
-     * key; then [`ChatStore::finish_create`] with `HMAC(device key, challenge)`.
-     * @param {string} kind
-     * @param {string} text
-     * @param {string} window
-     * @param {number} wipe_after
-     * @returns {Uint8Array}
-     */
-    begin_create(kind, text, window, wipe_after) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passStringToWasm0(kind, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len0 = WASM_VECTOR_LEN;
-            const ptr1 = passStringToWasm0(text, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len1 = WASM_VECTOR_LEN;
-            const ptr2 = passStringToWasm0(window, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len2 = WASM_VECTOR_LEN;
-            wasm.chatstore_begin_create(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, wipe_after);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-            if (r3) {
-                throw takeObject(r2);
-            }
-            var v4 = getArrayU8FromWasm0(r0, r1).slice();
-            wasm.__wbindgen_export2(r0, r1 * 1, 1);
-            return v4;
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * @param {string} kind
-     * @param {string} text
-     * @param {number} now_ms
-     * @param {string} boot
-     * @returns {Uint8Array}
-     */
-    begin_unlock(kind, text, now_ms, boot) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passStringToWasm0(kind, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len0 = WASM_VECTOR_LEN;
-            const ptr1 = passStringToWasm0(text, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len1 = WASM_VECTOR_LEN;
-            const ptr2 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len2 = WASM_VECTOR_LEN;
-            wasm.chatstore_begin_unlock(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, now_ms, ptr2, len2);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-            if (r3) {
-                throw takeObject(r2);
-            }
-            var v4 = getArrayU8FromWasm0(r0, r1).slice();
-            wasm.__wbindgen_export2(r0, r1 * 1, 1);
-            return v4;
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * @param {Uint8Array} mixed
-     * @param {number} now_ms
-     * @param {string} boot
-     */
-    cache_unlock(mixed, now_ms, boot) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passArray8ToWasm0(mixed, wasm.__wbindgen_export3);
-            const len0 = WASM_VECTOR_LEN;
-            const ptr1 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len1 = WASM_VECTOR_LEN;
-            wasm.chatstore_cache_unlock(retptr, this.__wbg_ptr, ptr0, len0, now_ms, ptr1, len1);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            if (r1) {
-                throw takeObject(r0);
-            }
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * The changes to write to IndexedDB: `{"cleared": bool, "changes": [[name, base64 | null], ...]}`.
-     * Unlocked, the records written since the last call are flushed first (0.1.2: the header's generation and record
-     * digest go with them, so the records and the header in IndexedDB always describe each other).
+     * The changes to write to IndexedDB: `{"cleared": bool, "changes": [[name, base64 | null], ...]}`. The records
+     * written since the last call are flushed first (the header's generation and record digest go with them, so the
+     * records and the header in IndexedDB always describe each other).
      * @returns {string}
      */
     take_changes() {
@@ -1341,18 +1253,23 @@ export class ChatStore {
         }
     }
     /**
-     * @param {Uint8Array} mixed
-     * @param {number} now_ms
-     * @param {string} boot
+     * @returns {boolean}
      */
-    finish_create(mixed, now_ms, boot) {
+    is_old_format() {
+        const ret = wasm.chatstore_is_old_format(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Open the existing store with `device_key`. A wrong key throws and changes nothing (nothing is counted); an old
+     * store throws a sentence that says to wipe it and set chat up again.
+     * @param {Uint8Array} device_key
+     */
+    open_with_device_key(device_key) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passArray8ToWasm0(mixed, wasm.__wbindgen_export3);
+            const ptr0 = passArray8ToWasm0(device_key, wasm.__wbindgen_export3);
             const len0 = WASM_VECTOR_LEN;
-            const ptr1 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len1 = WASM_VECTOR_LEN;
-            wasm.chatstore_finish_create(retptr, this.__wbg_ptr, ptr0, len0, now_ms, ptr1, len1);
+            wasm.chatstore_open_with_device_key(retptr, this.__wbg_ptr, ptr0, len0);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             if (r1) {
@@ -1363,255 +1280,20 @@ export class ChatStore {
         }
     }
     /**
-     * @param {Uint8Array} mixed
-     * @param {number} now_ms
-     * @param {string} boot
+     * First use: make the store, locked by `device_key` (32 bytes from [`generate_device_key`], already kept by the page).
+     * @param {Uint8Array} device_key
      */
-    finish_resume(mixed, now_ms, boot) {
+    create_with_device_key(device_key) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passArray8ToWasm0(mixed, wasm.__wbindgen_export3);
+            const ptr0 = passArray8ToWasm0(device_key, wasm.__wbindgen_export3);
             const len0 = WASM_VECTOR_LEN;
-            const ptr1 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len1 = WASM_VECTOR_LEN;
-            wasm.chatstore_finish_resume(retptr, this.__wbg_ptr, ptr0, len0, now_ms, ptr1, len1);
+            wasm.chatstore_create_with_device_key(retptr, this.__wbg_ptr, ptr0, len0);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             if (r1) {
                 throw takeObject(r0);
             }
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * @param {Uint8Array} mixed
-     * @param {number} now_ms
-     * @param {string} boot
-     */
-    finish_unlock(mixed, now_ms, boot) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passArray8ToWasm0(mixed, wasm.__wbindgen_export3);
-            const len0 = WASM_VECTOR_LEN;
-            const ptr1 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len1 = WASM_VECTOR_LEN;
-            wasm.chatstore_finish_unlock(retptr, this.__wbg_ptr, ptr0, len0, now_ms, ptr1, len1);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            if (r1) {
-                throw takeObject(r0);
-            }
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * After `cache_unlock` (daily / weekly): the session secret the page keeps in `sessionStorage` -- never in
-     * IndexedDB -- and hands back with [`ChatStore::set_session_secret`] after a reload, before `resume_challenge`.
-     * Without it, a reload needs the passcode. `undefined` when there is none.
-     * @returns {Uint8Array | undefined}
-     */
-    session_secret() {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            wasm.chatstore_session_secret(retptr, this.__wbg_ptr);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-            if (r3) {
-                throw takeObject(r2);
-            }
-            let v1;
-            if (r0 !== 0) {
-                v1 = getArrayU8FromWasm0(r0, r1).slice();
-                wasm.__wbindgen_export2(r0, r1 * 1, 1);
-            }
-            return v1;
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * The device key's answer to [`counter_challenge`] (0.1.2): call it right after [`ChatStore::load`], before
-     * `finish_create`, `begin_unlock` or `resume_challenge`. Checks the lock counters against their MAC (an edited
-     * counter is "tampered with": the longest delay is armed).
-     * @param {Uint8Array} mixed
-     * @param {number} now_ms
-     * @param {string} boot
-     */
-    set_counter_key(mixed, now_ms, boot) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passArray8ToWasm0(mixed, wasm.__wbindgen_export3);
-            const len0 = WASM_VECTOR_LEN;
-            const ptr1 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len1 = WASM_VECTOR_LEN;
-            wasm.chatstore_set_counter_key(retptr, this.__wbg_ptr, ptr0, len0, now_ms, ptr1, len1);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            if (r1) {
-                throw takeObject(r0);
-            }
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * Reopen within the window without the passcode (never after a restart): the challenge, then
-     * [`ChatStore::finish_resume`].
-     * @param {number} now_ms
-     * @param {string} boot
-     * @returns {Uint8Array}
-     */
-    resume_challenge(now_ms, boot) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len0 = WASM_VECTOR_LEN;
-            wasm.chatstore_resume_challenge(retptr, this.__wbg_ptr, now_ms, ptr0, len0);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-            if (r3) {
-                throw takeObject(r2);
-            }
-            var v2 = getArrayU8FromWasm0(r0, r1).slice();
-            wasm.__wbindgen_export2(r0, r1 * 1, 1);
-            return v2;
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * For a window other than every-open, after an unlock: the challenge to cache this unlock for this boot.
-     * @param {number} now_ms
-     * @param {string} boot
-     * @returns {Uint8Array}
-     */
-    session_challenge(now_ms, boot) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len0 = WASM_VECTOR_LEN;
-            wasm.chatstore_session_challenge(retptr, this.__wbg_ptr, now_ms, ptr0, len0);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-            if (r3) {
-                throw takeObject(r2);
-            }
-            var v2 = getArrayU8FromWasm0(r0, r1).slice();
-            wasm.__wbindgen_export2(r0, r1 * 1, 1);
-            return v2;
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * @param {Uint8Array} secret
-     */
-    set_session_secret(secret) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passArray8ToWasm0(secret, wasm.__wbindgen_export3);
-            const len0 = WASM_VECTOR_LEN;
-            wasm.chatstore_set_session_secret(retptr, this.__wbg_ptr, ptr0, len0);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            if (r1) {
-                throw takeObject(r0);
-            }
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * Change the passcode, in three calls around the two WebCrypto signatures (the store is not rebuilt; the data
-     * key stays): `ch1 = begin_change_passcode(old_kind, old, new_kind, new, now, boot)`;
-     * `ch2 = continue_change_passcode(HMAC(key, ch1), now, boot)` (checks the old passcode: a wrong one counts like
-     * any wrong unlock); `finish_change_passcode(HMAC(key, ch2))`. The cached unlock goes.
-     * @param {string} old_kind
-     * @param {string} old
-     * @param {string} new_kind
-     * @param {string} _new
-     * @param {number} now_ms
-     * @param {string} boot
-     * @returns {Uint8Array}
-     */
-    begin_change_passcode(old_kind, old, new_kind, _new, now_ms, boot) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passStringToWasm0(old_kind, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len0 = WASM_VECTOR_LEN;
-            const ptr1 = passStringToWasm0(old, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len1 = WASM_VECTOR_LEN;
-            const ptr2 = passStringToWasm0(new_kind, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len2 = WASM_VECTOR_LEN;
-            const ptr3 = passStringToWasm0(_new, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len3 = WASM_VECTOR_LEN;
-            const ptr4 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len4 = WASM_VECTOR_LEN;
-            wasm.chatstore_begin_change_passcode(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, now_ms, ptr4, len4);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-            if (r3) {
-                throw takeObject(r2);
-            }
-            var v6 = getArrayU8FromWasm0(r0, r1).slice();
-            wasm.__wbindgen_export2(r0, r1 * 1, 1);
-            return v6;
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * @param {Uint8Array} mixed_new
-     */
-    finish_change_passcode(mixed_new) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passArray8ToWasm0(mixed_new, wasm.__wbindgen_export3);
-            const len0 = WASM_VECTOR_LEN;
-            wasm.chatstore_finish_change_passcode(retptr, this.__wbg_ptr, ptr0, len0);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            if (r1) {
-                throw takeObject(r0);
-            }
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-        }
-    }
-    /**
-     * @param {Uint8Array} mixed_old
-     * @param {number} now_ms
-     * @param {string} boot
-     * @returns {Uint8Array}
-     */
-    continue_change_passcode(mixed_old, now_ms, boot) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passArray8ToWasm0(mixed_old, wasm.__wbindgen_export3);
-            const len0 = WASM_VECTOR_LEN;
-            const ptr1 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len1 = WASM_VECTOR_LEN;
-            wasm.chatstore_continue_change_passcode(retptr, this.__wbg_ptr, ptr0, len0, now_ms, ptr1, len1);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-            if (r3) {
-                throw takeObject(r2);
-            }
-            var v3 = getArrayU8FromWasm0(r0, r1).slice();
-            wasm.__wbindgen_export2(r0, r1 * 1, 1);
-            return v3;
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
@@ -1702,7 +1384,8 @@ export class ChatStore {
         }
     }
     /**
-     * Open the records the page kept (`[[name, base64], ...]` from IndexedDB; `[]` for none).
+     * Take the records the page kept (`[[name, base64], ...]` from IndexedDB; `[]` for none). Nothing is decrypted
+     * yet: `format()` says what is there.
      * @param {string} records
      * @returns {ChatStore}
      */
@@ -1724,10 +1407,37 @@ export class ChatStore {
         }
     }
     /**
-     * Zero the keys in memory (the cached unlock, if the window keeps one, stays: see [`ChatStore::lock_hard`]).
+     * Zero the keys in memory; the records stay (open again with the device key).
      */
-    lock() {
-        wasm.chatstore_lock(this.__wbg_ptr);
+    close() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.chatstore_close(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Erase everything of an open store (keys zeroed, records and header cleared); the next `take_changes` says
+     * `cleared`. The page also deletes its device key.
+     */
+    erase() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.chatstore_erase(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
     }
     /**
      * @param {string} doc
@@ -1772,11 +1482,33 @@ export class ChatStore {
         }
     }
     /**
+     * A store of any format exists (false: first use).
      * @returns {boolean}
      */
     exists() {
         const ret = wasm.chatstore_exists(this.__wbg_ptr);
         return ret !== 0;
+    }
+    /**
+     * `"absent"` (first use), `"current"` (a v3 store: open it with the device key) or `"old"` (the words-locked alpha
+     * of 0.1.x / 0.2.0: call `wipe_old` and set chat up again).
+     * @returns {string}
+     */
+    format() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.chatstore_format(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export2(deferred1_0, deferred1_1, 1);
+        }
     }
     /**
      * @param {string} query
@@ -1809,51 +1541,21 @@ export class ChatStore {
         }
     }
     /**
-     * The lock screen's facts: locked, kind, window, failed, retry_in_ms, resumable.
-     * @param {number} now_ms
-     * @param {string} boot
-     * @returns {string}
-     */
-    status(now_ms, boot) {
-        let deferred3_0;
-        let deferred3_1;
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            const ptr0 = passStringToWasm0(boot, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
-            const len0 = WASM_VECTOR_LEN;
-            wasm.chatstore_status(retptr, this.__wbg_ptr, now_ms, ptr0, len0);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-            var ptr2 = r0;
-            var len2 = r1;
-            if (r3) {
-                ptr2 = 0; len2 = 0;
-                throw takeObject(r2);
-            }
-            deferred3_0 = ptr2;
-            deferred3_1 = len2;
-            return getStringFromWasm0(ptr2, len2);
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export2(deferred3_0, deferred3_1, 1);
-        }
-    }
-    /**
+     * The store is open (the device key was given).
      * @returns {boolean}
      */
-    is_locked() {
-        const ret = wasm.chatstore_is_locked(this.__wbg_ptr);
+    is_open() {
+        const ret = wasm.chatstore_is_open(this.__wbg_ptr);
         return ret !== 0;
     }
     /**
-     * Lock AND forget the cached unlock: the next open -- a reload in the same session included -- needs the passcode.
+     * Erase an OLD (words-locked alpha) store without opening it. Like `wipe_local_chat_store`: answers nothing; the
+     * next `take_changes` says `cleared` so the page clears its IndexedDB records.
      */
-    lock_hard() {
+    wipe_old() {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            wasm.chatstore_lock_hard(retptr, this.__wbg_ptr);
+            wasm.chatstore_wipe_old(retptr, this.__wbg_ptr);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             if (r1) {
@@ -1911,17 +1613,22 @@ export function core_version() {
 }
 
 /**
- * The challenge whose answer by the device key (HMAC, WebCrypto) keys the store's lock counters (0.1.2): one per
- * device, the same every time. Ask the key once per page load and hand the answer to
- * [`ChatStore::set_counter_key`] before creating, unlocking or resuming.
+ * A fresh random device key: 32 bytes from the browser's CSPRNG. The page keeps it wrapped by a non-extractable
+ * WebCrypto key (or in whatever secure place it has) and passes the bytes to [`ChatStore::create_with_device_key`] /
+ * [`ChatStore::open_with_device_key`].
  * @returns {Uint8Array}
  */
-export function counter_challenge() {
+export function generate_device_key() {
     try {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        wasm.counter_challenge(retptr);
+        wasm.generate_device_key(retptr);
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
         var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+        if (r3) {
+            throw takeObject(r2);
+        }
         var v1 = getArrayU8FromWasm0(r0, r1).slice();
         wasm.__wbindgen_export2(r0, r1 * 1, 1);
         return v1;
